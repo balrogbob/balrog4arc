@@ -210,8 +210,19 @@ by about their rounding (2-8%). Of our qwen35moe files, only that sidecar has an
 |---|---|
 | Qwen3.8-35B-A3B-Distill-APEX | Same shape. Q3_K expert output in the Mini file, other formats in I-Quality; MTP drafter |
 | Qwen3.8-27B-ASCII-Condensed, Swift-1.5-Qwen3.8-27B | Dense kernels for widths 5120, 6144 and 17408; low-bit dense formats; DFlash2 / MTP |
-| Ternary-Bonsai-2.5-27B | As above, plus the PTQ1_0 format and its Hadamard transform |
+| Ternary-Bonsai-2.5-27B-Loop4 | **Runs**, with a DFlash2 drafter (results-loop4-a770m.txt) |
+| Ternary-Bonsai-2-27B | Same code, its own module: it has 64 layers |
 | LFM3-2B-Omni | A different architecture, loaded beside another model. Later |
+
+**Ternary models.** Both Bonsai files use the Qwen3.6 layer plan with a plain feed-forward layer. Loop4 has 68 layers: 32-35 are a second pass of
+28-31. Their norms and ffn_gate match in the first MiB compared, ffn_down differs. PTQ1_0 packs five weights in a byte; we store both formats with 2
+bits, which the matrix units accept directly. One token's matrices take 26.4 ms (Loop4, 7.2 GB) and eight tokens together 28.4 ms, so drafting
+and prompt reading can share one kernel. Measurements: results-ternary-a770m.txt.
+
+**DFlash2 on Loop4** (draft_flash.hpp). The drafter reads the inputs of layers 6, 20, 34, 48 and 62 of a 64-layer model; from 32 on we add 4 for
+the loop. Its 129,006 tokens are matched to Bonsai's 248,320 by text. Its weights are kept in int8, 1.9 GiB, in six blocks because one
+allocation may not exceed 1 GiB here. A round costs about 10 ms to draft and 45 ms to check, against 33 ms for a plain token, so a round has to
+get about 0.7 drafts right to pay. The engine keeps a running average and rests for 24 tokens when it falls below that.
 
 **CPU experts, an option to test:** ik_llama.cpp has AVX2 kernels for our expert formats. An expert read from RAM costs the GPU
 90-150 us, and a handoff to the CPU about 50 us. With the profile only 3-16 such reads remain per token, so the gain is
@@ -294,7 +305,8 @@ Each one has a pass condition. Speed is not claimed without a saved log.
 4. **Fast plain decode.** Pass: over 60 tok/s. **Qwen3.6 passes at 72-81.** Qwen4 is still to be measured.
 5. **XMX prefill. Built.** Accuracy matches the 4-token path, and it is 7x faster over 126K tokens. The llama.cpp speed on this
    machine is not logged yet, so the original pass condition is open.
-6. **DFlash2 drafting.** Pass: token-for-token identical to plain greedy decode.
+6. **DFlash2 drafting. Built for Bonsai Loop4**, 48% faster over seven prompts. Pass: token-for-token identical to plain greedy decode.
+   Five of seven are; the other two part at a near-tie that batch size alone also flips. Still to do for Qwen4.
 7. **Server. Built** (serve/), with a chat page and a monitor. Pass condition set afterwards: a coding tool finishes a real task with it.
    opencode did, twice (results-server-a770m.txt).
 

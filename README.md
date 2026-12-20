@@ -1,14 +1,33 @@
 # balrog4arc
 
-balrog4arc is an LLM inference engine written from scratch for the Intel Arc A770M and A770 (16 GB), using SYCL on Level Zero under Windows. It runs one purpose-built module per model quant, and it is experimental. Qwen3.6-35B-A3B runs today. Qwen4-35B-A3B is the main target and does not run yet. The design and the open milestones are in [DESIGN.md](DESIGN.md).
+balrog4arc is an LLM inference engine written from scratch for the Intel Arc A770M and A770 (16 GB), using SYCL on Level Zero under Windows. It runs one purpose-built module per model quant, and it is experimental. Qwen3.6-35B-A3B and Ternary-Bonsai-2.5-27B-Loop4 run today. Qwen4-35B-A3B is the main target and does not run yet. The design and the open milestones are in [DESIGN.md](DESIGN.md).
 
 It comes with a chat page, a live monitor and an OpenAI-compatible API, so coding tools can use it.
 
+## 🎉 New: a looped Bonsai with a drafter that speaks another vocabulary!
+
+**Ternary-Bonsai-2.5-27B-Loop4 now runs with DFlash2 drafting, and writes about 48% faster for it!** This is a dense 27B model with ternary weights that runs four of its layers twice. Its drafter was made for a *different* model, Qwen3.8-27B, and knows only 129,006 tokens where Bonsai knows 248,320. We match the two by the text of each token, shift the layers the drafter listens to past the loop, and it works!
+
+| What it writes (400 tokens, greedy) | Alone | With DFlash2 | Gain |
+|---|---|---|---|
+| Refactor a function, add tests | 29.8 tok/s | **64.0 tok/s** | **+115%** |
+| Python class | 30.2 tok/s | **55.4 tok/s** | **+83%** |
+| Markdown table | 29.9 tok/s | 50.6 tok/s | +69% |
+| C++ queue | 29.3 tok/s | 48.2 tok/s | +65% |
+| HTML page | 29.7 tok/s | 44.0 tok/s | +48% |
+| Technical explanation | 29.8 tok/s | 36.6 tok/s | +23% |
+| Short story | 30.2 tok/s | 29.7 tok/s | none |
+| **All seven, total time** | **29.9 tok/s** | **44.3 tok/s** | **+48%** |
+
+The whole thing fits in 9.7 GiB of VRAM at an 8K context, and it found 20 of 20 hidden facts in 114,046 tokens of text. To run it: `start-bonsai-loop4.bat`. Details are in [Bonsai Loop4 and DFlash2](#bonsai-loop4-and-dflash2).
+
 ![The monitor during a 112,277-token read: reading starts at 1,567 tokens per second and falls to about 400 as the context fills](docs/images/monitor-long-read.png)
 
-*One request with 112,277 tokens of source code, read from scratch in 3 min 2 s on an A770M laptop chip: 1,567 tok/s in the first batch, 618 on average. The reply follows at 43 tok/s.*
+*Qwen3.6: one request with 112,277 tokens of source code, read from scratch in 3 min 2 s on an A770M laptop chip: 1,567 tok/s in the first batch, 618 on average. The reply follows at 43 tok/s.*
 
 ## What it can do today
+
+These figures are for Qwen3.6.
 
 - **Read** a 126K-token text in 3.6 minutes. The engine's earlier path took 25.7.
 - **Write** at 59 to 101 tok/s in a short chat through the server, and about 46 tok/s with 126K tokens in context.
@@ -27,6 +46,7 @@ Each row shows a measured before and after. Numbers come from the logs linked in
 | Attention work in 4,096-token steps | 32.3 tok/s (131K, lodging) | 41.2 tok/s (131K, lodging, finer steps) | Sizes attention work in 4,096-token steps and splits cache blocks more finely. |
 | Recorded SYCL command graphs | Launch: about 4 us | 2.7 us | Records each token's kernels once and replays them. Q8_0 2048 x 512 kernel: 7.5 us to 3.9 us. |
 | Batched prompt reading | 81.8 tok/s (126K-token text, 4 tokens per pass) | 576 tok/s (batches of 2,048) | Reads up to 2,048 tokens per pass on the XMX units. 1,125 tok/s over the first 32K. See [Prompt reading](#prompt-reading). |
+| DFlash2 drafting (Bonsai Loop4) | 29.9 tok/s (seven prompts) | 44.3 tok/s | Drafts up to 7 tokens with a small second model. See [Bonsai Loop4 and DFlash2](#bonsai-loop4-and-dflash2). |
 | MTP drafting | 81.0 tok/s (coding), 81.4 (prose) | 104.7 (coding), 92.2 (prose) | Drafts tokens with the MTP layer and checks them in one pass. See [MTP drafting](#mtp-drafting). |
 
 The machine and model are described in [Test setup](#test-setup).
@@ -37,7 +57,7 @@ The machine and model are described in [Test setup](#test-setup).
 serve.bat "path\to\model.gguf" --mtp "path\to\mtp.gguf"
 ```
 
-Then open http://127.0.0.1:8484. For Qwen3.6, `start-qwen3.6.bat` does all of this with the settings that tested best: copy `local-paths.example.bat` to `local-paths.bat`, put your model paths in it, and double-click. The server needs Python 3.10 or newer with `jinja2`, and a module built as described in [Build and run](#build-and-run).
+Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat` do all of this with the settings that tested best for each model: copy `local-paths.example.bat` to `local-paths.bat`, put your model paths in it, and double-click. The server needs Python 3.10 or newer with `jinja2`, and a module built as described in [Build and run](#build-and-run).
 
 - **Chat:** thinking shown apart, code blocks, text files as attachments. Chats stay in the browser.
 - **Monitor:** reading and writing speed, GPU temperature and power, video memory, and every request with its input and output.
@@ -47,14 +67,14 @@ Then open http://127.0.0.1:8484. For Qwen3.6, `start-qwen3.6.bat` does all of th
 | Option | What it does |
 |---|---|
 | `-c N` | Context size (default 131,072). |
-| `--mtp F`, `--draft N` | Drafting, 1 token per round by default. Works with sampling too. |
+| `--mtp F`, `--draft N` | Drafting, with an MTP layer (up to 3 tokens) or a DFlash2 drafter (up to 7). Works with sampling too. |
 | `--batch N` | 2,048 reads 5 to 12% faster than the default 1,024, for about 0.1 GiB of VRAM. |
 | `--checkpoints N` | Points a conversation can go back to, in system RAM (default 16). |
 | `--park-gib X` | System RAM for conversations put aside while another runs (default 8). |
 | `--no-think`, `--temp T` | Defaults for requests that do not say. |
 | `--port N`, `--host H`, `--api-key K` | Where to listen. Only this computer can connect, unless you set a host and a key. |
 
-**Why going back needs care:** 30 of the model's 40 layers keep a running state that cannot be rewound. The server saves that state at the start of messages, about 80 MB each time, and goes back to the nearest one. In the coding session below, 97% of all prompt tokens were already in place.
+**Why going back needs care:** 30 of Qwen3.6's 40 layers keep a running state that cannot be rewound. The server saves that state at the start of messages, about 80 MB each time, and goes back to the nearest one. In the coding session below, 97% of all prompt tokens were already in place.
 
 **If the GPU fails:** the engine is a separate process, so the page stays up and says what happened, including whether Windows restarted the graphics driver. It does not start the engine again until you ask.
 
@@ -158,7 +178,31 @@ After a 125,865-token text in a 131,072-token window, 400 greedy tokens ([result
 
 One draft with the whole cache in VRAM is the fastest here. The gain is smaller than at short context, because each checked token has to read the whole history. Moving cache to system RAM to make room for the MTP layer is much slower than giving up experts. Every setup wrote the same tokens as plain generation.
 
+## Bonsai Loop4 and DFlash2
+
+[Ternary-Bonsai-2.5-27B-Loop4](https://huggingface.co/AtomicChat/Ternary-Bonsai-2.5-27B-Loop4-GGUF) stores each weight as -1, 0 or +1. We keep them in 2 bits, which the Arc's matrix units take directly. DFlash2 is a 5-layer drafter that proposes a block of tokens at once from what it hears inside the main model.
+
+- **The loop:** layers 32 to 35 are a second pass of 28 to 31. The drafter expects a model without a loop, so it listens four layers further on from there. Without that shift, the Python prompt took 142 rounds; with it, 129.
+- **The vocabulary:** each of the drafter's tokens is matched to the Bonsai token with the same text. Bonsai checks every draft, so a wrong guess costs time but never a wrong word.
+- **Prose gains nothing.** Drafts in a story are too often wrong. The engine notices, and stops drafting for a while.
+- **Same text?** In five of seven prompts, word for word. In the other two, one word was a near-tie, and reading in another batch size flips it without any drafting.
+
+Full context, through the server, after reading 114,046 tokens of text in a 131,072-token window:
+
+| Cache | Reading | Recall | Code | Story |
+|---|---|---|---|---|
+| `int8/int4` (used by the start file) | 224 tok/s | 20 of 20 | 15.6 tok/s | 11.2 tok/s |
+| `int8` | 208 tok/s | 20 of 20 | 13.2 tok/s | 7.6 tok/s |
+
+`int8` is closer to the reference, but more of it lands in system RAM at this length. All figures: [results-loop4-a770m.txt](results-loop4-a770m.txt). To build the module:
+
+```
+build_module.bat bonsai-2.5-27b-loop4
+```
+
 ## Prompt reading
+
+These figures are for Qwen3.6. Bonsai Loop4 reads a 2,933-token prompt at 495 tok/s.
 
 Prompt reading is separate from generation. The numbers below are prompt-reading speed only. They are not generation speed and not MTP speed.
 
@@ -241,14 +285,15 @@ The main options from the usage text in [src/balrog.cpp](src/balrog.cpp):
 - GPU: Intel Arc A770M, 16 GB. The desktop runs on this card. Its HDMI and DisplayPort outputs are wired to it, and the integrated Iris Xe is disabled.
 - GPU driver: 32.0.101.8626.
 - OS: Windows 10.
-- Model file: Qwen3.6-35B-A3B-APEX-I-Mini (`path\to\model.gguf`).
+- Model files: Qwen3.6-35B-A3B-APEX-I-Mini; Ternary-Bonsai-2.5-27B-Loop4-PTQ1_0 with the drafter Qwen3.8-27B-ASCII-Condensed-DFlash2-Q2_K_S-MIX.
 
-All measurements were made on this one machine with this one model file. The lodging and long-context speed figures use blank cache rows, which the engine reads in full. This is the slowest case.
+All measurements were made on this one machine with these model files. The lodging and long-context speed figures use blank cache rows, which the engine reads in full. This is the slowest case.
 
 ## Known limits
 
 - Qwen4-35B-A3B does not run yet. Its n-gram table, hyper-connections and sparse attention are still to be built.
 - Long contexts were tested by recall, not against a reference engine. The longest context really filled with text for that test was 35,544 tokens. The full native window (262K) has only been tested with gaps.
+- Bonsai Loop4 reads long texts more slowly than Qwen3.6: 114,046 tokens took 8.5 minutes. It has not been tried in a coding tool yet.
 - Only the A770M has been tested. The desktop A770 should run the same binary, but this is not measured.
 - Recovery from a lost GPU device has not been tested with a real failure.
 - The comparison of prompt reading with llama.cpp on this machine is not logged yet.
@@ -263,6 +308,8 @@ All measurements were made on this one machine with this one model file. The lod
 - [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT): the GGUF and quant layouts, the Qwen3.5/3.6 forward pass and the tokenizer rules. Its CPU and Vulkan builds produced the reference outputs.
 - [llama-cpp-turboquant-SYCL](https://github.com/balrogbob/llama-cpp-turboquant-SYCL) by balrogbob (MIT): the design of the tq4, tq3 and tq2 cache formats. The method is TurboQuant, [arXiv 2504.19874](https://arxiv.org/abs/2504.19874).
 - [Strata](https://github.com/Niko1221/Strata) (MIT): the fp16 scale per 64 values in the int8 cache, the mixed int8/int4 format, keeping part of the cache in system RAM, and how the MTP layer is wired to the main model. The colours and type of the web page are Strata's, and so is the idea of a chat with a monitor beside it.
+- [DFlash2](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2) by z-lab and Inco AI (Apache-2.0): the drafter's design. The file tested is troed's quant for the ASCII-Condensed model.
+- PrismML: the ternary formats, and the build that produced Bonsai's reference outputs.
 - [Outfit](https://github.com/Outfitio/Outfit-Fonts) (SIL Open Font License 1.1): the font of the web page.
 
 The full list, with what was copied and what was only used as a reference, is in [third_party/NOTICE.txt](third_party/NOTICE.txt). Models keep their own licenses. No model weights are part of this repository.

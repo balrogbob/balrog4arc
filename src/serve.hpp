@@ -108,7 +108,7 @@ class Server {
         // The prompt's last token is fed by the first step below, which also yields the first new one.
         const double t2 = now(); double t3 = t2; int made = 0; const char* why = "cancel"; Sampler s(j); std::vector<float> own; long long rounds = 0, right = 0; int next = t[P - 1]; const bool greedy = s.greedy(); bool go = !stop;
         while (go) {
-            int got[8], n = 0, k = 0; const int size = std::min(o.draft, 3);
+            int got[8], n = 0, k = 0; const int size = std::min(o.draft, 7);
             if (int(have.size()) + 1 > st.context) { why = "length"; break; }
             if (greedy) { if (size > 0) { must(M->draft(e, next, size, got, &n, err, sizeof err)); } else { must(M->eval(e, &next, 1, got, nullptr, err, sizeof err)); n = 1; } have.push_back(next); for (int i = 0; i + 1 < n; i++) have.push_back(got[i]); k = n - 1; }
             else {

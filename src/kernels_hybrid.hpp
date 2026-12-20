@@ -1,4 +1,4 @@
-// The non-matrix kernels of a Qwen3.5-style hybrid model, for T tokens in a row (1 to 4): norms, gated delta net, attention, routing.
+// The non-matrix kernels of a Qwen3.5-style hybrid model, for T tokens in a row (up to WINDOW): norms, gated delta net, attention, routing.
 // Reference: llama.cpp src/models/qwen35moe.cpp and delta-net-base.cpp.
 #pragma once
 #include "kernels_dense.hpp"
@@ -11,7 +11,10 @@ inline float sigmoid(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
 // A pass covers T tokens. When some of them were guesses, only the first few turn out to be real, which the next pass learns
 // in `accepted`. The cache simply overwrites the others. The recurrent layers keep their state from before the pass, and begin the
 // next one by applying the accepted tokens for good. flip: which half of the double buffers this pass writes.
-constexpr int WINDOW = 4;
+#ifndef B4A_WINDOW
+#define B4A_WINDOW 4
+#endif
+constexpr int WINDOW = B4A_WINDOW;
 // What changes with each token: the rotation for its position, and its place in the cache.
 template <int ROT> struct Step { float c[ROT / 2], s[ROT / 2]; int pos, pad[15]; };
 template <int ROT> struct Window { int accepted, flip, pad[14]; Step<ROT> s[WINDOW]; };
@@ -225,7 +228,8 @@ template <int D, int H, int KVH, KvQ KF, KvQ VF, int T, int ROT> void attn_score
 }
 
 // Combines the parts of each head, applies the sigmoid gate, and quantizes for the output projection.
-template <int D, int H, KvQ VF, int T, int ROT> void attn_out(sycl::queue& q, const float* qg, const Step<ROT>* st, int parts, int runs, const float* pmax, const float* psum, const float* pval, ActK act) {
+// With act = float*, the values are stored as they are.
+template <int D, int H, KvQ VF, int T, class Act = ActK, int ROT> void attn_out(sycl::queue& q, const float* qg, const Step<ROT>* st, int parts, int runs, const float* pmax, const float* psum, const float* pval, Act act) {
     q.parallel_for(sycl::nd_range<1>(T * H * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), h = it.get_group_linear_id(), tok = h / H, used = st[tok].pos / (16 * runs) + 1; constexpr int V = D / 16;
         float M = -std::numeric_limits<float>::infinity(); for (int c = ln; c < used; c += 16) M = sycl::fmax(M, pmax[h * parts + c]); M = sycl::reduce_over_group(sg, M, sycl::maximum<float>());
@@ -233,7 +237,8 @@ template <int D, int H, KvQ VF, int T, int ROT> void attn_out(sycl::queue& q, co
         for (int c = 0; c < used; c++) { const int t = h * parts + c; const float w = sycl::exp(pmax[t] - M); S += w * psum[t]; const float* p = pval + size_t(t) * D; _Pragma("unroll") for (int j = 0; j < V; j++) v[j] += w * p[j * 16 + ln]; }
         if constexpr (kv_rotated(VF)) rotate_out(sg, ln, v);
         _Pragma("unroll") for (int j = 0; j < V; j++) v[j] *= sigmoid(qg[(2 * h + 1) * D + j * 16 + ln]) / S;
-        _Pragma("unroll") for (int m = 0; m < D / 32; m++) store_block<H * D>(sg, ln, h % H * (D / 32) + m, v[2 * m], v[2 * m + 1], act.at(tok, H * D));
+        if constexpr (std::is_same_v<Act, float*>) { _Pragma("unroll") for (int j = 0; j < V; j++) act[h * D + j * 16 + ln] = v[j]; }
+        else { _Pragma("unroll") for (int m = 0; m < D / 32; m++) store_block<H * D>(sg, ln, h % H * (D / 32) + m, v[2 * m], v[2 * m + 1], act.at(tok, H * D)); }
     });
 }
 

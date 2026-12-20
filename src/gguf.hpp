@@ -36,6 +36,7 @@ inline BlockInfo block_info(uint32_t t) {
         case 19: return {256, 50, "IQ1_S"}; case 20: return {32, 18, "IQ4_NL"}; case 21: return {256, 110, "IQ3_S"};
         case 22: return {256, 82, "IQ2_S"}; case 23: return {256, 136, "IQ4_XS"}; case 29: return {256, 56, "IQ1_M"};
         case 30: return {1, 2, "BF16"};
+        case 142: return {128, 34, "PQ2_0"}; case 143: return {128, 28, "PTQ1_0"};  // PrismML ternary
         default: return {0, 0, "unsupported"};
     }
 }
@@ -46,7 +47,7 @@ class Gguf {
 public:
     std::string path; uint64_t file_size = 0;
     std::unordered_map<std::string, int64_t> ints; std::unordered_map<std::string, std::string> strs; std::unordered_map<std::string, float> floats;
-    std::unordered_map<std::string, std::vector<std::string>> str_arrays; std::unordered_map<std::string, std::vector<int64_t>> int_arrays;  // tokenizer data only
+    std::unordered_map<std::string, std::vector<std::string>> str_arrays; std::unordered_map<std::string, std::vector<int64_t>> int_arrays;  // tokenizer and Hadamard data only
     std::map<std::string, Tensor> tensors;
 
     // partial: accept an unfinished download (tests only); check complete() before reading a tensor.
@@ -116,8 +117,8 @@ private:
         if (t == 8) { strs[key] = str(); return; }
         if (t == 9) {
             auto et = get<uint32_t>(); auto n = get<uint64_t>();
-            if (et == 8) { const bool keep = key.rfind("tokenizer.ggml.", 0) == 0; auto* v = keep ? &str_arrays[key] : nullptr; for (uint64_t i = 0; i < n; i++) { auto s = str(); if (v) v->push_back(std::move(s)); } return; }
-            if (et == 5 && key == "tokenizer.ggml.token_type") { auto& v = int_arrays[key]; if (n > (file_size - pos_) / 4) fail("bad array in " + key); for (uint64_t i = 0; i < n; i++) v.push_back(get<int32_t>()); return; }
+            if (et == 8) { const bool keep = key.rfind("tokenizer.ggml.", 0) == 0 || key.rfind("prism.hadamard.", 0) == 0; auto* v = keep ? &str_arrays[key] : nullptr; for (uint64_t i = 0; i < n; i++) { auto s = str(); if (v) v->push_back(std::move(s)); } return; }
+            if ((et == 4 || et == 5) && (key == "tokenizer.ggml.token_type" || key == "dflash.target_layers" || key.rfind("prism.hadamard.", 0) == 0)) { auto& v = int_arrays[key]; if (n > (file_size - pos_) / 4) fail("bad array in " + key); for (uint64_t i = 0; i < n; i++) v.push_back(get<int32_t>()); return; }
             int z = scalar_size(et); if (!z || n > (file_size - pos_) / z) fail("bad array in " + key); pos_ += n * z; return;
         }
         switch (t) {

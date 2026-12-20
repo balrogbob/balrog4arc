@@ -385,11 +385,12 @@ template <class R, int D, int H, int KVH, KvQ KF, KvQ VF> void attn_batch(sycl::
     });
 }
 // Undoes the rotation of the values, applies the sigmoid gate, and quantizes for the output projection.
-template <int D, int H, KvQ VF> void attn_out_batch(sycl::queue& q, const float* qg, const float* in, int n, ActB act) {
+template <int D, int H, KvQ VF, class Act = ActB> void attn_out_batch(sycl::queue& q, const float* qg, const float* in, int n, Act act) {
     q.parallel_for(sycl::nd_range<1>(size_t(n) * H * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(); const size_t h = it.get_group_linear_id(), tok = h / H; constexpr int V = D / 16; float v[V]; _Pragma("unroll") for (int j = 0; j < V; j++) v[j] = in[h * D + j * 16 + ln];
         if constexpr (kv_rotated(VF)) rotate_out(sg, ln, v); _Pragma("unroll") for (int j = 0; j < V; j++) v[j] *= sigmoid(qg[(2 * h + 1) * D + j * 16 + ln]);
-        _Pragma("unroll") for (int m = 0; m < D / 32; m++) store_block<H * D>(sg, ln, int(h % H) * (D / 32) + m, v[2 * m], v[2 * m + 1], act.at(int(tok), H * D));
+        if constexpr (std::is_same_v<Act, float*>) { _Pragma("unroll") for (int j = 0; j < V; j++) act[h * D + j * 16 + ln] = v[j]; }
+        else _Pragma("unroll") for (int m = 0; m < D / 32; m++) store_block<H * D>(sg, ln, int(h % H) * (D / 32) + m, v[2 * m], v[2 * m + 1], act.at(int(tok), H * D));
     });
 }
 } // namespace b4a

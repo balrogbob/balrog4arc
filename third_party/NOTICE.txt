@@ -38,6 +38,16 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       How the MTP layer is wired (embedding first, then the normalized hidden state) was checked against its q36_engine.cu.
       The web page's plan, a chat with a monitor that lists every request, follows its interface. The page's code is our own.
 
+  PrismML's llama.cpp build (a fork of llama.cpp; the fork's own license has not been checked)
+      The PTQ1_0 and PQ2_0 ternary formats (kernels_ternary.hpp). Our decoder was worked out from the files and the output of its
+      library; none of its source was read or copied. The library is the reference in our tests. It is not linked or shipped.
+
+  DFlash2, Apache-2.0, by z-lab and Inco AI    https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2
+      The drafter's design: blocks of 8 tokens, the window, and which layers of the main model it reads (draft_flash.hpp).
+      The forward pass follows llama.cpp's dflash code, MIT. The code is our own. The file we test with is the
+      Q2_K_S-MIX quant by troed, from the Qwen3.8-27B-ASCII-Condensed repository. Matching the vocabularies by text and shifting
+      the layers past Bonsai's loop are our own additions.
+
 DATA
 
   src/unicode_ranges.hpp
@@ -49,6 +59,5 @@ LOOKED AT, NOTHING USED YET
   ik_llama.cpp, MIT            https://github.com/ikawrakow/ik_llama.cpp   fast CPU expert kernels
   Oceanus (llama.cpp fork)     https://github.com/RaymondHuang210129/llama.cpp-adaptive-kv-streaming
                                KV cache streaming for full attention (license to be checked before any use)
-  PrismML's llama.cpp build                                                decoder for the ternary format (license to be checked)
 
 Models keep their own licenses. No model weights are part of this repository.

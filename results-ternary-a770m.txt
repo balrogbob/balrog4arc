@@ -1,0 +1,70 @@
+Ternary matrix kernels on the Arc A770M (bench_ternary), 2026-12-20
+Every kernel was compared with PrismML's decoder (ggml-base.dll, llama-prism b12232) on 7 real tensors of each file.
+Speed: one token's matrix products and Hadamard transforms only. Attention, recurrent state and sampling are NOT included, so these are upper limits.
+Machine: i7-12700H limited to 25 W, driver 32.0.101.8626. Weights of random content, 4 GiB pool, so nothing comes from a cache.
+
+[check] transform and quantize,  5120 wide, 8 tokens: PASS
+[check] transform and quantize,  6144 wide, 8 tokens: PASS
+[check] transform and quantize, 17408 wide, 8 tokens: PASS
+[check] PTQ1_0 blk.5.attn_qkv.weight  5120 x 10240  threads x tokens: 1x1 2x1 4x1 8x1 4x2 4x4 4x8 8x8 PASS (error 2.0e-08)
+[check] PTQ1_0 blk.5.ssm_out.weight   6144 x 5120   threads x tokens: 1x1 2x1 4x1 8x1 4x2 4x4 4x8 8x8 PASS (error 1.6e-08)
+[check] PTQ1_0 blk.5.ffn_down.weight 17408 x 5120   threads x tokens: 1x1 2x1 4x1 8x1 4x2 4x4 4x8 8x8 PASS (error 1.6e-08)
+[check] PTQ1_0 blk.5.ffn_up.weight    5120 x 17408  threads x tokens: 1x1 2x1 4x1 8x1 4x2 4x4 4x8 8x8 PASS (error 2.4e-08)
+[check] PTQ1_0 blk.33.ffn_down.weight 17408 x 5120   threads x tokens: 1x1 2x1 4x1 8x1 4x2 4x4 4x8 8x8 PASS (error 1.7e-08)
+[check] PTQ1_0 blk.7.attn_q.weight    5120 x 12288  threads x tokens: 1x1 2x1 4x1 8x1 4x2 4x4 4x8 8x8 PASS (error 1.5e-08)
+[check] PTQ1_0 blk.7.attn_k.weight    5120 x 1024   threads x tokens: 1x1 2x1 4x1 8x1 4x2 4x4 4x8 8x8 PASS (error 1.4e-08)
+[check] PQ2_0 blk.5.attn_qkv.weight   5120 x 10240  threads x tokens: 1x1 2x1 4x1 8x1 4x2 4x4 4x8 8x8 PASS (error 1.7e-08)
+[check] PQ2_0 blk.5.ssm_out.weight    6144 x 5120   threads x tokens: 1x1 2x1 4x1 8x1 4x2 4x4 4x8 8x8 PASS (error 1.4e-08)
+[check] PQ2_0 blk.5.ffn_down.weight  17408 x 5120   threads x tokens: 1x1 2x1 4x1 8x1 4x2 4x4 4x8 8x8 PASS (error 1.7e-08)
+[check] PQ2_0 blk.5.ffn_up.weight     5120 x 17408  threads x tokens: 1x1 2x1 4x1 8x1 4x2 4x4 4x8 8x8 PASS (error 2.0e-08)
+[check] PQ2_0 blk.33.ffn_down.weight 17408 x 5120   threads x tokens: 1x1 2x1 4x1 8x1 4x2 4x4 4x8 8x8 PASS (error 1.8e-08)
+[check] PQ2_0 blk.7.attn_q.weight     5120 x 12288  threads x tokens: 1x1 2x1 4x1 8x1 4x2 4x4 4x8 8x8 PASS (error 1.8e-08)
+[check] PQ2_0 blk.7.attn_k.weight     5120 x 1024   threads x tokens: 1x1 2x1 4x1 8x1 4x2 4x4 4x8 8x8 PASS (error 1.4e-08)
+[memory] 0 of 68 kernels use private or spill memory
+
+[speed] Ternary-Bonsai-2.5-27B-Loop4: 51 recurrent and 17 attention layers, stored with 2 bits
+     1 of  5120 x 248320 | 1 threads 1076.5 us 314 GB/s | 2 threads 1077.8 us 313 GB/s | 4 threads 1045.7 us 323 GB/s | 8 threads  973.2 us 347 GB/s
+   136 of  5120 x 17408  | 1 threads   86.8 us 273 GB/s | 2 threads   84.2 us 281 GB/s | 4 threads   82.7 us 286 GB/s | 8 threads   80.2 us 295 GB/s
+    68 of 17408 x 5120   | 1 threads   82.9 us 285 GB/s | 2 threads   87.4 us 271 GB/s | 4 threads   85.6 us 277 GB/s | 8 threads   84.5 us 280 GB/s
+    51 of  5120 x 10240  | 1 threads   49.8 us 280 GB/s | 2 threads   49.0 us 284 GB/s | 4 threads   50.0 us 279 GB/s | 8 threads   49.5 us 281 GB/s
+    51 of  5120 x 6144   | 1 threads   32.0 us 261 GB/s | 2 threads   30.4 us 275 GB/s | 4 threads   29.6 us 283 GB/s | 8 threads   31.6 us 265 GB/s
+    68 of  6144 x 5120   | 1 threads   34.3 us 243 GB/s | 2 threads   32.5 us 257 GB/s | 4 threads   31.6 us 264 GB/s | 8 threads   33.3 us 251 GB/s
+    17 of  5120 x 12288  | 1 threads   59.5 us 281 GB/s | 2 threads   57.0 us 293 GB/s | 4 threads   58.8 us 284 GB/s | 8 threads   56.9 us 294 GB/s
+    34 of  5120 x 1024   | 1 threads   24.2 us  58 GB/s | 2 threads   15.2 us  92 GB/s | 4 threads   10.7 us 130 GB/s | 8 threads    9.3 us 149 GB/s
+  transform and quantize  5120: 5.8 us
+  transform and quantize  6144: 6.4 us
+  transform and quantize 17408: 6.7 us
+  matrices 7.20 GB, sum of parts 24.97 ms
+  1 token  per pass, matrices and transforms:  26.38 ms, 26.38 ms per token (37.9 tokens/s if nothing else ran)
+  2 tokens per pass, matrices and transforms:  25.36 ms, 12.68 ms per token (78.9 tokens/s if nothing else ran)
+  4 tokens per pass, matrices and transforms:  28.35 ms, 7.09 ms per token (141.1 tokens/s if nothing else ran)
+  8 tokens per pass, matrices and transforms:  28.36 ms, 3.55 ms per token (282.1 tokens/s if nothing else ran)
+
+[speed] Ternary-Bonsai-2-27B: 48 recurrent and 16 attention layers, stored with 2 bits
+     1 of  5120 x 248320 | 1 threads 1131.2 us 299 GB/s | 2 threads 1089.8 us 310 GB/s | 4 threads  999.8 us 338 GB/s | 8 threads 1001.1 us 337 GB/s
+   128 of  5120 x 17408  | 1 threads   98.3 us 241 GB/s | 2 threads  100.8 us 235 GB/s | 4 threads   97.1 us 244 GB/s | 8 threads   85.0 us 278 GB/s
+    64 of 17408 x 5120   | 1 threads   84.3 us 281 GB/s | 2 threads   86.7 us 273 GB/s | 4 threads   97.5 us 243 GB/s | 8 threads   96.7 us 245 GB/s
+    48 of  5120 x 10240  | 1 threads   59.4 us 235 GB/s | 2 threads   58.8 us 237 GB/s | 4 threads   50.2 us 277 GB/s | 8 threads   49.7 us 280 GB/s
+    48 of  5120 x 6144   | 1 threads   32.0 us 261 GB/s | 2 threads   30.2 us 277 GB/s | 4 threads   30.2 us 277 GB/s | 8 threads   34.8 us 240 GB/s
+    64 of  6144 x 5120   | 1 threads   42.1 us 199 GB/s | 2 threads   36.1 us 232 GB/s | 4 threads   30.8 us 272 GB/s | 8 threads   31.3 us 267 GB/s
+    16 of  5120 x 12288  | 1 threads   62.6 us 267 GB/s | 2 threads   57.9 us 288 GB/s | 4 threads   62.2 us 269 GB/s | 8 threads   57.5 us 291 GB/s
+    32 of  5120 x 1024   | 1 threads   24.8 us  56 GB/s | 2 threads   15.5 us  90 GB/s | 4 threads   11.0 us 126 GB/s | 8 threads    9.2 us 151 GB/s
+  transform and quantize  5120: 5.8 us
+  transform and quantize  6144: 6.1 us
+  transform and quantize 17408: 6.3 us
+  matrices 6.80 GB, sum of parts 24.29 ms
+  1 token  per pass, matrices and transforms:  24.35 ms, 24.35 ms per token (41.1 tokens/s if nothing else ran)
+  2 tokens per pass, matrices and transforms:  24.04 ms, 12.02 ms per token (83.2 tokens/s if nothing else ran)
+  4 tokens per pass, matrices and transforms:  25.34 ms, 6.33 ms per token (157.9 tokens/s if nothing else ran)
+  8 tokens per pass, matrices and transforms:  26.65 ms, 3.33 ms per token (300.1 tokens/s if nothing else ran)
+
+Earlier versions, whole token (matrices and transforms), Loop4 / Bonsai 2:
+  int8 dot products, one row per thread, packed trits / 2 bits     39.1 ms / 34.0 ms
+  the same, 2 to 8 rows per thread                                 44.5 ms / 39.5 ms   (7 of 57 kernels spilled registers)
+  one row per lane, activations read one word at a time            51.3 ms / 39.6 ms
+  2-bit weights on the matrix units (above), both stored in 2 bits 26.4 ms / 24.4 ms
+
+Compiler problems met with oneAPI 2025.3 (see diag_tern.cpp, diag_xmx2.cpp):
+  dpas with 2-bit weights and a repeat count of 1, 2 or 4 gives wrong results, or crashes the compiler. A repeat count of 8 is right.
+  A block read of 512 bytes of int8 crashed the compiler. Reads of 128 bytes are fine.
+  In plain SYCL, broadcasting lanes of a 4-vector block read gave wrong values in the one-row-per-lane kernel. Cause not found.

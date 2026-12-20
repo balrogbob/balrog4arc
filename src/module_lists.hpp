@@ -5,6 +5,7 @@
 namespace b4a {
 template <class... T> struct List {};
 template <DFmt F_, int K_, int N_> struct DenseK { static constexpr DFmt F = F_; static constexpr int K = K_, N = N_; };
+template <int K_, int N_> struct TernK { static constexpr int K = K_, N = N_; };  // 2-bit ternary matrix
 template <Fmt F_> struct FmtC { static constexpr Fmt F = F_; };
 template <DFmt F_> struct DFmtC { static constexpr DFmt F = F_; };
 

@@ -1,0 +1,43 @@
+Ternary-Bonsai-2.5-27B-Loop4 (PTQ1_0) with a DFlash2 drafter on the Arc A770M, 2026-12-20
+Module bonsai-2.5-27b-loop4. Machine: i7-12700H limited to 25 W, driver 32.0.101.8626, desktop on the same card. No driver resets in any run.
+Main model: 68 layers, 248,320 tokens in its vocabulary. Drafter: Qwen3.8-27B-ASCII-Condensed-DFlash2-Q2_K_S-MIX, 5 layers, 129,006 tokens,
+made for another model (Qwen3.8-27B). Tokens are matched by their text. The drafter reads the inputs of layers 6, 20, 38, 52 and 66.
+
+A. Writing speed. Greedy, 400 tokens, 8,192-token window, int8 cache, up to 7 drafts per round, thinking off.
+   prompt                          no drafts     with drafts    gain    text the same?
+   Python class (two pairs)        30.2 / 29.9   55.4 / 54.1    +83/81%  yes
+   C++ queue                       29.3          48.2           +65%    yes
+   HTML to-do page                 29.7          44.0           +48%    no, from one near-tie (below)
+   refactor and pytest             29.8          64.0          +115%    yes
+   explain a diesel engine         29.8          36.6           +23%    yes
+   Markdown table of planets       29.9          50.6           +69%    yes
+   story (two pairs)               30.2 / 29.5   29.7 / 29.7     -2/+1%  no, from one near-tie (below)
+   all seven, total time           29.9          44.3           +48%    (first pair where there are two)
+   A round costs about 10 ms to draft and 45 ms to check; a plain token costs about 33 ms.
+   When too few drafts are right, drafting rests for 24 tokens. Without that rest the story ran slower with drafts than without.
+   Near-ties: reading the same text in another batch size swaps the same two words, without any drafting.
+     to-do page: " feel" 15.682, " checkboxes" 15.658 (batches: 15.658, 15.676)      story: "visitors" 16.665, "anything" 16.651
+
+B. One pass by number of tokens (each kind of kernel timed alone, ms)
+   1 token 35.1 | 2 tokens 35.7 | 4 tokens 37.5 | 8 tokens 39.8 (47.6 before ffn_down was split over 8 threads)
+
+C. Prompt reading, 2,933 tokens: 8 tokens per pass 142 tok/s | batches of 512 492 tok/s | batches of 2,048 495 tok/s
+
+D. Full context through the server: 131,072-token window, 114,046 tokens of text really read, 20 locker codes hidden in it
+   cache       tokens in VRAM   reading      recall      code at depth   story at depth
+   int8/int4   122,880          224 tok/s    20 of 20    15.6 tok/s      11.2 tok/s
+   int8        106,496          208 tok/s    20 of 20    13.2 tok/s       7.6 tok/s
+
+E. Short chats through the server with start-bonsai-loop4.bat (int8/int4): a small Python function at 79.7 tok/s greedy and 77.0 tok/s sampled.
+   Ready 11.7 s after the start, model file in the system's file cache. Follow-ups, switching conversations, tool calls and streaming pass.
+
+F. VRAM at an 8,192-token window: 7.73 GiB alone, 9.67 GiB with the drafter (kept in int8).
+
+G. Accuracy against PrismML's build, 510 positions (its perplexity: 7.1778)
+   cache       prompt read in        mean KL    worst KL   same top token   our perplexity
+   int8        8 tokens per pass     0.000219   0.0269     99.02%           7.1910
+   int8        batches of 128, 512   0.000164   0.0046     99.22%           7.1809
+   int8/int4   8 tokens per pass     0.001668   0.0194     97.65%           7.1499
+   int8/int4   batches of 128, 512   0.001785   0.0408     97.65%           7.1470
+   The single worst position moves with the order of rounding. Before ffn_down was split over 8 threads, int8 at 8 tokens per pass
+   gave 0.000154 and 0.0019. The kernel itself matches PrismML's decoder to 2e-08 with either split (results-ternary-a770m.txt).
