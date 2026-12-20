@@ -1,0 +1,82 @@
+// All VRAM the engine will ever use, planned on paper first and allocated once.
+// The Windows driver accepts allocations beyond VRAM and fails later (paging, or a lost device), so the
+// budget is enforced here, before the driver is asked for anything.
+#pragma once
+#include <sycl/sycl.hpp>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace b4a {
+inline constexpr uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
+inline double gib(uint64_t b) { return double(b) / double(GiB); }
+struct BudgetError : std::runtime_error { using std::runtime_error::runtime_error; };
+struct FitError : BudgetError { using BudgetError::BudgetError; };  // the plan itself is too big
+struct SpillError : BudgetError { uint64_t budget; SpillError(const std::string& s, uint64_t b) : BudgetError(s), budget(b) {} };  // Windows moved some of it to system RAM
+inline std::string fmt_gib(uint64_t b) { char s[32]; snprintf(s, sizeof s, "%.2f GiB", gib(b)); return s; }
+
+inline uint64_t free_vram(const sycl::queue& q) {
+    auto d = q.get_device();
+    if (!d.has(sycl::aspect::ext_intel_free_memory)) throw BudgetError("the driver does not report free VRAM (set ZES_ENABLE_SYSMAN=1)");
+    return d.get_info<sycl::ext::intel::info::device::free_memory>();
+}
+
+struct Slot { int arena; uint64_t offset; };
+
+class VramArenas {
+public:
+    // Windows moves whole allocations to system RAM without an error. At a 12.4 GiB total it did that to a
+    // 3.75 GiB arena, but kept every 1 GiB arena resident (src/diag_vram.cpp).
+    static constexpr uint64_t kMaxArena = 1024 * MiB;
+
+    // limit = 0 means "everything that is free, minus the reserve".
+    VramArenas(sycl::queue q, uint64_t reserve, uint64_t limit = 0, uint64_t max_arena = kMaxArena) : q_(std::move(q)), reserve_(reserve) {
+        free_at_start_ = free_vram(q_);
+        if (free_at_start_ <= reserve) throw BudgetError("only " + fmt_gib(free_at_start_) + " of VRAM is free, not more than the " + fmt_gib(reserve) + " reserve");
+        uint64_t most = free_at_start_ - reserve;
+        if (limit > most) throw BudgetError("asked for " + fmt_gib(limit) + " of VRAM, but only " + fmt_gib(most) + " is safe (" + fmt_gib(free_at_start_) + " free, " + fmt_gib(reserve) + " reserve)");
+        budget_ = limit ? limit : most;
+        for (uint64_t left = budget_; left >= 64 * MiB;) { uint64_t c = std::min(left, max_arena); arenas_.push_back({c, 0, nullptr}); left -= c; }
+    }
+    ~VramArenas() { release(); }
+    VramArenas(const VramArenas&) = delete; VramArenas& operator=(const VramArenas&) = delete;
+
+    std::optional<Slot> try_plan(uint64_t bytes) {
+        if (committed_) throw std::logic_error("VRAM is already committed; nothing may be added");
+        bytes = (bytes + 63) & ~uint64_t(63);
+        for (int i = 0; i < int(arenas_.size()); i++) if (arenas_[i].cap - arenas_[i].used >= bytes) { Slot s{i, arenas_[i].used}; arenas_[i].used += bytes; return s; }
+        return std::nullopt;
+    }
+    Slot plan(uint64_t bytes, const std::string& what) {
+        auto s = try_plan(bytes); if (!s) throw FitError(what + " (" + fmt_gib(bytes) + ") does not fit in the " + fmt_gib(budget_) + " VRAM budget, in pieces of at most " + fmt_gib(kMaxArena) + "; " + fmt_gib(planned()) + " is already planned");
+        return *s;
+    }
+    void commit() {
+        for (auto& a : arenas_) {
+            if (!a.used) continue;
+            a.base = static_cast<uint8_t*>(sycl::aligned_alloc_device(4096, a.used, q_));
+            if (!a.base) { release(); throw BudgetError("the driver refused a " + fmt_gib(a.used) + " allocation"); }
+        }
+        committed_ = true;
+        // Another program may have taken VRAM since we asked. Touch every page, then look again.
+        for (auto& a : arenas_) if (a.base) q_.memset(a.base, 0, a.used);
+        q_.wait_and_throw();
+        uint64_t f = free_vram(q_), expect = free_at_start_ - planned();
+        if (f > expect + 256 * MiB) { release(); throw SpillError("about " + fmt_gib(f - expect) + " of the VRAM we allocated is really in system RAM; released everything", budget_); }
+        if (f < reserve_ / 2) { release(); throw BudgetError("free VRAM fell to " + fmt_gib(f) + " after allocating; released everything"); }
+    }
+    uint8_t* ptr(Slot s) const { return arenas_[s.arena].base + s.offset; }
+    uint64_t planned() const { uint64_t n = 0; for (auto& a : arenas_) n += a.used; return n; }
+    uint64_t budget() const { return budget_; }
+    uint64_t free_at_start() const { return free_at_start_; }
+    void release() { if (committed_) { try { q_.wait(); } catch (...) {} } for (auto& a : arenas_) { if (a.base) sycl::free(a.base, q_); a.base = nullptr; } committed_ = false; }
+
+private:
+    struct Arena { uint64_t cap, used; uint8_t* base; };
+    sycl::queue q_; uint64_t reserve_, budget_ = 0, free_at_start_ = 0; std::vector<Arena> arenas_; bool committed_ = false;
+};
+} // namespace b4a

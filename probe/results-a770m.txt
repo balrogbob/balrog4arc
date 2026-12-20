@@ -1,0 +1,24 @@
+[device] Intel(R) Arc(TM) A770M Graphics driver 1.14.37111
+[device] EUs 512, clock 2050 MHz, VRAM 15.56 GiB, max single alloc 15.56 GiB, SLM 64 KiB
+[device] free VRAM 13.58 GiB
+[device] sub-groups: 8 16 32 | fp16 1, matrix 1
+[xmx] max M/N/K 8/0/0 exact M/N/K 0/8/32 types a9 b9 c7
+[xmx] max M/N/K 8/0/0 exact M/N/K 0/8/32 types a9 b5 c7
+[xmx] max M/N/K 8/0/0 exact M/N/K 0/8/32 types a5 b9 c7
+[xmx] max M/N/K 8/0/0 exact M/N/K 0/8/32 types a5 b5 c7
+[xmx] max M/N/K 8/0/0 exact M/N/K 0/8/16 types a1 b1 c3
+[xmx] max M/N/K 8/0/0 exact M/N/K 0/8/16 types a0 b0 c3
+[xmx] max M/N/K 0/0/0 exact M/N/K 32/32/16 types a0 b0 c3
+[vram-read] 342 GB/s (check ok)
+[q4-matvec] 392 GB/s of quantized weights consumed, random data (check ok)
+[xmx] int8  1 acc: 63.0 TMAC/s = 126.0 TOPS (check ok)
+[xmx] int8  2 acc: 68.7 TMAC/s = 137.4 TOPS (check ok)
+[xmx] int8  4 acc: 59.3 TMAC/s = 118.7 TOPS (check ok)
+[xmx] bf16  1 acc: 32.5 TMAC/s = 65.1 TOPS (check ok)
+[xmx] bf16  4 acc: 29.9 TMAC/s = 59.8 TOPS (check ok)
+[xmx] fp16  1 acc: 32.8 TMAC/s = 65.7 TOPS (check ok)
+[dispatch] submit+wait 46.2 us | 400 chained tiny kernels 1.55 ms (3.88 us each) | same work fused in 1 kernel 0.11 ms
+[pcie] host->VRAM 11.5 GB/s bulk, 1 MiB copy 140 us
+[ple] random 72-byte rows read by GPU from system RAM: 1 token (16 rows) 61 us, 8 tokens 65 us
+[alloc] single 3.5 GiB: ok
+[alloc] single 5.0 GiB: ok

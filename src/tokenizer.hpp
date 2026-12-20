@@ -1,0 +1,63 @@
+// Byte-level BPE with the "qwen35" splitting rules, from the vocabulary inside the GGUF.
+#pragma once
+#include "gguf.hpp"
+#include "unicode_ranges.hpp"
+#include <algorithm>
+
+namespace b4a {
+class Tokenizer {
+    std::vector<std::string> text_; std::vector<int64_t> type_; std::unordered_map<std::string, int> id_; std::unordered_map<std::string, int> rank_; std::vector<std::pair<std::string, int>> special_;
+    std::string byte_[256]; std::unordered_map<uint32_t, uint8_t> unbyte_;
+
+    template <size_t N> static bool in(const uint32_t (&r)[N][2], uint32_t c) { size_t a = 0, b = N; while (a < b) { size_t m = (a + b) / 2; if (c > r[m][1]) a = m + 1; else if (c < r[m][0]) b = m; else return true; } return false; }
+    static bool L(uint32_t c) { return in(kLetter, c); } static bool M(uint32_t c) { return in(kMark, c); } static bool N(uint32_t c) { return in(kNumber, c); }
+    static bool S(uint32_t c) { return (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000; }
+    static std::string utf8(uint32_t c) { std::string s; if (c < 0x80) s += char(c); else if (c < 0x800) { s += char(0xC0 | c >> 6); s += char(0x80 | (c & 63)); } else if (c < 0x10000) { s += char(0xE0 | c >> 12); s += char(0x80 | (c >> 6 & 63)); s += char(0x80 | (c & 63)); } else { s += char(0xF0 | c >> 18); s += char(0x80 | (c >> 12 & 63)); s += char(0x80 | (c >> 6 & 63)); s += char(0x80 | (c & 63)); } return s; }
+    // Codepoints with their byte offsets. A stray byte becomes U+FFFD but keeps its own offset, so no input is lost.
+    static void decode(const std::string& s, std::vector<uint32_t>& c, std::vector<size_t>& at) {
+        for (size_t i = 0; i < s.size();) { uint8_t b = uint8_t(s[i]); int n = b < 0x80 ? 1 : b >> 5 == 6 ? 2 : b >> 4 == 14 ? 3 : b >> 3 == 30 ? 4 : 0; uint32_t v = n == 1 ? b : n ? b & (0xFF >> (n + 1)) : 0; bool ok = n && i + n <= s.size(); for (int k = 1; ok && k < n; k++) { ok = (uint8_t(s[i + k]) & 0xC0) == 0x80; v = v << 6 | (uint8_t(s[i + k]) & 63); } at.push_back(i); c.push_back(ok ? v : 0xFFFD); i += ok ? n : 1; }
+        at.push_back(s.size()); }
+    static std::vector<std::string> split(const std::string& s) {
+        std::vector<uint32_t> c; std::vector<size_t> at; decode(s, c, at); const size_t n = c.size(); std::vector<std::string> out; auto low = [&](size_t i) { return i < n ? (c[i] | 32) : 0u; };
+        for (size_t i = 0; i < n;) { size_t e = i; const bool nl = c[i] == 13 || c[i] == 10;
+            if (c[i] == '\'' && i + 1 < n && c[i + 1] < 128) { uint32_t a = low(i + 1), b = i + 2 < n && c[i + 2] < 128 ? low(i + 2) : 0; if (a == 's' || a == 't' || a == 'm' || a == 'd') e = i + 2; else if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) e = i + 3; }
+            if (e == i) { size_t k = !nl && !L(c[i]) && !N(c[i]) && i + 1 < n && (L(c[i + 1]) || M(c[i + 1])) ? i + 1 : i; if (L(c[k]) || M(c[k])) { while (k < n && (L(c[k]) || M(c[k]))) k++; e = k; } }
+            if (e == i && N(c[i])) e = i + 1;
+            auto sym = [&](size_t k) { return k < n && !S(c[k]) && !L(c[k]) && !M(c[k]) && !N(c[k]); };
+            if (e == i) { size_t k = c[i] == ' ' && sym(i + 1) ? i + 1 : i; if (sym(k)) { while (sym(k)) k++; while (k < n && (c[k] == 13 || c[k] == 10)) k++; e = k; } }
+            if (e == i) { size_t k = i, last = 0; while (k < n && S(c[k])) { if (c[k] == 13 || c[k] == 10) last = k + 1; k++; } e = last ? last : k == n || k - i == 1 ? k : k - 1; }
+            if (e == i) e = i + 1;
+            out.push_back(s.substr(at[i], at[e] - at[i])); i = e; }
+        return out; }
+    mutable std::unordered_map<std::string, std::vector<int>> seen_;  // pieces already split: most text repeats the same words
+    void bpe(const std::string& piece, std::vector<int>& out) const {
+        if (auto it = seen_.find(piece); it != seen_.end()) { out.insert(out.end(), it->second.begin(), it->second.end()); return; }
+        const size_t from = out.size(); bpe_(piece, out); if (piece.size() <= 64) { if (seen_.size() > 200000) seen_.clear(); seen_.emplace(piece, std::vector<int>(out.begin() + from, out.end())); } }
+    void bpe_(const std::string& piece, std::vector<int>& out) const {
+        std::vector<std::string> w; for (unsigned char b : piece) w.push_back(byte_[b]);
+        while (w.size() > 1) { int best = INT32_MAX; size_t bi = 0; for (size_t i = 0; i + 1 < w.size(); i++) { auto it = rank_.find(w[i] + " " + w[i + 1]); if (it != rank_.end() && it->second < best) { best = it->second; bi = i; } } if (best == INT32_MAX) break; w[bi] += w[bi + 1]; w.erase(w.begin() + bi + 1); }
+        for (auto& x : w) { auto it = id_.find(x); if (it == id_.end()) throw std::runtime_error("text has a byte sequence the vocabulary lacks"); out.push_back(it->second); } }
+
+public:
+    int eos = -1; std::string chat_template;
+    explicit Tokenizer(const Gguf& g) {
+        auto it = g.strs.find("tokenizer.ggml.pre"); if (it == g.strs.end() || it->second != "qwen35") throw std::runtime_error("unsupported tokenizer");
+        text_ = g.str_arrays.at("tokenizer.ggml.tokens"); type_ = g.int_arrays.at("tokenizer.ggml.token_type"); auto& mr = g.str_arrays.at("tokenizer.ggml.merges"); for (size_t i = 0; i < mr.size(); i++) rank_.emplace(mr[i], int(i));
+        for (size_t i = 0; i < text_.size(); i++) { id_.emplace(text_[i], int(i)); if (type_[i] == 3 || type_[i] == 4) special_.push_back({text_[i], int(i)}); } std::sort(special_.begin(), special_.end(), [](auto& a, auto& b) { return a.first.size() > b.first.size(); });
+        int extra = 0; for (int b = 0; b < 256; b++) { uint32_t c = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174 ? uint32_t(b) : 256u + extra++; byte_[b] = utf8(c); unbyte_[c] = uint8_t(b); }
+        if (auto e = g.ints.find("tokenizer.ggml.eos_token_id"); e != g.ints.end()) eos = int(e->second); if (auto t = g.strs.find("tokenizer.chat_template"); t != g.strs.end()) chat_template = t->second;
+    }
+    // Special tokens written in the text are recognised, unless kPlain stands after their first character: then they are ordinary text.
+    static constexpr const char* kPlain = "\xEF\xA3\xBF";  // U+F8FF, which is removed
+    std::vector<int> encode(const std::string& s) const {
+        std::vector<int> out; size_t from = 0; bool first[256] = {}; for (auto& sp : special_) if (!sp.first.empty()) first[uint8_t(sp.first[0])] = true;
+        auto text = [&](size_t a, size_t b) { std::string p = s.substr(a, b - a); for (size_t i; (i = p.find(kPlain)) != std::string::npos;) p.erase(i, 3); for (auto& x : split(p)) bpe(x, out); };
+        for (size_t i = 0; i < s.size();) { const std::pair<std::string, int>* hit = nullptr; if (first[uint8_t(s[i])]) for (auto& sp : special_) if (!sp.first.empty() && s.compare(i, sp.first.size(), sp.first) == 0) { hit = &sp; break; }  // longest first
+            if (!hit) { i++; continue; } if (i > from) text(from, i); out.push_back(hit->second); from = i += hit->first.size(); }
+        if (from < s.size()) text(from, s.size()); return out; }
+    int find(const std::string& name) const { auto it = id_.find(name); return it == id_.end() ? -1 : it->second; }
+    std::string decode(int id) const {
+        if (id < 0 || id >= int(text_.size())) return ""; if (type_[id] == 3) return ""; if (type_[id] == 4) return text_[id]; std::vector<uint32_t> c; std::vector<size_t> at; decode(text_[id], c, at); std::string s; for (uint32_t x : c) { auto it = unbyte_.find(x); if (it != unbyte_.end()) s += char(it->second); } return s; }
+    bool is_end(int id) const { if (id == eos) return true; if (id < 0 || id >= int(text_.size())) return false; auto& t = text_[id]; return t == "<|im_end|>" || t == "<|endoftext|>"; }
+};
+} // namespace b4a

@@ -1,0 +1,54 @@
+balrog4arc is licensed under Apache-2.0 (LICENSE). This file credits the projects it builds on.
+Update it in the same change that brings in anything new.
+
+COPIED INTO THIS REPOSITORY (their licenses must travel with any copy)
+
+  third_party/ggml_iq_tables_host.hpp
+      Codebook tables of the IQ quant formats. ggml / llama.cpp, MIT (LICENSE-ggml.txt).
+      https://github.com/ggml-org/llama.cpp  - taken by way of qwen4_fast.
+  profiles/qwen3.6-35b-a3b-apex-i-mini.bin is our own measurement.
+  profiles/expert_profile_q4ep.bin
+      Expert usage counts for Qwen4-35B-A3B. qwen4_fast at d0e0fcf, Apache-2.0 (LICENSE-qwen4_fast.txt).
+      https://github.com/chenwainuo/qwen4_fast
+
+  serve/web/tokens.css
+      Colours, type and spacing of the web page. Strata, MIT (LICENSE-strata.txt). One change: the path to the fonts.
+      https://github.com/Niko1221/Strata
+  serve/web/fonts/outfit-*.woff2
+      The Outfit font, SIL Open Font License 1.1 (serve/web/fonts/OFL.txt), as shipped with Strata.
+
+USED AS A REFERENCE (our own code, written from their design or behaviour)
+
+  qwen4_fast, Apache-2.0
+      The overall plan: one purpose-built engine per model, few large kernels, experts split between VRAM and RAM,
+      and the expert profile file format.
+  llama.cpp / ggml, MIT
+      The GGUF and quant block layouts (gguf.hpp, iq_formats.hpp, dense_formats.hpp), the Qwen3.5/3.6 forward pass
+      (kernels_hybrid.hpp, engine.hpp), and the tokenizer's splitting rules (tokenizer.hpp).
+      Its CPU build, and the Vulkan build by PrismML, produced the outputs we test against. Neither is linked or shipped.
+      The API's extra fields (timings, prompt_progress, reasoning_content, cache_prompt) follow its server, so that tools made for it work.
+
+      YaRN position scaling (engine.hpp) follows its formula, which comes from https://github.com/jquesnelle/yarn, MIT,
+      (c) 2023 Jeffrey Quesnelle and Bowen Peng.
+  llama-cpp-turboquant-SYCL, MIT, by balrogbob    https://github.com/balrogbob/llama-cpp-turboquant-SYCL
+      The design of the tq4, tq3 and tq2 cache formats: rotation in groups of 128, levels for a Gaussian, and the
+      length-preserving scale. A fork of llama.cpp. The method is TurboQuant, arXiv 2504.19874.
+  Strata, MIT, (c) 2026 Niko1221 and the Strata contributors    https://github.com/Niko1221/Strata
+      One fp16 scale per 64 values in the int8 cache, the mixed int8/int4 format, and keeping part of the cache in system RAM.
+      How the MTP layer is wired (embedding first, then the normalized hidden state) was checked against its q36_engine.cu.
+      The web page's plan, a chat with a monitor that lists every request, follows its interface. The page's code is our own.
+
+DATA
+
+  src/unicode_ranges.hpp
+      Letter, mark and number ranges generated from the Unicode Character Database by way of Python's unicodedata.
+      Unicode License v3, https://www.unicode.org/license.txt
+
+LOOKED AT, NOTHING USED YET
+
+  ik_llama.cpp, MIT            https://github.com/ikawrakow/ik_llama.cpp   fast CPU expert kernels
+  Oceanus (llama.cpp fork)     https://github.com/RaymondHuang210129/llama.cpp-adaptive-kv-streaming
+                               KV cache streaming for full attention (license to be checked before any use)
+  PrismML's llama.cpp build                                                decoder for the ternary format (license to be checked)
+
+Models keep their own licenses. No model weights are part of this repository.

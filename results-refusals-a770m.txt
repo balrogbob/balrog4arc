@@ -1,0 +1,15 @@
+[refusal] more VRAM than exists: PASS
+          asked for 99.00 GiB of VRAM, but only 12.41 GiB is safe (13.41 GiB free, 1.00 GiB reserve)
+[refusal] budget too small for the dense layers: PASS
+          dense tensor blk.16.ffn_up_shexp.weight (0.00 GiB) does not fit in the 1.17 GiB VRAM budget, in pieces of at most 1.00 GiB; 1.17 GiB is already planned
+[refusal] runtime memory larger than one arena: PASS
+          runtime memory (5.00 GiB) does not fit in the 12.40 GiB VRAM budget, in pieces of at most 1.00 GiB; 0.00 GiB is already planned
+[refusal] not enough system RAM: PASS
+          needs 10.58 GiB of system RAM, but only 40.49 GiB is free and 60.00 GiB is reserved
+[refusal] planning after commit: PASS
+          adding memory after startup is refused
+[refusal] VRAM that Windows silently moved to RAM: PASS
+          about 3.74 GiB of the VRAM we allocated is really in system RAM; released everything
+[refusal] incomplete file: PASS
+          F:\ISTA-DASLab\Qwen4-35B-A3B-GSQ-RCO-GGUF\downloading_Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf.part: incomplete file: tensor blk.28.ffn_up_exps.weight ends past the end (is the download finished?)
+all refusals clean, device still working

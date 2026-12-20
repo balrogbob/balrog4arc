@@ -1,0 +1,17 @@
+Four held-out prompts, 400 tokens each, greedy, context 8192. None of them is in the profile.
+no profile, prompt 0: prompt 34 tokens, 75.4 tok/s | generated 400, 64.7 tok/s (15.46 ms each)
+no profile, prompt 0: VRAM 12.62 GiB (runtime 0.25, dense 1.16, experts 11.21), free 1.45 GiB | 838 of 10240 experts in RAM, used 24.76 times per token | recording 0.03 s
+no profile, prompt 1: prompt 30 tokens, 74.2 tok/s | generated 400, 64.7 tok/s (15.46 ms each)
+no profile, prompt 1: VRAM 12.62 GiB (runtime 0.25, dense 1.16, experts 11.21), free 1.46 GiB | 840 of 10240 experts in RAM, used 26.55 times per token | recording 0.03 s
+no profile, prompt 2: prompt 22 tokens, 77.1 tok/s | generated 400, 66.9 tok/s (14.94 ms each)
+no profile, prompt 2: VRAM 12.63 GiB (runtime 0.25, dense 1.16, experts 11.21), free 1.45 GiB | 837 of 10240 experts in RAM, used 22.95 times per token | recording 0.03 s
+no profile, prompt 3: prompt 43 tokens, 72.7 tok/s | generated 400, 63.8 tok/s (15.67 ms each)
+no profile, prompt 3: VRAM 12.63 GiB (runtime 0.25, dense 1.16, experts 11.22), free 1.45 GiB | 835 of 10240 experts in RAM, used 30.09 times per token | recording 0.03 s
+profile, prompt 0: prompt 34 tokens, 96.3 tok/s | generated 400, 81.0 tok/s (12.34 ms each)
+profile, prompt 0: VRAM 12.63 GiB (runtime 0.25, dense 1.16, experts 11.22), free 1.45 GiB | 815 of 10240 experts in RAM, used 2.54 times per token | recording 0.03 s
+profile, prompt 1: prompt 30 tokens, 92.4 tok/s | generated 400, 76.7 tok/s (13.04 ms each)
+profile, prompt 1: VRAM 12.63 GiB (runtime 0.25, dense 1.16, experts 11.22), free 1.45 GiB | 815 of 10240 experts in RAM, used 8.31 times per token | recording 0.03 s
+profile, prompt 2: prompt 22 tokens, 86.4 tok/s | generated 400, 74.6 tok/s (13.40 ms each)
+profile, prompt 2: VRAM 12.63 GiB (runtime 0.25, dense 1.16, experts 11.22), free 1.45 GiB | 815 of 10240 experts in RAM, used 10.97 times per token | recording 0.03 s
+profile, prompt 3: prompt 43 tokens, 86.2 tok/s | generated 400, 72.1 tok/s (13.88 ms each)
+profile, prompt 3: VRAM 12.63 GiB (runtime 0.25, dense 1.16, experts 11.22), free 1.45 GiB | 815 of 10240 experts in RAM, used 16.24 times per token | recording 0.03 s

@@ -1,0 +1,18 @@
+chunks of 3840 MiB, 13.43 GiB free, asking for 12.43 GiB
+  [windows] before: budget for this process 15.13 GiB, in use 0.01 GiB
+  [windows] before: budget for this process 15.13 GiB, in use 0.01 GiB
+  [windows] after: budget for this process 15.13 GiB, in use 12.44 GiB
+  [windows] after: budget for this process 15.13 GiB, in use 12.44 GiB
+  allocated 12.43 GiB, free VRAM now 4.74 GiB (expected 1.00) -> 1 of 4 chunks (3.75 GiB) are really in system RAM
+chunks of 1024 MiB, 13.42 GiB free, asking for 12.42 GiB
+  [windows] before: budget for this process 15.13 GiB, in use 0.02 GiB
+  [windows] before: budget for this process 15.13 GiB, in use 0.02 GiB
+  [windows] after: budget for this process 14.04 GiB, in use 12.44 GiB
+  [windows] after: budget for this process 14.04 GiB, in use 12.44 GiB
+  allocated 12.42 GiB, free VRAM now 1.03 GiB (expected 1.00) -> 0 of 13 chunks (0.00 GiB) are really in system RAM
+chunks of 256 MiB, 13.45 GiB free, asking for 12.45 GiB
+  [windows] before: budget for this process 15.13 GiB, in use 0.01 GiB
+  [windows] before: budget for this process 15.13 GiB, in use 0.01 GiB
+  [windows] after: budget for this process 14.05 GiB, in use 12.47 GiB
+  [windows] after: budget for this process 14.05 GiB, in use 12.47 GiB
+  allocated 12.45 GiB, free VRAM now 1.00 GiB (expected 1.00) -> 0 of 50 chunks (0.00 GiB) are really in system RAM

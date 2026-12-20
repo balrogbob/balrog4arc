@@ -1,0 +1,57 @@
+Reading a 125,865-token text, then short prompts at two depths. int8 cache, 131,072-token window, all cache in VRAM.
+CPU power limit on this machine: 25 W (4 GHz on one core, 2.7 GHz on all).
+"read N": the four stretches in order, with the MTP layer loaded; "_1024": tokens per pass. "at D_N": a 3,407-token prompt after D stretches.
+
+--- 4 tokens per pass
+02:08:31 == read1: exit 0, peak 73 C
+02:08:31    prompt 31921 tokens, 146.1 tok/s | generated 0, 0.0 tok/s (0.01 ms each)
+02:14:17 == read2: exit 0, peak 75 C
+02:14:17    prompt 31883 tokens, 100.7 tok/s | generated 0, 0.0 tok/s (0.02 ms each)
+02:21:48 == read3: exit 0, peak 79 C
+02:21:48    prompt 30897 tokens, 70.3 tok/s | generated 0, 0.0 tok/s (0.02 ms each)
+02:31:21 == read4: exit 0, peak 77 C
+02:31:21    prompt 31164 tokens, 55.2 tok/s | generated 0, 0.0 tok/s (0.02 ms each)
+
+--- batched
+03:51:38 == read1_1024: exit 0, peak 63 C
+03:51:38    prompt 31921 tokens, 1003.1 tok/s | generated 0, 0.0 tok/s (0.02 ms each)
+03:52:43 == read2_1024: exit 0, peak 62 C
+03:52:43    prompt 31883 tokens, 621.7 tok/s | generated 0, 0.0 tok/s (0.02 ms each)
+03:54:03 == read3_1024: exit 0, peak 63 C
+03:54:03    prompt 30897 tokens, 464.3 tok/s | generated 0, 0.0 tok/s (0.02 ms each)
+03:55:42 == read4_1024: exit 0, peak 63 C
+03:55:42    prompt 31164 tokens, 367.9 tok/s | generated 0, 0.0 tok/s (0.01 ms each)
+03:56:07 == at0_256: exit 0, peak 63 C
+03:56:07    prompt 3407 tokens, 688.4 tok/s | generated 1, 0.0 tok/s (0.15 ms each)
+03:56:23 == at0_512: exit 0, peak 62 C
+03:56:23    prompt 3407 tokens, 1007.3 tok/s | generated 1, 0.0 tok/s (0.15 ms each)
+03:56:38 == at0_1024: exit 0, peak 61 C
+03:56:38    prompt 3407 tokens, 1314.7 tok/s | generated 1, 0.0 tok/s (0.18 ms each)
+03:56:53 == at0_2048: exit 0, peak 61 C
+03:56:53    prompt 3407 tokens, 1579.7 tok/s | generated 1, 0.0 tok/s (0.16 ms each)
+03:57:16 == at3_256: exit 0, peak 61 C
+03:57:16    prompt 3407 tokens, 319.8 tok/s | generated 1, 0.0 tok/s (0.18 ms each)
+03:57:38 == at3_512: exit 0, peak 62 C
+03:57:38    prompt 3407 tokens, 373.1 tok/s | generated 1, 0.0 tok/s (0.18 ms each)
+03:57:59 == at3_1024: exit 0, peak 62 C
+03:57:59    prompt 3407 tokens, 414.0 tok/s | generated 1, 0.0 tok/s (0.16 ms each)
+03:58:20 == at3_2048: exit 0, peak 62 C
+03:58:20    prompt 3407 tokens, 445.0 tok/s | generated 1, 0.0 tok/s (0.15 ms each)
+04:01:43 == read1_2048: exit 0, peak 69 C
+04:01:43    prompt 31921 tokens, 1125.0 tok/s | generated 0, 0.0 tok/s (0.01 ms each)
+04:02:41 == read2_2048: exit 0, peak 74 C
+04:02:41    prompt 31883 tokens, 673.8 tok/s | generated 0, 0.0 tok/s (0.02 ms each)
+04:03:55 == read3_2048: exit 0, peak 73 C
+04:03:55    prompt 30897 tokens, 492.1 tok/s | generated 0, 0.0 tok/s (0.01 ms each)
+04:05:30 == read4_2048: exit 0, peak 70 C
+04:05:30    prompt 31164 tokens, 388.5 tok/s | generated 0, 0.0 tok/s (0.01 ms each)
+
+--- text written after the batched reading (300 tokens), with and without MTP: the last column is a hash of the tokens
+== code  : generated 300, 42.9 tok/s  tokens cf924b4f
+== code draft 1 : generated 300, 47.2 tok/s right 11/144/0/0 times  tokens cf924b4f
+== code draft 2 : generated 300, 45.9 tok/s right 10/18/85/0 times  tokens cf924b4f
+== code draft 3 : generated 300, 44.1 tok/s right 7/15/11/58 times  tokens cf924b4f
+== prose  : generated 300, 42.7 tok/s  tokens 576682b4
+== prose draft 1 : generated 300, 45.9 tok/s right 21/139/0/0 times  tokens 576682b4
+== prose draft 2 : generated 300, 44.1 tok/s right 16/23/79/0 times  tokens 576682b4
+== prose draft 3 : generated 300, 39.0 tok/s right 15/20/16/49 times  tokens 576682b4

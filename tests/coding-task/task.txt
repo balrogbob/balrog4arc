@@ -1,0 +1,8 @@
+Users report three problems with this ledger: some amounts come out one cent too low (19.99 shows as 19.98), refunds print wrong amounts (-5.25 shows as -6.75), and the months are in the wrong order from October on. Find and fix the causes.
+
+Then add two command line options:
+- --budget CATEGORY=AMOUNT, repeatable. In the report, a category that spent more than its budget in a month gets " OVER by X.XX" at the end of its line. Spending exactly the budget is fine. A malformed budget (no "=", empty category, or an amount that is not a number) must be rejected by argparse with exit code 2.
+- --category NAME, which limits the report to that category.
+
+Add tests for all of it, run the test suite until it passes, and update the README.
+Keep any sample files inside this folder.

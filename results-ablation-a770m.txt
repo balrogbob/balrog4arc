@@ -1,0 +1,9 @@
+A  original kernel                     median  43.4 us  best  42.3 us per kernel
+B  A, pre-signed codebook              median  46.3 us  best  45.2 us per kernel
+C  A without codebook lookup           median  37.1 us  best  35.7 us per kernel
+D  A without sign handling             median  40.2 us  best  39.3 us per kernel
+E  A without either                    median  54.6 us  best  53.4 us per kernel
+F  gate and up on separate threads     median  43.5 us  best  42.3 us per kernel
+G  F, pre-signed codebook              median  46.2 us  best  45.1 us per kernel
+H  load all first                      median  52.1 us  best  51.2 us per kernel
+I  H, codebook in local memory         median  46.4 us  best  45.4 us per kernel

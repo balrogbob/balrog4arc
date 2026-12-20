@@ -1,0 +1,66 @@
+graph support: full 0, limited 1
+immediate command lists
+  16 threads, parallel_for                       total  48.7 us each, host submit   6.2 us
+  16 threads, parallel_for, local memory         total  48.4 us each, host submit   6.8 us
+  16 threads, enqueue without events             total  46.5 us each, host submit   8.2 us
+  16 threads, recorded once, replayed            total   2.8 us each, host submit   0.0 us
+  256 threads, parallel_for                      total  48.3 us each, host submit   6.5 us
+  256 threads, parallel_for, local memory        total  56.1 us each, host submit   8.5 us
+  256 threads, enqueue without events            total  50.0 us each, host submit   8.7 us
+  256 threads, recorded once, replayed           total   2.8 us each, host submit   0.1 us
+  4096 threads, parallel_for                     total  48.8 us each, host submit   7.1 us
+  4096 threads, parallel_for, local memory       total  49.3 us each, host submit   6.5 us
+  4096 threads, enqueue without events           total  47.8 us each, host submit   8.1 us
+  4096 threads, recorded once, replayed          total   3.0 us each, host submit   0.0 us
+batched command lists
+  16 threads, parallel_for                       total   3.8 us each, host submit   2.4 us
+  16 threads, parallel_for, local memory         total   3.9 us each, host submit   2.3 us
+  16 threads, enqueue without events             total   3.9 us each, host submit   3.6 us
+  16 threads, recorded once, replayed            total   2.7 us each, host submit   0.0 us
+  256 threads, parallel_for                      total   3.8 us each, host submit   2.4 us
+  256 threads, parallel_for, local memory        total   3.9 us each, host submit   2.2 us
+  256 threads, enqueue without events            total   3.7 us each, host submit   3.3 us
+  256 threads, recorded once, replayed           total   2.7 us each, host submit   0.0 us
+  4096 threads, parallel_for                     total   4.0 us each, host submit   2.3 us
+  4096 threads, parallel_for, local memory       total   4.2 us each, host submit   2.2 us
+  4096 threads, enqueue without events           total   4.0 us each, host submit   3.7 us
+  4096 threads, recorded once, replayed          total   2.8 us each, host submit   0.0 us
+default queue
+  16 threads, parallel_for                       total   4.1 us each, host submit   2.7 us
+  16 threads, parallel_for, local memory         total   4.0 us each, host submit   2.4 us
+  16 threads, enqueue without events             total   4.0 us each, host submit   3.5 us
+  16 threads, recorded once, replayed            total   2.6 us each, host submit   0.0 us
+  256 threads, parallel_for                      total   3.8 us each, host submit   2.2 us
+  256 threads, parallel_for, local memory        total   3.9 us each, host submit   2.2 us
+  256 threads, enqueue without events            total   3.7 us each, host submit   3.3 us
+  256 threads, recorded once, replayed           total   2.7 us each, host submit   0.0 us
+  4096 threads, parallel_for                     total   4.0 us each, host submit   2.2 us
+  4096 threads, parallel_for, local memory       total   4.3 us each, host submit   2.2 us
+  4096 threads, enqueue without events           total   4.1 us each, host submit   3.6 us
+  4096 threads, recorded once, replayed          total   2.8 us each, host submit   0.0 us
+
+== real kernels, live and recorded
+plain in-order queue
+  empty, 4096 threads                            3.7 us each (host submit  2.7) | recorded   2.8 us
+  quantize_act 2048                              4.3 us each (host submit  2.4) | recorded   3.2 us
+  BF16 2048 x 64                                 5.6 us each (host submit  2.4) | recorded   3.6 us
+  F32 2048 x 256                                 9.9 us each (host submit  2.4) | recorded   4.2 us
+  Q3_K 2048 x 32                                 5.8 us each (host submit  2.5) | recorded   3.7 us
+  Q8_0 2048 x 512                                7.5 us each (host submit  2.4) | recorded   3.9 us
+  Q5_K 4096 x 2048 (same weights each time)     20.4 us each (host submit  2.6) | recorded  11.9 us
++ error handler
+  empty, 4096 threads                            4.0 us each (host submit  2.3) | recorded   2.8 us
+  quantize_act 2048                              4.4 us each (host submit  2.4) | recorded   3.1 us
+  BF16 2048 x 64                                 5.4 us each (host submit  2.4) | recorded   3.5 us
+  F32 2048 x 256                                10.0 us each (host submit  2.5) | recorded   4.2 us
+  Q3_K 2048 x 32                                 5.8 us each (host submit  2.5) | recorded   3.6 us
+  Q8_0 2048 x 512                                7.5 us each (host submit  2.5) | recorded   3.9 us
+  Q5_K 4096 x 2048 (same weights each time)     20.4 us each (host submit  2.5) | recorded  11.8 us
++ error handler + 2 GiB allocated
+  empty, 4096 threads                            3.8 us each (host submit  2.2) | recorded   2.8 us
+  quantize_act 2048                              4.4 us each (host submit  2.3) | recorded   3.1 us
+  BF16 2048 x 64                                 5.4 us each (host submit  2.4) | recorded   3.5 us
+  F32 2048 x 256                                10.0 us each (host submit  2.7) | recorded   4.2 us
+  Q3_K 2048 x 32                                 5.8 us each (host submit  2.5) | recorded   3.6 us
+  Q8_0 2048 x 512                                7.5 us each (host submit  2.5) | recorded   3.9 us
+  Q5_K 4096 x 2048 (same weights each time)     20.4 us each (host submit  2.6) | recorded  12.0 us

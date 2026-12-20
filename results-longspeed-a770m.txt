@@ -1,0 +1,23 @@
+Blank cache rows: every value is read, the slowest case. 64 tokens each.
+       0 cached, int8  all in VRAM:  83.5 tok/s (11.98 ms), 754 experts in RAM, 3.24 uses
+       0 cached, tq4   all in VRAM:  81.7 tok/s (12.24 ms), 721 experts in RAM, 3.34 uses
+       0 cached, tq2   all in VRAM:  80.5 tok/s (12.43 ms), 701 experts in RAM, 5.28 uses
+   32768 cached, int8  all in VRAM:  64.7 tok/s (15.46 ms), 1010 experts in RAM, 7.44 uses
+   32768 cached, tq4   all in VRAM:  56.7 tok/s (17.64 ms), 850 experts in RAM, 4.84 uses
+   32768 cached, tq2   all in VRAM:  64.8 tok/s (15.43 ms), 792 experts in RAM, 2.74 uses
+  131072 cached, int8  all in VRAM:  40.7 tok/s (24.57 ms), 1819 experts in RAM, 18.16 uses
+  131072 cached, int8  32K in VRAM:  7.6 tok/s (132.26 ms), 974 experts in RAM, 6.78 uses
+  131072 cached, tq4   all in VRAM:  31.5 tok/s (31.77 ms), 1273 experts in RAM, 9.54 uses
+  131072 cached, tq4   32K in VRAM:  13.5 tok/s (74.12 ms), 846 experts in RAM, 4.78 uses
+  131072 cached, tq2   all in VRAM:  41.6 tok/s (24.06 ms), 998 experts in RAM, 4.46 uses
+  131072 cached, tq2   32K in VRAM:  20.3 tok/s (49.29 ms), 784 experts in RAM, 2.71 uses
+  262000 cached, int8  all in VRAM:  27.8 tok/s (35.91 ms), 2819 experts in RAM, 34.19 uses
+  262000 cached, int8  32K in VRAM:  3.5 tok/s (285.97 ms), 945 experts in RAM, 6.24 uses
+  262000 cached, tq4   all in VRAM:  20.5 tok/s (48.68 ms), 1752 experts in RAM, 16.97 uses
+  262000 cached, tq4   32K in VRAM:  6.5 tok/s (153.99 ms), 882 experts in RAM, 5.99 uses
+  262000 cached, tq2   all in VRAM:  27.8 tok/s (35.92 ms), 1273 experts in RAM, 8.26 uses
+  262000 cached, tq2   32K in VRAM:  9.8 tok/s (102.39 ms), 801 experts in RAM, 3.90 uses
+ 1048000 cached, int8  32K in VRAM:  0.8 tok/s (1258.77 ms), 986 experts in RAM, 6.32 uses
+ 1048000 cached, tq4   32K in VRAM:  1.6 tok/s (641.30 ms), 857 experts in RAM, 5.40 uses
+ 1048000 cached, tq2   all in VRAM:  9.9 tok/s (100.84 ms), 2895 experts in RAM, 34.50 uses
+ 1048000 cached, tq2   32K in VRAM:  2.6 tok/s (390.95 ms), 774 experts in RAM, 4.34 uses

@@ -1,0 +1,51 @@
+Server, chat page and coding tests on the Arc A770M (16 GB), 2026-12-20
+=======================================================================
+Machine: i7-12700H limited to 25 W, 64 GB RAM, driver 32.0.101.8626, Windows 10. The desktop runs on the same card.
+Model: Qwen3.6-35B-A3B-APEX-I-Mini with an MTP layer (Q4_K_M), 1 draft per round.
+Server: serve/server.py, 131,072 tokens of context, int8 cache, all of it in VRAM. Batches of 1,024 unless said otherwise.
+No driver reset in any of these runs.
+
+A. One long cold read (batches of 2,048, one request through the API)
+   Prompt: source code of this project, 112,277 tokens. Read in 181.7 s, 618 tok/s on average.
+   Speed of single batches: 1,567 tok/s for the first, about 1,000 at 30K tokens, about 400 at the end.
+   The reply after it: 455 tokens at 43.2 tok/s (sampled, temperature 0.6).
+   Screenshots: docs/images/monitor-reading.png and monitor-long-read.png.
+
+B. Coding task in opencode 1.19.0 (tests/coding-task)
+   A small Python project with three planted bugs, and two features to add, with tests and a README update.
+   The model may edit files in the folder and run the project and its tests, nothing else. Temperature: the model's own default, 1.0.
+   Graded with 7 tests that it never saw.
+
+                                     Run 1                      Run 2
+   Hidden tests passed               7 of 7                     7 of 7
+   Its own tests                     38, all pass               31, all pass
+   Finished by itself                no: cut off at 9.5 min     yes, in 6 min 53 s
+                                     while cleaning up
+   Requests in the session           about 45                   35 (33 ended in a tool call)
+   Largest context                   104,261 tokens             70,355 tokens
+   Prompt tokens kept from before    96%                        96.8%
+   Reading / writing time            172 s / 359 s              92 s / 272 s
+   Writing speed                     44 to 72 tok/s             44.9 to 65.9 tok/s, 53.7 on average
+   Drafts that were right            not computed               94%
+   Hottest GPU reading               76 C                       76 C
+
+   Run 1 is from before conversations could be put aside in system RAM. Its totals include three small requests from outside the task.
+   opencode's own instructions are 26,000 to 28,000 tokens here, because it lists every skill installed on this machine. Blocked commands
+   added 15,000 tokens each, because opencode answers them with its whole list of permission rules.
+
+C. Finding a planted bug in this engine's own source (opencode, read only): NOT SOLVED
+   One assignment was removed from Engine::rewind() (accepted = k.accepted), and the model was given a user's description of the symptom.
+   It read about 190 KB of source (one request: 65,800 new tokens in 124.5 s), then thought for 11,911 tokens and passed the point where
+   opencode summarises the session to make room. The final answer named the right idea, accepted tokens that are not restored from the
+   checkpoint, but only as a guess, with partly wrong names and no fix. 665 s, largest context 118,166 tokens, 35 to 67 tok/s, 86 C.
+
+D. Going back instead of reading again (serve/test_api.py, 5,858-token prompt)
+   A reply after going back to a checkpoint was the same, word for word, as after a cold read: 3 of 3 greedy replies.
+   Two conversations taking turns: each came back without being read again, and answered the same as before.
+   All 30 checks of the API pass.
+
+E. Cost of sampling, same prompts, 400 tokens, 1 draft, tok/s (one run each)
+                                     coding                     prose
+   greedy                            101.2, 89.1                83.7, 69.8
+   temperature 1.0                   92.2, 80.5                 67.6, 58.7
+   The first version of the sampler looked at every token of the vocabulary several times and was 25% slower than greedy.

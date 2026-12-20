@@ -1,0 +1,15 @@
+int8      4K together       recall 24 of 24 (100%) ++++++++++++++++++++++++   (prompt 4840 tokens at 79.6 tok/s)
+int8      spread over 262K  recall 24 of 24 (100%) ++++++++++++++++++++++++   (prompt 4840 tokens at 78.7 tok/s)
+int8      spread over 1M 4x recall 23 of 24 (96%) +-++++++++++++++++++++++   (prompt 4840 tokens at 78.7 tok/s)
+tq4       4K together       recall 24 of 24 (100%) ++++++++++++++++++++++++   (prompt 4840 tokens at 76.5 tok/s)
+tq4       spread over 262K  recall 21 of 24 (88%) ++++++-+++++++-+-+++++++   (prompt 4840 tokens at 77.5 tok/s)
+tq4       spread over 1M 4x recall 15 of 24 (62%) +-+++++++-+-+---+---++++   (prompt 4840 tokens at 76.5 tok/s)
+tq3/tq2   4K together       recall 24 of 24 (100%) ++++++++++++++++++++++++   (prompt 4840 tokens at 78.8 tok/s)
+tq3/tq2   spread over 262K  recall 14 of 24 (58%) +++--+++-++++-------++++   (prompt 4840 tokens at 77.9 tok/s)
+tq3/tq2   spread over 1M 4x recall 20 of 24 (83%) +-++-++-+-++++++++++++++   (prompt 4840 tokens at 77.8 tok/s)
+tq2       4K together       recall 24 of 24 (100%) ++++++++++++++++++++++++   (prompt 4840 tokens at 78.8 tok/s)
+tq2       spread over 262K  recall 6 of 24 (25%) +-+--+----------+--++---   (prompt 4840 tokens at 79.1 tok/s)
+tq2       spread over 1M 4x recall 6 of 24 (25%) +-+--++--++-------------   (prompt 4840 tokens at 79.1 tok/s)
+int8      spread over 1M, no scaling recall 1 of 24 (4%) --------------------+---   (prompt 4840 tokens at 79.5 tok/s)
+int8      32k filled recall 24 of 24 (100%) ++++++++++++++++++++++++   (prompt 35544 tokens at 50.7 tok/s) 12.2 min
+tq2       32k filled recall 24 of 24 (100%) ++++++++++++++++++++++++   (prompt 35544 tokens at 49.5 tok/s) 12.5 min

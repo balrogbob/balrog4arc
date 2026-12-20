@@ -1,0 +1,52 @@
+A. 262,144-token window, part filled: fixed placement, then experts lodging in unused cache
+int8        0 cached fixed     63.8 tok/s (  15.68 ms) |  2944 experts in RAM,     0 lodging,  28.60 RAM uses per token | 12.48 GiB
+int8        0 cached adaptive  78.5 tok/s (  12.74 ms) |   887 experts in RAM,  2060 lodging,   4.22 RAM uses per token | 12.47 GiB
+int8    32768 cached fixed     51.7 tok/s (  19.35 ms) |  2933 experts in RAM,     0 lodging,  29.26 RAM uses per token | 12.49 GiB
+int8    32768 cached adaptive  60.2 tok/s (  16.61 ms) |  1146 experts in RAM,  1804 lodging,   7.57 RAM uses per token | 12.47 GiB
+int8   131072 cached fixed     30.1 tok/s (  33.23 ms) |  2944 experts in RAM,     0 lodging,  36.82 RAM uses per token | 12.48 GiB
+int8   131072 cached adaptive  32.3 tok/s (  31.00 ms) |  1926 experts in RAM,  1016 lodging,  19.28 RAM uses per token | 12.48 GiB
+int8   196608 cached fixed     28.2 tok/s (  35.42 ms) |  2947 experts in RAM,     0 lodging,  36.44 RAM uses per token | 12.47 GiB
+int8   196608 cached adaptive  29.5 tok/s (  33.87 ms) |  2444 experts in RAM,   503 lodging,  27.18 RAM uses per token | 12.47 GiB
+int8   262000 cached fixed     27.9 tok/s (  35.89 ms) |  2947 experts in RAM,     0 lodging,  36.26 RAM uses per token | 12.47 GiB
+int8   262000 cached adaptive  27.5 tok/s (  36.34 ms) |  2947 experts in RAM,     0 lodging,  36.26 RAM uses per token | 12.47 GiB
+tq4         0 cached fixed     73.4 tok/s (  13.63 ms) |  1884 experts in RAM,     0 lodging,  15.90 RAM uses per token | 12.47 GiB
+tq4         0 cached adaptive  78.5 tok/s (  12.73 ms) |   851 experts in RAM,  1033 lodging,   4.51 RAM uses per token | 12.47 GiB
+tq4     32768 cached fixed     47.0 tok/s (  21.29 ms) |  1874 experts in RAM,     0 lodging,  20.09 RAM uses per token | 12.49 GiB
+tq4     32768 cached adaptive  50.8 tok/s (  19.68 ms) |   965 experts in RAM,   907 lodging,   6.93 RAM uses per token | 12.49 GiB
+tq4    131072 cached fixed     22.0 tok/s (  45.45 ms) |  1872 experts in RAM,     0 lodging,  18.76 RAM uses per token | 12.49 GiB
+tq4    131072 cached adaptive  22.5 tok/s (  44.36 ms) |  1352 experts in RAM,   520 lodging,  11.25 RAM uses per token | 12.49 GiB
+tq4    196608 cached fixed     21.6 tok/s (  46.26 ms) |  1872 experts in RAM,     0 lodging,  18.47 RAM uses per token | 12.49 GiB
+tq4    196608 cached adaptive  21.8 tok/s (  45.82 ms) |  1623 experts in RAM,   249 lodging,  14.40 RAM uses per token | 12.49 GiB
+tq4    262000 cached fixed     20.6 tok/s (  48.59 ms) |  1872 experts in RAM,     0 lodging,  18.43 RAM uses per token | 12.49 GiB
+tq4    262000 cached adaptive  20.6 tok/s (  48.59 ms) |  1872 experts in RAM,     0 lodging,  18.43 RAM uses per token | 12.49 GiB
+B. Full cache, and how much of it stays in VRAM (the rest of VRAM holds experts)
+int8   131072 cached,  32768 in VRAM   7.6 tok/s ( 131.26 ms) |  1059 experts in RAM,     0 lodging,   7.76 RAM uses per token | 12.49 GiB
+int8   131072 cached,  65536 in VRAM  10.9 tok/s (  91.35 ms) |  1327 experts in RAM,     0 lodging,  11.12 RAM uses per token | 12.49 GiB
+int8   131072 cached,  98304 in VRAM  19.4 tok/s (  51.54 ms) |  1611 experts in RAM,     0 lodging,  14.38 RAM uses per token | 12.48 GiB
+int8   131072 cached, 131072 in VRAM  40.5 tok/s (  24.72 ms) |  1882 experts in RAM,     0 lodging,  18.97 RAM uses per token | 12.48 GiB
+int8   131072 cached,    all in VRAM  40.2 tok/s (  24.85 ms) |  1895 experts in RAM,    57 lodging,  19.25 RAM uses per token | 12.47 GiB
+int8   262000 cached,  65536 in VRAM   4.0 tok/s ( 250.04 ms) |  1343 experts in RAM,     0 lodging,  10.90 RAM uses per token | 12.47 GiB
+int8   262000 cached, 131072 in VRAM   6.0 tok/s ( 167.52 ms) |  1889 experts in RAM,     0 lodging,  18.41 RAM uses per token | 12.47 GiB
+int8   262000 cached, 196608 in VRAM  11.1 tok/s (  90.39 ms) |  2423 experts in RAM,     0 lodging,  26.79 RAM uses per token | 12.47 GiB
+int8   262000 cached, 229376 in VRAM  16.6 tok/s (  60.28 ms) |  2685 experts in RAM,     0 lodging,  31.35 RAM uses per token | 12.48 GiB
+int8   262000 cached, 245760 in VRAM  17.4 tok/s (  57.41 ms) |  2808 experts in RAM,     0 lodging,  33.84 RAM uses per token | 12.49 GiB
+int8   262000 cached,    all in VRAM  27.7 tok/s (  36.15 ms) |  2938 experts in RAM,     0 lodging,  35.82 RAM uses per token | 12.48 GiB
+int8  1048000 cached, 262144 in VRAM   1.0 tok/s ( 972.77 ms) |  2934 experts in RAM,     0 lodging,  34.94 RAM uses per token | 12.49 GiB
+int8  1048000 cached, 524288 in VRAM   1.6 tok/s ( 639.58 ms) |  5021 experts in RAM,     0 lodging,  89.13 RAM uses per token | 12.49 GiB
+int8  1048000 cached, 786432 in VRAM   3.0 tok/s ( 334.27 ms) |  6948 experts in RAM,     0 lodging, 162.57 RAM uses per token | 12.69 GiB
+int8  1048000 cached, 917504 in VRAM   4.6 tok/s ( 219.53 ms) |  8023 experts in RAM,     0 lodging, 211.82 RAM uses per token | 12.69 GiB
+int8  1048000 cached,    all in VRAM FAILED REFUSED: runtime memory (0.52 GiB) does not fit in the 13.25 GiB VRAM budget, in pieces of at most 1.00 GiB; 6.75 GiB is already planned
+tq4   1048000 cached, 262144 in VRAM   1.9 tok/s ( 515.14 ms) |  1870 experts in RAM,     0 lodging,  18.03 RAM uses per token | 12.49 GiB
+tq4   1048000 cached, 524288 in VRAM   2.9 tok/s ( 340.85 ms) |  2934 experts in RAM,     0 lodging,  35.50 RAM uses per token | 12.49 GiB
+tq4   1048000 cached, 786432 in VRAM   5.1 tok/s ( 195.27 ms) |  3986 experts in RAM,     0 lodging,  59.93 RAM uses per token | 12.49 GiB
+tq4   1048000 cached,    all in VRAM   6.3 tok/s ( 158.80 ms) |  5021 experts in RAM,     0 lodging,  89.50 RAM uses per token | 12.49 GiB
+C. After sizing attention work in 4,096-token steps and splitting the cache blocks more finely
+int8        32768 cached of 262144  62.5 tok/s (  16.01 ms) |  1137 experts in RAM,  1803 lodging,   9.47 RAM uses per token | 12.48 GiB
+int8       131072 cached of 262144  41.2 tok/s (  24.29 ms) |  1926 experts in RAM,  1017 lodging,  19.13 RAM uses per token | 12.48 GiB
+int8       196608 cached of 262144  33.2 tok/s (  30.10 ms) |  2444 experts in RAM,   499 lodging,  23.51 RAM uses per token | 12.48 GiB
+int8       262000 cached of 262144  27.9 tok/s (  35.80 ms) |  2943 experts in RAM,     0 lodging,  35.84 RAM uses per token | 12.48 GiB
+tq2        131072 cached of 262144  41.9 tok/s (  23.88 ms) |  1110 experts in RAM,   242 lodging,   8.22 RAM uses per token | 12.48 GiB
+tq2        262000 cached of 262144  28.4 tok/s (  35.17 ms) |  1352 experts in RAM,     0 lodging,   9.22 RAM uses per token | 12.48 GiB
+int8      1048000 cached of 1048576   7.5 tok/s ( 133.52 ms) |  9349 experts in RAM,     0 lodging, 275.10 RAM uses per token | 12.48 GiB
+int8/int4 1048000 cached of 1048576   9.0 tok/s ( 111.28 ms) |  7184 experts in RAM,     0 lodging, 174.60 RAM uses per token | 12.48 GiB
+tq2       1048000 cached of 1048576   9.9 tok/s ( 100.90 ms) |  3012 experts in RAM,     0 lodging,  37.00 RAM uses per token | 12.48 GiB

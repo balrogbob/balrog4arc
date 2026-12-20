@@ -1,0 +1,55 @@
+// Builds one model module: compile with -DB4A_CONFIG="\"../modules/<name>/config.hpp\"" into a DLL.
+#include B4A_CONFIG
+#include "engine.hpp"
+#include "module_api.h"
+using namespace b4a;
+
+struct B4aEngine { std::unique_ptr<Engine<Config>> e; std::string text; };
+
+static void say(char* err, int n, const char* s) { if (err && n > 0) snprintf(err, size_t(n), "%s", s); }
+template <class Fn> static int guard(char* err, int n, Fn&& f) { try { f(); return 0; } catch (std::exception& x) { say(err, n, x.what()); return 1; } catch (...) { say(err, n, "unknown error"); return 1; } }
+
+static B4aInfo info() { return {B4A_API_VERSION, Config::name, Config::arch, Config::signature, Config::VOCAB}; }
+static B4aEngine* open(const char* gguf, const B4aOptions* o, char* err, int n, int* refused) {
+    if (refused) *refused = 0;
+    try {
+        sycl::device dev; bool found = false;
+        for (auto& p : sycl::platform::get_platforms()) if (p.get_backend() == sycl::backend::ext_oneapi_level_zero) for (auto& d : p.get_devices()) if (!found && d.has(sycl::aspect::ext_intel_matrix)) { dev = d; found = true; }
+        if (!found) throw std::runtime_error("no Arc GPU found");
+        sycl::queue q(dev, [](sycl::exception_list l) { for (auto& e : l) std::rethrow_exception(e); }, sycl::property::queue::in_order{});
+        LoadOptions lo; lo.limit = uint64_t(o->vram_limit_gib * double(GiB)); lo.reserve = uint64_t(o->reserve_gib * double(GiB)); if (o->profile) lo.profile = o->profile; if (o->mtp) lo.mtp = o->mtp;
+        const KvPair& kv = find_kv(o->kv ? o->kv : "int8");
+        const double trained = double(Gguf(gguf).arch_int("context_length", 262144)), scale = o->rope_scale > 0 ? o->rope_scale : std::max(1.0, std::ceil(o->context / trained));
+        auto r = std::make_unique<B4aEngine>();
+        // How much Windows really leaves us varies from start to start. Unless the user set a limit, step down until it all stays in VRAM.
+        // Cache in VRAM beats experts in VRAM (results-placement-a770m.txt), so only what cannot fit goes to system RAM.
+        int keep = o->kv_in_vram > 0 ? o->kv_in_vram : o->context;
+        for (int tries = 0;;) {
+            try { r->e = std::make_unique<Engine<Config>>(q, gguf, lo, o->context, keep, scale, kv, !o->fixed_experts, std::min(o->batch, o->context / 32 * 32)); break; }
+            catch (FitError&) { if (o->kv_in_vram > 0 || keep <= o->context / 16) throw; keep -= o->context / 16; }
+            catch (SpillError& x) { if (o->vram_limit_gib > 0 || tries++ == 6) throw; lo.limit = x.budget - 256 * MiB; fprintf(stderr, "[%s] %s; trying again with %.2f GiB\n", Config::name, x.what(), gib(lo.limit)); }
+        }
+        return r.release();
+    } catch (BudgetError& x) { if (refused) *refused = 1; say(err, n, x.what()); } catch (std::exception& x) { say(err, n, x.what()); }
+    return nullptr;
+}
+static int eval(B4aEngine* e, const int* t, int n, int* next, float* logits, char* err, int en) { return guard(err, en, [&] { if (n <= 0) throw std::runtime_error("no tokens"); int x = e->e->eval(t, n, logits); if (next) *next = x; }); }
+static void reset(B4aEngine* e) { guard(nullptr, 0, [&] { e->e->reset(); }); }
+static int seek(B4aEngine* e, int c, int p, char* err, int n) { return guard(err, n, [&] { e->e->seek(c, p); }); }
+static int draft(B4aEngine* e, int t, int size, int* out, int* n, char* err, int en) { return guard(err, en, [&] { *n = e->e->draft(t, size, out); }); }
+static int session(B4aEngine* e, const char* p, int save, int* next, char* err, int en) { return guard(err, en, [&] { const int x = e->e->session(p, save != 0); if (next) *next = x; }); }
+static int save(B4aEngine* e, const char* p) { return guard(nullptr, 0, [&] { e->e->save_profile(p); }); }
+static int trace(B4aEngine* e, int t, char* err, int n) { return guard(err, n, [&] { e->e->trace(t); }); }
+static const char* stats(B4aEngine* e) { if (guard(nullptr, 0, [&] { e->text = e->e->stats(); })) e->text = "unavailable"; return e->text.c_str(); }
+static void close(B4aEngine* e) { delete e; }
+using EngineT = Engine<Config>; struct B4aMark { std::unique_ptr<EngineT::Mark> m; };
+static int read(B4aEngine* e, const int* t, int n, char* err, int en) { return guard(err, en, [&] { e->e->read(t, n); }); }
+static int propose(B4aEngine* e, int token, int size, int* t, int* n, const float** l, char* err, int en) { return guard(err, en, [&] { *n = e->e->propose(token, size, t, l); }); }
+static int accept(B4aEngine* e, int keep, char* err, int en) { return guard(err, en, [&] { e->e->accept(keep); }); }
+static uint64_t bytes(B4aEngine* e) { return e->e->mark_bytes(true); }
+static B4aMark* mark(B4aEngine* e, int whole, char* err, int en) { B4aMark* r = nullptr; guard(err, en, [&] { auto k = std::make_unique<B4aMark>(); k->m.reset(e->e->mark(whole != 0)); r = k.release(); }); return r; }
+static int rewind_to(B4aEngine* e, B4aMark* k, char* err, int en) { return guard(err, en, [&] { e->e->rewind(*k->m); }); }
+static void unmark(B4aMark* k) { delete k; }
+static void status(B4aEngine* e, B4aStatus* s) { guard(nullptr, 0, [&] { auto a = e->e->status(); *s = {a.pos, a.ctx, a.resident, a.experts, a.experts_ram, a.lodging, int(e->e->mark_bytes(false) >> 20), a.planned, a.runtime, a.dense, a.hot, a.free}; }); }
+
+extern "C" B4A_EXPORT const B4aModule* b4a_module(void) { static const B4aModule m = {info, open, eval, reset, seek, draft, session, save, trace, stats, close, read, propose, accept, mark, bytes, rewind_to, unmark, status}; return &m; }

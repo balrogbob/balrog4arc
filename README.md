@@ -1,0 +1,272 @@
+# balrog4arc
+
+balrog4arc is an LLM inference engine written from scratch for the Intel Arc A770M and A770 (16 GB), using SYCL on Level Zero under Windows. It runs one purpose-built module per model quant, and it is experimental. Qwen3.6-35B-A3B runs today. Qwen4-35B-A3B is the main target and does not run yet. The design and the open milestones are in [DESIGN.md](DESIGN.md).
+
+It comes with a chat page, a live monitor and an OpenAI-compatible API, so coding tools can use it.
+
+![The monitor during a 112,277-token read: reading starts at 1,567 tokens per second and falls to about 400 as the context fills](docs/images/monitor-long-read.png)
+
+*One request with 112,277 tokens of source code, read from scratch in 3 min 2 s on an A770M laptop chip: 1,567 tok/s in the first batch, 618 on average. The reply follows at 43 tok/s.*
+
+## What it can do today
+
+- **Read** a 126K-token text in 3.6 minutes. The engine's earlier path took 25.7.
+- **Write** at 59 to 101 tok/s in a short chat through the server, and about 46 tok/s with 126K tokens in context.
+- **Work in a coding tool.** In opencode it fixed three bugs and added two features to a small project in 6 min 53 s, and passed 7 of 7 tests it had not seen. It did not solve a harder task. Both are described in [A real coding session](#a-real-coding-session).
+- **Remember.** Going back in a conversation, or switching between two, does not mean reading everything again.
+
+## Speedups at a glance
+
+Each row shows a measured before and after. Numbers come from the logs linked in the sections below.
+
+| Change | Before | After | What it does |
+|---|---|---|---|
+| Expert lodging | 63.8 tok/s (0 cached, fixed) | 78.5 tok/s | Hot experts use the empty rows of the KV cache. See [Expert lodging](#expert-lodging). |
+| Usage profile for expert placement | 63.8-66.9 tok/s (no profile, 4 held-out prompts) | 72.1-81.0 tok/s | Places the experts that are used most often in VRAM. |
+| Whole KV cache in VRAM | 7.6 tok/s (131,072 cached, 32,768 in VRAM) | 40.2 tok/s (all in VRAM) | Keeps the KV cache in VRAM instead of system RAM. |
+| Attention work in 4,096-token steps | 32.3 tok/s (131K, lodging) | 41.2 tok/s (131K, lodging, finer steps) | Sizes attention work in 4,096-token steps and splits cache blocks more finely. |
+| Recorded SYCL command graphs | Launch: about 4 us | 2.7 us | Records each token's kernels once and replays them. Q8_0 2048 x 512 kernel: 7.5 us to 3.9 us. |
+| Batched prompt reading | 81.8 tok/s (126K-token text, 4 tokens per pass) | 576 tok/s (batches of 2,048) | Reads up to 2,048 tokens per pass on the XMX units. 1,125 tok/s over the first 32K. See [Prompt reading](#prompt-reading). |
+| MTP drafting | 81.0 tok/s (coding), 81.4 (prose) | 104.7 (coding), 92.2 (prose) | Drafts tokens with the MTP layer and checks them in one pass. See [MTP drafting](#mtp-drafting). |
+
+The machine and model are described in [Test setup](#test-setup).
+
+## Chat page, monitor and API
+
+```
+serve.bat "path\to\model.gguf" --mtp "path\to\mtp.gguf"
+```
+
+Then open http://127.0.0.1:8484. For Qwen3.6, `start-qwen3.6.bat` does all of this with the settings that tested best: copy `local-paths.example.bat` to `local-paths.bat`, put your model paths in it, and double-click. The server needs Python 3.10 or newer with `jinja2`, and a module built as described in [Build and run](#build-and-run).
+
+- **Chat:** thinking shown apart, code blocks, text files as attachments. Chats stay in the browser.
+- **Monitor:** reading and writing speed, GPU temperature and power, video memory, and every request with its input and output.
+- **API:** `/v1/chat/completions` with streaming and tool calls, `/v1/completions` and `/v1/models`. Use `http://127.0.0.1:8484/v1` as the base URL. An example for opencode is in [tests/coding-task/opencode.example.json](tests/coding-task/opencode.example.json).
+- **Quick answers:** add `:no-think` to the model name to skip thinking. This suits a tool's small jobs, such as titles.
+
+| Option | What it does |
+|---|---|
+| `-c N` | Context size (default 131,072). |
+| `--mtp F`, `--draft N` | Drafting, 1 token per round by default. Works with sampling too. |
+| `--batch N` | 2,048 reads 5 to 12% faster than the default 1,024, for about 0.1 GiB of VRAM. |
+| `--checkpoints N` | Points a conversation can go back to, in system RAM (default 16). |
+| `--park-gib X` | System RAM for conversations put aside while another runs (default 8). |
+| `--no-think`, `--temp T` | Defaults for requests that do not say. |
+| `--port N`, `--host H`, `--api-key K` | Where to listen. Only this computer can connect, unless you set a host and a key. |
+
+**Why going back needs care:** 30 of the model's 40 layers keep a running state that cannot be rewound. The server saves that state at the start of messages, about 80 MB each time, and goes back to the nearest one. In the coding session below, 97% of all prompt tokens were already in place.
+
+**If the GPU fails:** the engine is a separate process, so the page stays up and says what happened, including whether Windows restarted the graphics driver. It does not start the engine again until you ask.
+
+Not supported: images, `response_format`, `logprobs`, `logit_bias`, more than one reply per request, and forcing a tool with `tool_choice`. Requests take turns.
+
+## A real coding session
+
+Tool: [opencode](https://opencode.ai) 1.19.0, 131,072 tokens of context, 1 draft, the model's default temperature of 1.0. The project, the task and the tests are in [tests/coding-task](tests/coding-task), and all figures in [results-server-a770m.txt](results-server-a770m.txt).
+
+**Task 1: fix three bugs, add two features, write tests, update the README. Solved.**
+
+| | |
+|---|---|
+| Tests the model never saw | 7 of 7 pass |
+| Its own tests | 31, all pass |
+| Time, start to finish | 6 min 53 s |
+| Requests | 35 |
+| Largest context | 70,355 tokens |
+| Prompt tokens already in place | 96.8% |
+| Wait for the first token, typical step | 0.8 s |
+| Writing speed | 45 to 66 tok/s |
+
+An earlier run also passed all 7, but a time limit of 9.5 minutes stopped it during its clean-up.
+
+**Task 2: find a bug planted in this engine's own source, from a user's description. Not solved.** The model read about 190 KB of dense C++ and thought for 11,911 tokens. The session then outgrew the context and opencode summarised it. The final answer pointed at the right idea, but as a guess and without a fix.
+
+## Expert lodging
+
+The engine reserves VRAM for the KV cache, and that space is empty until the context fills. Experts are parts of the model. The ones that did not fit permanently in VRAM are placed in that empty space, and they leave when the context reaches their rows. Each leaving expert costs one pointer write, because each one keeps a copy in system RAM.
+
+This makes the slowdown with context length look steeper. The engine starts faster, so it falls further as the context grows. It is still an overall gain: 23% faster with an empty cache, shrinking to nothing once the cache is full. The alternative is to leave the empty space idle and keep those experts in system RAM. Scores are identical with and without lodging.
+
+int8 cache, 262,144-token window, tok/s (fixed placement vs lodging, from section A of [results-placement-a770m.txt](results-placement-a770m.txt). The last column is section C of the same file: lodging plus finer attention steps. That column includes a change to attention sizing, so its gain is not from lodging alone.
+
+| Tokens cached | Fixed placement | Lodging | Plus finer attention steps (section C) |
+|---|---|---|---|
+| 0 | 63.8 | 78.5 | not measured |
+| 32K | 51.7 | 60.2 | 62.5 |
+| 131K | 30.1 | 32.3 | 41.2 |
+| 197K | 28.2 | 29.5 | 33.2 |
+| 262K (full) | 27.9 | 27.5 | 27.9 |
+
+At 262K, no lodgers remain, so the lodging run has no gain there. The file shows 27.5 tok/s against 27.9 tok/s.
+
+## TurboQuant and the other cache formats
+
+The KV cache precision is set with `--kv keys/values`. Eight formats are available: `int8` (default), `int8/int4`, `int4`, `tq4`, `tq4/tq3`, `tq3`, `tq3/tq2` and `tq2`.
+
+The TurboQuant formats (tq4, tq3, tq2) use the design of the [llama-cpp-turboquant-SYCL](https://github.com/balrogbob/llama-cpp-turboquant-SYCL) fork by balrogbob, which follows [TurboQuant (arXiv 2504.19874)](https://arxiv.org/abs/2504.19874). See [third_party/NOTICE.txt](third_party/NOTICE.txt).
+
+Sizes, KL and recall are from [DESIGN.md](DESIGN.md). KL is measured against llama.cpp's fp16 cache over 1,023 positions. Recall is 4.8K tokens spread over 262K positions. Speeds are where a measurement exists, at 262K cached: int8 and tq4 from section A of [results-placement-a770m.txt](results-placement-a770m.txt) (fixed placement), tq2 from section C of the same file.
+
+| Format | GiB at 262K | Mean KL | Same top token | Recall (of 24) | Speed at 262K |
+|---|---|---|---|---|---|
+| int8 (default) | 2.6 | 0.0082 | 95.6% | 24 | 27.9 tok/s |
+| int8/int4 | 2.0 | 0.0174 | 94.5% | not run | not measured |
+| int4 | 1.3 | 0.0273 | 91.3% | not run | not measured |
+| tq4 | 1.3 | 0.0158 | 92.6% | 21 | 20.6 tok/s |
+| tq4/tq3 | 1.1 | 0.0256 | 90.5% | not run | not measured |
+| tq3 | 1.0 | 0.0340 | 90.7% | not run | not measured |
+| tq3/tq2 | 0.8 | 0.0689 | 86.3% | 14 | not measured |
+| tq2 | 0.7 | 0.0907 | 86.1% | 6 | 28.4 tok/s |
+
+The weak side of the lower-bit formats:
+
+- **tq2 recalled 6 of 24 at native context** (262K positions, spread test). With 35,544 tokens really filled, tq2 recalled 24 of 24, the same as int8. The spread test leaves gaps between positions, so the two tests are not the same.
+- **No loops in the tests.** int8, tq4, tq3/tq2 and tq2 each wrote four greedy answers of 3,000 tokens without a loop at the end ([results-loops-a770m.txt](results-loops-a770m.txt)).
+- **tq4 is slower than int8 at long context.** At 262K it took 48.6 ms per token against 35.9 ms for int8 (fixed placement). Its levels take more work to decode.
+- **At 1M cached tokens the smaller formats win.** With the whole cache in VRAM, int8 gave 7.5 tok/s, int8/int4 9.0 and tq2 9.9 ([results-placement-a770m.txt](results-placement-a770m.txt), section C). A smaller cache leaves more room for experts: int8 pushed 9,349 of 10,240 into system RAM, tq2 only 3,012.
+
+int8 is the default. It has the lowest mean KL of the eight formats (0.0082) and recalled 24 of 24 at native context. It is also the largest, at 2.6 GiB at 262K.
+
+## MTP drafting
+
+MTP drafting uses the multi-token prediction layer in a GGUF file to propose tokens, then checks them with the main model. A draft is kept up to the first wrong token. Partly right drafts still help: if 2 of 3 drafts are right, the round produces 3 tokens.
+
+Measured with an 8,192-token window, 400 greedy tokens and 3 drafts:
+
+| Prompt type | Without drafting | With drafting | Gain | Rounds: all 3 right / 2 right / 1 right / none |
+|---|---|---|---|---|
+| Coding | 81.0 tok/s | 104.7 tok/s | +29% | 68 / 21 / 23 / 20 of 132 |
+| Prose | 81.4 tok/s | 92.2 tok/s | +13% | 50 / 28 / 42 / 33 of 153 |
+
+The output was token-for-token the same as without drafting.
+
+- On the command line, drafting works with `--temp 0` only. The server drafts with any sampling settings: it keeps a draft only when it is the token that sampling picked, which leaves the odds of every token unchanged.
+- The module must be built with the MTP file as a third argument. See [Build and run](#build-and-run).
+- Options: `--mtp FILE` (a GGUF with the MTP layer) and `--draft N` (1 to 3 tokens per draft, default 3).
+
+After a 125,865-token text in a 131,072-token window, 400 greedy tokens ([results-mtp-a770m.txt](results-mtp-a770m.txt)):
+
+| Setup | Coding | Prose |
+|---|---|---|
+| No drafting (two runs) | 41.3 and 43.3 tok/s | 43.2 and 43.1 tok/s |
+| 1 draft, all cache in VRAM | 46.2 tok/s | 45.7 tok/s |
+| 2 drafts, all cache in VRAM | 45.9 tok/s | 44.7 tok/s |
+| 3 drafts, all cache in VRAM | 43.3 tok/s | 39.8 tok/s |
+| 3 drafts, 98K of cache in VRAM | 32.8 tok/s | 31.5 tok/s |
+| 3 drafts, 67K of cache in VRAM | 23.6 tok/s | 22.7 tok/s |
+| 1 draft, 67K of cache in VRAM | 18.0 tok/s | 17.0 tok/s |
+
+One draft with the whole cache in VRAM is the fastest here. The gain is smaller than at short context, because each checked token has to read the whole history. Moving cache to system RAM to make room for the MTP layer is much slower than giving up experts. Every setup wrote the same tokens as plain generation.
+
+## Prompt reading
+
+Prompt reading is separate from generation. The numbers below are prompt-reading speed only. They are not generation speed and not MTP speed.
+
+Long prompts are read in large batches, with the matrix work on the XMX units in int8. Average speed over each stretch of a 125,865-token text, int8 cache, 131,072-token window, all cache in VRAM ([results-prefill-a770m.txt](results-prefill-a770m.txt)):
+
+| Stretch of prompt | 4 tokens per pass | Batches of 1,024 | Batches of 2,048 | Gain at 2,048 |
+|---|---|---|---|---|
+| Tokens 0-32K | 146 tok/s | 1,003 tok/s | 1,125 tok/s | 7.7x |
+| Tokens 32K-64K | 101 tok/s | 622 tok/s | 674 tok/s | 6.7x |
+| Tokens 64K-95K | 70.3 tok/s | 464 tok/s | 492 tok/s | 7.0x |
+| Tokens 95K-126K | 55.2 tok/s | 368 tok/s | 388 tok/s | 7.0x |
+| Whole text | 81.8 tok/s | 537 tok/s | 576 tok/s | 7.0x |
+| Time for the whole text | 25.7 min | 3.9 min | 3.6 min | |
+
+How the batch size matters, on a 3,407-token prompt:
+
+| Batch | Empty context | After 95K tokens |
+|---|---|---|
+| 256 | 688 tok/s | 320 tok/s |
+| 512 | 1,007 tok/s | 373 tok/s |
+| 1024 | 1,315 tok/s | 414 tok/s |
+| 2048 | 1,580 tok/s | 445 tok/s |
+
+- Set the batch with `--batch N`, a multiple of 32 up to 2,048. The default is 1,024. `--batch 0` reads 4 tokens per pass.
+- 2,048 is faster but takes about 0.1 GiB more VRAM than 1,024, which moves roughly 100 more experts to system RAM.
+- All eight cache formats work with batches. Their scores against llama.cpp are close to those of the 4-token path. Results are not bit-identical, so a near-tie can pick another word.
+- At long context, attention takes most of the time.
+
+## Build and run
+
+Requirements, as the scripts show them: Intel oneAPI 2025.3 (`oneapi-vars.bat` under `C:\Program Files (x86)\Intel\oneAPI\2025.3`), Visual Studio 2022 Professional, and Python (`build_module.bat` runs `tools\make_module.py`). The build targets `dg2-g10`.
+
+Build a module from a model file, then run it. The commands come from the Modules section of [DESIGN.md](DESIGN.md):
+
+```
+build_module.bat qwen3.6-35b-a3b-apex-i-mini "path\to\model.gguf"
+run.bat balrog "path\to\model.gguf" --chat -p "Hello"
+```
+
+To chat in the browser instead, see [Chat page, monitor and API](#chat-page-monitor-and-api). After a change to the host program only, `build_host.bat` is enough.
+
+For MTP drafting, give the file with the MTP layer to both:
+
+```
+build_module.bat qwen3.6-35b-a3b-apex-i-mini "path\to\model.gguf" "path\to\mtp.gguf"
+run.bat balrog "path\to\model.gguf" --mtp "path\to\mtp.gguf" --chat -p "Hello"
+```
+
+`build_module.bat` writes `modules\<name>\config.hpp` from the model header, builds the module DLL and builds `bin\balrog.exe`. `run.bat` sets the Level Zero environment variables and starts the program named in its first argument.
+
+The main options from the usage text in [src/balrog.cpp](src/balrog.cpp):
+
+| Option | What it does |
+|---|---|
+| `-p TEXT`, `--file F` | Prompt, from the command line or a file. |
+| `--chat` | Wrap the prompt as a chat turn. |
+| `-n N` | Tokens to generate (default 128). |
+| `-c N` | Context size (default 4096). |
+| `--temp T`, `--top-k K`, `--top-p P`, `--seed S` | Sampling. `--temp 0` is the default. |
+| `--profile F` | Place experts by a usage profile (default: `profiles/<module>.bin` if it exists). |
+| `--save-profile F` | Write which experts this run used. |
+| `--vram-gib X` | Cap VRAM use. |
+| `--reserve-gib X` | VRAM to leave for the desktop (default 1). |
+| `--kv-in-vram N` | Keep the first N tokens of context in VRAM and the rest in system RAM (default: all in VRAM). |
+| `--kv FORMAT` | KV cache format. See [TurboQuant and the other cache formats](#turboquant-and-the-other-cache-formats). |
+| `--fixed-experts` | Leave unused cache empty instead of lodging experts in it. |
+| `--rope-scale F` | YaRN factor (default: 1, or what a context beyond the trained one needs). |
+| `--spread N` | Long-context test: spread the prompt over positions up to N. |
+| `--probes F` | Recall test: ask each `question<TAB>answer` line of F and score the answers. |
+| `--fill N` | Long-context speed test: start with N blank tokens in the cache. |
+| `--ids`, `--tokenize`, `--trace` | Print token ids, only tokenize, or print each layer's output. |
+| `--batch N` | Tokens per pass when reading a prompt. See [Prompt reading](#prompt-reading). |
+| `--mtp F`, `--draft N` | MTP drafting. See [MTP drafting](#mtp-drafting). |
+| `--save-session F`, `--load-session F` | Save a conversation, or start from a saved one. |
+| `--kl F` | Compare probabilities with a file saved by `llama-perplexity --save-all-logits`. |
+
+## Test setup
+
+- CPU: Intel i7-12700H, limited to 25 W (4 GHz on one core, 2.7 GHz on all). This is how this machine is normally run; a faster CPU setting was not tested.
+- GPU: Intel Arc A770M, 16 GB. The desktop runs on this card. Its HDMI and DisplayPort outputs are wired to it, and the integrated Iris Xe is disabled.
+- GPU driver: 32.0.101.8626.
+- OS: Windows 10.
+- Model file: Qwen3.6-35B-A3B-APEX-I-Mini (`path\to\model.gguf`).
+
+All measurements were made on this one machine with this one model file. The lodging and long-context speed figures use blank cache rows, which the engine reads in full. This is the slowest case.
+
+## Known limits
+
+- Qwen4-35B-A3B does not run yet. Its n-gram table, hyper-connections and sparse attention are still to be built.
+- Long contexts were tested by recall, not against a reference engine. The longest context really filled with text for that test was 35,544 tokens. The full native window (262K) has only been tested with gaps.
+- Only the A770M has been tested. The desktop A770 should run the same binary, but this is not measured.
+- Recovery from a lost GPU device has not been tested with a real failure.
+- The comparison of prompt reading with llama.cpp on this machine is not logged yet.
+- On the command line, MTP drafting is greedy only.
+- The server handles one request at a time.
+- Only one coding tool, opencode, has been tested with the server.
+- The desktop takes about 2 to 2.5 GiB of VRAM on this machine, so some experts live in system RAM.
+
+## Credits
+
+- [qwen4_fast](https://github.com/chenwainuo/qwen4_fast) (Apache-2.0): the overall plan, one engine per model, and the expert profile format.
+- [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT): the GGUF and quant layouts, the Qwen3.5/3.6 forward pass and the tokenizer rules. Its CPU and Vulkan builds produced the reference outputs.
+- [llama-cpp-turboquant-SYCL](https://github.com/balrogbob/llama-cpp-turboquant-SYCL) by balrogbob (MIT): the design of the tq4, tq3 and tq2 cache formats. The method is TurboQuant, [arXiv 2504.19874](https://arxiv.org/abs/2504.19874).
+- [Strata](https://github.com/Niko1221/Strata) (MIT): the fp16 scale per 64 values in the int8 cache, the mixed int8/int4 format, keeping part of the cache in system RAM, and how the MTP layer is wired to the main model. The colours and type of the web page are Strata's, and so is the idea of a chat with a monitor beside it.
+- [Outfit](https://github.com/Outfitio/Outfit-Fonts) (SIL Open Font License 1.1): the font of the web page.
+
+The full list, with what was copied and what was only used as a reference, is in [third_party/NOTICE.txt](third_party/NOTICE.txt). Models keep their own licenses. No model weights are part of this repository.
+
+## License
+
+Apache-2.0. See the LICENSE file in this repository.

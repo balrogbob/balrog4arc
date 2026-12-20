@@ -1,0 +1,15 @@
+# built programs and modules: run build_module.bat
+bin/
+# video material, kept on this machine
+video/
+# models, saved conversations, Python leftovers
+*.gguf
+*.safetensors
+*.sess
+__pycache__/
+*.pyc
+*.log
+# model paths on this computer
+local-paths.bat
+*.exe
+*.dll

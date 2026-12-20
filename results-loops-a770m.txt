@@ -1,0 +1,16 @@
+int8      prompt 0: 3000 tokens, most repeated 24-token run 2x, no loop at the end
+int8      prompt 1: 3000 tokens, most repeated 24-token run 1x, no loop at the end
+int8      prompt 2: 3000 tokens, most repeated 24-token run 2x, no loop at the end
+int8      prompt 3: 3000 tokens, most repeated 24-token run 3x, no loop at the end
+tq4       prompt 0: 3000 tokens, most repeated 24-token run 1x, no loop at the end
+tq4       prompt 1: 3000 tokens, most repeated 24-token run 1x, no loop at the end
+tq4       prompt 2: 3000 tokens, most repeated 24-token run 4x, no loop at the end
+tq4       prompt 3: 3000 tokens, most repeated 24-token run 3x, no loop at the end
+tq3/tq2   prompt 0: 3000 tokens, most repeated 24-token run 1x, no loop at the end
+tq3/tq2   prompt 1: 3000 tokens, most repeated 24-token run 1x, no loop at the end
+tq3/tq2   prompt 2: 3000 tokens, most repeated 24-token run 3x, no loop at the end
+tq3/tq2   prompt 3: 3000 tokens, most repeated 24-token run 2x, no loop at the end
+tq2       prompt 0: 3000 tokens, most repeated 24-token run 2x, no loop at the end
+tq2       prompt 1: 3000 tokens, most repeated 24-token run 1x, no loop at the end
+tq2       prompt 2: 3000 tokens, most repeated 24-token run 3x, no loop at the end
+tq2       prompt 3: 3000 tokens, most repeated 24-token run 3x, no loop at the end

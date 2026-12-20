@@ -1,0 +1,114 @@
+// The host program: finds the module built for a GGUF, loads it, and generates text. Contains no GPU code itself.
+#include "gguf.hpp"
+#include "module_api.h"
+#include "serve.hpp"
+#include "tokenizer.hpp"
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <numeric>
+#include <random>
+namespace fs = std::filesystem;
+using namespace b4a;
+static double now() { using c = std::chrono::steady_clock; return std::chrono::duration<double>(c::now().time_since_epoch()).count(); }
+
+static int sample(std::vector<float>& l, float temp, int top_k, float top_p, std::mt19937& rng) {
+    std::vector<int> id(l.size()); std::iota(id.begin(), id.end(), 0); top_k = std::min<int>(top_k, int(id.size())); std::partial_sort(id.begin(), id.begin() + top_k, id.end(), [&](int a, int b) { return l[a] > l[b]; });
+    std::vector<double> p(top_k); double s = 0; for (int i = 0; i < top_k; i++) s += p[i] = std::exp(double(l[id[i]] - l[id[0]]) / temp); double c = 0; int n = 0; while (n < top_k && c < top_p * s) c += p[n++];
+    double r = std::uniform_real_distribution<double>(0, c)(rng); for (int i = 0; i < n; i++) if ((r -= p[i]) <= 0) return id[i]; return id[0];
+}
+
+// Compares our next-token probabilities with those llama.cpp saved (llama-perplexity --save-all-logits F), on the same tokens.
+static void compare_logits(const B4aModule* M, B4aEngine* e, int vocab, const std::string& path) {
+    FILE* f = fopen(path.c_str(), "rb"); if (!f) throw std::runtime_error("cannot open " + path); std::unique_ptr<FILE, int (*)(FILE*)> hold(f, fclose);
+    auto get = [&](void* p, size_t n) { if (fread(p, 1, n, f) != n) throw std::runtime_error(path + ": file is too short"); };
+    char magic[8]; int h[3]; get(magic, 8); get(h, 12); const int ctx = h[0], nv = h[1], chunks = h[2]; if (std::memcmp(magic, "_logits_", 8) || nv != vocab || ctx < 4 || ctx > 262144 || chunks < 1 || chunks > 4096) throw std::runtime_error(path + ": not saved probabilities for this model");
+    std::vector<int> t(size_t(ctx) * chunks); get(t.data(), t.size() * 4); std::vector<uint16_t> rec(2 * ((size_t(nv) + 1) / 2) + 4); std::vector<float> l(nv); char err[512] = ""; int next;
+    auto must = [&](int r) { if (r) throw std::runtime_error(err); }; double kl = 0, worst = 0, nll_a = 0, nll_b = 0, gap_worst = 0; int n = 0, same = 0; const int first = ctx / 2;
+    for (int c = 0; c < chunks; c++) {
+        const int* k = t.data() + size_t(c) * ctx; M->reset(e); must(M->eval(e, k, first, &next, nullptr, err, sizeof err));
+        for (int j = first; j < ctx - 1; j++, n++) {
+            must(M->eval(e, k + j, 1, &next, l.data(), err, sizeof err)); get(rec.data(), rec.size() * 2); float q[2]; std::memcpy(q, rec.data(), 8); const uint16_t* u = rec.data() + 4;
+            double mx = *std::max_element(l.begin(), l.end()), z = 0; for (float x : l) z += std::exp(double(x) - mx); z = mx + std::log(z); double d = 0; int top = 0;
+            for (int i = 0; i < nv; i++) { if (u[i] > u[top]) top = i; if (!u[i]) continue; double a = double(q[0]) * u[i] + q[1]; d += std::exp(a) * (a - (l[i] - z)); }
+            kl += d; worst = std::max(worst, d); nll_a -= double(q[0]) * u[k[j + 1]] + q[1]; nll_b -= l[k[j + 1]] - z;
+            if (top == next) same++; else gap_worst = std::max(gap_worst, double(q[0]) * (u[top] - u[next]));  // how strongly llama.cpp preferred its own choice
+        }
+    }
+    printf("%d positions in %d x %d tokens: mean KL %.6f, worst %.5f | same top token %.2f%%, largest log-prob gap where not %.4f | perplexity llama.cpp %.4f, ours %.4f\n", n, chunks, ctx, kl / n, worst, 100.0 * same / n, gap_worst, std::exp(nll_a / n), std::exp(nll_b / n));
+}
+
+// Recall test: each line of the file is "question<TAB>answer". Asks them one after another at the end of the prompt.
+static void ask_probes(const B4aModule* M, B4aEngine* e, const Tokenizer& tok, const std::string& path) {
+    FILE* f = fopen(path.c_str(), "rb"); if (!f) throw std::runtime_error("cannot open " + path); std::string all; char b[4096]; size_t k; while ((k = fread(b, 1, sizeof b, f))) all.append(b, k); fclose(f);
+    char err[512] = ""; int next = 0, asked = 0, right = 0; std::string marks;
+    for (size_t at = 0; at < all.size();) { size_t end = std::min(all.find('\n', at), all.size()); std::string line = all.substr(at, end - at); at = end + 1; size_t tab = line.find('\t'); if (tab == std::string::npos) continue; while (!line.empty() && line.back() == '\r') line.pop_back();
+        auto q = tok.encode("\n" + line.substr(0, tab)); if (M->eval(e, q.data(), int(q.size()), &next, nullptr, err, sizeof err)) throw std::runtime_error(err); std::string a;
+        for (int i = 0; i < 16 && !tok.is_end(next); i++) { std::string s = tok.decode(next); if (s.find('\n') != std::string::npos) break; a += s; int x = next; if (M->eval(e, &x, 1, &next, nullptr, err, sizeof err)) throw std::runtime_error(err); }
+        const bool ok = a.find(line.substr(tab + 1)) != std::string::npos; asked++; right += ok; marks += ok ? '+' : '-'; }
+    printf("recall %d of %d (%.0f%%) %s\n", right, asked, 100.0 * right / std::max(1, asked), marks.c_str());
+}
+
+static const char* kUsage =
+    "usage: balrog model.gguf [options]\n"
+    "  -p TEXT            prompt            --file F          read the prompt from a file\n"
+    "  --chat             wrap the prompt as a chat turn      -n N  tokens to generate (default 128)\n"
+    "  -c N               context size (default 4096)\n"
+    "  --temp T           0 = always the most likely token (default)   --top-k K  --top-p P  --seed S\n"
+    "  --profile F        place experts by this usage profile (default: profiles/<module>.bin if it exists)\n"
+    "  --save-profile F   write which experts this run used\n"
+    "  --vram-gib X       cap VRAM use      --reserve-gib X   VRAM to leave for the desktop (default 1)\n"
+    "  --kv-in-vram N     keep the first N tokens of context in VRAM and the rest in system RAM (default: all in VRAM)\n"
+    "  --kv FORMAT        KV cache precision, keys/values: int8 (default), int8/int4, int4, tq4, tq4/tq3, tq3, tq3/tq2, tq2\n"
+    "  --fixed-experts    leave unused cache empty, instead of keeping experts there until the context needs it\n"
+    "  --rope-scale F     YaRN factor (default: 1, or what a context beyond the trained one needs)\n"
+    "  --spread N         long-context test: spread the prompt, in 8 pieces, over positions up to N\n"
+    "  --probes F         recall test: ask each \"question<TAB>answer\" line of F after the prompt and score the answers\n"
+    "  --fill N           long-context test: start with N blank tokens in the cache, to measure speed\n"
+    "  --ids              print token ids   --tokenize        only tokenize      --trace   print each layer's output\n"
+    "  --batch N          tokens per pass when reading a prompt: a multiple of 32 up to 2048 (default 1024), 0 = 4 at a time\n"
+    "  --mtp F            draft with the MTP layer in this GGUF (greedy only)      --draft N  tokens per draft, 1 to 3 (default 3)\n"
+    "  --save-session F   save the conversation after the prompt      --load-session F  start from one; the prompt is added to it\n"
+    "  --serve            run as the engine behind serve/server.py    --checkpoints N  points to go back to, kept in system RAM (default 16)\n"
+    "  --park-gib X       with --serve: system RAM for conversations put aside while another runs (default 8)\n"
+    "  --kl F             compare with probabilities saved by llama-perplexity --save-all-logits F\n";
+
+int main(int argc, char** argv) {
+    SetConsoleOutputCP(CP_UTF8); setvbuf(stdout, nullptr, _IONBF, 0);
+    try {
+        std::string model, prompt, save, profile, kl, probes; std::string kv = "int8"; B4aOptions o{4096, 0, 1, nullptr, 0, 0, nullptr, 0, nullptr, 1024}; std::string mtp, save_s, load_s; int size = 3; int spread = 0, fill = 0; int n = 128, top_k = 20; float temp = 0, top_p = 0.95f; unsigned seed = 1; bool serve = false; ServeOptions so; bool chat = false, ids = false, only = false, trace = false;
+        for (int i = 1; i < argc; i++) { std::string a = argv[i]; auto v = [&] { if (++i >= argc) throw std::runtime_error(a + " needs a value"); return std::string(argv[i]); };
+            if (a == "-p") prompt = v(); else if (a == "--file") { std::string p = v(); FILE* f = fopen(p.c_str(), "rb"); if (!f) throw std::runtime_error("cannot open " + p); char b[65536]; size_t k; while ((k = fread(b, 1, sizeof b, f))) prompt.append(b, k); fclose(f); }
+            else if (a == "-n") n = std::stoi(v()); else if (a == "-c") o.context = std::stoi(v()); else if (a == "--temp") temp = std::stof(v()); else if (a == "--top-k") top_k = std::stoi(v()); else if (a == "--top-p") top_p = std::stof(v()); else if (a == "--seed") seed = unsigned(std::stoul(v()));
+            else if (a == "--profile") profile = v(); else if (a == "--save-profile") save = v(); else if (a == "--kl") kl = v(); else if (a == "--kv-in-vram") o.kv_in_vram = std::stoi(v()); else if (a == "--batch") o.batch = std::stoi(v()); else if (a == "--mtp") mtp = v(); else if (a == "--draft") size = std::stoi(v()); else if (a == "--save-session") save_s = v(); else if (a == "--load-session") load_s = v(); else if (a == "--fixed-experts") o.fixed_experts = 1; else if (a == "--rope-scale") o.rope_scale = std::stod(v()); else if (a == "--kv") kv = v(); else if (a == "--spread") spread = std::stoi(v()); else if (a == "--probes") probes = v(); else if (a == "--fill") fill = std::stoi(v()); else if (a == "--vram-gib") o.vram_limit_gib = std::stod(v()); else if (a == "--reserve-gib") o.reserve_gib = std::stod(v());
+            else if (a == "--chat") chat = true; else if (a == "--serve") serve = true; else if (a == "--checkpoints") so.marks = std::stoi(v()); else if (a == "--park-gib") so.park_gib = std::stod(v()); else if (a == "--ids") ids = true; else if (a == "--tokenize") only = true; else if (a == "--trace") trace = true; else if (a[0] == '-') throw std::runtime_error("unknown option " + a); else if (model.empty()) model = a; else throw std::runtime_error("unexpected argument " + a); }
+        o.kv = kv.c_str(); if (!mtp.empty()) o.mtp = mtp.c_str(); if (o.batch < 0 || o.batch > 2048 || o.batch % 32) throw std::runtime_error("--batch must be a multiple of 32 up to 2048, or 0"); if (size < 1 || size > 3) throw std::runtime_error("--draft must be 1 to 3"); if (o.mtp && temp > 0) throw std::runtime_error("drafting works with --temp 0 only, so far"); if (model.empty()) { fputs(kUsage, stderr); return 1; }
+        if (o.context < 256 || o.context > 1048576) throw std::runtime_error("context must be 256 to 1048576 tokens"); if (o.kv_in_vram && o.kv_in_vram < 256) throw std::runtime_error("--kv-in-vram must be at least 256"); if (o.rope_scale && (o.rope_scale < 1 || o.rope_scale > 8)) throw std::runtime_error("--rope-scale must be 1 to 8"); if (o.reserve_gib < 0.5) throw std::runtime_error("the reserve must be at least 0.5 GiB"); if (top_k < 1 || temp < 0) throw std::runtime_error("bad sampling settings");
+
+        Gguf g(model); Tokenizer tok(g); if (chat) prompt = "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n<think>\n";
+        std::vector<int> t = tok.encode(prompt); if (t.empty() && kl.empty() && !serve) throw std::runtime_error("the prompt is empty"); if (ids || only) { for (int x : t) fprintf(stderr, "%d ", x); fprintf(stderr, "\n"); } if (only) return 0;
+
+        char exe[4096]; GetModuleFileNameA(nullptr, exe, sizeof exe); const fs::path dir = fs::path(exe).parent_path(), mods = dir / "modules"; const std::string sig = g.signature(); fs::path dll;
+        if (fs::exists(mods)) for (auto& e : fs::directory_iterator(mods)) if (e.path().extension() == ".dll" && e.path().stem().string().size() > 17 && e.path().stem().string().substr(e.path().stem().string().size() - 17) == "." + sig) dll = e.path();
+        if (dll.empty()) throw std::runtime_error("no module for this model (signature " + sig + "). Make one with: build_module.bat <name> \"" + model + "\"");
+        HMODULE h = LoadLibraryExA(dll.string().c_str(), nullptr, 0); if (!h) throw std::runtime_error("cannot load " + dll.string() + " (error " + std::to_string(GetLastError()) + ")");
+        auto get = reinterpret_cast<const B4aModule* (*)()>(GetProcAddress(h, "b4a_module")); if (!get) throw std::runtime_error(dll.string() + " is not a module"); const B4aModule* M = get(); B4aInfo info = M->info(); if (info.api != B4A_API_VERSION || info.signature != sig) throw std::runtime_error(dll.string() + " is out of date; rebuild it");
+        if (profile.empty()) { auto p = dir / ".." / "profiles" / (std::string(info.name) + ".bin"); if (fs::exists(p)) profile = p.string(); } if (!profile.empty()) o.profile = profile.c_str();
+
+        char err[1024] = ""; int refused = 0, next = 0; double t0 = now(); B4aEngine* e = M->open(model.c_str(), &o, err, sizeof err, &refused); if (!e) { fprintf(stderr, "%s: %s\n", refused ? "REFUSED" : "ERROR", err); return refused ? 3 : 1; }
+        auto must = [&](int r) { if (r) throw std::runtime_error(err); }; fprintf(stderr, "[%s] ready in %.1f s%s\n[%s] %s\n", info.name, now() - t0, o.profile ? ", experts placed by profile" : "", info.name, M->stats(e));
+        if (serve) { so.draft = o.mtp ? size : 0; so.batch = o.batch; int r = 0; { Server sv(M, e, tok, info.vocab, so); r = sv.run(g, info.name); } M->close(e); return r; }
+        if (!kl.empty()) { compare_logits(M, e, info.vocab, kl); if (!save.empty() && M->save_profile(e, save.c_str())) throw std::runtime_error("could not write " + save); M->close(e); return 0; }
+        if (trace) { for (size_t i = 0; i < t.size(); i++) { printf("token %zu %d\n", i, t[i]); must(M->trace(e, t[i], err, sizeof err)); } M->close(e); return 0; }
+
+        std::vector<float> logits(temp > 0 ? info.vocab : 0); float* L = temp > 0 ? logits.data() : nullptr; std::mt19937 rng(seed); std::vector<int> made; double a = now(); if (fill) must(M->seek(e, fill, fill, err, sizeof err)); if (!load_s.empty()) must(M->session(e, load_s.c_str(), 0, &next, err, sizeof err)); a = now();
+        if (spread) { const int P = 8, n_ = int(t.size()); if (n_ < P * 2 || spread <= n_) throw std::runtime_error("--spread needs a longer prompt or a larger distance"); for (int k = 0, at = 0; k < P; k++) { int end = int(int64_t(n_) * (k + 1) / P), where = at + int(int64_t(spread - n_) * k / (P - 1)); if (k) must(M->seek(e, at, where, err, sizeof err)); must(M->eval(e, t.data() + at, end - at, &next, k == P - 1 ? L : nullptr, err, sizeof err)); at = end; } }
+        else must(M->eval(e, t.data(), int(t.size()), &next, L, err, sizeof err)); double b = now(); int steps = 0; if (!save_s.empty()) { must(M->session(e, save_s.c_str(), 1, nullptr, err, sizeof err)); fprintf(stderr, "wrote %s\n", save_s.c_str()); b = now(); } if (!probes.empty()) { fprintf(stderr, "[%s] prompt %zu tokens, %.1f tok/s\n", info.name, t.size(), t.size() / (b - a)); ask_probes(M, e, tok, probes); M->close(e); return 0; }
+        if (o.mtp) { for (bool go = !tok.is_end(next) && n > 0; go;) { if (made.empty()) { made.push_back(next); std::string s = tok.decode(next); fwrite(s.data(), 1, s.size(), stdout); } if (int(made.size()) >= n) break;
+            int out[4], k = 0; must(M->draft(e, made.back(), size, out, &k, err, sizeof err)); for (int i = 0; i < k && go; i++) { if (tok.is_end(out[i])) go = false; else { made.push_back(out[i]); steps++; std::string s = tok.decode(out[i]); fwrite(s.data(), 1, s.size(), stdout); if (int(made.size()) == n) go = false; } } } }
+        else for (; int(made.size()) < n;) { int x = temp > 0 ? sample(logits, temp, top_k, top_p, rng) : next; if (tok.is_end(x)) break; made.push_back(x); std::string s = tok.decode(x); fwrite(s.data(), 1, s.size(), stdout); if (int(made.size()) == n) break; must(M->eval(e, &x, 1, &next, L, err, sizeof err)); steps++; }
+        double c = now(); printf("\n"); if (ids) { fprintf(stderr, "generated:"); for (int x : made) fprintf(stderr, " %d", x); fprintf(stderr, "\n"); }
+        fprintf(stderr, "[%s] prompt %zu tokens, %.1f tok/s | generated %zu, %.1f tok/s (%.2f ms each)\n[%s] %s\n", info.name, t.size(), t.size() / (b - a), made.size(), steps / std::max(1e-9, c - b), (c - b) * 1e3 / std::max(1, steps), info.name, M->stats(e));
+        if (!save.empty()) { if (M->save_profile(e, save.c_str())) throw std::runtime_error("could not write " + save); fprintf(stderr, "wrote %s\n", save.c_str()); } M->close(e); return 0;
+    } catch (std::exception& e) { fprintf(stderr, "ERROR: %s\n", e.what()); return 1; }
+}

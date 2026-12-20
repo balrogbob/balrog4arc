@@ -1,0 +1,11 @@
+[load] 40 layers x 256 experts, 13.33 GiB file in 7.8 s (1.84 GB/s)
+[load] VRAM 12.41 of 12.41 GiB budget: runtime 1.00, dense 1.16, experts 10.24 | free 13.41 GiB before, 0.97 after
+[load] experts: 8592 in VRAM, 1648 in RAM (1.97 GiB) | 40 of 40 layers have formats our kernels read
+[load] 3.4 s reading the file, 3.2 s repacking experts
+[verify] every dense tensor and expert matches in 4.3 s
+[dense] 311 of 311 quantized tensors match the CPU (worst error 2.1e-08)
+[experts] 40 of 40 layers match the CPU, 120 of 320 experts read from RAM (worst error 5.2e-08)
+[speed] 0 of 8 experts in RAM: 55 us per layer, 2.19 ms for 40 layers
+[speed] 1 of 8 experts in RAM: 184 us per layer, 7.37 ms for 40 layers
+[speed] 2 of 8 experts in RAM: 336 us per layer, 13.44 ms for 40 layers
+[speed] 4 of 8 experts in RAM: 652 us per layer, 26.07 ms for 40 layers

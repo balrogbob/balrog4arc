@@ -1,0 +1,72 @@
+MTP drafting after a 125,865-token text, 400 greedy tokens, 131,072-token window, int8 cache.
+CPU power limit on this machine: 25 W (4 GHz on one core, 2.7 GHz on all).
+A: no MTP. B1-B3: 1 to 3 drafts, all cache in VRAM. C1-C3: 67,584 tokens of cache in VRAM. D3: 98,304 tokens in VRAM, 3 drafts. A2: A again, at the end.
+
+02:31:40 == l_A_code: exit 0, peak 64 C
+02:31:40    prompt 41 tokens, 62.3 tok/s | generated 400, 41.3 tok/s (24.20 ms each)
+02:31:40    same tokens as A
+02:31:57 == l_B1_code: exit 0, peak 67 C
+02:31:57    prompt 41 tokens, 58.0 tok/s | generated 400, 46.2 tok/s (21.65 ms each)
+02:31:57    context 131072 (131072 in VRAM, KV int8) | VRAM 13.99 GiB (runtime 1.55, dense 1.19, experts 11.25), free 0.95 GiB | 1163 of 10496 experts in RAM (25 more lodge in unused cache), used 3.85 times per token | recording 0.20 s | drafts: 213 rounds, right 27/186/0/0 times for 0/1/2/3 tokens, 4.31 ms drafting + 35.99 ms checking each
+02:31:57    same tokens as A
+02:32:15 == l_B2_code: exit 0, peak 68 C
+02:32:15    prompt 41 tokens, 58.0 tok/s | generated 400, 45.9 tok/s (21.81 ms each)
+02:32:15    context 131072 (131072 in VRAM, KV int8) | VRAM 13.99 GiB (runtime 1.55, dense 1.19, experts 11.25), free 0.95 GiB | 1163 of 10496 experts in RAM (25 more lodge in unused cache), used 3.81 times per token | recording 0.21 s | drafts: 153 rounds, right 19/20/114/0 times for 0/1/2/3 tokens, 8.58 ms drafting + 48.07 ms checking each
+02:32:15    same tokens as A
+02:32:33 == l_B3_code: exit 0, peak 69 C
+02:32:33    prompt 41 tokens, 58.1 tok/s | generated 400, 43.3 tok/s (23.11 ms each)
+02:32:33    context 131072 (131072 in VRAM, KV int8) | VRAM 13.99 GiB (runtime 1.55, dense 1.19, experts 11.25), free 0.95 GiB | 1163 of 10496 experts in RAM (25 more lodge in unused cache), used 3.76 times per token | recording 0.22 s | drafts: 126 rounds, right 16/12/30/68 times for 0/1/2/3 tokens, 12.86 ms drafting + 60.26 ms checking each
+02:32:33    same tokens as A
+02:33:05 == l_C1_code: exit 0, peak 70 C
+02:33:05    prompt 41 tokens, 32.4 tok/s | generated 400, 18.0 tok/s (55.55 ms each)
+02:33:05    context 131072 (67584 in VRAM, KV int8) | VRAM 13.99 GiB (runtime 0.87, dense 1.19, experts 11.94), free 0.96 GiB | 631 of 10496 experts in RAM (0 more lodge in unused cache), used 1.47 times per token | recording 0.37 s | drafts: 213 rounds, right 27/186/0/0 times for 0/1/2/3 tokens, 10.28 ms drafting + 93.74 ms checking each
+02:33:05    same tokens as A
+02:33:33 == l_C2_code: exit 0, peak 72 C
+02:33:33    prompt 41 tokens, 32.5 tok/s | generated 400, 22.4 tok/s (44.58 ms each)
+02:33:33    context 131072 (67584 in VRAM, KV int8) | VRAM 13.99 GiB (runtime 0.87, dense 1.19, experts 11.94), free 0.93 GiB | 631 of 10496 experts in RAM (0 more lodge in unused cache), used 1.47 times per token | recording 0.38 s | drafts: 153 rounds, right 19/20/114/0 times for 0/1/2/3 tokens, 19.76 ms drafting + 96.46 ms checking each
+02:33:33    same tokens as A
+02:34:05 == l_C3_code: exit 0, peak 71 C
+02:34:05    prompt 41 tokens, 32.9 tok/s | generated 400, 23.6 tok/s (42.43 ms each)
+02:34:05    context 131072 (67584 in VRAM, KV int8) | VRAM 13.99 GiB (runtime 0.87, dense 1.19, experts 11.94), free 0.89 GiB | 632 of 10496 experts in RAM (0 more lodge in unused cache), used 1.47 times per token | recording 0.38 s | drafts: 126 rounds, right 16/12/30/68 times for 0/1/2/3 tokens, 29.99 ms drafting + 104.28 ms checking each
+02:34:05    same tokens as A
+02:34:45 == l_D3_code: exit 0, peak 66 C
+02:34:45    prompt 41 tokens, 44.4 tok/s | generated 400, 32.8 tok/s (30.53 ms each)
+02:34:45    context 131072 (98304 in VRAM, KV int8) | VRAM 13.94 GiB (runtime 1.20, dense 1.19, experts 11.56), free 0.91 GiB | 937 of 10496 experts in RAM (0 more lodge in unused cache), used 2.59 times per token | recording 0.28 s | drafts: 126 rounds, right 16/12/30/68 times for 0/1/2/3 tokens, 18.53 ms drafting + 78.11 ms checking each
+02:34:45    same tokens as A
+02:35:03 == l_A2_code: exit 0, peak 70 C
+02:35:03    prompt 41 tokens, 63.5 tok/s | generated 400, 43.3 tok/s (23.11 ms each)
+02:35:03    same tokens as A
+02:35:21 == l_A_prose: exit 0, peak 70 C
+02:35:21    prompt 30 tokens, 62.3 tok/s | generated 400, 43.2 tok/s (23.13 ms each)
+02:35:21    same tokens as A
+02:35:38 == l_B1_prose: exit 0, peak 69 C
+02:35:38    prompt 30 tokens, 56.3 tok/s | generated 400, 45.7 tok/s (21.88 ms each)
+02:35:38    context 131072 (131072 in VRAM, KV int8) | VRAM 13.89 GiB (runtime 1.55, dense 1.19, experts 11.15), free 0.93 GiB | 1249 of 10496 experts in RAM (22 more lodge in unused cache), used 3.56 times per token | recording 0.17 s | drafts: 216 rounds, right 32/184/0/0 times for 0/1/2/3 tokens, 4.31 ms drafting + 36.07 ms checking each
+02:35:38    same tokens as A
+02:35:56 == l_B2_prose: exit 0, peak 70 C
+02:35:56    prompt 30 tokens, 56.7 tok/s | generated 400, 44.7 tok/s (22.38 ms each)
+02:35:56    context 131072 (131072 in VRAM, KV int8) | VRAM 13.89 GiB (runtime 1.55, dense 1.19, experts 11.15), free 0.87 GiB | 1247 of 10496 experts in RAM (22 more lodge in unused cache), used 3.53 times per token | recording 0.23 s | drafts: 154 rounds, right 19/24/111/0 times for 0/1/2/3 tokens, 8.75 ms drafting + 49.20 ms checking each
+02:35:56    same tokens as A
+02:36:17 == l_B3_prose: exit 0, peak 72 C
+02:36:17    prompt 30 tokens, 49.3 tok/s | generated 400, 39.8 tok/s (25.13 ms each)
+02:36:17    context 131072 (131072 in VRAM, KV int8) | VRAM 13.84 GiB (runtime 1.55, dense 1.19, experts 11.10), free 0.95 GiB | 1282 of 10496 experts in RAM (29 more lodge in unused cache), used 3.48 times per token | recording 0.29 s | drafts: 133 rounds, right 20/26/21/66 times for 0/1/2/3 tokens, 13.13 ms drafting + 62.19 ms checking each
+02:36:17    same tokens as A
+02:36:53 == l_C1_prose: exit 0, peak 68 C
+02:36:53    prompt 30 tokens, 30.2 tok/s | generated 400, 17.0 tok/s (58.93 ms each)
+02:36:53    context 131072 (67584 in VRAM, KV int8) | VRAM 13.86 GiB (runtime 0.87, dense 1.19, experts 11.81), free 0.81 GiB | 731 of 10496 experts in RAM (0 more lodge in unused cache), used 1.21 times per token | recording 0.31 s | drafts: 216 rounds, right 32/184/0/0 times for 0/1/2/3 tokens, 10.83 ms drafting + 97.97 ms checking each
+02:36:53    same tokens as A
+02:37:21 == l_C2_prose: exit 0, peak 70 C
+02:37:21    prompt 30 tokens, 31.4 tok/s | generated 400, 22.4 tok/s (44.67 ms each)
+02:37:21    context 131072 (67584 in VRAM, KV int8) | VRAM 13.76 GiB (runtime 0.87, dense 1.19, experts 11.70), free 0.93 GiB | 823 of 10496 experts in RAM (0 more lodge in unused cache), used 1.55 times per token | recording 0.40 s | drafts: 154 rounds, right 19/24/111/0 times for 0/1/2/3 tokens, 19.67 ms drafting + 96.02 ms checking each
+02:37:21    same tokens as A
+02:37:48 == l_C3_prose: exit 0, peak 71 C
+02:37:48    prompt 30 tokens, 31.7 tok/s | generated 400, 22.7 tok/s (44.07 ms each)
+02:37:48    context 131072 (67584 in VRAM, KV int8) | VRAM 13.77 GiB (runtime 0.87, dense 1.19, experts 11.71), free 0.92 GiB | 813 of 10496 experts in RAM (0 more lodge in unused cache), used 1.46 times per token | recording 0.40 s | drafts: 133 rounds, right 20/26/21/66 times for 0/1/2/3 tokens, 29.39 ms drafting + 102.77 ms checking each
+02:37:48    same tokens as A
+02:38:09 == l_D3_prose: exit 0, peak 71 C
+02:38:09    prompt 30 tokens, 43.3 tok/s | generated 400, 31.5 tok/s (31.74 ms each)
+02:38:09    context 131072 (98304 in VRAM, KV int8) | VRAM 13.77 GiB (runtime 1.20, dense 1.19, experts 11.38), free 0.98 GiB | 1076 of 10496 experts in RAM (0 more lodge in unused cache), used 2.57 times per token | recording 0.29 s | drafts: 133 rounds, right 20/26/21/66 times for 0/1/2/3 tokens, 18.22 ms drafting + 76.96 ms checking each
+02:38:09    same tokens as A
+02:38:27 == l_A2_prose: exit 0, peak 70 C
+02:38:27    prompt 30 tokens, 61.7 tok/s | generated 400, 43.1 tok/s (23.22 ms each)
+02:38:27    same tokens as A
