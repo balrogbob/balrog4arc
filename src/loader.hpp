@@ -22,7 +22,8 @@ template <class Fn> bool with_fmt(uint32_t t, Fn&& f) {
     switch (t) {
         case 16: f.template operator()<Fmt::IQ2_XXS>(); return true; case 17: f.template operator()<Fmt::IQ2_XS>(); return true;
         case 22: f.template operator()<Fmt::IQ2_S>(); return true;   case 18: f.template operator()<Fmt::IQ3_XXS>(); return true;
-        case 21: f.template operator()<Fmt::IQ3_S>(); return true;   case 29: f.template operator()<Fmt::IQ1_M>(); return true;   default: return false;
+        case 21: f.template operator()<Fmt::IQ3_S>(); return true;   case 29: f.template operator()<Fmt::IQ1_M>(); return true;
+        case 146: f.template operator()<Fmt::PTQ1_S>(); return true;   default: return false;
     }
 }
 
@@ -70,6 +71,7 @@ struct DenseTensor { const Gguf* from = nullptr; const uint8_t* ptr = nullptr; u
 struct ExpertLayer {
     uint32_t gu_type = 0, dn_type = 0; uint64_t gu_bytes = 0, dn_bytes = 0;  // one expert in the file
     uint64_t up_off = 0, dn_off = 0, end = 0, blob = 0;                      // one expert in memory
+    bool folded = false;  // PTQ1_S: wants its inputs transformed (kernels_fold.hpp)
     enum Kind { Raw, IQ, KQuant } kind = Raw;  // which kernels read it; Raw means none do yet
     const Gguf* from = nullptr; uint64_t src[3] = {};  // file, and offsets in it of gate, up, down
     std::vector<uint8_t*> ptr; std::vector<uint8_t> vram; std::vector<uint64_t> hash;
@@ -155,6 +157,8 @@ private:
             auto& L = moe[l]; const Gguf& file = l < layers ? this->file : *side; L.from = &file; std::string b = "blk." + std::to_string(l) + ".ffn_"; const Tensor *t[3] = {&file.at(b + "gate_exps.weight"), &file.at(b + "up_exps.weight"), &file.at(b + "down_exps.weight")};
             for (int i = 0; i < 3; i++) { const std::vector<uint64_t> want = {i < 2 ? 2048u : 512u, i < 2 ? 512u : 2048u, uint64_t(experts)}; if (t[i]->dims != want) throw std::runtime_error(file.path + ": unexpected expert shape in layer " + std::to_string(l)); L.src[i] = t[i]->offset; }
             if (t[0]->type != t[1]->type) throw std::runtime_error(file.path + ": gate and up formats differ in layer " + std::to_string(l));
+            if ((t[0]->type == 146) != (t[2]->type == 146)) throw std::runtime_error(file.path + ": only some experts of layer " + std::to_string(l) + " are ternary");
+            if (t[0]->type == 146) { L.folded = true; if (signs.empty()) describe_folds(); for (const char* n : {"gate_exps.weight", "up_exps.weight", "down_exps.weight"}) if (&file != &this->file || !folded.count(b + n)) throw std::runtime_error(file.path + ": " + b + n + " has no transform"); }
             L.gu_type = t[0]->type; L.dn_type = t[2]->type; L.gu_bytes = t[0]->bytes / experts; L.dn_bytes = t[2]->bytes / experts;
             uint64_t gu = L.gu_bytes, dn = L.dn_bytes; auto iq = []<Fmt F> {};
             if (with_fmt(L.gu_type, iq) && with_fmt(L.dn_type, iq)) { L.kind = ExpertLayer::IQ; with_fmt(L.gu_type, [&]<Fmt F> { gu = 512 * row_bytes<F>(2048); }); with_fmt(L.dn_type, [&]<Fmt F> { dn = 2048 * row_bytes<F>(512); }); }
@@ -165,14 +169,24 @@ private:
         }
     }
 
+    void read_signs() {
+        auto &sw = file.int_arrays["prism.hadamard.sign_widths"], &sv = file.int_arrays["prism.hadamard.sign_values"]; size_t at = 0; for (int64_t w : sw) { if (w <= 0 || at + size_t(w) > sv.size()) throw std::runtime_error(file.path + ": bad sign table"); auto& s = signs[int(w)]; for (int64_t i = 0; i < w; i++) s.push_back(float(sv[at++])); }
+        for (auto& n : file.str_arrays["prism.hadamard.weight_names"]) folded.insert(n);
+    }
+    // Pack-of-Pups: only the experts are ternary, with a transform of 512 values and the signs after it.
+    void describe_folds() {
+        auto str = [&](const char* k) { auto i = file.strs.find(std::string("prism.hadamard.") + k); return i == file.strs.end() ? std::string() : i->second; }; auto num = [&](const char* k) { auto i = file.ints.find(std::string("prism.hadamard.") + k); return i == file.ints.end() ? int64_t(0) : i->second; };
+        if (num("version") != 1 || num("block_size") != 512 || str("transform") != "normalized-sylvester-walsh-hadamard" || str("axis") != "input-last-dimension" || str("sign_mode") != "explicit-post") throw std::runtime_error(file.path + ": an unknown kind of Hadamard transform");
+        read_signs(); if (signs[2048].size() != 2048 || signs[512].size() != 512) throw std::runtime_error(file.path + ": no signs for its experts"); for (auto& n : folded) if (n.find("_exps.") == std::string::npos) throw std::runtime_error(n + ": transformed, but not an expert");
+    }
+
     // A dense model with ternary weights: no experts at all.
     void describe_ternary() {
         if (layers <= 0 || side || file.arch_int("embedding_length", 0) != 5120 || file.arch_int("feed_forward_length", 0) != 17408 || !file.int_arrays.count("prism.hadamard.sign_values")) throw std::runtime_error(file.path + ": not a model this engine supports");
         auto str = [&](const char* k) { auto i = file.strs.find(std::string("prism.hadamard.") + k); return i == file.strs.end() ? std::string() : i->second; }; auto num = [&](const char* k) { auto i = file.ints.find(std::string("prism.hadamard.") + k); return i == file.ints.end() ? int64_t(0) : i->second; };
         if (num("version") != 1 || num("block_size") != 1024 || str("transform") != "normalized-sylvester-walsh-hadamard" || str("axis") != "input-last-dimension" || str("sign_mode") != "explicit" || !num("gdn_v_grouped")) throw std::runtime_error(file.path + ": an unknown kind of Hadamard transform");
         if (file.str_arrays["prism.hadamard.inverse_weight_names"] != std::vector<std::string>{"token_embd.weight"}) throw std::runtime_error(file.path + ": unexpected transformed tables");
-        auto &sw = file.int_arrays["prism.hadamard.sign_widths"], &sv = file.int_arrays["prism.hadamard.sign_values"]; size_t at = 0; for (int64_t w : sw) { if (w <= 0 || at + size_t(w) > sv.size()) throw std::runtime_error(file.path + ": bad sign table"); auto& s = signs[int(w)]; for (int64_t i = 0; i < w; i++) s.push_back(float(sv[at++])); }
-        for (auto& n : file.str_arrays["prism.hadamard.weight_names"]) folded.insert(n); blocks = layers; moe.resize(blocks);
+        read_signs(); blocks = layers; moe.resize(blocks);
     }
 
     std::vector<int> hot_order(const std::string& profile) const {
@@ -190,10 +204,10 @@ private:
     void place(const LoadOptions& o) {
         std::vector<Slot> rt; for (uint64_t b : o.runtime_parts.empty() ? std::vector<uint64_t>{o.runtime} : o.runtime_parts) { rt.push_back(vram.plan(b, "runtime memory")); runtime_bytes += b; } uint64_t ram = 0;
         for (const Gguf* f : {const_cast<const Gguf*>(&file), const_cast<const Gguf*>(side.get())}) if (f) for (auto& [n, t] : f->tensors) {
-            if (n.find("_exps.") != std::string::npos) continue;
+            if (n.find("_exps.") != std::string::npos || n == "per_layer_token_embd.weight") continue;  // the n-gram table stays on disk (ngram.hpp)
             const bool block = n.rfind("blk.", 0) == 0; if (f == &file ? block && std::stoi(n.substr(4)) >= layers : !block || std::stoi(n.substr(4)) != layers) continue;  // the side file may be the model itself
             DenseTensor d; d.from = f; d.type = t.type; d.dims = t.dims; d.bytes = t.bytes; d.vram = n != "token_embd.weight";  // one row per token: read it from RAM
-            const bool small = hyper && n.find("ple_conv1d") != std::string::npos; if ((plain || hyper) && d.vram && d.type != 0 && d.dims.size() == 2 && (d.dims[0] % 256 == 0 || small)) {  // some files keep two matrices as one
+            const bool small = hyper && n.find("ple_conv1d") != std::string::npos; if ((plain || hyper) && d.vram && (d.type != 0 || (hyper && (n.ends_with("_down_inject.weight") || n.ends_with("ssm_beta_alpha.weight")))) && d.dims.size() == 2 && (d.dims[0] % 256 == 0 || small)) {  // floats among the matrices become Q8_0; some files keep two matrices as one
                 auto add = [&](const std::string& name, uint64_t row0, uint64_t rows) { DenseTensor p = d; p.src = n; p.row0 = row0; p.dims[1] = rows;
                     if (small || name.find("ssm_alpha") != std::string::npos || name.find("ssm_beta") != std::string::npos) { p.unpack = true; p.bytes = p.dims[0] * rows * 4; }
                     else { p.mixed = true; const uint64_t K = p.dims[0]; if (!with_mfmt(p.type, [&]<MFmt F> { p.bytes = m_bytes<F>(rows, int(K)); })) { p.as_q8 = true; p.bytes = m_bytes<MFmt::Q8_0>(rows, int(K)); } }

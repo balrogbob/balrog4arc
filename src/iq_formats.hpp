@@ -8,7 +8,7 @@
 
 namespace b4a {
 
-enum class Fmt { IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_M };
+enum class Fmt { IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_M, PTQ1_S };
 
 // All formats store 256 weights per block, in 8 sub-blocks of 32. Repacking keeps the byte count.
 //   idx_words  u32 of low codebook-index bits per sub-block
@@ -24,14 +24,21 @@ template <> struct Tr<Fmt::IQ3_S>   { static constexpr int block = 110, idx_word
 // IQ1_M has 56 bytes per block in the file. Here its second word per sub-block holds 4 x (3 high index bits + shift), then two 3-bit scales.
 template <> struct Tr<Fmt::IQ1_M>   { static constexpr int block = 66,  idx_words = 1, hi_bytes = 0, sc_bits = 0, grid = 2048; static constexpr bool ksign = false, wide = true;  static constexpr const char* name = "IQ1_M"; };
 
-template <Fmt F> constexpr int file_bytes(int K) { return K / 256 * (F == Fmt::IQ1_M ? 56 : Tr<F>::block); }
+// PTQ1_S (ternary, ggml type 146) has 36 bytes per 128 weights in the file: 26 of base-3 digits, the fp16 d, and a 2-bit code for every 4
+// weights, which stretches or shrinks them. Here every 4 weights and their code are one 9-bit index into a table of signed bytes, laid out
+// like IQ3_S without its signs and scales, with a d per 128 weights: 76 bytes per 256.
+template <> struct Tr<Fmt::PTQ1_S>  { static constexpr int block = 76,  idx_words = 2, hi_bytes = 1, sc_bits = 0, grid = 324;  static constexpr bool ksign = false, wide = false; static constexpr const char* name = "PTQ1_S"; };
+template <Fmt F> constexpr int sign_words = F == Fmt::PTQ1_S ? 0 : 1;
+
+template <Fmt F> constexpr int file_bytes(int K) { return K / 256 * (F == Fmt::IQ1_M ? 56 : F == Fmt::PTQ1_S ? 72 : Tr<F>::block); }
 template <Fmt F> constexpr int row_bytes(int K) { return K / 256 * Tr<F>::block; }
 
 // Row layout for I = K/512 sub-blocks per lane, 16 lanes. Lane l owns sub-blocks l*I .. l*I+I-1.
 //   [planes: I x (idx_words + 1) u32 per lane, lane-interleaved][hi bytes][scale bits][fp16 d per block]
-template <Fmt F> constexpr int off_hi(int K) { return K / 32 * 4 * (Tr<F>::idx_words + 1); }
+template <Fmt F> constexpr int off_hi(int K) { return K / 32 * 4 * (Tr<F>::idx_words + sign_words<F>); }
 template <Fmt F> constexpr int off_sc(int K) { return off_hi<F>(K) + K / 32 * Tr<F>::hi_bytes; }
 template <Fmt F> constexpr int off_d(int K)  { return off_sc<F>(K) + K / 32 * Tr<F>::sc_bits / 8; }
+static_assert(off_d<Fmt::PTQ1_S>(2048) + 32 == row_bytes<Fmt::PTQ1_S>(2048) && off_d<Fmt::PTQ1_S>(512) + 8 == row_bytes<Fmt::PTQ1_S>(512));
 static_assert(off_d<Fmt::IQ3_S>(2048) + 16 == row_bytes<Fmt::IQ3_S>(2048));
 static_assert(off_d<Fmt::IQ3_S>(512) + 4 == row_bytes<Fmt::IQ3_S>(512));
 static_assert(off_d<Fmt::IQ2_XS>(512) + 4 == row_bytes<Fmt::IQ2_XS>(512));
@@ -51,7 +58,20 @@ inline uint16_t iq1m_scale(const uint8_t* b) { return uint16_t(b[49] >> 4 | (b[5
 inline uint32_t iq1m_word(const uint8_t* b, int j) { return uint32_t(rd16(b + 32 + 2 * j)) | uint32_t(rd16(b + 48 + j / 2 * 2) >> (6 * (j & 1)) & 63) << 16; }
 // A grid entry as two words of bytes: eight times the weights -1, 0, 1.
 inline uint64_t iq1_entry(uint32_t i) { const uint32_t e = q4iq::h_iq1s_grid_gpu[i]; uint64_t v = 0; for (int k = 0; k < 8; k++) v |= uint64_t(uint8_t(int8_t(8 * (int(e >> (8 * (k & 3) + (k < 4 ? 0 : 4)) & 15) - 1)))) << (8 * k); return v; }
+// PTQ1_S: how much a code (row) stretches a group of 4 with 0 to 4 nonzero weights (column). From llama.cpp's PTQ1_S patch by the format's author.
+constexpr float kPtqGain[4][5] = {{0.5212848f, 0.5212848f, 0.66149724f, 0.7236136f, 0.7606424f}, {0.89164203f, 0.89164203f, 0.92337936f, 0.9374395f, 0.94582105f},
+                                  {1.310256f, 1.310256f, 1.2193841f, 1.1791264f, 1.155128f}, {1.8389428f, 1.8389428f, 1.5932221f, 1.4843639f, 1.4194714f}};
+constexpr float kPtqUnit = 127.0f / 1.8389428f;  // a table byte per d
+// The 32 digits + 1 and codes of one 128-weight block of the file. Returns d.
+inline uint16_t ptq_digits(const uint8_t* p, uint8_t* v, uint8_t* code) {
+    static constexpr int pw[5] = {1, 3, 9, 27, 81}, run[3][2] = {{16, 5}, {8, 5}, {2, 4}}; int at = 0, first = 0;
+    for (auto& r : run) { for (int d = 0; d < r[1]; d++) for (int b = 0; b < r[0]; b++) v[at++] = uint8_t(((p[first + b] * pw[d]) & 255) * 3 >> 8); first += r[0]; }
+    for (int g = 0; g < 32; g++) code[g] = p[28 + g / 4] >> (2 * (g & 3)) & 3; return rd16(p + 26);
+}
+inline int ptq_index(const uint8_t* v, int code) { return code * 81 + v[0] + 3 * v[1] + 9 * v[2] + 27 * v[3]; }
+inline int ptq_nonzero(const uint8_t* v) { return (v[0] != 1) + (v[1] != 1) + (v[2] != 1) + (v[3] != 1); }
 template <Fmt F> void decode_block(const uint8_t* b, int8_t* w, float* s) {
+    static_assert(F != Fmt::PTQ1_S, "its scales do not fit here: use ptq_row");
     if constexpr (F == Fmt::IQ1_M) { const float d = half_to_float(iq1m_scale(b)) * 0.125f;
         for (int j = 0; j < 8; j++) { const uint32_t a = iq1m_word(b, j); for (int l = 0; l < 4; l++) { const uint32_t h = a >> (4 * l); const uint64_t e = iq1_entry(b[4 * j + l] | (h & 7) << 8); for (int i = 0; i < 8; i++) w[32 * j + 8 * l + i] = int8_t(int8_t(e >> (8 * i)) + (h & 8 ? -1 : 1)); }
             s[2 * j] = d * float(2 * (a >> 16 & 7) + 1); s[2 * j + 1] = d * float(2 * (a >> 19 & 7) + 1); } return; }
@@ -87,10 +107,17 @@ template <Fmt F> void decode_block(const uint8_t* b, int8_t* w, float* s) {
     }
 }
 
+// A PTQ1_S row as floats, exactly.
+inline void ptq_row(const uint8_t* p, int K, float* out) {
+    for (int b = 0; b < K / 128; b++, p += 36) { uint8_t v[128], c[32]; const float d = half_to_float(ptq_digits(p, v, c)); for (int i = 0; i < 128; i++) out[b * 128 + i] = d * kPtqGain[c[i / 4]][ptq_nonzero(v + i / 4 * 4)] * float(int(v[i]) - 1); }
+}
+
 template <Fmt F> void repack_row(const uint8_t* src, uint8_t* dst, int K) {
     const int I = K / 512, S = K / 32, W = Tr<F>::idx_words;
     std::memset(dst, 0, row_bytes<F>(K));
     auto* pl = reinterpret_cast<uint32_t*>(dst); uint8_t *hi = dst + off_hi<F>(K), *sc = dst + off_sc<F>(K);
+    if constexpr (F == Fmt::PTQ1_S) { for (int b = 0; b < K / 128; b++) { uint8_t v[128], c[32]; const uint16_t d = ptq_digits(src + b * 36, v, c); std::memcpy(dst + off_d<F>(K) + 2 * b, &d, 2);
+            for (int g = 0; g < 32; g++) { const int sb = b * 4 + g / 8, k = g % 8, ix = ptq_index(v + g * 4, c[g]); pl[(sb % I * 2 + k / 4) * 16 + sb / I] |= uint32_t(ix & 255) << (8 * (k & 3)); hi[sb] |= uint8_t(ix >> 8 << k); } } return; }
     if constexpr (F == Fmt::IQ1_M) { for (int b = 0; b < K / 256; b++) { const uint16_t d = iq1m_scale(src + b * 56); std::memcpy(dst + off_d<F>(K) + 2 * b, &d, 2); }
         for (int sb = 0; sb < S; sb++) { const uint8_t* p = src + sb / 8 * 56; const int lane = sb / I, i = sb % I; pl[i * 32 + lane] = rd32(p + 4 * (sb & 7)); pl[i * 32 + 16 + lane] = iq1m_word(p, sb & 7); } return; }
     for (int b = 0; b < K / 256; b++) std::memcpy(dst + off_d<F>(K) + 2 * b, src + b * Tr<F>::block, 2);
@@ -115,6 +142,7 @@ template <Fmt F> void repack_row(const uint8_t* src, uint8_t* dst, int K) {
 template <Fmt F> std::vector<uint32_t> grid_table() {
     const int n = Tr<F>::grid * (Tr<F>::wide ? 2 : 1); std::vector<uint32_t> t(n);
     if constexpr (F == Fmt::IQ1_M) { for (int i = 0; i < Tr<F>::grid; i++) { const uint64_t v = iq1_entry(uint32_t(i)); t[2 * i] = uint32_t(v); t[2 * i + 1] = uint32_t(v >> 32); } return t; }
+    if constexpr (F == Fmt::PTQ1_S) { for (int i = 0; i < n; i++) { uint8_t v[4]; for (int k = 0, r = i % 81; k < 4; k++, r /= 3) v[k] = uint8_t(r % 3); const int g = int(std::lround(kPtqGain[i / 81][ptq_nonzero(v)] * kPtqUnit)); for (int k = 0; k < 4; k++) t[i] |= uint32_t(uint8_t(int8_t(g * (int(v[k]) - 1)))) << (8 * k); } return t; }
     const void* s = F == Fmt::IQ2_XXS ? (const void*)q4iq::h_iq2xxs_grid : F == Fmt::IQ2_XS ? (const void*)q4iq::h_iq2xs_grid
                   : F == Fmt::IQ2_S ? (const void*)q4iq::h_iq2s_grid : F == Fmt::IQ3_XXS ? (const void*)q4iq::h_iq3xxs_grid : (const void*)q4iq::h_iq3s_grid;
     std::memcpy(t.data(), s, n * 4); return t;

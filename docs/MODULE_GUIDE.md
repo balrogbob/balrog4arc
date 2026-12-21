@@ -25,7 +25,7 @@ The pieces:
 
 - **`tools/make_module.py`** reads the GGUF header. It writes `modules/<name>/config.hpp` and `modules/<name>/signature.txt`. `config.hpp` lists the model sizes and the kernel formats the file needs. The file says "Do not edit", because the script regenerates it.
 - **`src/module.cpp`** is compiled once per module. It includes `config.hpp` through the macro `B4A_CONFIG`. It exports one C function, `b4a_module()`, that returns a table of function pointers (`B4aModule`, in `src/module_api.h`).
-- **`src/engine.hpp`** is the shared engine. It is compiled into each module with the module's `Config`. A module can name a different engine header with `B4A_ENGINE`. Only the Inkling family does this now (`src/engine_inkling.hpp`).
+- **`src/engine.hpp`** is the shared engine. It is compiled into each module with the module's `Config`. A module can name a different engine header with `B4A_ENGINE`. Inkling (`src/engine_inkling.hpp`) and Mistral 5 Nano (`src/engine_nemo.hpp`) do this.
 - **`bin/balrog.exe`** holds no GPU code. It reads the GGUF, computes a signature, and loads the matching module.
 
 ### The signature
@@ -88,8 +88,10 @@ Then list the tensors and their type numbers. The type table is `FMT` in `make_m
 | `qwen35` with `prism.hadamard.version` = 1 | `ternary()` | `engine.hpp` (dense, ternary) | Bonsai ternary files. Width 5120, FF 17408. |
 | `qwen35` | `mixed()` | `engine.hpp` (dense) | Dense models in any mix of formats. An MTP layer in the file is not used. |
 | `qwen35moe` | the MoE branch in `main()` | `engine.hpp` (MoE) | Qwen3.6 and the Qwen3.8 MoE files. Experts are 2048 by 512. |
-| `qwen4exp` | `qwen4()` | `engine.hpp` with `HYPER` on | Qwen4. Adds the n-gram table fields. |
+| `qwen4exp` | `qwen4()` | `engine.hpp` with `HYPER` on | Qwen4, and Pack-of-Pups. Adds the n-gram table fields. Give the ordinary Qwen4 file as a third argument when its MTP layer should draft for a file that has none. |
 | `inkling2_loop` | `inkling()` | `engine_inkling.hpp` | Inkling 2 only. The script checks exact sizes. |
+| `sensenova_loop` | `sensenova()` | `engine.hpp` with `TWIN` on | SenseNova-Loop. Two streams, and middle layers that run twice. |
+| `nemochonk` | `nemochonk()` | `engine_nemo.hpp` | Mistral 5 Nano only. The script checks exact sizes. Give it the first of the two files. |
 | anything else | exits | none | "no engine for this architecture yet". |
 
 Then ask:
@@ -230,6 +232,7 @@ Kernels live in `src/kernels_*.hpp`. The main files are:
 - `kernels_hybrid.hpp`: attention, recurrent state, and other shared pieces for the Qwen3.5 family.
 - `kernels_ternary.hpp`: ternary matrices.
 - `kernels_qwen4.hpp`: Qwen4 only (hyper-connections, the indexer, the score and select steps).
+- `kernels_fold.hpp`: the rotation of the experts' inputs, for PTQ1_S experts (Pack-of-Pups).
 - `kernels_inkling.hpp`: Inkling only.
 
 Steps:
@@ -257,6 +260,11 @@ A quant format has several parts. They all have to agree.
 6. **The script.** In `tools/make_module.py`, add the type number to `FMT`. Add it to `DENSE`, `IQ`, or `MIXED`, whichever matches. `AS_Q8` lists the types that are converted to Q8_0 on load (F16, IQ1_M and BF16). Note that the MoE path rejects BF16 matrices, but the mixed path converts them.
 7. **The decoder.** The CPU decoder must match the format exactly. Check it against llama.cpp's decoder (section 5.2).
 8. **The packing.** Each format has a host-side pack function and a device kernel that reads the packed layout. The packing functions are `m_pack<F>` (mixed) and `pack_matrix` / `pack_unit` (dense). Read the one for your format's family before you add a format.
+
+**An example: PTQ1_S** (Pack-of-Pups, type 146). Every 4 weights are one of 81 ternary patterns with one of 4 multiplier codes, so 324 combinations: a 9-bit index into a table of signed bytes. Packed that way it uses the kernels of IQ3_S, without signs and scales, at 2.38 bits per weight. Two things made it more than a table:
+
+- The weights were rotated before they became ternary, so the inputs need the same rotation *before* they become bytes. `moe_gate_up` therefore leaves floats (`FLOATS`), and `fold()` rotates and quantizes them. `ExpertLayer::folded` says which layers want this; an MTP layer from another file does not.
+- Nothing in the file says whether you have the order of signs and rotation right. Undo it on a few experts and correlate them with the same experts of an ordinary quant of the model it derives from: the right order gave 0.91, the wrong one 0.00. `src/bench_fold.cpp` then checks the kernels against the exact weights (`--cpu` checks only the packing).
 
 ### 3.6 Qwen4's own parts, as an example
 
@@ -341,6 +349,18 @@ To find a kernel that resets the driver in the Inkling engine:
 - `B4A_TRACE=1` waits after every kernel of a batch and names the one that failed. The waits can hide the failure.
 - `B4A_MARKS=1` lets the GPU write a mark to main memory after every kernel, without waiting. The error then names the last step done and the next one.
 
+### 4.11 Pin less than half of the system RAM
+
+Keep all pinned host memory (`malloc_host`) of a process at or below about 40% of the RAM: 25 GiB of 64 here.
+
+When a kernel follows pointers, as the expert kernels do, the driver cannot know which memory it will touch. So it keeps every pinned block at hand for that job. `diag_host` measured this on the A770M: up to 30 GiB worked, and at 32 GiB Windows reset the driver. An engine with 35 GiB pinned failed at its first kernel with error 39 or 40 (out of device memory, out of resources). A kernel that gets one plain pointer worked beside 40 GiB, so a test with such a kernel proves nothing.
+
+`engine_nemo.hpp` shows the way around it. All experts run from VRAM: the most used ones stay there, and the others are copied in when the router picks them. Copies from pinned RAM go by themselves. The less used experts wait in ordinary RAM, and the CPU moves them through a small pinned area.
+
+### 4.12 Watch committed memory, not only free RAM
+
+Windows limits the memory that all programs together have asked for (RAM plus page file), and it counts VRAM in it. With Mistral 5 Nano fully loaded this ran out while 9 GB of RAM were still free, and other programs could no longer start (error 0xC000012D). Compare `ullAvailPageFile` of `GlobalMemoryStatusEx` with what you will ask for, VRAM included. The way out is not to own the memory: `engine_nemo.hpp` reads the rarest experts through the system's file cache, which does not count.
+
 ---
 
 ## 5. How to check correctness
@@ -361,6 +381,7 @@ Rules for the bench:
 - Use real weights from a GGUF where you can. Random bytes do not test the decoder.
 - Test every shape the module uses, and both the single-token and batched forms.
 - Print the error and the limit. A pass with a large margin is still a pass, but record the number.
+- Test every path that starts only at some length. Mistral 5 Nano's attention picks 2,048 positions, but only once there are more than that. A reference run of 51 tokens matched in all 40 layers, while past 2,048 tokens the choice was close to random and the text still read well. `src/test_choose.cpp` found and now guards it. A recall question over a few thousand tokens would have shown it too. (The cause: a search done by one sub-group of the work-group always returned bin 0. Why is not known. Searching with functions of the whole group works.)
 
 Build a bench with `build.bat <name>`. It writes `bin\<name>.exe` and prints spill and error lines from the log. Run it with `run.bat <name> <arguments>`, which sets the Level Zero variables. Do not run any program in `bin\` on a machine you cannot watch (the register rule in 4.1 applies to every kernel you build).
 

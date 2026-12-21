@@ -63,12 +63,15 @@
     <div class="row head">
       <div><h1 id="m-model">–</h1><p class="muted" id="m-sub"></p><p class="muted" id="m-omni"></p></div>
       <span class="grow"></span>
+      <button class="btn" id="again" type="button" disabled>Restart</button>
+      <button class="btn" id="off" type="button" disabled>Shut down</button>
       <button class="btn" id="unload" type="button" disabled>Unload model</button>
       <button class="btn primary" id="load" type="button" hidden>Load model</button>
     </div>
     <div>
       <label class="check"><input type="checkbox" id="revive" disabled> Restart after a crash and resume</label>
       <p class="muted small">If the engine or the graphics driver crashes, the model loads again and the reply goes on. Waiting requests stay in line. Once per request, at most 3 times in 10 minutes.</p>
+      <p class="muted small"><strong>Restart</strong> waits for the reply at work, saves the conversations, starts the server again with the model that is loaded now, and loads its conversations again. <strong>Shut down</strong> saves them too; the next start loads the first model of the list, and a conversation comes back when you go on with it.</p>
     </div>
     <div class="tiles">
       <div class="card"><h2>Now</h2><p class="value" id="t-now">–</p><div class="bar" id="t-now-bar" hidden><i></i></div><p class="muted small" id="t-now-note"></p></div>

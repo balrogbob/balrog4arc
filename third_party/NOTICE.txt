@@ -57,6 +57,24 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       The PTQ1_0 and PQ2_0 ternary formats (kernels_ternary.hpp). Our decoder was worked out from the files and the output of its
       library; none of its source was read or copied. The library is the reference in our tests. It is not linked or shipped.
 
+  Pack-of-Pups by LoyalAI, Apache-2.0 (model)    https://huggingface.co/LoyalAI/Pack-of-Pups
+      Its GGUF, and the PTQ1_S patch for PrismML's llama.cpp fork, by DogukanUrker
+      https://huggingface.co/DogukanUrker/Pack-of-Pups-PTQ1_S-GGUF  (the patch states no license)
+      The PTQ1_S block layout and its table of 4 x 5 multipliers (kPtqGain in iq_formats.hpp) were read from that patch. The rotation of
+      the experts' inputs (kernels_fold.hpp) follows the prism.hadamard.* metadata of the file. The packing and the kernels are our own.
+
+  SenseNova-Loop-9B, Apache-2.0 (model and modelling code)    https://huggingface.co/sensenova/SenseNova-Loop-9B
+      The forward pass (kernels_streams.hpp, and the TWIN parts of engine.hpp) follows modeling_sensenova_loop.py: two streams mixed by a
+      small router before and after every layer, and middle layers that run twice. The code is our own.
+      GGUF layout: GuideboardLabs / llama.cpp-sensenova-loop, MIT    https://github.com/GuideboardLabs/llama.cpp-sensenova-loop
+      The closed form that replaces 20 Sinkhorn steps follows an idea of blueswhen's (pull request 2 of blueswhen/llama.cpp, MIT).
+      The files tested, model and drafter, are the quants by satellitedown (SenseNova-Loop-9B-abliterated-GGUF).
+
+  Mistral 5 Nano ("nemochonk"). The model is under the Mistral 5 Ecosystem licence; none of it is in this repository.
+      The forward pass (engine_nemo.hpp, kernels_nemo.hpp) follows llama.cpp's src/models/nemochonk.cpp, MIT, and was checked against
+      Mistral's own https://github.com/mistral/Mistral5-NemoChonk-Preview (Apache-2.0) and the transformers port (Apache-2.0).
+      Its tokenizer's splitting rules (split_tekken in tokenizer.hpp) follow llama.cpp's "tekken-num3". The code is our own.
+
   DFlash2, Apache-2.0, by z-lab and Inco AI    https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2
       The drafter's design: blocks of 8 tokens, the window, and which layers of the main model it reads (draft_flash.hpp).
       The forward pass follows llama.cpp's dflash code, MIT. The code is our own. The file we test with is the
@@ -66,7 +84,7 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
 DATA
 
   src/unicode_ranges.hpp
-      Letter, mark and number ranges generated from the Unicode Character Database by way of Python's unicodedata.
+      Letter, mark, number and letter case ranges generated from the Unicode Character Database by way of Python's unicodedata.
       Unicode License v3, https://www.unicode.org/license.txt
 
 LOOKED AT, NOTHING USED YET

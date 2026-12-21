@@ -1,0 +1,27 @@
+Pack-of-Pups (PTQ1_S experts, Q8_0 matrices), a ternary model derived from Qwen4-35B-A3B, on an Arc A770M 16 GB, 25 W CPU limit, 2026-12-21
+131,072 tokens of context, int8 cache, all in VRAM: 13.70 GiB with Qwen4's MTP layer. All 10,496 experts are in VRAM (Qwen4 IQ3_XXS: 217 in RAM).
+The n-gram table (PTQ1_0, 4.5 GB, inside the model file) stays on disk. Loads in about 24 s.
+
+Kernels against the exact weights in double precision (bench_fold, 8 experts of layer 20, 32 tokens), relative error:
+  packing and byte table 0.0043; rotated inputs 0.0056; gate, up and down together 0.0126 one token at a time, eight at a time and in a batch of 32
+  one token: both rotations 43 us, gate and up 38 us, down 25 us (outside a recorded graph)
+
+The weights themselves, rotation undone, against the same experts of Qwen4 IQ3_S: correlation 0.91 in every layer sampled; n-gram rows 0.90.
+On the 1,024-token text used for Qwen4, against llama.cpp's probabilities for *Qwen4* (another model, so this is no accuracy test):
+  KL 0.57 in batches, 0.58 in short passes; perplexity 12.9 / 12.8 (Qwen4: 8.13)
+No reference engine was run for this model itself.
+
+Writing 400 tokens after a short prompt, greedy, 8K context
+                              code          prose (chat)
+  alone                       39.2 tok/s    39.9
+  Qwen4's MTP layer, 3        75.8          61.1       rounds with 0/1/2/3 right: code 9/11/10/85, prose 25/35/34/51
+  Qwen4's DFlash2 pack, 3     52.3          not run    51/31/34/34
+  MTP, 3, and the Loop        55.9          not run    8/8/13/84
+The text with either drafter is the same as without (code: both, prose: MTP). A plain "continue this text" prompt about tides fell into a loop
+when always taking the likeliest token; two chat answers with the recommended sampling (temperature 1, top_p 0.95, top_k 20) did not.
+
+Through the server, 131K context, MTP with 3 drafts      8.6K tokens     114K tokens     8.6K with the Loop
+  reading                                                880 tok/s       592             574
+  recall of 20 hidden numbers                            20 of 20        20 of 20        20 of 20
+  code / prose at depth, tok/s                           64.6 / 37.8     55.0 / 38.7     46.9 / 29.2
+Qwen4's vision encoder: named the shapes, colours and places in a test picture. A tool call came out well-formed.

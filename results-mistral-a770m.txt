@@ -1,0 +1,25 @@
+Mistral 5 Nano Concise (Q4_K_M, 53 GB in two files) with its own MTP layer, on an Arc A770M 16 GB, 64 GB of RAM, 25 W CPU limit, 2026-12-21
+41 blocks, 29 of them with 512 experts of 3.1 MiB. 65,536 tokens of context, int8 cache, all in VRAM. VRAM 13.98 GiB: runtime 1.13, dense 2.67, experts 10.17.
+
+Where the 14,848 experts are: 1,471 stay in VRAM, 1,797 places in VRAM take guests (the longest unused gives way), 13,377 are in RAM (41.6 GiB: 25.4 pinned,
+6.1 ordinary, 10.1 through Windows' file cache). 73% of the choices were found in VRAM, 0.22 ms for each other one. About 48 GB of RAM must be free at the start.
+
+Loading from an external USB hard drive: ready after 2.5 minutes, the rest of the experts in the background for another 13.5 minutes.
+A question asked in that time waits for the experts it needs: the first answer took 15 minutes when asked at once. An SSD was not tried.
+
+Against an independent NumPy run (51 tokens): each of the 40 layers agrees, typically to 1 to 10%; the next token is the same.
+The choice of 2,048 positions was checked by itself against a sort (src/test_choose.cpp): 54 of 54 cases, 100 to 65,000 positions.
+
+Writing after a short prompt, chat, greedy, 300 tokens, 3 drafts, two runs each, through the server
+  code   17.4 and 15.8 tok/s (174 guesses kept in 127 rounds)
+  prose  11.5 and 10.1 tok/s (about 60 kept in 241 rounds)
+Alone, a token takes about 0.12 to 0.14 s (7 to 8 tok/s), by the engine's own clock. No separate run without drafts was made.
+Without guest places in VRAM (experts outside VRAM read over PCIe where they lie, no usage profile) the first version wrote 6.5 tok/s with 3 drafts, on another text.
+The drafter rests while single tokens are faster by the measured times.
+
+Reading, tok/s: 401 for 14,064 tokens, 397 for 46,284
+
+Through the server, 46K tokens deep
+  recall of 20 hidden numbers   18 of 20
+  code 10.2 tok/s, prose 7.4 tok/s
+serve/test_api.py: all 30 checks pass, tool calls included. 10 conversations were saved in 4.4 s at shutdown.

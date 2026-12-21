@@ -1,0 +1,24 @@
+SenseNova-Loop-9B (abliterated, Q4_K_M) with its DFlash drafter, on an Arc A770M 16 GB, 25 W CPU limit, 2026-12-21
+A 9B model whose middle 24 layers run twice, on two streams that a small router mixes. 131,072 tokens of context, int8 cache, all in VRAM: 10.04 GiB. Loads in about 8 s.
+
+Against an exact run in NumPy (float32, from the published modelling code; 106 tokens of this project's module guide), the five best next tokens:
+  exact            16.228  15.948  15.023  15.017  13.491
+  in batches       16.277  15.802  15.014  15.031  13.491
+  short passes     16.256  15.783  15.025  15.007  13.478
+On longer texts the two ways of reading differ by 0.1 to 0.4 in the best scores (SmolSwarm: up to 0.12). At 1,079 tokens this swapped two nearly equal first words.
+Batches of 32, 256 and 1,024 give identical scores.
+
+Writing after a short prompt, chat, greedy, 8K context
+                       code          story
+  alone                28.8 tok/s    28.8      34.7 ms per token
+  3 drafts             52.4          53.8      5.7 ms guessing + 40 ms checking per round
+  7 drafts             65.6          59.8      5.6 ms + 44 ms. Rounds with 0 to 7 right: code 31/14/15/10/3/10/4/16, story 30/27/16/9/6/7/7/11
+
+Reading, tok/s: 562 for 1,079 tokens, 836 for 11,637, 412 for 120,378
+
+Through the server, 131K context, 7 drafts      9.2K tokens     114K tokens
+  recall of 20 hidden numbers                   20 of 20        20 of 20
+  code at depth, tok/s                          64 to 73.5      16.3 to 17.1
+  prose at depth, tok/s                         26.5            15.9 to 16.2
+At 114K few guesses are right on this text (code: 98 kept in 202 rounds, prose 54 in 246).
+serve/test_api.py: all checks pass, tool calls included.

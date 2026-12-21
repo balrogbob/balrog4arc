@@ -11,7 +11,7 @@ template <MFmt F_> struct MFmtC { static constexpr MFmt F = F_; };
 template <DFmt F_> struct DFmtC { static constexpr DFmt F = F_; };
 
 constexpr uint32_t ggml_type(DFmt f) { switch (f) { case DFmt::Q8_0: return 8; case DFmt::Q3_K: return 11; case DFmt::Q4_K: return 12; case DFmt::Q5_K: return 13; case DFmt::Q6_K: return 14; default: return 23; } }
-constexpr uint32_t ggml_type(Fmt f) { switch (f) { case Fmt::IQ2_XXS: return 16; case Fmt::IQ2_XS: return 17; case Fmt::IQ3_XXS: return 18; case Fmt::IQ3_S: return 21; case Fmt::IQ1_M: return 29; default: return 22; } }
+constexpr uint32_t ggml_type(Fmt f) { switch (f) { case Fmt::IQ2_XXS: return 16; case Fmt::IQ2_XS: return 17; case Fmt::IQ3_XXS: return 18; case Fmt::IQ3_S: return 21; case Fmt::IQ1_M: return 29; case Fmt::PTQ1_S: return 146; default: return 22; } }
 
 // Calls f(item) for the first item that matches. Returns false if none does.
 template <class... T, class Match, class Fn> bool pick(List<T...>, Match&& match, Fn&& f) { return ((match(T{}) && (f(T{}), true)) || ...); }

@@ -305,6 +305,9 @@ $("d-in").onclick = () => { pane = "input"; showDetail(); }; $("d-out").onclick 
 $("load").onclick = () => api("/api/engine/start", { model: wanted() }).then(poll, e => notice(e.message));
 $("unload").onclick = () => { $("unload").disabled = true; api("/api/engine/stop", { model: state.model }).then(poll, e => notice(e.message)); };
 
+const leave = (path, ask, b) => { if (!confirm(ask)) return; $("again").disabled = $("off").disabled = true; api(path, {}).then(() => notice(b), e => { notice(e.message); poll(); }); };
+$("again").onclick = () => leave("/api/restart", "Restart the server? Conversations are saved and loaded again. Requests in line are turned away.", "Restarting. The page connects again by itself.");
+$("off").onclick = () => leave("/api/shutdown", "Shut the server down? Conversations are saved. It has to be started again at the computer.", "The server is shutting down.");
 $("revive").onchange = () => { const on = $("revive").checked; $("revive").disabled = true; api("/api/settings", { auto_restart: on }).then(poll, e => { notice(e.message); poll(); }); };
 
 // With several models, the chosen one answers. The server loads it when a message needs it.
@@ -324,7 +327,7 @@ async function poll() {
     if (pageError.startsWith("Cannot reach") || pageError.startsWith("This server needs")) pageError = "";
     const now = s.samples[s.samples.length - 1], r = s.requests.find(q => q.state === "writing" || q.state === "reading"); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models();
     $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) : "Writing, " + one(now.write)) + " tok/s" : "Ready";
-    $("revive").checked = s.auto_restart; $("revive").disabled = false;
+    $("revive").checked = s.auto_restart; $("revive").disabled = false; $("again").disabled = $("off").disabled = s.leaving || s.state === "loading" || s.state === "unloading";
     showNotice(); if (chat) meter(); if (!$("monitor").hidden) monitor();
   } catch (e) { $("pill").dataset.state = "failed"; $("pill-text").textContent = "No connection"; notice(e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message); }
   polling = false; pollTimer = setTimeout(poll, document.hidden ? 5000 : 1000);

@@ -3,6 +3,7 @@
 // picks the chain. It keeps its own cache, filled from the states the big model has at five of its layers.
 // It comes in a GGUF with its own vocabulary, or in the pack format of the Strata engine, which shares the big model's.
 // Reference: llama.cpp src/models/dflash.cpp, dflash2.cpp and common/speculative.cpp (MIT).
+// The first DFlash works too (PLAIN): no pair table and no convolutions, but an output matrix of its own over the tokens worth guessing.
 // Its matrices stay in their own formats (kernels_mixed.hpp). Formats without a kernel here become Q8_0.
 #pragma once
 #include "kernels_ternary.hpp"
@@ -15,7 +16,7 @@
 namespace b4a {
 namespace flash {
 template <MFmt... F> struct Formats {};
-constexpr int BLOCK = 8, LAYERS = 5;
+constexpr int BLOCK = 8;
 using Sg = sycl::sub_group;
 // Reads a pack's header into the names and keys of the GGUF form. Layout: "DF2P", a version, the length of the text, then lines of
 // "cfg key value" and "t name format rows columns offset bytes"; the data follows the text.
@@ -33,8 +34,9 @@ inline void read_pack(Gguf& f) {
             t.dims = cols == 1 ? std::vector<uint64_t>{rows} : std::vector<uint64_t>{cols, rows}; t.offset = 12 + top[2] + at; t.bytes = bytes; f.tensors[name] = t; } }
 }
 // E: width, FF: its inner width, H and KVH: heads of the queries and of the cache. Those of the model it drafts for are the same E.
-template <int E, int FF, int H, int KVH> struct Sized {
-static constexpr int D = 128, KV = KVH * D, AD = H * D, TAPS = 5, GRP = E / 16, DYN = 4 * GRP, TOP = 16, RANK = 256, RING = 4096, SWA = 2048, SLICE = 512, PIECE = 256;
+// PLAIN: the last layer sees everything there is; here, what the cache holds.
+template <int E, int FF, int H, int KVH, int LAYERS = 5, int TAPS = 5, int SWA = 2048, bool PLAIN = false> struct Sized {
+static constexpr int D = 128, KV = KVH * D, AD = H * D, GRP = E / 16, DYN = 4 * GRP, TOP = 16, RANK = 256, RING = PLAIN ? 8192 : 4096, SLICE = 512, PIECE = 256, OWN = 65536;
 struct Rot { float c[D / 2], s[D / 2]; int pos, pad[15]; };
 
 // x += y (may be null), then RMS norm. The result goes to nf as floats and to o as int8 (either may be null).
@@ -70,9 +72,9 @@ static void store_kv(sycl::queue& q, int n, const float* k, const float* v, cons
     });
 }
 // The block's 8 tokens see the window before them and each other, later ones too. Cache rows before `lo` hold nothing useful.
-static void attend(sycl::queue& q, const float* qp, const float* qn, const Rot* rot, float eps, const half* kr, const half* vr, int lo, float* out) {
+static void attend(sycl::queue& q, const float* qp, const float* qn, const Rot* rot, float eps, const half* kr, const half* vr, int lo, float* out, int seen = SWA) {
     q.parallel_for(sycl::nd_range<1>(size_t(BLOCK) * H * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-        auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), part = sg.get_group_linear_id(), g = it.get_group_linear_id(), t = g / H, h = g % H, kh = h / (H / KVH), end = rot[0].pos + BLOCK, first = sycl::max(lo, rot[t].pos - SWA + 1), per = (end - first + 15) / 16;
+        auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), part = sg.get_group_linear_id(), g = it.get_group_linear_id(), t = g / H, h = g % H, kh = h / (H / KVH), end = rot[0].pos + BLOCK, first = sycl::max(lo, rot[t].pos - seen + 1), per = (end - first + 15) / 16;
         auto& m = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[16 * D]>(it.get_group());
         float x[8], a[8], M = -std::numeric_limits<float>::infinity(), S = 0; _Pragma("unroll") for (int j = 0; j < 8; j++) { x[j] = qp[g * D + j * 16 + ln]; a[j] = 0; } turn(sg, ln, x, qn, rot[t], eps);
         for (int p = first + part * per; p < sycl::min(end, first + (part + 1) * per); p++) { const size_t at = size_t(p & (RING - 1)) * KV + kh * D; const auto k = blk<half, 8>(sg, kr + at); float s = 0; _Pragma("unroll") for (int j = 0; j < 8; j++) s += x[j] * float(k[j]);
@@ -96,11 +98,13 @@ template <class V, class I> static void best(sycl::queue& q, int n, V value, I i
 
 class Flash {
     struct Mat { const char* name; int K, N; };
-    static constexpr Mat kFc{"fc.weight", TAPS * E, E}, kSel{"selector_hidden.weight", E, RANK};
+    static constexpr Mat kFc{"fc.weight", TAPS * E, E}, kSel{PLAIN ? "output.weight" : "selector_hidden.weight", E, PLAIN ? OWN : RANK};
     static constexpr Mat kLayer[] = {{"attn_conv_proj.weight", E, DYN}, {"attn_q.weight", E, AD}, {"attn_k.weight", E, KV}, {"attn_v.weight", E, KV}, {"attn_output.weight", AD, E}, {"ffn_conv_proj.weight", E, DYN}, {"ffn_gate.weight", E, FF}, {"ffn_up.weight", E, FF}, {"ffn_down.weight", FF, E}};
     enum { AConv, Q, K, V, Out, FConv, Gate, Up, Down, MATS };
     static constexpr const char* kVec[] = {"attn_norm.weight", "ffn_norm.weight", "attn_q_norm.weight", "attn_k_norm.weight", "attn_conv_base", "ffn_conv_base"}; static constexpr int kVecN[] = {E, E, D, D, 4 * E, 4 * E};
     enum { NAttn, NFfn, NQ, NK, BAttn, BFfn, VECS };
+    static constexpr bool no_mat(int i) { return PLAIN && (i == AConv || i == FConv); } static constexpr bool no_vec(int i) { return PLAIN && (i == BAttn || i == BFfn); }
+    size_t words() const { return PLAIN ? size_t(OWN) : size_t(f.tensors.at("selector_successor.weight").dims[1]); }  // how many tokens it can guess
     struct Matrix { const uint8_t* p; uint32_t type; int K, N; }; struct Layer { Matrix w[MATS]; const float* f[VECS]; half *kr, *vr; };
     // Formats with a kernel here: those of the drafters seen so far, and Q8_0 for everything else.
     template <class Fn> static void kernel(uint32_t type, Fn&& fn) { bool done = false; [&]<MFmt... F>(Formats<F...>) { (void)((type == MTr<F>::type ? (fn.template operator()<F>(), done = true) : false) || ...); }(Formats<MFmt::Q3_K, MFmt::Q4_K, MFmt::Q5_K, MFmt::IQ2_XXS, MFmt::IQ2_S, MFmt::IQ3_S, MFmt::Q4_0>{}); if (!done) fn.template operator()<MFmt::Q8_0>(); }
@@ -113,10 +117,10 @@ class Flash {
     std::vector<uint64_t> layout(uint8_t* const* at, int batch) {
         std::vector<uint64_t> sizes(PARTS); int part = LAYERS; auto take = [&]<class X>(X*& p, size_t n) { uint64_t& used = sizes[part]; p = at ? reinterpret_cast<std::remove_const_t<X>*>(at[part] + used) : nullptr; used = (used + n * sizeof(X) + 63) & ~uint64_t(63); }; auto act = [&](ActM& a, size_t n, int k) { n = (n + 7) / 8 * 8; take(a.q, n * k); take(a.d, n * (k / 128)); take(a.s, n * (k / 16)); };
         auto mat = [&](Matrix& w, const Mat& m, const std::string& n) { w.K = m.K; w.N = m.N; const uint32_t type = f.at(n).type; kernel(type, [&]<MFmt F> { w.type = MTr<F>::type; take(w.p, m_bytes<F>(m.N, m.K)); }); };
-        mat(fc, kFc, kFc.name); mat(sel, kSel, kSel.name); take(enc, E); take(fin, E); take(map, f.tensors.at("selector_successor.weight").dims[1]);
-        for (auto& l : L) { part = int(&l - L); for (int i = 0; i < MATS; i++) mat(l.w[i], kLayer[i], in(part, kLayer[i].name)); for (int i = 0; i < VECS; i++) take(l.f[i], kVecN[i]); take(l.kr, size_t(RING) * KV); take(l.vr, size_t(RING) * KV); } part = LAYERS;
-        cap = std::max(batch, 32); const size_t s = std::min(cap, SLICE), n1 = size_t(BLOCK) * ((f.tensors.at("selector_successor.weight").dims[1] + PIECE - 1) / PIECE) * TOP; act(T, cap, TAPS * E); act(FA, s, E); take(FO, s * E); take(KO, s * KV); take(VO, s * KV); take(R, std::max<size_t>(cap, 64 * BLOCK));
-        take(X, BLOCK * E); take(Y, BLOCK * E); take(HN, BLOCK * E); take(DY, BLOCK * DYN); take(QO, BLOCK * AD); take(AV, BLOCK * AD); take(G, BLOCK * FF); take(U, BLOCK * FF); take(SEL, BLOCK * RANK); act(A, BLOCK, E); act(AO, BLOCK, AD); act(AF, BLOCK, FF);
+        mat(fc, kFc, kFc.name); mat(sel, kSel, kSel.name); take(enc, E); take(fin, E); take(map, words());
+        for (auto& l : L) { part = int(&l - L); for (int i = 0; i < MATS; i++) if (!no_mat(i)) mat(l.w[i], kLayer[i], in(part, kLayer[i].name)); for (int i = 0; i < VECS; i++) if (!no_vec(i)) take(l.f[i], kVecN[i]); take(l.kr, size_t(RING) * KV); take(l.vr, size_t(RING) * KV); } part = LAYERS;
+        cap = std::max(batch, 32); const size_t s = std::min(cap, SLICE), n1 = size_t(BLOCK) * ((words() + PIECE - 1) / PIECE) * TOP; act(T, cap, TAPS * E); act(FA, s, E); take(FO, s * E); take(KO, s * KV); take(VO, s * KV); take(R, std::max<size_t>(cap, 64 * BLOCK));
+        take(X, BLOCK * E); take(Y, BLOCK * E); take(HN, BLOCK * E); take(DY, BLOCK * DYN); take(QO, BLOCK * AD); take(AV, BLOCK * AD); take(G, BLOCK * FF); take(U, BLOCK * FF); take(SEL, BLOCK * (PLAIN ? OWN : RANK)); act(A, BLOCK, E); act(AO, BLOCK, AD); act(AF, BLOCK, FF);
         take(V1, n1); take(I1, n1); take(V2, n1 / PIECE * TOP + BLOCK * TOP); take(I2, n1 / PIECE * TOP + BLOCK * TOP); return sizes;
     }
     std::vector<uint8_t> read(const Tensor& t) { std::vector<uint8_t> b(t.bytes); f.read(t.offset, b.data(), t.bytes); return b; }
@@ -140,18 +144,19 @@ public:
     // own: it has a vocabulary of its own. Otherwise its token ids are the big model's, and draft_vocab.bin beside it may name the only ones worth guessing.
     bool own = true; size_t row_of(int i) const { return own ? size_t(i) : size_t(to_target[size_t(i)]); }
     Flash(sycl::queue qq, const std::string& path) : q(qq), f(path, false, "DF2P") {
-        if (f.foreign) { read_pack(f); own = false; }
+        if (f.foreign) { read_pack(f); own = false; } if (PLAIN) { own = false; auto it = f.ints.find("tokenizer.ggml.mask_token_id"); if (it != f.ints.end()) f.ints["dflash.mask_token_id"] = it->second; }
         auto want = [&](const char* k, int v) { if (f.arch_int(k, -1) != v) throw std::runtime_error(path + ": " + k + " is not " + std::to_string(v) + ", this drafter is not supported"); };
-        want("block_count", LAYERS); want("embedding_length", E); want("feed_forward_length", FF); want("attention.head_count", H); want("attention.head_count_kv", KVH); want("block_size", BLOCK); want("conv_kernel_size", 2); want("conv_group_size", 16); want("selector_rank", RANK); want("selector_top_k", TOP); want("attention.sliding_window", SWA);
+        want("block_count", LAYERS); want("embedding_length", E); want("feed_forward_length", FF); want("attention.head_count", H); want("attention.head_count_kv", KVH); want("block_size", BLOCK); if (!PLAIN) { want("conv_kernel_size", 2); want("conv_group_size", 16); want("selector_rank", RANK); want("selector_top_k", TOP); } want("attention.sliding_window", SWA);
     }
     ~Flash() { for (auto& [_, p] : tables) sycl::free(p, q); }
     std::vector<uint64_t> parts(int batch) { return layout(nullptr, batch); }
     // embed(id, out) gives the big model's embedding. tokens: its vocabulary.
     template <class Embed> void load(uint8_t* const* at, int batch, const std::vector<std::string>& tokens, Embed embed) {
         layout(at, batch); put(kFc, kFc.name, fc); put(kSel, kSel.name, sel); put_f("enc.output_norm.weight", E, enc); put_f("output_norm.weight", E, fin);
-        for (int l = 0; l < LAYERS; l++) { for (int i = 0; i < MATS; i++) put(kLayer[i], in(l, kLayer[i].name), L[l].w[i]); for (int i = 0; i < VECS; i++) put_f(in(l, kVec[i]), kVecN[i], L[l].f[i]); }
-        for (int i = 0; i < 2; i++) { const Tensor& t = f.at(i ? "selector_successor.weight" : "selector_predecessor.weight"); if (t.dims[0] != RANK) throw std::runtime_error(path() + ": bad pair table"); tab[i] = read(t); tab_type[i] = t.type; tab_row[i] = t.bytes / t.dims[1]; }
-        if (!own) { if (f.at("selector_successor.weight").dims[1] != tokens.size()) throw std::runtime_error(path() + ": the drafter's vocabulary is not this model's"); std::ifstream v(std::filesystem::path(path()).parent_path() / "draft_vocab.bin", std::ios::binary); for (int32_t id; v.read(reinterpret_cast<char*>(&id), 4);) if (id >= 0 && size_t(id) < tokens.size()) to_target.push_back(id); if (to_target.empty()) for (size_t i = 0; i < tokens.size(); i++) to_target.push_back(int(i)); }
+        for (int l = 0; l < LAYERS; l++) { for (int i = 0; i < MATS; i++) if (!no_mat(i)) put(kLayer[i], in(l, kLayer[i].name), L[l].w[i]); for (int i = 0; i < VECS; i++) if (!no_vec(i)) put_f(in(l, kVec[i]), kVecN[i], L[l].f[i]); }
+        if (PLAIN) { const Tensor& t = f.at("d2t"); if (t.type != 27 || t.bytes != uint64_t(OWN) * 8) throw std::runtime_error(path() + ": bad list of tokens"); const auto b = read(t); for (int i = 0; i < OWN; i++) { int64_t id; std::memcpy(&id, b.data() + size_t(i) * 8, 8); if (id < 0 || size_t(id) >= tokens.size()) throw std::runtime_error(path() + ": bad list of tokens"); to_target.push_back(int(id)); } }
+        else for (int i = 0; i < 2; i++) { const Tensor& t = f.at(i ? "selector_successor.weight" : "selector_predecessor.weight"); if (t.dims[0] != RANK) throw std::runtime_error(path() + ": bad pair table"); tab[i] = read(t); tab_type[i] = t.type; tab_row[i] = t.bytes / t.dims[1]; }
+        if (!own && !PLAIN) { if (f.at("selector_successor.weight").dims[1] != tokens.size()) throw std::runtime_error(path() + ": the drafter's vocabulary is not this model's"); std::ifstream v(std::filesystem::path(path()).parent_path() / "draft_vocab.bin", std::ios::binary); for (int32_t id; v.read(reinterpret_cast<char*>(&id), 4);) if (id >= 0 && size_t(id) < tokens.size()) to_target.push_back(id); if (to_target.empty()) for (size_t i = 0; i < tokens.size(); i++) to_target.push_back(int(i)); }
         static const std::vector<std::string> none; const auto& mine = own ? f.str_arrays.at("tokenizer.ggml.tokens") : none; if (own && mine.size() != f.at("selector_successor.weight").dims[1]) throw std::runtime_error(path() + ": vocabulary and pair table differ"); std::unordered_map<std::string, int> ids; for (size_t i = 0; i < tokens.size(); i++) ids.emplace(tokens[i], int(i));
         for (size_t i = 0; i < mine.size(); i++) { auto it = ids.find(mine[i]); if (it == ids.end()) throw std::runtime_error(path() + ": its token '" + mine[i] + "' is not in this model"); to_target.push_back(it->second); from_target.emplace(it->second, int(i)); }
         q.memcpy(map, to_target.data(), to_target.size() * 4).wait_and_throw(); const int64_t mk = f.arch_int("mask_token_id", -1); if (mk < 0 || size_t(mk) >= (own ? mine : tokens).size()) throw std::runtime_error(path() + ": no mask token"); mask_row.resize(E); embed(own ? to_target[size_t(mk)] : int(mk), mask_row.data());
@@ -177,16 +182,16 @@ public:
         embed(token, host_x); for (int i = 1; i < BLOCK; i++) std::copy(mask_row.begin(), mask_row.end(), host_x + i * E); q.memcpy(X, host_x, size_t(BLOCK) * E * 4);
         slot = (slot + 1) % 64; Rot *h = host_r + slot * BLOCK, *d = R + slot * BLOCK; turns(h, pos, rope, BLOCK); q.memcpy(d, h, BLOCK * sizeof(Rot)); const ActM none{nullptr, nullptr, nullptr};
         for (int i = 0; i < LAYERS; i++) { auto& l = L[i];
-            norm(q, BLOCK, X, i ? Y : nullptr, l.f[NAttn], eps, A, HN); mul(l.w[AConv], A, BLOCK, DY); mix(q, HN, DY, l.f[BAttn], 0, A, nullptr); mul(l.w[Q], A, BLOCK, QO); mul(l.w[K], A, BLOCK, KO); mul(l.w[V], A, BLOCK, VO);
-            store_kv(q, BLOCK, KO, VO, l.f[NK], d, eps, l.kr, l.vr); attend(q, QO, l.f[NQ], d, eps, l.kr, l.vr, lo, AV); { const float* a = AV; to_int8<AD, AD>(q, BLOCK, AO, [=](size_t j) { return a[j]; }); } mul(l.w[Out], AO, BLOCK, HN); mix(q, HN, DY, l.f[BAttn], 1, none, Y);
-            norm(q, BLOCK, X, Y, l.f[NFfn], eps, A, HN); mul(l.w[FConv], A, BLOCK, DY); mix(q, HN, DY, l.f[BFfn], 0, A, nullptr); mul(l.w[Gate], A, BLOCK, G); mul(l.w[Up], A, BLOCK, U); { const float *g = G, *u = U; to_int8<FF, FF>(q, BLOCK, AF, [=](size_t j) { return silu(g[j]) * u[j]; }); }
-            mul(l.w[Down], AF, BLOCK, HN); mix(q, HN, DY, l.f[BFfn], 1, none, Y); }
-        norm(q, BLOCK, X, Y, fin, eps, A, HN); mul(sel, A, BLOCK, SEL); const float* lg = head(HN); const int n0 = int(to_target.size()), n1 = (n0 + PIECE - 1) / PIECE * TOP, n2 = (n1 + PIECE - 1) / PIECE * TOP; { const int* m = map; best(q, n0, [=](int t, int i) { return lg[size_t(t) * vocab + m[i]]; }, [](int, int i) { return i; }, V1, I1); }
-        { const float* v = V1; const int* w = I1; best(q, n1, [=](int t, int i) { return v[t * n1 + i]; }, [=](int t, int i) { return w[t * n1 + i]; }, V2, I2); } q.memcpy(host_v, V2, size_t(BLOCK) * n2 * 4); q.memcpy(host_i, I2, size_t(BLOCK) * n2 * 4); q.memcpy(host_sel, SEL, BLOCK * RANK * 4).wait_and_throw();
-        auto it = from_target.find(token); int64_t before = !own ? token : it == from_target.end() ? -1 : it->second; float a[RANK], b[RANK]; std::vector<int> ord(n2);
+            norm(q, BLOCK, X, i ? Y : nullptr, l.f[NAttn], eps, A, HN); if (!PLAIN) { mul(l.w[AConv], A, BLOCK, DY); mix(q, HN, DY, l.f[BAttn], 0, A, nullptr); } mul(l.w[Q], A, BLOCK, QO); mul(l.w[K], A, BLOCK, KO); mul(l.w[V], A, BLOCK, VO);
+            store_kv(q, BLOCK, KO, VO, l.f[NK], d, eps, l.kr, l.vr); attend(q, QO, l.f[NQ], d, eps, l.kr, l.vr, lo, AV, PLAIN && i == LAYERS - 1 ? RING - BLOCK : SWA); { const float* a = AV; to_int8<AD, AD>(q, BLOCK, AO, [=](size_t j) { return a[j]; }); } mul(l.w[Out], AO, BLOCK, PLAIN ? Y : HN); if (!PLAIN) mix(q, HN, DY, l.f[BAttn], 1, none, Y);
+            norm(q, BLOCK, X, Y, l.f[NFfn], eps, A, HN); if (!PLAIN) { mul(l.w[FConv], A, BLOCK, DY); mix(q, HN, DY, l.f[BFfn], 0, A, nullptr); } mul(l.w[Gate], A, BLOCK, G); mul(l.w[Up], A, BLOCK, U); { const float *g = G, *u = U; to_int8<FF, FF>(q, BLOCK, AF, [=](size_t j) { return silu(g[j]) * u[j]; }); }
+            mul(l.w[Down], AF, BLOCK, PLAIN ? Y : HN); if (!PLAIN) mix(q, HN, DY, l.f[BFfn], 1, none, Y); }
+        norm(q, BLOCK, X, Y, fin, eps, A, HN); mul(sel, A, BLOCK, SEL); const float* lg = PLAIN ? SEL : head(HN); const int n0 = int(to_target.size()), n1 = (n0 + PIECE - 1) / PIECE * TOP, n2 = (n1 + PIECE - 1) / PIECE * TOP; { const int* m = map; best(q, n0, [=](int t, int i) { return PLAIN ? lg[size_t(t) * OWN + i] : lg[size_t(t) * vocab + m[i]]; }, [](int, int i) { return i; }, V1, I1); }
+        { const float* v = V1; const int* w = I1; best(q, n1, [=](int t, int i) { return v[t * n1 + i]; }, [=](int t, int i) { return w[t * n1 + i]; }, V2, I2); } q.memcpy(host_v, V2, size_t(BLOCK) * n2 * 4); q.memcpy(host_i, I2, size_t(BLOCK) * n2 * 4); if (!PLAIN) q.memcpy(host_sel, SEL, BLOCK * RANK * 4); q.wait_and_throw();
+        auto it = from_target.find(token); int64_t before = PLAIN ? -1 : !own ? token : it == from_target.end() ? -1 : it->second; float a[RANK], b[RANK]; std::vector<int> ord(n2);
         for (int t = 1; t < BLOCK; t++) { const float* v = host_v + t * n2; const int* id = host_i + t * n2; for (int i = 0; i < n2; i++) ord[i] = i; std::partial_sort(ord.begin(), ord.begin() + TOP, ord.end(), [&](int x, int y) { return v[x] > v[y]; });
             if (before >= 0) { table_row(0, size_t(before), a); for (int r = 0; r < RANK; r++) a[r] *= host_sel[t * RANK + r]; } float top = -INFINITY; int pick = id[ord[0]];  // a token the drafter does not know has no pair scores
-            for (int c = 0; c < TOP; c++) { const int j = ord[c]; float s = v[j]; if (before >= 0) { table_row(1, row_of(id[j]), b); for (int r = 0; r < RANK; r++) s += a[r] * b[r]; } if (s > top) { top = s; pick = id[j]; } } before = int64_t(row_of(pick)); out[t - 1] = to_target[size_t(pick)]; }
+            for (int c = 0; c < TOP; c++) { const int j = ord[c]; float s = v[j]; if (before >= 0) { table_row(1, row_of(id[j]), b); for (int r = 0; r < RANK; r++) s += a[r] * b[r]; } if (s > top) { top = s; pick = id[j]; } } if (!PLAIN) before = int64_t(row_of(pick)); out[t - 1] = to_target[size_t(pick)]; }
     }
 };
 }; // Sized

@@ -16,9 +16,10 @@ static bool device_alive(sycl::queue& q) {
 }
 
 template <Fmt F> static double cpu_dot(const uint8_t* row, int K, const int8_t* x, const float* xd, double& mag) {
+    if constexpr (F == Fmt::PTQ1_S) throw std::runtime_error("PTQ1_S experts are tested by bench_fold"); else {
     int8_t w[256]; float s[16]; double y = 0; mag = 0;
     for (int b = 0; b < K / 256; b++) { decode_block<F>(row + b * Tr<F>::block, w, s); for (int r = 0; r < 16; r++) { long a = 0; for (int i = 0; i < 16; i++) a += long(w[16 * r + i]) * x[256 * b + 16 * r + i]; double t = double(s[r]) * xd[(256 * b + 16 * r) / 32] * a; y += t; mag += std::fabs(t); } }
-    return y;
+    return y; }
 }
 
 template <DFmt F> static double cpu_dot_dense(const uint8_t* row, int K, const int8_t* x, const float* xd, double& mag) {

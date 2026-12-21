@@ -42,12 +42,13 @@ inline float row_dot(const sycl::sub_group& sg, int ln, const uint8_t* row, cons
         if constexpr (Tr<F>::sc_bits == 8) sc = sp[ln];
         if constexpr (Tr<F>::sc_bits == 4) sc = uint32_t(sp[ln >> 1]) >> (4 * (ln & 1));
     }
-    const float d = float(reinterpret_cast<const half*>(row + off_d<F>(K))[ln * I >> 3]);
+    const float d = float(reinterpret_cast<const half*>(row + off_d<F>(K))[F == Fmt::PTQ1_S ? ln * I >> 2 : ln * I >> 3]);
     const auto* pl = reinterpret_cast<const uint32_t*>(row);
     float acc = 0;
     _Pragma("unroll") for (int i = 0; i < I; i++) {
         uint32_t q[2], s;
-        if constexpr (W == 2) { auto v = blk<uint32_t, 2>(sg, pl + i * 48); q[0] = v[0]; q[1] = v[1]; s = blk1(sg, pl + i * 48 + 32); }
+        if constexpr (F == Fmt::PTQ1_S) { auto v = blk<uint32_t, 2>(sg, pl + i * 32); q[0] = v[0]; q[1] = v[1]; s = 0; }
+        else if constexpr (W == 2) { auto v = blk<uint32_t, 2>(sg, pl + i * 48); q[0] = v[0]; q[1] = v[1]; s = blk1(sg, pl + i * 48 + 32); }
         else { auto v = blk<uint32_t, 2>(sg, pl + i * 32); q[0] = v[0]; s = v[1]; }
         const uint32_t h = hi >> (8 * i);
         uint32_t spare = 0;
@@ -59,7 +60,8 @@ inline float row_dot(const sycl::sub_group& sg, int ln, const uint8_t* row, cons
         if constexpr (!Tr<F>::wide) {
             _Pragma("unroll") for (int k = 0; k < 8; k++) {
                 uint32_t ix = (q[k >> 2] >> (8 * (k & 3))) & 255u;
-                if constexpr (F == Fmt::IQ3_S) ix |= ((h >> k) & 1u) << 8;
+                if constexpr (F == Fmt::IQ3_S || F == Fmt::PTQ1_S) ix |= ((h >> k) & 1u) << 8;
+                if constexpr (F == Fmt::PTQ1_S) { a0 = dp4(tab[ix], x[i][k], a0); continue; }
                 const uint32_t n = (s >> (4 * k)) & 15u;
                 uint32_t w; if constexpr (BAKED) w = tab[ix << 4 | n]; else w = apply_sign(tab[ix], n);
                 a0 = dp4(w, x[i][k], a0);
@@ -79,7 +81,8 @@ inline float row_dot(const sycl::sub_group& sg, int ln, const uint8_t* row, cons
             }
         }
         float t;
-        if constexpr (F == Fmt::IQ3_S) t = float(a0) * float(1 + 2 * ((sc >> (4 * i)) & 15u));
+        if constexpr (F == Fmt::PTQ1_S) t = float(a0) * (1.0f / kPtqUnit);
+        else if constexpr (F == Fmt::IQ3_S) t = float(a0) * float(1 + 2 * ((sc >> (4 * i)) & 15u));
         else if constexpr (F == Fmt::IQ1_M) t = (float(a0) * float(2 * ((s >> 16) & 7u) + 1) + float(a1) * float(2 * ((s >> 19) & 7u) + 1)) * 0.125f;
         else if constexpr (Tr<F>::sc_bits == 8) { const uint32_t c = sc >> (8 * i); t = (float(a0) * (0.5f + float(c & 15u)) + float(a1) * (0.5f + float((c >> 4) & 15u))) * 0.25f; }
         else { const uint32_t c = (spare * 0x01020408u) >> 24 & 15u; t = float(a0) * (0.5f + float(c)) * (Tr<F>::wide ? 0.25f : 0.5f); }
@@ -98,8 +101,9 @@ template <Fmt G, Fmt D> constexpr MoeBlob moe_blob() {
 // Do not "improve" this by loading both rows first, prefetching, pre-signing the codebook, moving it to local
 // memory, or splitting gate and up across threads: all measured equal or slower (src/diag_ablate.cpp).
 // One sub-group per output row, 32 rows per work-group: 4096 hardware threads, exactly one per A770 thread.
-template <Fmt G, bool BAKED, int T = 1>  // T tokens, one after another in ids, x and out
-sycl::event moe_gate_up(sycl::queue& q, const uint8_t* const* experts, const int* ids, ActQ8 x, ActQ8 out, const uint32_t* tab) {
+// FLOATS: leaves the 512 values of each expert in `raw`, for formats whose down matrix wants them transformed before they become bytes.
+template <Fmt G, bool BAKED, int T = 1, bool FLOATS = false>  // T tokens, one after another in ids, x and out
+sycl::event moe_gate_up(sycl::queue& q, const uint8_t* const* experts, const int* ids, ActQ8 x, ActQ8 out, const uint32_t* tab, half* raw = nullptr) {
     return q.parallel_for(sycl::nd_range<1>(T * 8 * 512 * 16, 512), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), r = sg.get_group_linear_id();
         const int wg = it.get_group_linear_id(), e = wg >> 4, b = wg & 15;
@@ -110,6 +114,7 @@ sycl::event moe_gate_up(sycl::queue& q, const uint8_t* const* experts, const int
         const float g = sycl::reduce_over_group(sg, row_dot<G, 2048, BAKED>(sg, ln, gp, tab, xv, xd), sycl::plus<float>());
         const float u = sycl::reduce_over_group(sg, row_dot<G, 2048, BAKED>(sg, ln, gp + size_t(512) * rb, tab, xv, xd), sycl::plus<float>());
         const float v = g / (1.0f + sycl::exp(-g)) * u;
+        if constexpr (FLOATS) { if (ln == 0) raw[e * 512 + b * 32 + r] = half(v); return; }
         const float mx = sycl::reduce_over_group(it.get_group(), sycl::fabs(v), sycl::maximum<float>());
         const float inv = mx > 0 ? 127.0f / mx : 0.0f;
         if (ln == 0) {

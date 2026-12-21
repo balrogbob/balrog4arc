@@ -50,6 +50,21 @@ ink(said + one[:-6], ("a <|b|> c", "Hi.\n" + one[one.index("{"):-6], []))       
 ink(said + one, ("a <|b|> c", "Hi.\n" + one[one.index("{"):], []), tools=[])                          # no such tool
 ink(said, ("a <|b|> c", "H", []), stops=["i."])
 ink(f"x{U}<|end_message|>y", ("", "xy", []), raw=True)
+# Mistral
+def mis(text, want, **k):
+    for step in range(1, len(text) + 1):
+        p, got = s.MistralParser(k.get("tools", TOOLS), k.get("stops", ())), {"reasoning": "", "content": "", "call": []}
+        for a, v in [x for i in range(0, len(text), step) for x in p.feed(text[i:i + step])] + p.feed("", True):
+            if a == "call": got[a].append((v["function"]["name"], json.loads(v["function"]["arguments"])))
+            else: got[a] += v
+        assert tuple(got.values()) == want, (step, got, want)
+said, one = f"{U}[THINK]a [INST] <b>{U}[/THINK]Hi [x].\n", f'{U}[TOOL_CALLS]write{U}[ARGS]{{"path": "x", "n": 5}}'
+mis(said, ("a [INST] <b>", "Hi [x].\n", []))
+mis(said + one + one, ("a [INST] <b>", "Hi [x].\n", [("write", {"path": "x", "n": 5})] * 2))
+mis(said + one[:-3], ("a [INST] <b>", 'Hi [x].\nwrite{"path": "x", "n":', []))  # cut off: never run
+mis(said + one, ("a [INST] <b>", 'Hi [x].\nwrite{"path": "x", "n": 5}', []), tools=[])  # no such tool
+mis(said, ("a [INST] <b>", "Hi", []), stops=[" [x"])
+assert s.plain({"a": ["[INST] <s> [1] a < b </s>"]}, True) == {"a": [f"[{U}INST] <{U}s> [1] a < b <{U}/s>"]}
 t = s.compile_template("{% for m in messages %}{% generation %}{{ m.a | tojson(sort_keys=true, separators=(',', ':')) }}{% endgeneration %}{% endfor %}")
 assert t.render(messages=[{"a": {"b": 1, "a": 2}}]) == '{"a":2,"b":1}'
 print("parser: all checks pass")

@@ -22,7 +22,7 @@
 #include <thread>
 
 namespace b4a {
-struct ServeOptions { int draft = 1, batch = 1024, marks = 16; double park_gib = 8, keep_gib = 0; std::string keep_dir, key; const B4aVisionModule* eyes = nullptr; B4aVision* vision = nullptr; int image_tokens = 0; };
+struct ServeOptions { int draft = 1, batch = 1024, marks = 16; double park_gib = 8, keep_gib = 0, resume = 0; std::string keep_dir, key; const B4aVisionModule* eyes = nullptr; B4aVision* vision = nullptr; int image_tokens = 0; };
 
 class Server {
     struct Picture { std::string key; int w = 0, h = 0; std::vector<uint8_t> rgb; };
@@ -86,7 +86,7 @@ class Server {
     // Copies the conversation to system RAM, so that another can have the context and this one can come back without being read again.
     void park() {
         const uint64_t need = M->bytes(e), most = uint64_t(o.park_gib * 1073741824.0); if (need > most) return; uint64_t used = 0; for (auto& p : parked) used += p.bytes; while (!parked.empty() && used + need > most) { used -= parked.front().bytes; parked.erase(parked.begin()); }
-        MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (!GlobalMemoryStatusEx(&ms) || ms.ullAvailPhys < need + (4ull << 30)) { parked.clear(); return; }
+        MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (!GlobalMemoryStatusEx(&ms) || std::min(ms.ullAvailPhys, ms.ullAvailPageFile) < need + (4ull << 30)) { parked.clear(); return; }
         std::shared_ptr<B4aMark> m(M->mark(e, 1, err, sizeof err), M->unmark); if (!m) throw std::runtime_error(err); parked.push_back({have, marks, std::move(m), need});
     }
     // Looks for a conversation in the files that shares more than `least` tokens with t, and brings the best one back to system RAM.
@@ -94,17 +94,35 @@ class Server {
     int restore(const std::vector<int>& t, int least) {
         {
             Keeper::Entry* pick = nullptr; for (auto& f : files.list) { std::vector<Mark> k; for (int p : f.marks) k.push_back({p, nullptr}); if (const int u = usable(f.have, k, t); u > least) { least = u; pick = &f; } } if (!pick) return -1;
-            MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (!GlobalMemoryStatusEx(&ms) || ms.ullAvailPhys < pick->bytes + (4ull << 30)) return -1;
-            const double t0 = now(); Parked p; p.have = pick->have;
+            return fetch(*pick);
+        }
+    }
+    // Reads one saved conversation to the end of `parked`. Returns its place, or -1.
+    int fetch(Keeper::Entry& f) {
+        {
+            Keeper::Entry* pick = &f; MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (!GlobalMemoryStatusEx(&ms) || ms.ullAvailPhys < pick->bytes + (4ull << 30)) return -1;
+            const double t0 = now(); Parked p; p.have = pick->have; *err = 0;
             const bool ok = files.read(*pick, [&](int i, const void* head, uint64_t hn, uint64_t n) -> void* { void* d = nullptr; std::shared_ptr<B4aMark> m(M->unpack(e, head, hn, &d, n, err, sizeof err), [f = M->unmark](B4aMark* k) { if (k) f(k); }); if (!m) return nullptr; if (i < 0) { p.all = m; p.bytes = n; } else p.marks.push_back({pick->marks[i], m}); return d; });
-            if (!ok) { fprintf(stderr, "a saved conversation could not be read, so it was left out: %s\n", pick->path.c_str()); files.list.erase(files.list.begin() + (pick - files.list.data())); return -1; }
+            if (!ok) { fprintf(stderr, "a saved conversation could not be read, so it was left out: %s (%s)\n", pick->path.c_str(), *err ? err : "the file is damaged"); files.list.erase(files.list.begin() + (pick - files.list.data())); return -1; }
             fprintf(stderr, "read a saved conversation of %zu tokens, %.2f GiB in %.1f s\n", p.have.size(), pick->bytes / 1073741824.0, now() - t0); files.touch(*pick); parked.push_back(std::move(p)); return int(parked.size()) - 1;
         }
+    }
+    // After a restart: brings back the conversations that were saved since `o.resume` (Unix time), the newest one into the context and the others
+    // to system RAM, as they were. Those that do not fit stay in their files, and a prompt that continues one still finds it.
+    void resume() {
+        using fc = std::filesystem::file_time_type::clock; if (!files.on() || o.resume <= 0) return; const double age = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count() - o.resume; const auto from = fc::now() - std::chrono::duration_cast<fc::duration>(std::chrono::duration<double>(age));
+        std::vector<std::pair<std::filesystem::file_time_type, std::string>> back; for (auto& f : files.list) if (f.used >= from) back.push_back({f.used, f.path}); std::sort(back.rbegin(), back.rend()); if (back.empty()) return;
+        std::vector<Parked> got; uint64_t used = 0; const uint64_t most = uint64_t(o.park_gib * 1073741824.0);
+        for (auto& b : back) { auto f = std::find_if(files.list.begin(), files.list.end(), [&](auto& x) { return x.path == b.second; }); if (f == files.list.end() || (!got.empty() && used + f->bytes > most)) continue; const auto was = f->used; const uint64_t n = f->bytes; if (fetch(*f) < 0) continue;
+            if (f = std::find_if(files.list.begin(), files.list.end(), [&](auto& x) { return x.path == b.second; }); f != files.list.end()) { std::error_code x; f->used = was; std::filesystem::last_write_time(std::filesystem::u8path(f->path), was, x); }  // reading them newest first must not turn their order round
+            if (!got.empty()) used += n; got.push_back(std::move(parked.back())); parked.pop_back(); }
+        if (got.empty()) return; must(M->rewind(e, got[0].all.get(), err, sizeof err)); have = std::move(got[0].have); marks = std::move(got[0].marks); for (size_t i = got.size(); i-- > 1;) parked.push_back(std::move(got[i]));
+        fprintf(stderr, "resumed %zu of %zu conversations, %zu tokens in the context\n", got.size(), back.size(), have.size());
     }
     // Writes the conversations in RAM and the one in the context to files. Called when the engine is about to close.
     void keep_all() {
         if (!files.on()) return; const double t0 = now();
-        if (int(have.size()) >= Keeper::LEAST) { const uint64_t need = M->bytes(e); MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys > need + (4ull << 30)) if (std::shared_ptr<B4aMark> m(M->mark(e, 1, err, sizeof err), [f = M->unmark](B4aMark* k) { if (k) f(k); }); m) parked.push_back({have, marks, m, need}); else fprintf(stderr, "could not copy the last conversation from the GPU: %s\n", err), copied = false; }
+        if (int(have.size()) >= Keeper::LEAST) { const uint64_t need = M->bytes(e); MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (GlobalMemoryStatusEx(&ms) && std::min(ms.ullAvailPhys, ms.ullAvailPageFile) > need + (4ull << 30)) if (std::shared_ptr<B4aMark> m(M->mark(e, 1, err, sizeof err), [f = M->unmark](B4aMark* k) { if (k) f(k); }); m) parked.push_back({have, marks, m, need}); else fprintf(stderr, "could not copy the last conversation from the GPU: %s\n", err), copied = false; }
         // Each with its first checkpoint and its last three. The newest conversations that fit together are written, newest last.
         struct Out { const Parked* p; std::vector<int> at; std::vector<Keeper::Blob> b; }; std::vector<Out> all; uint64_t sum = 0;
         for (size_t i = parked.size(); i--;) {
@@ -120,7 +138,7 @@ class Server {
         if (!cold) if (const int f = restore(t, best + 2048); f >= 0) { from = f; best = usable(parked[f].have, parked[f].marks, t); }
         if (from < 0 && best && best == int(have.size())) return best;
         Parked p; if (from >= 0) { p = std::move(parked[from]); parked.erase(parked.begin() + from); }  // out of the list first, so that park() cannot drop it
-        if (int(have.size()) - (from >= 0 ? 0 : best) >= 4096) park();
+        if (int(have.size()) - (from >= 0 ? 0 : best) >= Keeper::LEAST) park();
         if (from >= 0) { must(M->rewind(e, p.all.get(), err, sizeof err)); have = std::move(p.have); marks = std::move(p.marks); if (best == int(have.size())) return best; }
         while (!marks.empty() && marks.back().pos > best) marks.pop_back();
         if (!best) { M->reset(e); have.clear(); marks.clear(); return 0; }
@@ -152,7 +170,7 @@ class Server {
         // and where the last message (the reply to come) starts, since the chat template rewrites the reply's thinking afterwards.
         std::vector<int> cuts; const int turn = tok.find("<|im_start|>"); int nth = 0, last = -1; for (int i = 0; i < P; i++) if (t[i] == turn) { if (++nth == 2) cuts.push_back(i); last = i; } if (const int sys = tok.find("system"); turn >= 0 && sys >= 0) for (int i = 0; i + 1 < P; i++) if (t[i] == turn && t[i + 1] != sys) { if (std::find(cuts.begin(), cuts.end(), i) == cuts.end()) cuts.push_back(i); break; }  // the first message after the system ones: Qwen4's template adds a system message of its own
         std::sort(cuts.begin(), cuts.end()); if (last > 0 && (cuts.empty() || last > cuts.back())) cuts.push_back(last);
-        if (const int user = tok.find("<|message_user|>"); turn < 0 && user >= 0) { const int first = int(std::find(t.begin(), t.end(), user) - t.begin()); if (first > 0 && first < P - 1) cuts.push_back(first); cuts.push_back(P - 1); }  // Inkling: the reply starts after the prompt
+        if (int user = tok.find("<|message_user|>"); turn < 0 && (user >= 0 || (user = tok.find("[INST]")) >= 0)) { const int first = int(std::find(t.begin(), t.end(), user) - t.begin()); if (first > 0 && first < P - 1) cuts.push_back(first); cuts.push_back(P - 1); }  // Inkling, Mistral: the reply starts after the prompt
         double see_ms = 0; for (auto& s : shown) if (s.from + s.n > kept && !gone()) { const double a = now(); s.rows = look(*s.p); see_ms += (now() - a) * 1e3; say("{\"ev\":\"see\",\"id\":%lld,\"tokens\":%d,\"ms\":%.1f}", j.id, s.n, (now() - a) * 1e3); }
         std::vector<float> rows; std::vector<int> mixed;
         auto images = [&](int a, int n) {  // feeds tokens a .. a + n - 1 if there are image rows among them
@@ -183,8 +201,8 @@ class Server {
 public:
     Server(const B4aModule* m, B4aEngine* en, const Tokenizer& t, int v, ServeOptions op) : M(m), e(en), tok(t), vocab(v), o(op) { files.open(o.keep_dir, o.key, o.keep_gib); }
     int run(const Gguf& g, const char* name) {
-        _setmode(_fileno(stdin), _O_BINARY); auto f = [&](const char* k, double d) { auto it = g.floats.find(k); return it == g.floats.end() ? d : double(it->second); }; auto title = g.strs.find("general.name"); auto k = g.ints.find("general.sampling.top_k");
-        say("{\"ev\":\"ready\",\"module\":\"%s\",\"name\":\"%s\",\"trained_context\":%lld,\"draft\":%d,\"batch\":%d,\"image_tokens\":%d,\"temperature\":%g,\"top_p\":%g,\"top_k\":%d,\"template\":\"%s\"}", name, hex(title == g.strs.end() ? name : title->second).c_str(), (long long)g.arch_int("context_length", 0), o.draft, o.batch, o.image_tokens, f("general.sampling.temp", 1.0), f("general.sampling.top_p", 0.95), k == g.ints.end() ? 20 : int(k->second), hex(tok.chat_template).c_str()); status();
+        _setmode(_fileno(stdin), _O_BINARY); auto f = [&](const char* k, double d) { auto it = g.floats.find(k); return it == g.floats.end() ? d : double(it->second); }; auto title = g.strs.find("general.name"); auto k = g.ints.find("general.sampling.top_k"); const bool mistral = tok.find("[MODEL_SETTINGS]") >= 0;  // its card asks for temperature 1 and min_p 0.005, and nothing else; the file does not say so
+        say("{\"ev\":\"ready\",\"module\":\"%s\",\"name\":\"%s\",\"trained_context\":%lld,\"draft\":%d,\"batch\":%d,\"image_tokens\":%d,\"temperature\":%g,\"top_p\":%g,\"top_k\":%d,\"min_p\":%g,\"template\":\"%s\"}", name, hex(title == g.strs.end() ? name : title->second).c_str(), (long long)g.arch_int("context_length", 0), o.draft, o.batch, o.image_tokens, f("general.sampling.temp", 1.0), f("general.sampling.top_p", mistral ? 1.0 : 0.95), k == g.ints.end() ? (mistral ? 0 : 20) : int(k->second), f("general.sampling.min_p", mistral ? 0.005 : 0.0), hex(tok.chat_template).c_str()); resume(); status();
         std::thread ear([&] { listen(); });
         for (;;) { Job j; { std::unique_lock<std::mutex> l(mu); cv.wait(l, [&] { return closed || !jobs.empty(); }); if (closed) break; j = std::move(jobs.front()); jobs.pop_front(); }
             try { if (j.kind == "tok") say("{\"ev\":\"count\",\"id\":%lld,\"n\":%zu}", j.id, tok.encode(j.text).size()); else { current = j.id; generate(j); current = -1; } }

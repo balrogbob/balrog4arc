@@ -4,6 +4,8 @@
 #include "kernels_ternary.hpp"
 #include "kernels_mixed.hpp"
 #include "kernels_qwen4.hpp"
+#include "kernels_fold.hpp"
+#include "kernels_streams.hpp"
 #include "ngram.hpp"
 #include "draft_flash.hpp"
 #include "loop_q4.hpp"
@@ -37,21 +39,23 @@ inline const KvPair& find_kv(const std::string& n) { for (auto& p : kKvPairs) if
 
 template <class C> class Engine {
     static constexpr int E = C::EMBD, QKV = (2 * C::K_HEADS + C::V_HEADS) * C::STATE, VD = C::V_HEADS * C::STATE, AD = C::HEADS * C::HEAD_DIM, KV = C::KV_HEADS * C::HEAD_DIM, RING = 64, W = WINDOW, STATE_F = C::V_HEADS * C::STATE * C::STATE, AB = 2 * W * 2 * C::V_HEADS;
-    using Flash = typename std::conditional_t<E == 2048, flash::Sized<2048, 6144, 16, 2>, flash::Sized<5120, 17408, 32, 8>>::Flash;  // a DFlash2 drafter of this model's width
-    static constexpr bool MOE = C::EXPERTS > 0, HYPER = requires { C::GRAM_HEADS; }, TERN = requires { typename C::Ternary; }; using ActD = std::conditional_t<TERN, ActT, ActM>;  // ActD: inputs of a dense model's matrices
+    using Flash = typename std::conditional_t<E == 2048, flash::Sized<2048, 6144, 16, 2>, std::conditional_t<E == 4096, flash::Sized<4096, 12288, 32, 8, 6, 8, 4096, true>, flash::Sized<5120, 17408, 32, 8>>>::Flash;  // a DFlash2 drafter of this model's width
+    static constexpr bool TWIN = requires { C::TWICE; };  // SenseNova-Loop: two streams, and layers that run twice
+    static constexpr bool MOE = C::EXPERTS > 0, HYPER = requires { C::GRAM_HEADS; }, TERN = requires { typename C::Ternary; }, FOLDS = [] { if constexpr (requires { typename C::GateUpIQ; }) return []<class... F>(List<F...>) { return ((F::F == Fmt::PTQ1_S) || ...); }(typename C::GateUpIQ{}); else return false; }(); using ActD = std::conditional_t<TERN, ActT, ActM>;  // ActD: inputs of a dense model's matrices
     static constexpr uint64_t SCRATCH = (HYPER ? 80 : MOE ? 64 : 192) * MiB, REC = (uint64_t(STATE_F) + uint64_t(3 + W) * QKV + uint64_t(2 * W) * QKV + AB) * 4;  // recurrent layer: state, convolution inputs, projections, alpha and beta
     static_assert(MOE ? VD == 4096 && AD == 4096 && E == 2048 && C::FF == 512 : TERN ? VD == 6144 && AD == 6144 && E == 5120 && C::FF == 17408 : VD == AD && E % 1024 == 0 && AD % 256 == 0 && C::FF % 256 == 0, "no kernels for these widths");
     // Memory for reading prompts. Most of it holds one value set per token of the batch; the first part of each layer runs in slices of SLICE tokens.
     static constexpr int SLICE = 512, PAD = 7 * C::EXPERTS; static constexpr size_t STAGE = 32 * MiB;
     struct Bulk {
         float *GO; ActD TA, TO, TD;  // dense models, and Qwen4
+        float* PS = nullptr; streams::Mix* CF = nullptr;  // TWIN: both streams, and how the last half's output joins them
         float *GR, *LO, *XN, *GT, *RB, *KQ; ActD HX, HL, HE;  // Qwen4 only
         float *PX, *Y1, *Y2, *NF, *LG, *WT, *G5, *U5, *QK, *PJ, *Z, *O, *AL, *BE, *QS; ActB A, AS, H, AO, AE; int* IDS; half *HF, *YE; uint32_t *ENT, *QI; Job* JOB; Step<C::ROPE_DIM>* ST; uint8_t* STG;
         size_t layout(uint8_t* base, int B) {
             size_t used = 0; auto take = [&]<class T>(T*& p, size_t n) { p = reinterpret_cast<T*>(base + used); used = (used + n * sizeof(T) + 63) & ~size_t(63); }; auto act = [&](ActB& a, size_t n, int K) { take(a.q, n * K); take(a.s, n * (K / 16)); };
             if constexpr (!MOE) { auto tern = [&](ActD& a, size_t n, int K) { take(a.q, n * K); take(a.d, n * (K / 128)); take(a.s, n * (K / (TERN ? 128 : 16))); };
                 const size_t n = size_t(B), s = std::min(B, SLICE); take(PX, (n + 1) * E); PX += base ? E : 0; take(Y1, n * E); take(ST, n); take(NF, s * E); take(QK, s * std::max(QKV, 2 * AD)); take(PJ, s * QKV); take(Z, s * VD); take(O, s * VD); take(GO, s * VD); take(AL, s * C::V_HEADS); take(BE, s * C::V_HEADS);
-                take(QI, s * AD / 4); take(QS, s * C::HEADS * 4); take(G5, s * C::FF); take(U5, s * C::FF); tern(TA, s, E); tern(TO, s, AD); tern(TD, s, C::FF); return used; }
+                take(QI, s * AD / 4); take(QS, s * C::HEADS * 4); take(G5, s * C::FF); take(U5, s * C::FF); if (TWIN) { take(PS, n * 2 * E); take(CF, n); } tern(TA, s, E); tern(TO, s, AD); tern(TD, s, C::FF); return used; }
             if constexpr (HYPER) { auto wide = [&](ActD& a, size_t n, int K) { take(a.q, n * K); take(a.d, n * (K / 128)); take(a.s, n * (K / 16)); }; constexpr int R = q4::R;
                 const size_t n = size_t(B), s = std::min(B, SLICE), U = C::EXPERTS_USED; take(PX, n * R); take(Y1, n * E); take(Y2, n * E); take(NF, n * E); take(GR, n * E); take(LO, n * q4::LO); take(LG, n * C::EXPERTS); take(WT, n * U); act(A, n, E); act(H, n * U + PAD, C::FF); act(AE, n * U + PAD, E); take(IDS, n * U); take(HF, (n * U + PAD) * C::FF); take(YE, n * U * E); take(ENT, n * U + PAD); take(JOB, n * U / 32 + C::EXPERTS + 1); take(ST, n);
                 take(XN, (s + q4::GRAM_PAST) * R); take(GT, s * R); wide(HX, s, R); wide(HL, s, q4::LOW); wide(HE, s * q4::S, 2 * E); wide(TA, s, E); wide(TO, s, AD); wide(TD, s, C::FF); take(G5, s * C::FF); take(U5, s * C::FF); take(RB, (s + 3) * q4::RAW); take(KQ, s * q4::IH * q4::ID * 2);
@@ -90,7 +94,7 @@ template <class C> class Engine {
     Bulk b{}; int batch = 0; float* host_px = nullptr; Step<C::ROPE_DIM>* host_st = nullptr; int* host_ids = nullptr; uint32_t* host_ent = nullptr; Job* host_job = nullptr; uint64_t bulk_n = 0; double bulk_s = 0;
     const bool prof = std::getenv("B4A_PROF") != nullptr, bf16 = std::getenv("B4A_BF16") != nullptr; std::map<std::string, double> laps; double lap_at = 0;
     uint8_t* scratch; uint64_t used = 0;
-    float *X, *MX, *EMB, *Y1, *Y2, *NF, *QK, *Z, *AL, *BE, *O, *QS, *QG, *KI, *VI, *PM, *PS, *PV, *LG, *WT, *G5, *U5, *LOGIT, *TMP; int *IDS, *NEXT; uint32_t* USES; ActK A, AO, H, AS; ActD TA{}, TO{}, TD{}; float *GO = nullptr, *SG[3] = {}; uint16_t* pairs; std::map<uint32_t, uint32_t*> grids;
+    float *X, *MX, *EMB, *Y1, *Y2, *NF, *QK, *Z, *AL, *BE, *O, *QS, *QG, *KI, *VI, *PM, *PS, *PV, *LG, *WT, *G5, *U5, *LOGIT, *TMP; int *IDS, *NEXT; uint32_t* USES; ActK A, AO, H, AS; ActD TA{}, TO{}, TD{}; float *GO = nullptr, *SG[3] = {}, *FS[2] = {}; half* HR = nullptr; float* S2 = nullptr; streams::Mix* CF = nullptr; uint16_t* pairs; std::map<uint32_t, uint32_t*> grids;
 
     std::unique_ptr<std::conditional_t<HYPER, Ngram<C>, int>> grams; int past[2] = {-1, -1}; double gram_s = 0; uint64_t gram_n = 0; void look_up(const int* t, int n, float* out) { const double s = Model::secs(); grams->look_up(t, n, past, out); gram_s += Model::secs() - s; gram_n += n; }  // Qwen4: the n-gram table, and the last two tokens of the context
     std::vector<half*> keys; std::vector<q4::RawRows> raws; q4::GramRows gram_ring{}; float *SC = nullptr, *XN, *GT, *LO, *GR, *RK, *KQ, *host_gram = nullptr, *host_pg = nullptr; uint32_t* BITS = nullptr; int *PICK, *PICKS; ActD HX{}, HL{}, HE{}; float* MH = nullptr;
@@ -101,7 +105,7 @@ template <class C> class Engine {
     // A token's input vector. Ternary models store their table transformed.
     const float* given = nullptr; const int* where = nullptr; int then = 0; uint8_t axis[C::ROPE_DIM / 2] = {};  // set while feed() runs: image rows and their positions
     void embed(int id, float* out) const { if (id < 0) { std::memcpy(out, given + size_t(-1 - id) * E, size_t(E) * 4); return; } embed_row(m.dense.at("token_embd.weight"), id, out); if constexpr (TERN) { hadamard1024(out, E); const float* s = m.signs.at(E).data(); for (int i = 0; i < E; i++) out[i] *= s[i]; } }
-    std::string blk_(int l, const char* n) const { return "blk." + std::to_string(l) + "." + n; }
+    std::string blk_(int l, const char* n) const { if constexpr (TWIN) if (l >= C::TWICE && l < C::TWICE + C::TWICE_N) l -= C::TWICE_N; return "blk." + std::to_string(l) + "." + n; }
     const float* f32(const std::string& n) const { auto& d = m.dense.at(n); if (d.type != 0) throw std::runtime_error(n + ": expected F32"); return reinterpret_cast<const float*>(d.ptr); }
     float* state(int l) const { return reinterpret_cast<float*>(m.runtime_ptrs[part_of[l]]); }
     float* hist(int l) const { return state(l) + STATE_F; }
@@ -112,7 +116,9 @@ template <class C> class Engine {
     // Beyond the trained context, YaRN slows the low frequencies and leaves the high ones alone (as llama.cpp does).
     void set_rope(double scale) {
         auto sec = m.file.int_arrays.find(m.file.strs.at("general.architecture") + ".rope.dimension_sections"); if (sec != m.file.int_arrays.end()) { int sum = 0; for (auto x : sec->second) sum += int(x); for (int i = 0; i < C::ROPE_DIM / 2; i++) { const int k = i % sum; axis[i] = uint8_t(k < 3 * sec->second.at(k % 3) ? k % 3 : 0); } }
-        rope_scale = scale; const int n = C::ROPE_DIM; const double orig = double(m.file.arch_int("context_length", 262144)), lb = std::log(double(C::ROPE_BASE)), pi = 3.14159265358979323846;
+        const std::string arch = m.file.strs.at("general.architecture"); int64_t trained = m.file.arch_int("context_length", 262144); rope_scale = scale;
+        if (auto y = m.file.strs.find(arch + ".rope.scaling.type"); y != m.file.strs.end() && y->second == "yarn") if (auto f = m.file.floats.find(arch + ".rope.scaling.factor"); f != m.file.floats.end()) { scale *= f->second; trained = m.file.arch_int("rope.scaling.original_context_length", trained); }  // a model that was trained with YaRN
+        const int n = C::ROPE_DIM; const double orig = double(trained), lb = std::log(double(C::ROPE_BASE)), pi = 3.14159265358979323846;
         auto dim = [&](double turns) { return n * std::log(orig / (turns * 2 * pi)) / (2 * lb); }; const double lo = std::max(0.0, std::floor(dim(32))), hi = std::min(n - 1.0, std::ceil(dim(1)));
         for (int i = 0; i < n / 2; i++) { const double f = std::exp(-2.0 * i / n * lb), mix = 1 - std::clamp((i - lo) / std::max(0.001, hi - lo), 0.0, 1.0); rope_mix[i] = scale > 1 ? f / scale * (1 - mix) + f * mix : f; }
         rope_gain = scale > 1 ? 1 + 0.1 * std::log(scale) : 1;
@@ -128,8 +134,8 @@ template <class C> class Engine {
     }
     template <int T> void experts(int l) {
         auto& L = m.moe[l]; auto* P = m.expert_table + size_t(l) * C::EXPERTS; auto is = [](uint32_t t) { return [t](auto f) { return ggml_type(decltype(f)::F) == t; }; };
-        const bool iq = L.kind == ExpertLayer::IQ; bool a, b;
-        if (iq) { a = pick(typename C::GateUpIQ{}, is(L.gu_type), [&](auto f) { moe_gate_up<decltype(f)::F, false, T>(q, P, IDS, {A.q, A.d}, {H.q, H.d}, grids.at(L.gu_type)); });
+        const bool iq = L.kind == ExpertLayer::IQ; bool a, b; if constexpr (FOLDS) if (L.folded) fold<E>(q, NF, 0, T, FS[0], A);
+        if (iq) { a = pick(typename C::GateUpIQ{}, is(L.gu_type), [&](auto f) { constexpr Fmt F = decltype(f)::F; moe_gate_up<F, false, T, F == Fmt::PTQ1_S>(q, P, IDS, {A.q, A.d}, {H.q, H.d}, grids.at(L.gu_type), HR); if constexpr (F == Fmt::PTQ1_S) fold<C::FF>(q, HR, 0, T * C::EXPERTS_USED, FS[1], H); });
                   b = pick(typename C::DownIQ{}, is(L.dn_type), [&](auto f) { moe_down<decltype(f)::F, false, 2, T>(q, P, IDS, WT, L.dn_off, {H.q, H.d}, Y1, grids.at(L.dn_type)); }); }
         else { a = pick(typename C::GateUpK{}, is(L.gu_type), [&](auto f) { moe_gate_up_k<decltype(f)::F, T>(q, P, IDS, A, H, pairs); });
                b = pick(typename C::DownK{}, is(L.dn_type), [&](auto f) { moe_down_k<decltype(f)::F, 2, T>(q, P, IDS, WT, L.dn_off, H, Y1, pairs); }); }
@@ -160,9 +166,21 @@ template <class C> class Engine {
     static void plain(sycl::queue& q, int n, const float* x, const float* sign, ActD o) { input<AD>(q, n, sign, o, [=](const sycl::sub_group& sg, size_t i) { return blk1(sg, x + i); }); }
     template <class Fn> void with_kv(int l, Fn&& run) { [&]<size_t... I>(std::index_sequence<I...>) { (void)((kKvPairs[I].k == kcs[l].fmt && kKvPairs[I].v == vcs[l].fmt && (run.template operator()<kKvPairs[I].k, kKvPairs[I].v>(), true)) || ...); }(std::make_index_sequence<std::size(kKvPairs)>{}); }
     void tap(int l, const float* x, int n, int t0) { if (fl) for (size_t k = 0; k < taps.size(); k++) if (taps[k] == l) fl->tap(int(k), x, n, t0); }
+    // Layers that work on two streams. They start as copies of the one stream and end as their mean; so does each round of the repeated layers.
+    static bool twin(int l) { if constexpr (TWIN) return l >= C::TWICE - C::TWICE_N && l < C::TWICE + C::TWICE_N; else return false; }
+    static bool twin_start(int l) { if constexpr (TWIN) return l == C::TWICE - C::TWICE_N || l == C::TWICE; else return false; }
+    // The input of half a layer: adds what the last half made (y, if not null), normalizes, and shows the drafter the layer's input.
+    void enter(int l, bool ffn, int n, int t0, float* x, const float* y, float* s, streams::Mix* c, ActD o, float* nf, float* tmp) {
+        const float* w = f32(blk_(l, ffn ? "post_attention_norm.weight" : "attn_norm.weight"));
+        if constexpr (TWIN) {
+            const bool start = !ffn && twin_start(l); if (!ffn && twin(l - 1) && (start || !twin(l))) { streams::mean<E>(q, n, s, y, c, x); y = nullptr; }
+            if (twin(l)) { const char *rw = ffn ? "mhc_ffn.weight" : "mhc_attn.weight", *rb = ffn ? "mhc_ffn.bias" : "mhc_attn.bias"; streams::route<E>(q, n, start ? x : nullptr, y, s, c, f32(blk_(l, rw)), f32(blk_(l, rb)), w, C::EPS, o, nf);
+                if (!ffn && tapped(l)) { streams::mean<E>(q, n, s, nullptr, c, tmp); tap(l, tmp, n, t0); } return; } }
+        norm(q, n, x, y, w, sign<E>(), C::EPS, o, nf); if (!ffn) tap(l, x, n, t0);
+    }
     void flush() { if (fl && prev.n) { fl->inject(prev.n, prev.pos, prev.rope); prev.n = 0; } }  // shows the DFlash2 drafter the last pass's real tokens
     template <int T> void layer_t(int l, float* x, bool first, const Win* win, int parts, int runs) {
-        const auto* st = win->s; auto w = [&](const char* s) { return f32(blk_(l, s)); }; const bool rec = recurrent(l); norm(q, T, x, first ? nullptr : Y1, w("attn_norm.weight"), sign<E>(), C::EPS, TA, rec ? NF : nullptr); tap(l, x, T, 0);
+        const auto* st = win->s; auto w = [&](const char* s) { return f32(blk_(l, s)); }; const bool rec = recurrent(l); enter(l, false, T, 0, x, first ? nullptr : Y1, S2, CF, TA, rec ? NF : nullptr, O);
         if (rec) {
             mat<T>(blk_(l, "attn_qkv.weight"), TA, QK); mat<T>(blk_(l, "attn_gate.weight"), TA, Z); tern_rates<E, T>(q, w("ssm_alpha.weight"), w("ssm_beta.weight"), C::V_HEADS, NF, AL, BE);
             gdn_conv<C::STATE, C::K_HEADS, C::V_HEADS, T>(q, QK, hist(l), w("ssm_conv1d.weight"), proj(l), C::EPS, win); gdn_state<C::STATE, C::K_HEADS, C::V_HEADS, T>(q, proj(l), AL, w("ssm_dt.bias"), w("ssm_a"), BE, alpha_beta(l), state(l), O, win);
@@ -173,7 +191,7 @@ template <class C> class Engine {
                 attn_score<C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, T>(q, QI, QS, kcs[l], vcs[l], st, parts, runs, PM, PS, PV); attn_out<C::HEAD_DIM, C::HEADS, V, T, float*>(q, QG, st, parts, runs, PM, PS, PV, GO); });
         }
         plain(q, T, GO, sign<AD>(), TO); mat<T>(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), TO, Y1);
-        norm(q, T, x, Y1, w("post_attention_norm.weight"), sign<E>(), C::EPS, TA, nullptr); mat<T>(blk_(l, "ffn_gate.weight"), TA, G5); mat<T>(blk_(l, "ffn_up.weight"), TA, U5); swiglu(q, T, G5, U5, sign<C::FF>(), TD); mat<T>(blk_(l, "ffn_down.weight"), TD, Y1);
+        enter(l, true, T, 0, x, Y1, S2, CF, TA, nullptr, nullptr); mat<T>(blk_(l, "ffn_gate.weight"), TA, G5); mat<T>(blk_(l, "ffn_up.weight"), TA, U5); swiglu(q, T, G5, U5, sign<C::FF>(), TD); mat<T>(blk_(l, "ffn_down.weight"), TD, Y1);
     }
     // With B4A_PROF set: each kind of kernel on its own, for all layers, recorded and launched the way a real pass is. Spoils the conversation.
     template <int T> std::string time_parts() {
@@ -193,7 +211,7 @@ template <class C> class Engine {
     void layer_tb(int l, float* x, bool first, int n, bool keys_only) {
         auto w = [&](const char* s) { return f32(blk_(l, s)); }; const bool rec = recurrent(l);
         for (int s = 0; s < n; s += SLICE) { const int k = std::min(SLICE, n - s); float *px = x + size_t(s) * E, *y = b.Y1 + size_t(s) * E; const auto* st = b.ST + s;
-            norm(q, k, px, first ? nullptr : y, w("attn_norm.weight"), sign<E>(), C::EPS, b.TA, rec ? b.NF : nullptr); tap(l, px, k, s); lap("2 transforms");
+            float* s2 = TWIN ? b.PS + size_t(s) * 2 * E : nullptr; auto* cf = TWIN ? b.CF + s : nullptr; enter(l, false, k, s, px, first ? nullptr : y, s2, cf, b.TA, rec ? b.NF : nullptr, b.O); lap("2 transforms");
             if (rec) {
                 mat_b(blk_(l, "attn_qkv.weight"), b.TA, k, b.QK); mat_b(blk_(l, "attn_gate.weight"), b.TA, k, b.Z); lap("1 matrices"); float_batch<E>(q, w("ssm_alpha.weight"), C::V_HEADS, b.NF, k, b.AL); float_batch<E>(q, w("ssm_beta.weight"), C::V_HEADS, b.NF, k, b.BE);
                 gdn_conv_batch<C::STATE, C::K_HEADS, C::V_HEADS>(q, b.QK, hist(l), w("ssm_conv1d.weight"), b.PJ, k, C::EPS); gdn_rates(q, b.AL, b.BE, w("ssm_dt.bias"), w("ssm_a"), C::V_HEADS, k); gdn_state_batch<C::STATE, C::K_HEADS, C::V_HEADS>(q, b.PJ, b.AL, b.BE, state(l), b.O, k);
@@ -204,7 +222,7 @@ template <class C> class Engine {
                     attn_batch<half, C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V>(q, b.QI, b.QS, kcs[l], vcs[l], pos + s, k, b.O); attn_out_batch<C::HEAD_DIM, C::HEADS, V, float*>(q, b.QK, b.O, k, b.GO); }); lap("4 attention"); if (keys_only) continue;
             }
             plain(q, k, b.GO, sign<AD>(), b.TO); lap("2 transforms"); mat_b(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), b.TO, k, y); lap("1 matrices");
-            norm(q, k, px, y, w("post_attention_norm.weight"), sign<E>(), C::EPS, b.TA, nullptr); lap("2 transforms"); mat_b(blk_(l, "ffn_gate.weight"), b.TA, k, b.G5); mat_b(blk_(l, "ffn_up.weight"), b.TA, k, b.U5); lap("1 matrices");
+            enter(l, true, k, s, px, y, s2, cf, b.TA, nullptr, nullptr); lap("2 transforms"); mat_b(blk_(l, "ffn_gate.weight"), b.TA, k, b.G5); mat_b(blk_(l, "ffn_up.weight"), b.TA, k, b.U5); lap("1 matrices");
             swiglu(q, k, b.G5, b.U5, sign<C::FF>(), b.TD); lap("2 transforms"); mat_b(blk_(l, "ffn_down.weight"), b.TD, k, y); lap("1 matrices"); }
     }
 
@@ -217,6 +235,7 @@ template <class C> class Engine {
             if (fused && u.mixed && u.type == uint32_t(MTr<MFmt::Q8_0>::type) && u.dims[0] == q4::LOW && u.dims[1] == q4::R) { q4::mix_up(q, n, lo, last ? q4::LOW : q4::LO, u.ptr, v.XN, to); return; } }  // B4A_MIXUP=0: three kernels
         q4::low_in(q, n, lo, last ? q4::LOW : q4::LO, v.HL); mul<T>(name + "_up.weight", v.HL, n, v.GT); q4::mix_out(q, n, v.XN, v.GT, to);
     }
+    ActK plain_k(int l) const { return FOLDS && m.moe[l].folded ? ActK{} : A; }  // a folded layer makes its experts' input itself
     bool tapped(int l) const { return fl && std::find(taps.begin(), taps.end(), l) != taps.end(); }
     // Before layer l: shows the drafter the state, and adds the n-gram memory. Returns whether the last block's output is now in the streams.
     template <int T, class V> bool before(int l, const V& v, int n, int t0, float* x, const float* y1, const float* y2, const float* lo, const float* gram, const Step<C::ROPE_DIM>* st, int p0, bool pre = false) {
@@ -243,7 +262,7 @@ template <class C> class Engine {
                 if (some) q4::attn_listed<C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, T>(q, QI, QS, kcs[l], vcs[l], st, PICK, PICKS, parts, PM, PS, PV); else attn_score<C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, T>(q, QI, QS, kcs[l], vcs[l], st, parts, runs, PM, PS, PV);
                 attn_out<C::HEAD_DIM, C::HEADS, V, T, float*>(q, QG, st, parts, runs, PM, PS, PV, GO, some ? PICKS : nullptr); });
         }
-        plain(q, T, GO, nullptr, TO); mat<T>(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), TO, Y1); if (lora) loop->lora(0, loop_pass, l, NF, Y1, T, FLAG); mix<T>(blk_(l, "hc_ffn"), *this, T, X, Y1, nullptr, LO, {TA, A, {}, NF});
+        plain(q, T, GO, nullptr, TO); mat<T>(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), TO, Y1); if (lora) loop->lora(0, loop_pass, l, NF, Y1, T, FLAG); mix<T>(blk_(l, "hc_ffn"), *this, T, X, Y1, nullptr, LO, {TA, plain_k(l), {}, NF});
         const float* router = w("ffn_gate_inp.weight"); if constexpr (T == 1) float_mv<float, E, 16>(q, router, C::EXPERTS, NF, LG); else float_mv_n<E, 16, T>(q, router, C::EXPERTS, NF, LG); route<C::EXPERTS, C::EXPERTS_USED, T>(q, LG, IDS, WT, USES + l * C::EXPERTS); experts<T>(l);
         mats<T, 2>({blk_(l, "ffn_gate_shexp.weight"), blk_(l, "ffn_up_shexp.weight")}, TA, {G5, U5}); q4::shared_act(q, T, G5, U5, w("ffn_gate_inp_shexp.weight"), NF, TD); mat<T>(blk_(l, "ffn_down_shexp.weight"), TD, Y2); if (lora) loop->lora(1, loop_pass, l, NF, Y2, T, FLAG);
     }
@@ -263,7 +282,7 @@ template <class C> class Engine {
                 with_kv(l, [&]<KvQ K, KvQ V> { attn_prepare_batch<C::HEAD_DIM, C::HEADS, C::KV_HEADS, C::ROPE_DIM, K, V>(q, b.QK, ki, vi, w("attn_q_norm.weight"), w("attn_k_norm.weight"), C::EPS, st, b.QI, b.QS, kcs[l], vcs[l], k, keys_only); if (keys_only) return;
                     attn_batch<half, C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V>(q, b.QI, b.QS, kcs[l], vcs[l], p0, k, b.O, some ? BITS : nullptr); attn_out_batch<C::HEAD_DIM, C::HEADS, V, float*>(q, b.QK, b.O, k, b.GO); }); lap("4 attention"); if (keys_only) continue;
             }
-            plain(q, k, b.GO, nullptr, b.TO); mat_b(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), b.TO, k, y); if (lora) loop->lora(0, loop_pass, l, nf, y, k, FLAG + s); lap("1 dense"); mix<0>(blk_(l, "hc_ffn"), b, k, px, y, nullptr, lo, {b.TA, {}, b.A.at(s, E), nf}); lap("2 streams");
+            plain(q, k, b.GO, nullptr, b.TO); mat_b(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), b.TO, k, y); if (lora) loop->lora(0, loop_pass, l, nf, y, k, FLAG + s); lap("1 dense"); mix<0>(blk_(l, "hc_ffn"), b, k, px, y, nullptr, lo, {b.TA, {}, FOLDS && m.moe[l].folded ? ActB{} : b.A.at(s, E), nf}); lap("2 streams");
             mat_b(blk_(l, "ffn_gate_shexp.weight"), b.TA, k, b.G5); mat_b(blk_(l, "ffn_up_shexp.weight"), b.TA, k, b.U5); q4::shared_act(q, k, b.G5, b.U5, w("ffn_gate_inp_shexp.weight"), nf, b.TD); mat_b(blk_(l, "ffn_down_shexp.weight"), b.TD, k, y2); if (lora) loop->lora(1, loop_pass, l, nf, y2, k, FLAG + s); lap("1 dense"); }
         if (keys_only) return; float_batch<E>(q, w("ffn_gate_inp.weight"), C::EXPERTS, b.NF, n, b.LG); route<C::EXPERTS, C::EXPERTS_USED, 1>(q, b.LG, b.IDS, b.WT, USES + l * C::EXPERTS, n); experts_b(l, n);
     }
@@ -397,7 +416,7 @@ template <class C> class Engine {
     }
     // Groups the batch's choices by expert, so each expert's weights are read once. Those in system RAM are first copied to a staging area, some at a time.
     void experts_b(int l, int n) {
-        constexpr int U = C::EXPERTS_USED; auto& L = m.moe[l]; q.memcpy(host_ids, b.IDS, size_t(n) * U * 4).wait_and_throw(); lap("5 route");
+        constexpr int U = C::EXPERTS_USED; auto& L = m.moe[l]; if constexpr (FOLDS) if (L.folded) fold<E>(q, b.NF, 0, n, FS[0], b.A); q.memcpy(host_ids, b.IDS, size_t(n) * U * 4).wait_and_throw(); lap("5 route");
         std::vector<int> count(C::EXPERTS), start(C::EXPERTS), order; for (int i = 0; i < n * U; i++) count[host_ids[i]]++;
         std::vector<const uint8_t*> at(L.ptr.begin(), L.ptr.end()); std::vector<uint8_t> local(L.vram); for (size_t i = 0; i < m.lodging; i++) if (m.lodgers[i].id / C::EXPERTS == l) { at[m.lodgers[i].id % C::EXPERTS] = m.lodgers[i].at; local[m.lodgers[i].id % C::EXPERTS] = 1; }
         for (int remote = 0; remote < 2; remote++) for (int e = 0; e < C::EXPERTS; e++) if (count[e] && local[e] != remote) order.push_back(e);
@@ -406,7 +425,7 @@ template <class C> class Engine {
         for (size_t i = 0; i < order.size();) { const int j0 = nj, e0 = start[order[i]]; int staged = 0, e1 = e0;
             for (; i < order.size(); i++) { const int e = order[i]; const uint8_t* p = at[e]; if (!local[e]) { if (staged == cap) break; uint8_t* s = b.STG + size_t(staged++) * L.blob; q.memcpy(s, p, L.blob); p = s; copied_n++; } for (int k = 0; k < count[e]; k += kJob) host_job[nj++] = {p, start[e] + k, std::min(kJob, count[e] - k)}; e1 = start[e] + count[e]; }
             Job* J = b.JOB + j0; const int k = nj - j0; q.memcpy(J, host_job + j0, size_t(k) * sizeof(Job)); lap("6 copy experts"); bool x, y;
-            if (L.kind == ExpertLayer::IQ) { x = pick(typename C::GateUpIQ{}, is(L.gu_type), [&](auto f) { gate_up_batch<decltype(f)::F>(q, J, k, b.AE, b.HF, grids.at(L.gu_type)); }); lap("7 gate/up"); quant_batch(q, b.HF, e0, e1, b.H);
+            if (L.kind == ExpertLayer::IQ) { x = pick(typename C::GateUpIQ{}, is(L.gu_type), [&](auto f) { gate_up_batch<decltype(f)::F>(q, J, k, b.AE, b.HF, grids.at(L.gu_type)); }); lap("7 gate/up"); if (FOLDS && L.folded) { if constexpr (FOLDS) fold<C::FF>(q, b.HF, e0, e1, FS[1], b.H); } else quant_batch(q, b.HF, e0, e1, b.H);
                 y = pick(typename C::DownIQ{}, is(L.dn_type), [&](auto f) { down_batch<decltype(f)::F>(q, J, k, b.ENT, b.WT, L.dn_off, b.H, b.YE, grids.at(L.dn_type)); }); }
             else { x = pick(typename C::GateUpK{}, is(L.gu_type), [&](auto f) { gate_up_batch<decltype(f)::F>(q, J, k, b.AE, b.HF, pairs); }); lap("7 gate/up"); quant_batch(q, b.HF, e0, e1, b.H);
                 y = pick(typename C::DownK{}, is(L.dn_type), [&](auto f) { down_batch<decltype(f)::F>(q, J, k, b.ENT, b.WT, L.dn_off, b.H, b.YE, pairs); }); }
@@ -558,14 +577,16 @@ public:
         X = take<float>(W * (HYPER ? q4::R : E)); MX = take<float>(W * (HYPER ? q4::R : E)); EMB = take<float>(W * E); Y1 = take<float>(W * E); Y2 = take<float>(W * E); NF = take<float>(W * E); QK = take<float>(W * QKV); Z = take<float>(W * VD); AL = take<float>(W * C::V_HEADS); BE = take<float>(W * C::V_HEADS); O = take<float>(W * VD);
         const size_t parts = size_t(W) * C::HEADS * 256; QG = take<float>(W * 2 * AD); KI = take<float>(W * KV); VI = take<float>(W * KV); QI = take<int8_t>(W * AD); QS = take<float>(W * C::HEADS * 4); kv_text = kv.name; PM = take<float>(parts); PS = take<float>(parts); PV = take<float>(parts * C::HEAD_DIM); LG = take<float>(W * C::EXPERTS); WT = take<float>(W * C::EXPERTS_USED);
         G5 = take<float>(W * C::FF); U5 = take<float>(W * C::FF); LOGIT = take<float>(size_t(W) * C::VOCAB + 16); TMP = take<float>(2 * (C::VOCAB / 1024 + 2)); IDS = take<int>(W * C::EXPERTS_USED); WIN = take<Win>(1); MWIN = take<Win>(1); NEXT = take<int>(W); USES = take<uint32_t>(size_t(C::LAYERS + 1) * C::EXPERTS);
-        if constexpr (MOE) { A = act(E); AO = act(4096); H = act(C::FF * C::EXPERTS_USED); AS = act(C::FF); }
+        if constexpr (MOE) { A = act(E); AO = act(4096); H = act(C::FF * C::EXPERTS_USED); AS = act(C::FF);
+            if constexpr (FOLDS) { HR = take<half>(size_t(W) * C::EXPERTS_USED * C::FF); int i = 0; for (int K : {E, C::FF}) { FS[i] = take<float>(K); q.memcpy(FS[i++], m.signs.at(K).data(), size_t(K) * 4).wait(); } } }
         else { TA = act_t(E); TO = act_t(AD); TD = act_t(C::FF); GO = take<float>(W * AD); int i = 0; if (TERN) for (int K : {E, AD, C::FF}) { SG[i] = take<float>(K); auto it = m.signs.find(K); if (it == m.signs.end()) throw std::runtime_error("no signs for width " + std::to_string(K)); q.memcpy(SG[i++], it->second.data(), size_t(K) * 4).wait(); } }
+        if (TWIN) { S2 = take<float>(size_t(W) * 2 * E); CF = take<streams::Mix>(W); }
         pairs = take<uint16_t>(256);
         host_x = m.pin<float>(size_t(RING) * W * E); host_mx = m.pin<float>(size_t(RING) * W * E); host_win = m.pin<Win>(RING); host_mwin = m.pin<Win>(RING); host_next = m.pin<int>(W); host_logits = m.pin<float>(size_t(W) * C::VOCAB);
         auto pt = iq4_pair_table(); q.memcpy(pairs, pt.data(), 512).wait(); q.memset(USES, 0, size_t(C::LAYERS + 1) * C::EXPERTS * 4);
         for (auto& L : m.moe) for (uint32_t t : {L.gu_type, L.dn_type}) if (!grids.count(t)) with_fmt(t, [&]<Fmt F> { auto g = grid_table<F>(); auto* p = take<uint32_t>(g.size()); q.memcpy(p, g.data(), g.size() * 4).wait(); grids[t] = p; });
         if constexpr (STEPS && !TERN) [&]<class... M>(List<M...>) { ([&] { const auto v = m_table_data(MTr<M::F>::type); if (v.empty() || (MOE && grids.count(uint32_t(MTr<M::F>::type)))) return; auto* p = take<uint32_t>(v.size() / 4); q.memcpy(p, v.data(), v.size()).wait(); grids[uint32_t(MTr<M::F>::type)] = p; }(), ...); }(typename C::Mixed{});
-        if (fl && E != 2048 && E != 5120) throw std::runtime_error("the DFlash2 drafter does not fit this model");
+        if (fl && E != 2048 && E != 5120 && !TWIN) throw std::runtime_error("the DFlash2 drafter does not fit this model");
         if (fl) { fl->load(&m.runtime_ptrs[m.runtime_ptrs.size() - Flash::PARTS], batch, m.file.str_arrays.at("tokenizer.ggml.tokens"), [&](int id, float* o) { embed(id, o); });
             for (int l : fl->layers()) taps.push_back(std::getenv("B4A_TAPS_PLAIN") ? l : l < 32 || C::LAYERS < 64 ? l : l + C::LAYERS - 64); }  // Loop4 has 4 more layers than the model the drafter was made for, between its layers 20 and 34
         start_loop(kv); reset(); prepare(1);
@@ -621,7 +642,7 @@ public:
         marked(*k, true); return k.release();
     }
     Mark* unpack(const void* head, size_t head_size, size_t size) {  // a checkpoint that was kept in a file; the caller fills in its data
-        auto k = std::make_unique<Mark>(); if (head_size != sizeof(MarkTop)) throw std::runtime_error("a checkpoint of another version"); std::memcpy(static_cast<MarkTop*>(k.get()), head, sizeof(MarkTop));
+        auto k = std::make_unique<Mark>(); if (head_size != sizeof(MarkTop)) throw std::runtime_error("a checkpoint of another version"); std::memcpy(static_cast<MarkTop*>(k.get()), head, sizeof(MarkTop)); if (!k->pn) k->pp = k->pr = 0;  // nothing to draft from: the position is that of an earlier conversation
         if (k->pos < 0 || k->pos >= ctx || k->rope < 0 || k->accepted < 0 || k->accepted > W || (k->flip & ~1) || k->last < 0 || k->last >= C::VOCAB || k->pn < 0 || k->pn > W || k->pp < 0 || k->pp > k->pos || size != mark_bytes(k->whole, k->pos)) throw std::runtime_error("a damaged checkpoint");
         k->data = std::make_unique_for_overwrite<uint8_t[]>(size); k->size = size; return k.release();
     }

@@ -86,15 +86,15 @@ template <auto F, int K> B4A_ESIMD void unpack(const uint8_t* row, int i, int h,
             }
         }
     } else {
-        constexpr int W = Tr<F>::idx_words + 1; auto w = ld<W * 16>(row + i * W * 64); U8 s = w.template select<8, 1>((W - 1) * 16 + h * 8), spare = 0, hi = 0, sc = 0; const auto* t = static_cast<const uint32_t*>(tab);
-        constexpr int ND = K / 256; es::simd<uint32_t, ND / 2> dw = ld<ND / 2>(row + off_d<F>(K)); es::simd<half, ND> dh = dw.template bit_cast_view<half>(); es::simd<float, ND> dd = es::convert<float>(dh); F8 d = dd.iselect(blk);
+        constexpr int W = Tr<F>::idx_words + sign_words<F>; auto w = ld<W * 16>(row + i * W * 64); U8 s = w.template select<8, 1>((W - 1) * 16 + h * 8), spare = 0, hi = 0, sc = 0; const auto* t = static_cast<const uint32_t*>(tab);
+        constexpr int ND = F == Fmt::PTQ1_S ? K / 128 : K / 256; if constexpr (F == Fmt::PTQ1_S) blk = es::convert<uint16_t>((lane * I + i) >> 2); es::simd<uint32_t, ND / 2> dw = ld<ND / 2>(row + off_d<F>(K)); es::simd<half, ND> dh = dw.template bit_cast_view<half>(); es::simd<float, ND> dd = es::convert<float>(dh); F8 d = dd.iselect(blk);
         if constexpr (Tr<F>::hi_bytes) hi = lane_bytes<I>(row + off_hi<F>(K), i, h);
         if constexpr (Tr<F>::sc_bits == 8) sc = lane_bytes<I>(row + off_sc<F>(K), i, h);
         if constexpr (Tr<F>::sc_bits == 4) { if constexpr (I == 1) { es::simd<uint32_t, 1> x = ld<1>(row + off_sc<F>(K) + h * 4); U8 sh(0u, 4u); sc = (U8(uint32_t(x[0])) >> sh) & 15; } else { es::simd<uint32_t, 4> x = ld<4>(row + off_sc<F>(K) + h * 16); es::simd<uint16_t, 8> y = x.template bit_cast_view<uint16_t>(); sc = (es::convert<uint32_t>(y) >> (4 * i)) & 15; } }
         if constexpr (Tr<F>::ksign) { spare = (s >> 7) & 0x01010101u; s &= 0x7F7F7F7Fu; U8 p = s ^ (s >> 4); p ^= p >> 2; p ^= p >> 1; s |= (p & 0x01010101u) << 7; }
         if constexpr (!Tr<F>::wide) {
 #pragma unroll
-            for (int k = 0; k < 8; k++) { U8 q = w.template select<8, 1>((k >> 2) * 16 + h * 8), ix = (q >> (8 * (k & 3))) & 255; if constexpr (F == Fmt::IQ3_S) ix |= ((hi >> k) & 1) << 8; U8 off = ix * 4; v.template select<8, 1>(k * 8) = with_sign(es::gather<uint32_t, 8>(t, off), (s >> (4 * k)) & 15); }
+            for (int k = 0; k < 8; k++) { U8 q = w.template select<8, 1>((k >> 2) * 16 + h * 8), ix = (q >> (8 * (k & 3))) & 255; if constexpr (F == Fmt::IQ3_S || F == Fmt::PTQ1_S) ix |= ((hi >> k) & 1) << 8; U8 off = ix * 4; if constexpr (F == Fmt::PTQ1_S) { v.template select<8, 1>(k * 8) = es::gather<uint32_t, 8>(t, off); continue; } v.template select<8, 1>(k * 8) = with_sign(es::gather<uint32_t, 8>(t, off), (s >> (4 * k)) & 15); }
         } else {
             U8 q = w.template select<8, 1>(h * 8);
 #pragma unroll
@@ -103,7 +103,8 @@ template <auto F, int K> B4A_ESIMD void unpack(const uint8_t* row, int i, int h,
                 if constexpr (F == Fmt::IQ1_M) { U8 down = ((s >> (4 * l + 3)) & 1) * 0x02020202u; for (int k = 0; k < 2; k++) { U8 x = g.template select<8, 1>(k * 8); x = (((x ^ 0x80808080u) + 0x01010101u) - down) ^ 0x80808080u; v.template select<8, 1>(l * 16 + k * 8) = x; } continue; }
                 v.template select<8, 1>(l * 16) = with_sign(g.template select<8, 1>(0), (s >> (8 * l)) & 15); v.template select<8, 1>(l * 16 + 8) = with_sign(g.template select<8, 1>(8), (s >> (8 * l + 4)) & 15); }
         }
-        if constexpr (F == Fmt::IQ3_S) ws = d * es::convert<float>(sc * 2 + 1);
+        if constexpr (F == Fmt::PTQ1_S) ws = d * (1.0f / kPtqUnit);
+        else if constexpr (F == Fmt::IQ3_S) ws = d * es::convert<float>(sc * 2 + 1);
         else if constexpr (F == Fmt::IQ1_M) ws = one_scale<9>(v, d * 0.125f * es::convert<float>(U8(((s >> 16) & 7) * 2 + 1)), d * 0.125f * es::convert<float>(U8(((s >> 19) & 7) * 2 + 1)));
         else if constexpr (Tr<F>::sc_bits == 8) ws = one_scale<43>(v, d * 0.25f * (es::convert<float>(sc & 15) + 0.5f), d * 0.25f * (es::convert<float>(sc >> 4) + 0.5f));
         else ws = d * (es::convert<float>(((spare * 0x01020408u) >> 24) & 15) + 0.5f) * (Tr<F>::wide ? 0.25f : 0.5f);

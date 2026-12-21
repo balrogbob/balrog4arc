@@ -35,8 +35,8 @@ inline BlockInfo block_info(uint32_t t) {
         case 16: return {256, 66, "IQ2_XXS"}; case 17: return {256, 74, "IQ2_XS"}; case 18: return {256, 98, "IQ3_XXS"};
         case 19: return {256, 50, "IQ1_S"}; case 20: return {32, 18, "IQ4_NL"}; case 42: return {64, 18, "Q2_0"}; case 21: return {256, 110, "IQ3_S"};
         case 22: return {256, 82, "IQ2_S"}; case 23: return {256, 136, "IQ4_XS"}; case 29: return {256, 56, "IQ1_M"};
-        case 30: return {1, 2, "BF16"};
-        case 142: return {128, 34, "PQ2_0"}; case 143: return {128, 28, "PTQ1_0"};  // PrismML ternary
+        case 30: return {1, 2, "BF16"};       case 39: return {32, 17, "MXFP4"};
+        case 142: return {128, 34, "PQ2_0"}; case 143: return {128, 28, "PTQ1_0"}; case 146: return {128, 36, "PTQ1_S"};  // PrismML ternary
         default: return {0, 0, "unsupported"};
     }
 }

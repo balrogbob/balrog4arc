@@ -1,6 +1,6 @@
 # balrog4arc
 
-balrog4arc is an LLM inference engine written from scratch for the Intel Arc A770M and A770 (16 GB), using SYCL on Level Zero under Windows. It runs one purpose-built module per model quant, and it is experimental. Nine models run today, Qwen4-35B-A3B among them; they are listed in [Models](#models). Each has a start file that launches the server with its tested settings. The design and the open milestones are in [DESIGN.md](DESIGN.md).
+balrog4arc is an LLM inference engine written from scratch for the Intel Arc A770M and A770 (16 GB), using SYCL on Level Zero under Windows. It runs one purpose-built module per model quant, and it is experimental. Twelve models run today, among them Qwen4-35B-A3B and Pack-of-Pups, a ternary model derived from it; they are listed in [Models](#models). Each has a start file that launches the server with its tested settings. The design and the open milestones are in [DESIGN.md](DESIGN.md).
 
 It comes with a chat page, a live monitor and an OpenAI-compatible API, so coding tools can use it.
 
@@ -26,7 +26,7 @@ Five agents from a coding tool, sharing one Inkling-2-Mini on an A770M laptop ch
 - **In system RAM:** the other agents' conversations, up to 8 GiB (`--park-gib`), along with points inside each one to go back to.
 - **On disk:** when a model is swapped out or the server closes, its conversations are saved to files, up to 8 GiB (`--keep-gib`). When the model comes back, even after a restart, it finds the saved conversation that best matches the new prompt and carries on. With 14,000 tokens in context, loading that took 0.1 to 0.3 s.
 
-So one agent can run on Inkling and the next on SmolSwarm: requests queue up, the server swaps the models, and each finds its context again. There is nothing to call and no slot to manage; any tool that uses the OpenAI-compatible API gets it. The start files for a single model save to disk only if you add `--keep-gib 8`; `start-all-models.bat` does it by default.
+So one agent can run on Inkling and the next on SmolSwarm: requests queue up, the server swaps the models, and each finds its context again. There is nothing to call and no slot to manage; any tool that uses the OpenAI-compatible API gets it. It is on by default; `--keep-gib 0` turns it off.
 
 Other engines have pieces of this. llama.cpp can write a conversation to a file and load it again when a client asks for it, and server engines such as vLLM can keep context on SSDs with add-ons like LMCache. Here it is built in, on by default with several models, and made for one 16 GB card at home.
 
@@ -130,6 +130,13 @@ Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat
 
 **Why going back needs care:** 30 of Qwen3.6's 40 layers keep a running state that cannot be rewound. The server saves that state at the start of messages, about 80 MB each time, and goes back to the nearest one. In the coding session below, 97% of all prompt tokens were already in place.
 
+**Restart and Shut down** are on the monitor page. Both wait for the reply at work, then save the conversations:
+
+- **Restart** starts the server again with the model that was loaded, and loads its conversations straight back. The page reconnects by itself. Requests waiting in line are turned away.
+- **Shut down** ends it. The next start loads the first model of the list with nothing in its context; a saved conversation comes back when you go on with it.
+- As API calls: `POST /api/restart`, `POST /api/shutdown`, and `POST /api/engine/restart`, which restarts only the engine and keeps the line.
+- **What is not kept:** conversations under 1,024 tokens (they are read again in about a second), those beyond the `--keep-gib` limit, and chats with models that run in llama.cpp. With `--keep-gib 0` nothing is saved.
+
 **If the GPU fails:** the engine is a separate process, so the page stays up and says what happened, including whether Windows restarted the graphics driver. It does not start the engine again until you ask.
 
 With **Restart after a crash and resume** on the monitor page (or `--auto-restart`), it does: the model loads again and the reply goes on from where it stopped, while other requests stay in line. It is off at first. Each request gets one restart, and there are at most 3 in 10 minutes, because many driver restarts in a row can freeze a PC. A long chat that was not saved yet has to be read again.
@@ -150,6 +157,8 @@ Not supported: `response_format`, `logprobs`, `logit_bias`, more than one reply 
 Measured with prompts of 14,000 tokens, both models at a 131,072-token context: a swap took 13 to 16 s from the request to the answer, and 13,984 tokens were already in place afterwards. Reading the saved conversation took 0.1 to 0.3 s of that.
 
 Saved conversations are in `cache/`, up to 8 GiB (`--keep-gib`, 0 turns it off). **They hold what was said**, so treat the folder as private.
+
+**Models that run in llama.cpp.** An entry with `llama_server` runs that model in llama.cpp's server instead of in a module of ours. The three small LFM3 models are listed this way: Omni sees, hears and speaks, Audio hears and speaks, VL sees. `takes` says what the model itself accepts (`image`, `audio`). They write at 91 to 113 tok/s here. Swapping, tool calls, thinking and streaming work as with the others; saving conversations does not. For a single model the same is `--in-llama path\to\llama-server.exe --takes image,audio`, as in `start-lfm3-omni.bat`.
 
 ### Images
 
@@ -335,6 +344,7 @@ Each model has its own module, built for that file's quant, and its own start fi
 |  | `QWEN4_DFLASH` | Strata's version, downloaded by Strata | `qwen4-35b-a3b-dflash2.q4_0-selq4.pack` |
 |  | `QWEN4_VISION` | ISTA-DASLab / Qwen4-35B-A3B-GSQ-RCO-GGUF | `mmproj-Qwen4-35B-A3B-BF16.gguf` |
 |  | `QWEN4_LOOP` | Strata's version, downloaded by Strata | `Qwen4-35B-A3B-Loop.safetensors` |
+| Pack-of-Pups (ternary, derived from Qwen4-35B-A3B) | `PUPS` | DogukanUrker / Pack-of-Pups-PTQ1_S-GGUF | `pack-of-pups-PTQ1_S.gguf`; its MTP layer, Loop adapter and vision encoder are Qwen4's, from the rows above |
 | Ternary-Bonsai-2.5-27B Loop4 | `LOOP4` | AtomicChat / Ternary-Bonsai-2.5-27B-Loop4-GGUF | `Ternary-Bonsai-2.5-27B-Loop4-PTQ1_0.gguf` |
 |  | `LOOP4_DFLASH` | troed / Qwen3.8-27B-ASCII-Condensed | `Qwen3.8-27B-ASCII-Condensed-DFlash2-Q2_K_S-MIX.gguf` |
 |  | `LOOP4_VISION` | AtomicChat / Ternary-Bonsai-2.5-27B-Loop4-GGUF | `Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf` |
@@ -343,13 +353,20 @@ Each model has its own module, built for that file's quant, and its own start fi
 | Qwen3.8-27B ASCII-Condensed | `CONDENSED` | troed / Qwen3.8-27B-ASCII-Condensed | `Qwen3.8-27B-ASCII-Condensed-IQ4_XS-3.84bpw.gguf` |
 | Swift-1.5-27B | `SWIFT15` | ukisai / Swift-1.5-Qwen3.8-27B-GSQ-RCO-GGUF | `Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf` |
 | SmolSwarm-9B | `SMOLSWARM` | mradermacher / SmolSwarm-9B-i1-GGUF | `SmolSwarm-9B.i1-Q4_K_M.gguf` |
+| SenseNova-Loop-9B | `SENSENOVA` | satellitedown / SenseNova-Loop-9B-abliterated-GGUF | `SenseNova-Loop-9B-abliterated-Q4_K_M.gguf` |
+|  | `SENSENOVA_DFLASH` | satellitedown / SenseNova-Loop-9B-abliterated-GGUF | `SenseNova-Loop-9B-abliterated-drafter-2-Q4_K_M.gguf` |
+| Mistral 5 Nano Concise | `MISTRAL5` | detectivevoke / Mistral-5-Nano-Concise-GGUF | `Mistral-5-Nano-Concise-v2-Q4_K_M-00001-of-00002.gguf` (and -00002-of-00002 beside it); its MTP layer is inside |
 | Inkling-2-Mini | `INKLING` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` |
 |  | `INKLING_DSPARK` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `dspark-Inkling-2-Mini-Q8_0.gguf` |
 |  | `INKLING_TEMPLATE` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `chat_template.jinja` |
 | LFM3-Omni-2B (hearing, speaking) | `OMNI` | abliter8-ai / lfm3-2b-omni-abliter8-gguf | `LFM3-Omni-2B-Abliter8-Q6_K.gguf` |
 |  | `OMNI_VISION` | abliter8-ai / lfm3-2b-omni-abliter8-gguf | `mmproj-LFM3-Omni-2B-Abliter8-BF16.gguf` |
+| LFM3-Audio-2B (answers recordings) | `LFM_AUDIO` | LiquidAI / LFM3-Audio-2B-GGUF | `LFM3-Audio-2B-Q4_K_M.gguf` |
+|  | `LFM_AUDIO_ENCODER` | LiquidAI / LFM3-Audio-2B-GGUF | `mmproj-LFM3-Audio-2B-F16.gguf` |
+| LFM3-VL-2B (answers pictures) | `LFM_VL` | lmstudio-community / LFM3-VL-2B-GGUF | `LFM3-VL-2B-Q6_K.gguf` |
+|  | `LFM_VL_VISION` | lmstudio-community / LFM3-VL-2B-GGUF | `mmproj-LFM3-VL-2B-BF16.gguf` |
 
-The omni model runs in llama.cpp's `llama-server` (`LLAMA_SERVER`), not in this engine.
+The LFM3 models run in llama.cpp's `llama-server` (`LLAMA_SERVER`), not in this engine.
 
 Writing speed after a short prompt, greedy, alone and with the drafter. Long context: the most text read through the server, the reading speed, and how many of 20 hidden numbers the model found afterwards.
 
@@ -358,14 +375,19 @@ Writing speed after a short prompt, greedy, alone and with the drafter. Long con
 | Qwen3.6-35B-A3B (APEX-I-Mini) | MTP layer, 1 draft | 80.9 → 102.8 tok/s | 79.5 → 97.6 | 126K at 576 tok/s | 24 of 24 (another test, [results-recall](results-recall-a770m.txt)) |
 | Qwen3.8-35B-A3B Distill (Mini) | the MTP layer of Qwen3.6, 2 drafts | 82.8 → 118.4 | 82.6 → 100.7 | 7.5K at 1,530 tok/s (longer not tested) | not tested |
 | Qwen4-35B-A3B (GSQ-RCO IQ3_XXS) | its own MTP layer, 3 drafts | 43.5 → 76.3-78.6 | 45.5 → 70.6-71.4 | 114K at 566 tok/s | 20 of 20 |
+| Pack-of-Pups (PTQ1_S) | the MTP layer of Qwen4, 3 drafts | 39.2 → 75.8 | 39.9 → 61.1 (story) | 114K at 592 tok/s | 20 of 20 |
 | Inkling-2-Mini (IQ3_S) | DSpark (Q8_0), 7 drafts | 32.0 → 70.6 | 32.1 → 41.0 | 88K at 495 tok/s | 20 of 20 |
 | Ternary-Bonsai-2.5-27B-Loop4 (PTQ1_0) | DFlash2 of ASCII-Condensed | 29.9 → 44.3 | 29.9 → 29.7 (story) | 114K at 224 tok/s | 20 of 20 |
 | Ternary-Bonsai-2-27B swift_unc | DFlash2 of ASCII-Condensed, 3 drafts | 31.1 → 41.3 | 31.1 → 35.1 | 114K at 239 tok/s | 20 of 20 |
 | Qwen3.8-27B-ASCII-Condensed | its DFlash2 | 15.3 → 37.5 | 15.3 → 29.7 | 58K at 260 tok/s | 20 of 20 |
 | Swift-1.5-27B | DFlash2 of ASCII-Condensed | 15.0 → 33.5 | 15.0 → 33.0 | 58K at 238 tok/s | 20 of 20 |
 | SmolSwarm-9B | none | 48 | 48 | 114K at 732 tok/s | 20 of 20 |
+| SenseNova-Loop-9B (Q4_K_M) | its DFlash drafter, 7 drafts | 28.8 → 65.6 | 28.8 → 59.8 (story) | 120K at 412 tok/s | 20 of 20 |
+| Mistral 5 Nano Concise (Q4_K_M) | its own MTP layer, 3 drafts | 7-8 → 15.8-17.4 | 7-8 → 10.1-11.5 | 46K at 397 tok/s | 18 of 20 |
 
 For each model, the start file sets the context so that the whole cache stays in VRAM.
+
+**Mistral 5 Nano** is the largest model here: 53 GB, on a card with 16. It needs about 48 GB of free system RAM, so close other large programs first. The most used experts stay in VRAM, about 1,800 places there take turns, and the rest waits in RAM ([results-mistral](results-mistral-a770m.txt)). The server is ready before all experts are loaded. On a slow disk that matters: from a USB hard drive it was ready after 2.5 minutes, but the rest took another 13.5, and a question asked in that time waits for the experts it needs.
 
 **Qwen4** brings three things no other model here has: hyper-connections (four streams instead of one, mixed at every layer), sparse attention that picks the best 2,048 blocks of four positions for each token past 4K, and an n-gram memory: a 21 GB table that stays on disk and is read 64 rows at a time as tokens arrive (0.14 ms per token). Against llama.cpp's CPU build, KL is 0.025 to 0.056 and the perplexity matches (3.39 against 3.37 over 4,096 tokens). It falls short of the 60 tok/s DESIGN.md set as the goal: a pass of one token launches many small kernels. Details: [results-qwen4-a770m.txt](results-qwen4-a770m.txt).
 
@@ -409,6 +431,17 @@ The quirks:
 | DFlash2, 3 drafts | 32.0 | 28.8 | 44/23/17/35 |
 
 Through the server at 131K, MTP with 3 drafts: 10K tokens read at 508 tok/s, recall 20 of 20, code at depth 39.1 tok/s, prose 22.5; 125K tokens read at 340 tok/s, recall 20 of 20, code 31.6, prose 17.3. That is about 0.6 times the speed without the Loop, all the way. VRAM 13.41 GiB; the adapter (185 MiB) and the second pass's caches leave room for fewer experts (1,159 in RAM instead of 218). What it does for the quality of answers is not measured here.
+
+**Pack-of-Pups** (`start-pack-of-pups.bat`) is a ternary model derived from Qwen4-35B-A3B: three-valued expert weights, with one of four multipliers for every group of 4. Its experts take 8.9 GiB, so all of them fit on the card beside 131K of context and a drafter, where Qwen4's IQ3_XXS keeps about 200 in system RAM. Its n-gram table is in the model file and is 4.5 GB instead of 21. The file has no MTP layer and no vision encoder, but Qwen4's work on it, and so do the DFlash2 pack and the Loop adapter:
+
+| Pack-of-Pups | Code | Reading 8.6K tokens | Recall |
+|---|---|---|---|
+| alone | 39.2 tok/s | not run | not run |
+| Qwen4's MTP layer, 3 drafts | **75.8** | 880 tok/s | 20 of 20 |
+| Qwen4's DFlash2 pack, 3 drafts | 52.3 | not run | not run |
+| MTP, 3 drafts, with the Loop (`pack-of-pups-loop` in models.json, or `--loop`) | 55.9 | 574 tok/s | 20 of 20 |
+
+Use its recommended sampling (temperature 1, top_p 0.95, top_k 20), which the server does by default: always taking the likeliest token, it fell into a loop on one plain text. No reference engine was run for it; the kernels were checked against the exact weights instead ([results-pups](results-pups-a770m.txt)).
 
 **Inkling-2-Mini** writes in its own chat format, which the server turns into OpenAI messages and tool calls; its DSpark drafter guesses up to seven tokens. Its own vision tower is not supported; images go through the omni helper instead. Details: [results-inkling-a770m.txt](results-inkling-a770m.txt).
 
@@ -505,7 +538,7 @@ All measurements were made on this one machine with these model files. The lodgi
 
 ## Known limits
 
-- Qwen4-35B-A3B writes at 43-44 tok/s alone (58-77 with its MTP layer), short of DESIGN.md's goal of 60 alone. Its n-gram table must sit on a fast SSD beside the model. Its Loop adapter is not used.
+- Qwen4-35B-A3B writes at 43-44 tok/s alone (58-77 with its MTP layer), short of DESIGN.md's goal of 60 alone. Its n-gram table must sit on a fast SSD beside the model.
 - Qwen4 differs more between reading in batches and in short passes (KL about 0.05) than the other models. In the API test, a follow-up on a live conversation gave the same answer as a cold read but in other formatting (bold or not). Its facts were the same.
 - Long contexts were tested by recall, not against a reference engine. The longest context really filled with text for that test was 35,544 tokens. The full native window (262K) has only been tested with gaps.
 - Bonsai Loop4 reads long texts more slowly than Qwen3.6: 114,046 tokens took 8.5 minutes. It has not been tried in a coding tool yet.
@@ -514,6 +547,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - The comparison of prompt reading with llama.cpp on this machine is not logged yet.
 - On the command line, MTP drafting is greedy only.
 - The server handles one request at a time.
+- Mistral 5 Nano leaves about 8 GB of memory for everything else on a PC with 64 GB. Its speed was measured without a separate run without drafts; the figure for that is the engine's own clock.
 - Only one coding tool, opencode, has been tested with the server.
 - The desktop takes about 2 to 2.5 GiB of VRAM on this machine, so some experts live in system RAM.
 
@@ -524,6 +558,9 @@ All measurements were made on this one machine with these model files. The lodgi
 - [llama-cpp-turboquant-SYCL](https://github.com/balrogbob/llama-cpp-turboquant-SYCL) by balrogbob (MIT): the design of the tq4, tq3 and tq2 cache formats. The method is TurboQuant, [arXiv 2504.19874](https://arxiv.org/abs/2504.19874).
 - [Strata](https://github.com/Niko1221/Strata) (MIT): the fp16 scale per 64 values in the int8 cache, the mixed int8/int4 format, keeping part of the cache in system RAM, and how the MTP layer is wired to the main model. The colours and type of the web page are Strata's, and so is the idea of a chat with a monitor beside it.
 - [DFlash2](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2) by z-lab and Inco AI (Apache-2.0): the drafter's design. The file tested is troed's quant for the ASCII-Condensed model.
+- [Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups) by LoyalAI (Apache-2.0), and its [GGUF](https://huggingface.co/DogukanUrker/Pack-of-Pups-PTQ1_S-GGUF) by DogukanUrker: the PTQ1_S format and its multipliers.
+- [SenseNova-Loop-9B](https://huggingface.co/sensenova/SenseNova-Loop-9B) by SenseTime (Apache-2.0): the modelling code the forward pass follows. [GuideboardLabs' llama.cpp fork](https://github.com/GuideboardLabs/llama.cpp-sensenova-loop) (MIT): the GGUF layout. The closed form of its 20 Sinkhorn steps follows an idea by blueswhen. The files tested, with the drafter, are satellitedown's.
+- [Mistral5-NemoChonk-Preview](https://github.com/mistral/Mistral5-NemoChonk-Preview) by Mistral (Apache-2.0): a reference for Mistral 5 Nano's forward pass, beside llama.cpp's.
 - PrismML: the ternary formats, and the build that produced Bonsai's reference outputs.
 - [Outfit](https://github.com/Outfitio/Outfit-Fonts) (SIL Open Font License 1.1): the font of the web page.
 

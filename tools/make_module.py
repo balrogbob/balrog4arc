@@ -5,9 +5,9 @@ Writes modules/<name>/config.hpp and prints the model's signature. Build it with
 """
 import os, re, struct, sys
 
-FMT = {0: 'F32', 1: 'F16', 8: 'Q8_0', 11: 'Q3_K', 12: 'Q4_K', 13: 'Q5_K', 14: 'Q6_K', 16: 'IQ2_XXS', 17: 'IQ2_XS', 18: 'IQ3_XXS', 21: 'IQ3_S', 22: 'IQ2_S', 23: 'IQ4_XS', 29: 'IQ1_M', 30: 'BF16'}
+FMT = {0: 'F32', 1: 'F16', 8: 'Q8_0', 11: 'Q3_K', 12: 'Q4_K', 13: 'Q5_K', 14: 'Q6_K', 16: 'IQ2_XXS', 17: 'IQ2_XS', 18: 'IQ3_XXS', 21: 'IQ3_S', 22: 'IQ2_S', 23: 'IQ4_XS', 29: 'IQ1_M', 30: 'BF16', 146: 'PTQ1_S'}
 DENSE = {8, 11, 12, 13, 14, 23}   # formats with dense kernels (dense_formats.hpp)
-IQ = {16, 17, 18, 21, 22, 29}     # formats with codebook expert kernels (iq_formats.hpp)
+IQ = {16, 17, 18, 21, 22, 29, 146}     # formats with codebook expert kernels (iq_formats.hpp)
 MIXED = {8: 'Q8_0', 10: 'Q2_K', 11: 'Q3_K', 12: 'Q4_K', 13: 'Q5_K', 14: 'Q6_K', 16: 'IQ2_XXS', 17: 'IQ2_XS', 18: 'IQ3_XXS', 21: 'IQ3_S', 22: 'IQ2_S', 23: 'IQ4_XS'}   # formats of dense models (mixed_format.hpp)
 AS_Q8 = {1, 29, 30}               # converted to Q8_0 when loading: F16, IQ1_M, BF16
 SIZES = {0: 'B', 1: 'b', 2: 'H', 3: 'h', 4: 'I', 5: 'i', 6: 'f', 7: '?', 10: 'Q', 11: 'q', 12: 'd'}
@@ -57,7 +57,7 @@ def ternary(path, name, kv, T, g):
     print(f'{name}: {layers} layers, {len(shapes)} ternary shapes, signature {signature(T)}')
 
 
-def mixed(path, name, kv, T, g):
+def mixed(path, name, kv, T, g, arch='qwen35', sig=None, more={}):
     """A dense model with ordinary weights, in any mix of formats. An MTP layer in the file is not used."""
     layers, kinds, problems = g('block_count') - g('nextn_predict_layers', 0), set(), []
     for n, (t, d) in T.items():
@@ -68,8 +68,19 @@ def mixed(path, name, kv, T, g):
     if problems: sys.exit('No kernels for:\n  ' + '\n  '.join(problems[:20]))
     dims = dict(LAYERS=layers, EMBD=g('embedding_length'), VOCAB=T['token_embd.weight'][1][1], HEADS=g('attention.head_count'), KV_HEADS=g('attention.head_count_kv'), HEAD_DIM=g('attention.key_length'), ROPE_DIM=g('rope.dimension_count'),
                 ATTN_EVERY=g('full_attention_interval', 4), STATE=g('ssm.state_size'), K_HEADS=g('ssm.group_count'), V_HEADS=g('ssm.time_step_rank'), EXPERTS=0, EXPERTS_USED=0, FF=g('feed_forward_length'))
-    write(path, name, 'qwen35', signature(T), dims, g, ['    // Every matrix format this model uses.', '    using Mixed = List<' + ', '.join(f'MFmtC<MFmt::{MIXED[t]}>' for t in sorted(kinds)) + '>;'], window=8)
-    print(f'{name}: {layers} layers, {len(kinds)} matrix formats, signature {signature(T)}')
+    write(path, name, arch, sig or signature(T), dims | more, g, ['    // Every matrix format this model uses.', '    using Mixed = List<' + ', '.join(f'MFmtC<MFmt::{MIXED[t]}>' for t in sorted(kinds)) + '>;'], window=8)
+    print(f'{name}: {layers} layers, {len(kinds)} matrix formats, signature {sig or signature(T)}')
+
+
+def sensenova(path, name, kv, T, g):
+    """SenseNova-Loop: SmolSwarm's kind of dense model, whose middle layers run twice (with a state of their own each time) on two streams."""
+    n, kinds, own = g('block_count'), list(g('mhc.layer_kinds')), sorted({int(k.split('.')[1]) for k in T if k.startswith('blk.')})
+    twice = next(i for i in range(n) if i not in own); count = next(i for i in range(twice, n) if i in own) - twice; first = twice - count
+    want = [0] * first + ([1] + [4] * (count - 2) + [2]) * 2 + [0] * (n - twice - count)
+    if first < 1 or count % g('full_attention_interval', 4) or kinds != want or g('mhc.streams') != 2 or g('embedding_length') != 4096: sys.exit('its layers repeat in a way this engine does not know')
+    for k, (t, d) in T.items():
+        if '.mhc_' in k and (t != 0 or d not in ((8192, 8), (8,))): sys.exit(f'{k}: unexpected router')
+    mixed(path, name, kv, {k: v for k, v in T.items() if '.mhc_' not in k}, g, arch='sensenova_loop', sig=signature(T), more=dict(TWICE=twice, TWICE_N=count))
 
 
 def inkling(path, name, kv, T, g):
@@ -87,16 +98,35 @@ def inkling(path, name, kv, T, g):
     print(f'{name}: {len(dense)} matrix formats, {len(gu)} expert formats, signature {signature(T)}')
 
 
-def qwen4(path, name, kv, T, g):
-    """Qwen4: experts as in Qwen3.5, everything else in any mix of formats. The n-gram table lives in a file of its own."""
+def nemochonk(path, name, kv, T, g):
+    """Mistral 5 Nano. Its engine is written for one size of model, so this only checks the shape and lists the formats. path: the first of its two files."""
+    want = dict(block_count=41, nextn_predict_layers=1, embedding_length=3072, expert_count=512, expert_used_count=10, moe_latent_size=768, vocab_size=262144, router_bias_space='score')
+    want.update({'attention.head_count': 16, 'attention.key_length': 256, 'attention.indexer.head_count': 4, 'attention.indexer.key_length': 128, 'attention.indexer.top_k': 2048, 'hyper_connection.count': 3, 'ssm.conv_kernel': 4, 'ssm.group_count': 24, 'ssm.state_size': 128, 'ssm.inner_size': 1536})
+    problems, kinds = [f'{k} is {g(k)}, not {v}' for k, v in want.items() if g(k) != v], set()
+    for n, (t, d) in T.items():
+        while len(d) > 1 and d[-1] == 1: d = d[:-1]  # this file always writes four dimensions
+        if '_exps.' in n: t == 39 or problems.append(f'{n}: {FMT.get(t, t)}, not MXFP4')
+        elif n == 'token_embd.weight' or t in (0, 1): continue
+        elif len(d) == 2 and d[0] % 256 == 0 and t in MIXED: kinds.add(t)
+        else: problems.append(f'{n}: {FMT.get(t, t)} {d}')
+    if problems: sys.exit('No kernels for:\n  ' + '\n  '.join(problems[:20]))
+    write(path, name, 'nemochonk', signature(T), dict(VOCAB=262144), g, ['    // Matrix formats. The experts are always MXFP4.', '    using Mixed = List<' + ', '.join(f'MFmtC<MFmt::{MIXED[t]}>' for t in sorted(kinds)) + '>;'], window=4, engine='engine_nemo.hpp')
+    print(f'{name}: {len(kinds)} matrix formats, signature {signature(T)}')
+
+
+def qwen4(path, name, kv, T, g, mtp):
+    """Qwen4: experts as in Qwen3.5, everything else in any mix of formats. The n-gram table is in the file, or in one of its own.
+    mtp: a file whose MTP layer should work with this model too."""
     layers, kinds, gu, dn, problems = g('block_count') - g('nextn_predict_layers', 0), set(), set(), set(), []
     want = {'hyper_connection.count': 4, 'hyper_connection.low_rank': 256, 'attention.indexer.head_count': 4, 'attention.indexer.key_length': 128, 'attention.indexer.top_k': 2048, 'ple.ngram_size': 3, 'ple.conv_kernel': 4, 'embedding_length': 2048}
     problems += [f'{k} is {g(k)}, not {v}' for k, v in want.items() if g(k) != v]; gram = g('ple.layers')
     if len(gram) != 1: problems.append('more than one layer with n-gram memory')
-    for n, (t, d) in T.items():
+    extra = {n: v for n, v in read_header(mtp)[1].items() if n.startswith(f'blk.{layers}.')} if mtp else {}
+    if mtp and not extra: sys.exit(f'{mtp}: no MTP layer {layers}')
+    for n, (t, d) in list(T.items()) + list(extra.items()):
         if n in ('token_embd.weight', 'per_layer_token_embd.weight') or n.startswith('blk.') and int(n.split('.')[1]) >= layers + 1 or n.endswith(('ssm_beta_alpha.weight', 'ple_conv1d.weight')): continue  # the MTP layer blk.<layers> counts: --mtp can draft with it
         if '_exps.' in n: (dn if 'down' in n else gu).add(t) if t in DENSE | IQ else problems.append(f'{n}: {FMT.get(t, t)}')
-        elif len(d) == 2 and d[0] % 256 == 0 and (t in MIXED or t in AS_Q8): kinds.add(t if t in MIXED else 8)
+        elif len(d) == 2 and d[0] % 256 == 0 and (t in MIXED or t in AS_Q8 or n.endswith('_down_inject.weight')): kinds.add(t if t in MIXED else 8)
         elif t != 0: problems.append(f'{n}: {FMT.get(t, t)} {d}')
     if problems: sys.exit('No kernels for:\n  ' + '\n  '.join(problems[:20]))
     dims = dict(LAYERS=layers, EMBD=g('embedding_length'), VOCAB=T['token_embd.weight'][1][1], HEADS=g('attention.head_count'), KV_HEADS=g('attention.head_count_kv'), HEAD_DIM=g('attention.key_length'), ROPE_DIM=g('rope.dimension_count'),
@@ -125,9 +155,11 @@ def main():
     kv, T = read_header(path); arch = kv['general.architecture']; g = lambda k, d=None: kv.get(f'{arch}.{k}', d)
     if arch == 'qwen35' and kv.get('prism.hadamard.version') == 1: return ternary(path, name, kv, T, g)
     if arch == 'qwen35': return mixed(path, name, kv, T, g)
+    if arch == 'sensenova_loop': return sensenova(path, name, kv, T, g)
     if arch == 'inkling2_loop': return inkling(path, name, kv, T, g)
-    if arch == 'qwen4exp': return qwen4(path, name, kv, T, g)
-    if arch != 'qwen35moe': sys.exit(f'{arch}: no engine for this architecture yet (only qwen35, qwen35moe, qwen4exp and inkling2_loop)')
+    if arch == 'nemochonk': return nemochonk(path, name, kv, T, g)
+    if arch == 'qwen4exp': return qwen4(path, name, kv, T, g, mtp)
+    if arch != 'qwen35moe': sys.exit(f'{arch}: no engine for this architecture yet (only qwen35, qwen35moe, qwen4exp, sensenova_loop, inkling2_loop and nemochonk)')
     layers = g('block_count') - g('nextn_predict_layers', 0)
     dense, gu, dn, problems = set(), set(), set(), []
     block = lambda n: int(n.split('.')[1]) if n.startswith('blk.') else -1
