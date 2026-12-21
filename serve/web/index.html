@@ -18,6 +18,7 @@
     <button role="tab" id="tab-monitor" aria-controls="monitor" aria-selected="false">Monitor</button>
   </nav>
   <span class="grow"></span>
+  <select class="btn" id="model" aria-label="Model" hidden></select>
   <span class="pill" id="pill" data-state="wait" role="status"><i></i><span id="pill-text">Connecting…</span></span>
   <button class="btn" id="theme" type="button">Dark</button>
 </header>
@@ -35,9 +36,11 @@
       <div id="files" class="files"></div>
       <textarea id="input" rows="1" placeholder="Message the model" aria-label="Message"></textarea>
       <div class="row">
-        <button class="btn" id="attach" type="button">Add text files</button><input type="file" id="file" multiple hidden>
+        <button class="btn" id="attach" type="button">Add files</button><input type="file" id="file" multiple hidden>
+        <button class="btn" id="mic" type="button" hidden>Speak</button>
         <button class="btn" id="settings-btn" type="button" aria-expanded="false" aria-controls="settings">Settings</button>
         <label class="check"><input type="checkbox" id="think"> Think first</label>
+        <label class="check" id="ws-box" hidden><input type="checkbox" id="ws"> <span id="ws-name">Work in folder</span></label>
         <span class="grow"></span>
         <span class="muted small" id="meter"></span>
         <button class="btn primary" id="send" type="submit">Send</button>
@@ -47,6 +50,7 @@
         <div class="row">
           <label>Temperature<input id="s-temp" type="number" min="0" max="5" step="0.1" placeholder="Model default"></label>
           <label>Longest reply, in tokens<input id="s-max" type="number" min="1" step="1" placeholder="No limit"></label>
+          <label class="check" id="free-box" hidden><input type="checkbox" id="free"> Run commands and delete files without asking</label>
           <label>API key<input id="s-key" type="password" autocomplete="off" placeholder="Only if the server has one"></label>
         </div>
       </div>
@@ -57,7 +61,7 @@
 <main id="monitor" role="tabpanel" aria-labelledby="tab-monitor" hidden>
   <div class="page">
     <div class="row head">
-      <div><h1 id="m-model">–</h1><p class="muted" id="m-sub"></p></div>
+      <div><h1 id="m-model">–</h1><p class="muted" id="m-sub"></p><p class="muted" id="m-omni"></p></div>
       <span class="grow"></span>
       <button class="btn" id="unload" type="button" disabled>Unload model</button>
       <button class="btn primary" id="load" type="button" hidden>Load model</button>

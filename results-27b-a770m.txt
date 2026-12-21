@@ -1,0 +1,26 @@
+Three dense 27B models with the DFlash2 drafter on an A770M, 2026-12-20. CPU power limit 25 W, driver 32.0.101.8626, desktop on the same card.
+The drafter is Qwen3.8-27B-ASCII-Condensed-DFlash2-Q2_K_S-MIX for all three. Only the Condensed model has the vocabulary it was made for.
+
+A. Generating 300 greedy tokens after a short prompt, 16,384-token window, int8 cache (tok/s)
+   model                                      prompt   no drafts   3 drafts   7 drafts   text the same?
+   Qwen3.8-27B-ASCII-Condensed IQ4_XS         code     15.3        36.1       37.5       yes
+                                              prose    15.3        27.2       29.7       yes
+   Swift-1.5-Qwen3.8-27B IQ3_S                code     15.0        33.2       33.5       yes
+                                              prose    15.1        28.6       33.0       yes
+   Ternary-Bonsai-2-27B swift_unc PQ2_0       code     31.1        41.3       41.5       no, from one near-tie (below)
+                                              prose    31.2        35.1       32.6       no, from one near-tie (below)
+   Near-ties: without any drafting, reading the same text in another batch size swaps or narrows the same two words.
+     code: " L" 18.255, " order" 18.216 (batches: 18.223, 18.237)      prose: " as" 16.181, " around" 16.177 (batches of 128: 16.214, 16.196)
+
+B. Long context through the server, 20 locker codes hidden in the text, int8 keys and int4 values, with the drafter
+   model        window    in VRAM   text read   reading     recall     code at depth   story at depth
+   Condensed     65,536    45,056    58,218     260 tok/s   20 of 20   23.2 tok/s      10.3 tok/s   (7 drafts)
+   Swift-1.5     65,536    53,248    58,136     238 tok/s   20 of 20   23.0 tok/s      11.4 tok/s   (7 drafts)
+   swift_unc    131,072   131,072   114,046     239 tok/s   20 of 20   15.0 tok/s      12.5 tok/s   (7 drafts)
+
+C. Pictures (swift_unc with its vision encoder): all checks passed. Chat, follow-up and a tool call passed on the other two.
+
+D. What made the drafter fit and pay off
+   - The drafter's matrices stay in their own formats: 0.6 GiB with its buffers where it took 1.9 GiB as int8. It also drafts faster (7.5 ms a round, was 9.7).
+   - VRAM is taken in blocks of 256 MiB. In blocks of 1 GiB Windows moved 0.8 GiB of 13.1 GiB to system RAM; now 13.6 GiB stays in VRAM (src/diag_vram.cpp).
+   - 10 threads share each 16 rows of the output matrix in passes of 8 tokens: 1.7 ms, was 9.3 (src/bench_mixed.cpp --head).

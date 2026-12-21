@@ -1,7 +1,7 @@
 # balrog4arc design
 
 An inference engine for Intel Arc A770M / A770 16 GB, built as one module per model quant.
-Qwen3.6-35B-A3B runs today. Qwen4-35B-A3B is the main target.
+Qwen3.6-35B-A3B and Qwen4-35B-A3B run today, with seven other models (README.md, "Models"). Qwen4 was the main target.
 Blueprint: [qwen4_fast](https://github.com/chenwainuo/qwen4_fast) (Apache-2.0, read at commit `d0e0fcf`).
 Licensed under Apache-2.0. Everything we take or learn from other projects is listed in `third_party/NOTICE.txt`.
 
@@ -188,7 +188,7 @@ Scores are identical with and without. In a 262K window, ms per token (blank row
 With 1M cached, all in VRAM: int8 7.5 tok/s, int8/int4 9.0, tq2 9.9. With only 32K in VRAM, int8 gave 0.8.
 Limit: experts move out as the context grows, but their ranking comes from the profile and does not adapt to the conversation.
 
-## Qwen4 files (checked, not running yet)
+## Qwen4 files (checked; running since 2026-12-20, see results-qwen4-a770m.txt)
 
 | File | What is in it |
 |---|---|
@@ -290,7 +290,23 @@ event out. Two processes, so that a GPU failure leaves the page up to report it.
   a draft only if it is the token picked. That is the same distribution as without drafting.
 - **Control tokens in messages.** A file that contains `<|im_end|>` must not end the turn. The server marks such text, and the tokenizer
   then treats it as ordinary characters.
+- **Swapping.** One queue for all models, because the GPU does one reply at a time. The model used longest ago goes first. A conversation is
+  saved with its cache rows, its first checkpoint and its last three (src/keep.hpp). The tokens of all saved conversations are read when a
+  model starts, so finding the best match needs no large reads. A file counts only for the same model, cache format and context size.
 - **Tool calls** are parsed from the model's XML as it streams. A call that is cut off is never passed on as a call.
+
+## Images
+
+`bin/vision_qwen.dll` (src/vision_qwen.cpp) turns pixels into rows that take the place of token embeddings. The host loads it before the model,
+so the model sizes itself around the 0.21 GiB it keeps.
+
+- **Precision.** Matrices, queries and keys are fp16. With bf16 one token of a test photo had a cosine of 0.72 against the reference, because
+  attention scores reach 70 and bf16 keeps 8 bits. The softmax weights are bf16: they span more than fp16 can hold.
+- **Checked** against a numpy version of the same graph, which matches llama.cpp's CPU output. Seven images: mean cosine 0.9988 or better. The
+  worst single token is 0.81 (Qwen3.6, photo). Noise of a tenth of a colour step moves that same token in the reference too.
+- **Cache.** Each row gets an id made from the image's content, above all token ids. Matching, checkpoints and saved files then work unchanged.
+- **Positions.** An image's rows share one time and differ in row and column; text after it goes on from the longer side (M-RoPE).
+- **A trap.** Choosing registers at run time in a loop around `dpas` gave wrong results without any error. Those loops are now unrolled.
 
 ## Milestones
 
@@ -299,14 +315,18 @@ Each one has a pass condition. Speed is not claimed without a saved log.
 1. **Expert kernels. Done except IQ1_M**, which one layer needs. Correctness and spill conditions passed;
    the 250 GB/s condition did not (see above). Accepted because experts now cost about 3 ms of the
    16.7 ms per token that 60 tok/s allows.
-2. **Loader and arenas. Done on Qwen3.6**; to be repeated on Qwen4, now downloaded.
-3. **Correct plain decode. Done on Qwen3.6**, judged by probabilities rather than exact text (see above). Then Qwen4: pass if
-   it matches the published golden token IDs.
-4. **Fast plain decode.** Pass: over 60 tok/s. **Qwen3.6 passes at 72-81.** Qwen4 is still to be measured.
+2. **Loader and arenas. Done on Qwen3.6 and Qwen4.** Qwen4 fits 128K of int8 cache and its drafter in 13.67 GiB, with 117 of 10,240 experts in RAM.
+3. **Correct plain decode. Done on Qwen3.6**, judged by probabilities rather than exact text (see above). **Qwen4: done the same
+   way**, against llama.cpp's CPU build: KL 0.025-0.056 up to 4,096 tokens, perplexity 3.39 against 3.37. The golden token IDs were
+   not used; llama.cpp's probabilities are a stricter check.
+4. **Fast plain decode.** Pass: over 60 tok/s. **Qwen3.6 passes at 72-81. Qwen4 fails at 42** (59 with 3 drafts on code). A pass of one
+   token sums to 18.8 ms in its parts and takes 21-23 ms whole; launching its many small kernels costs 2.2 ms of CPU time. Fewer, larger
+   kernels for the hyper-connections are the next step.
 5. **XMX prefill. Built.** Accuracy matches the 4-token path, and it is 7x faster over 126K tokens. The llama.cpp speed on this
    machine is not logged yet, so the original pass condition is open.
 6. **DFlash2 drafting. Built for Bonsai Loop4**, 48% faster over seven prompts. Pass: token-for-token identical to plain greedy decode.
-   Five of seven are; the other two part at a near-tie that batch size alone also flips. Still to do for Qwen4.
+   Five of seven are; the other two part at a near-tie that batch size alone also flips. **Qwen4 with its DFlash2 pack: identical
+   text with and without drafts** on both test prompts; 150 tok/s with drafting was not reached.
 7. **Server. Built** (serve/), with a chat page and a monitor. Pass condition set afterwards: a coding tool finishes a real task with it.
    opencode did, twice (results-server-a770m.txt).
 

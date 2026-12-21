@@ -6,7 +6,7 @@
 #else
 #define B4A_EXPORT __attribute__((visibility("default")))
 #endif
-#define B4A_API_VERSION 9
+#define B4A_API_VERSION 11
 
 typedef struct { int api; const char *name, *arch, *signature; int vocab; } B4aInfo;
 typedef struct {
@@ -20,6 +20,7 @@ typedef struct {
     int fixed_experts;       /* 1 = leave unused cache empty instead of keeping experts in it until the context needs it */
     const char *mtp;         /* GGUF with the MTP draft layer or a DFlash2 drafter, or NULL */
     int batch;               /* tokens per pass when reading a prompt: a multiple of 32 up to 2048, or 0 to read 4 at a time */
+    double vram_try_gib;     /* VRAM use that worked last time: the first try, to save the steps down to it; 0 = none */
 } B4aOptions;
 typedef struct B4aEngine B4aEngine;
 typedef struct B4aMark B4aMark; /* a checkpoint */
@@ -58,6 +59,14 @@ typedef struct {
     int (*rewind)(B4aEngine *, B4aMark *, char *err, int err_len);
     void (*unmark)(B4aMark *);
     void (*status)(B4aEngine *, B4aStatus *);
+    /* For keeping checkpoints in files. pack: the checkpoint as a small header and its data, both valid until unmark.
+       unpack: a checkpoint from such a header, with room for `size` bytes of data that the caller then fills in (where: *data).
+       NULL when the header does not fit this engine. The caller makes sure that model, cache format and context are the same. */
+    void (*pack)(B4aMark *, const void **head, uint64_t *head_size, const void **data, uint64_t *size);
+    B4aMark *(*unpack)(B4aEngine *, const void *head, uint64_t head_size, void **data, uint64_t size, char *err, int err_len);
+    /* For images: like read (n a multiple of 32), or up to 4 tokens, without a prediction. A token below 0 stands for row -1 - token of `rows`,
+       which is used in place of its embedding. at: each token's three positions (time, row, column). then: the position of the token after them. */
+    int (*feed)(B4aEngine *, const int *tokens, int n, const float *rows, const int *at, int then, char *err, int err_len);
 } B4aModule;
 
 /* Every module exports: const B4aModule *b4a_module(void); */

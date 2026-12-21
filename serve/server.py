@@ -1,14 +1,17 @@
 """Local server for balrog4arc: a chat page with a monitor, and an OpenAI-compatible API that coding harnesses can use.
 
-The engine runs as a separate process (balrog.exe --serve), so a GPU failure never takes the server down with it.
-Needs Python 3.10+ and jinja2. Nothing here talks to any other machine.
+Each model runs as a separate process (balrog.exe --serve), so a GPU failure never takes the server down with it. With --models FILE the server
+offers several. A request for one that is not loaded waits for the running reply, then the models swap. Conversations go to files meanwhile.
+Needs Python 3.10+ and jinja2, and Pillow to read images. Nothing here talks to any other machine.
 """
-import argparse, codecs, collections, ctypes, datetime, hmac, json, os, pathlib, queue, random, re, select, socket, subprocess, sys, threading, time, uuid, webbrowser
+import argparse, base64, codecs, collections, contextlib, ctypes, datetime, email.parser, email.policy, hmac, json, os, pathlib, queue, random, re, select, signal, socket, subprocess, sys, threading, time, uuid, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-import jinja2
+import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+import omni, pictures, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -17,6 +20,7 @@ WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js"
        "/web/favicon.svg": ("favicon.svg", "image/svg+xml"), "/web/fonts/outfit-latin-wght.woff2": ("fonts/outfit-latin-wght.woff2", FONT), "/web/fonts/outfit-latin-ext-wght.woff2": ("fonts/outfit-latin-ext-wght.woff2", FONT)}
 BODY_LIMIT = 64 << 20
 QUIET = ":no-think"  # added to the model name: answer without thinking. Harnesses can use it for titles and summaries
+RESET = "Windows had to restart the graphics driver"
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -50,6 +54,12 @@ class Sensors:
         h = (ctypes.c_void_p * n.value)()
         return [] if f(*a, ctypes.byref(n), h) else [ctypes.c_void_p(x) for x in h]
 
+    def free_gib(self):
+        b = (ctypes.c_uint64 * 8)()
+        if not self.devices or not self.devices[0]["mem"]: return 0
+        ctypes.cast(b, ctypes.POINTER(ctypes.c_uint32))[0] = 0x1E
+        return 0 if self.z.zesMemoryGetState(self.devices[0]["mem"][0], ctypes.byref(b)) else b[3] / 2**30
+
     def rate(self, key, fn, handle):  # both counters are {value, time in microseconds}
         b = (ctypes.c_uint64 * 2)()
         if getattr(self.z, fn)(handle, ctypes.byref(b)): return None
@@ -78,30 +88,33 @@ class Sensors:
 
 class Engine:
     def __init__(self, args):
-        self.args, self.lock = args, threading.RLock()
-        self.proc, self.state, self.error = None, "stopped", ""  # stopped, loading, ready, failed
+        self.args, self.lock, self.name = args, threading.RLock(), args.name or pathlib.Path(args.model).stem
+        self.proc, self.state, self.error = None, "stopped", ""  # stopped, loading, ready, unloading, failed
+        self.fitted, self.held, self.used = 0.0, False, 0.0  # held: unloaded by hand, so requests do not bring it back. fitted: the VRAM use that last worked
         self.info, self.status, self.live = {}, {}, {}
-        self.waiting, self.turn = collections.deque(), threading.Condition()
         self.ids, self.log = iter(range(1, 1 << 62)), collections.deque(maxlen=200)
         self.write_total, self.read_rate = 0, 0.0  # tokens written so far; speed of the latest batch read
-        self.started, self.template = 0.0, None
+        self.started, self.template, self.ink, self.efforts = 0.0, None, False, False
 
     def command(self):
         a = self.args
         c = [str(ROOT / "bin" / "balrog.exe"), a.model, "--serve", "-c", str(a.context), "--batch", str(a.batch), "--kv", a.kv, "--checkpoints", str(a.checkpoints), "--park-gib", str(a.park_gib)]
         if a.mtp: c += ["--mtp", a.mtp, "--draft", str(a.draft)]
+        if a.mmproj: c += ["--mmproj", a.mmproj, "--image-tokens", str(a.image_tokens)]
         if a.kv_in_vram: c += ["--kv-in-vram", str(a.kv_in_vram)]
         if a.vram_gib: c += ["--vram-gib", str(a.vram_gib)]
+        elif self.fitted: c += ["--vram-try", f"{self.fitted + 0.2:.2f}"]
+        if a.keep_gib: c += ["--keep-dir", str(a.keep_dir), "--keep-gib", str(a.keep_gib)]
         return c
 
     def start(self):
         with self.lock:
-            if self.state in ("loading", "ready"): return
+            if self.state in ("loading", "ready", "unloading"): return
             env = dict(os.environ, ZES_ENABLE_SYSMAN="1", UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS="1")
             base = pathlib.Path(os.environ.get("ONEAPI_ROOT", r"C:\Program Files (x86)\Intel\oneAPI"))
             libs = [base / p for p in ("compiler/2025.3/bin", "2025.3/bin", "umf/latest/bin", "tcm/latest/bin", "tbb/latest/bin")]
             env["PATH"] = os.pathsep.join([str(p) for p in libs if p.is_dir()] + [env.get("PATH", "")])
-            self.state, self.error, self.info, self.status, self.started = "loading", "", {}, {}, time.time()
+            self.state, self.error, self.status, self.started, self.held = "loading", "", {}, time.time(), False
             self.log.clear()
             try:
                 self.proc = subprocess.Popen(self.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, creationflags=HIDDEN | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
@@ -111,15 +124,21 @@ class Engine:
             threading.Thread(target=self.hear, args=(self.proc,), daemon=True).start()
             threading.Thread(target=self.errors, args=(self.proc,), daemon=True).start()
 
-    def stop(self):
+    def stop(self, hold=False):
+        """Unloads the model. Returns when its memory is free; saving long conversations first can take a while."""
         with self.lock:
             p = self.proc
+            if hold: self.held = True
             if not p or p.poll() is not None: return
-            self.state = "stopped"
+            self.state = "unloading"
             try: self.send(b"quit\n")
             except OSError: pass
-        try: p.wait(30)
-        except subprocess.TimeoutExpired: p.kill()
+        try: p.wait(600)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(30)
+        with self.lock:
+            if p is self.proc and self.state == "unloading": self.state = "stopped"
 
     def send(self, data):
         with self.lock:
@@ -140,16 +159,20 @@ class Engine:
             ev = m["ev"]
             if ev == "ready":
                 m["name"], source = bytes.fromhex(m["name"]).decode("utf8", "replace"), bytes.fromhex(m.pop("template")).decode("utf8")
-                try: self.template, self.info, self.state = compile_template(source), m, "ready"
+                try:
+                    if self.args.template: source = pathlib.Path(self.args.template).read_text("utf8")
+                    self.template, self.ink, self.info, self.efforts = compile_template(source), INK in source, m, "('xhigh', 'high', 'low', 'off')" in source
+                    with self.lock:
+                        if self.state == "loading": self.state = "ready"
                 except jinja2.TemplateError as x:
                     why = f"the model's chat template does not compile: {x}"
                     self.send(b"quit\n")
-            elif ev == "status": self.status = m
+            elif ev == "status": self.status, self.fitted = m, m["vram_gib"]
             elif ev == "fatal": why = bytes.fromhex(m["hex"]).decode("utf8", "replace"); continue  # the waiting request hears of it below
             if q := self.live.get(m.get("id")): q.put(m)
         code = p.wait()
         if p is not self.proc: return
-        if self.state != "stopped":
+        if self.state not in ("stopped", "unloading"):
             time.sleep(0.2)
             tail = [s for s in self.log if s.startswith(("ERROR", "REFUSED"))]
             self.error = (why or (tail[-1] if tail else f"the engine stopped without a message (exit code {code})")) + driver_resets(self.started)
@@ -172,21 +195,16 @@ class Engine:
         if m["ev"] != "count": raise self.down()
         return m["n"]
 
-    def generate(self, prompt, p, gone, rec):
-        """Yields the engine's events for one reply. Requests take turns in the order they came. gone(): has the client left?"""
-        me, i, q = object(), next(self.ids), queue.Queue()
+    def generate(self, prompt, p, images, gone, rec):
+        """Yields the engine's events for one reply. gone(): has the client left? App.generate makes requests take turns."""
+        i, q = next(self.ids), queue.Queue()
         sent = done = False
-        with self.turn: self.waiting.append(me)
         try:
-            with self.turn:
-                while self.waiting[0] is not me:
-                    self.turn.wait(0.5)
-                    if gone(): return
             if self.state != "ready": raise self.down()
             rec["state"], rec["begun"], self.live[i] = "reading", time.time(), q
             b = prompt.encode("utf8", "replace")
-            head = "gen %d %d %g %d %g %g %g %g %d %d %d\n" % (i, p["max"], p["temperature"], p["top_k"], p["top_p"], p["min_p"], p["presence"], p["frequency"], p["seed"], p["cold"], len(b))
-            try: self.send(head.encode() + b)
+            head = "gen %d %d %g %d %g %g %g %g %d %d %d %d\n" % (i, p["max"], p["temperature"], p["top_k"], p["top_p"], p["min_p"], p["presence"], p["frequency"], p["seed"], p["cold"], len(b), len(images))
+            try: self.send(b"".join([head.encode(), b, *(x for k, w, h, px in images for x in (b"%s %d %d\n" % (k.encode(), w, h), px))]))
             except OSError: raise ApiError(503, "the engine stopped")
             sent, beat, seen, step, utf = True, time.time(), 0, time.time(), codecs.getincrementaldecoder("utf8")("replace")
             while True:
@@ -217,6 +235,7 @@ class Engine:
                 elif ev == "end":
                     done = True
                     if m["reason"] == "too_long": raise ApiError(400, f"this prompt is {m['prompt']:,} tokens, but the context is {m['context']:,}", "context_length_exceeded")
+                    if m["reason"] == "images": raise ApiError(400, "this model's chat template does not place images")
                     if m["reason"] == "empty": raise ApiError(400, "the prompt is empty")
                     m["text"] = utf.decode(b"", True)
                 yield m
@@ -232,9 +251,6 @@ class Engine:
                 except OSError: pass
             self.live.pop(i, None)
             self.read_rate = 0.0
-            with self.turn:
-                self.waiting.remove(me)
-                self.turn.notify_all()
 
 
 def driver_resets(since):
@@ -243,15 +259,27 @@ def driver_resets(since):
     q = f"*[System[Provider[@Name='Display'] and EventID=4101 and TimeCreated[@SystemTime>='{t}']]]"
     try: out = subprocess.run(["wevtutil", "qe", "System", "/q:" + q, "/c:1", "/f:text"], capture_output=True, timeout=20, creationflags=HIDDEN).stdout
     except (OSError, subprocess.SubprocessError): return ""
-    return ". Windows had to restart the graphics driver: check the machine before starting the engine again" if out.strip() else ""
+    return ". " + RESET + ": check the machine before starting the engine again" if out.strip() else ""
 
 
 # ---------------------------------------------------------------- from messages to a prompt, and back
 
+class Generation(jinja2.ext.Extension):
+    """{% generation %} marks the model's own words for training. Here it only passes them on."""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        next(parser.stream)
+        return parser.parse_statements(["name:endgeneration"], drop_needle=True)
+
+
+INK = "<|content_invoke_tool_json|>"  # in the chat template of Inkling, which marks everything with control tokens
+
+
 def compile_template(source):
     def fail(m): raise ApiError(400, m)
-    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
-    env.filters["tojson"] = lambda v, indent=None, **_: json.dumps(v, ensure_ascii=False, indent=indent)
+    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", Generation])
+    env.filters["tojson"] = lambda v, indent=None, separators=None, sort_keys=False, **_: json.dumps(v, ensure_ascii=False, indent=indent, separators=separators, sort_keys=sort_keys)
     env.globals["raise_exception"] = fail
     env.globals["strftime_now"] = lambda f: datetime.datetime.now().strftime(f)
     return env.from_string(source)
@@ -266,25 +294,94 @@ def plain(v):
     return v
 
 
-def clean_messages(messages):
+class Media:
+    """What becomes of the pictures, recordings and videos in a message. A model with its own vision encoder gets pictures as they are;
+    everything else the omni model turns into words. With check=True nothing is converted, only obvious mistakes are found."""
+
+    def __init__(self, e, helper, check=False):
+        self.own, self.most, self.helper, self.check, self.images = bool(e.args.mmproj), e.args.image_tokens, helper, check, []
+
+    def need(self, what):
+        if not self.helper: raise ApiError(400, f"this model cannot take {what}: no vision encoder or omni model is set up for it", "no_" + what)
+
+    def image(self, url, hint):
+        if self.own:
+            if self.check: pictures.decode(url)
+            else: self.images.append(pictures.load(url, self.most))
+            return [{"type": "image"}]
+        self.need("images")
+        if self.check:
+            pictures.decode(url)
+            return []
+        return [{"type": "text", "text": "[A picture is attached. A helper model describes it like this: " + self.helper.see(url, hint) + "]"}]
+
+    def audio(self, v, alone):
+        self.need("audio")
+        raw = omni.media(v, "input_audio")
+        if self.check: return []
+        said = self.helper.hear(raw)
+        return [{"type": "text", "text": said if alone and said else f"[A recording is attached. It says: {said or 'nothing that could be understood'}]"}]
+
+    def video(self, v, hint):
+        self.need("video")
+        raw = omni.media(v, "input_video")
+        if self.check: return []
+        if not self.own: return [{"type": "text", "text": "[A video is attached. A helper model describes it like this: " + self.helper.watch(raw, hint) + "]"}]
+        shots, said, length = self.helper.frames(raw, 8)
+        out = [{"type": "text", "text": f"[A video of {length:.0f} seconds is attached, as {len(shots)} pictures."}]
+        for at, url in shots: out += [{"type": "text", "text": f"At {at:.0f} s:"}, *self.image(url, hint)]
+        return out + [{"type": "text", "text": (f"What is said in it: {said}" if said else "Nothing is said in it.") + "]"}]
+
+
+def needs_helper(messages, e):
+    """Is there anything in the messages that the omni model has to turn into words first?"""
+    kinds = {x.get("type") for m in messages or [] if isinstance(m, dict) and isinstance(m.get("content"), list) for x in m["content"] if isinstance(x, dict)}
+    return bool(kinds & {"input_audio", "input_video", "video_url"} or (not e.args.mmproj and kinds & {"image_url", "input_image", "image"}))
+
+
+def clean_messages(messages, see=None):
+    """Messages as the template wants them. see: what to do with pictures, recordings and videos."""
     if not isinstance(messages, list) or not messages: raise ApiError(400, "messages must be a non-empty list")
     out, system = [], []
     for m in messages:
         if not isinstance(m, dict) or m.get("role") not in ("system", "developer", "user", "assistant", "tool", "function"): raise ApiError(400, "each message needs a role: system, developer, user, assistant or tool")
         c = m.get("content")
         if isinstance(c, list):
-            parts = []
+            parts, mixed = [], []
+            hint = "\n".join(x["text"] for x in c if isinstance(x, dict) and isinstance(x.get("text"), str))
             for x in c:
-                if isinstance(x, str): parts.append(x)
+                kind = x.get("type") if isinstance(x, dict) else None
+                if kind in ("image_url", "input_image", "input_audio", "input_video", "video_url") or (kind == "image" and "image" in x):
+                    if m["role"] in ("system", "developer"): raise ApiError(400, "images, audio and video cannot be in a system message")
+                    if not see: raise ApiError(400, "only text can be used here")
+                    try:
+                        if kind == "input_audio": new = see.audio(x["input_audio"] if "input_audio" in x else x, len(c) == 1)
+                        elif kind in ("input_video", "video_url"): new = see.video(x.get(kind, x), hint)
+                        else:
+                            u = x.get("image_url", x.get("image"))
+                            new = see.image(u.get("url") if isinstance(u, dict) else u, hint)
+                    except (pictures.BadImage, omni.OmniError) as e: raise ApiError(400, str(e))
+                    for n in new:
+                        if n["type"] == "text":
+                            parts.append(n["text"])
+                            continue
+                        if parts: mixed.append({"type": "text", "text": "\n".join(parts)})
+                        mixed.append(n)
+                        parts = []
+                elif isinstance(x, str): parts.append(x)
                 elif isinstance(x, dict) and isinstance(x.get("text"), str): parts.append(x["text"])
                 elif isinstance(x, dict) and x.get("type") == "refusal": parts.append(str(x.get("refusal", "")))
-                else: raise ApiError(400, "this model reads text only: images, audio and files are not supported")
+                else: raise ApiError(400, "content parts can be text, images, input_audio and input_video; files are not supported")
             c = "\n".join(parts)
+            if mixed: c = mixed + ([{"type": "text", "text": c}] if c else [])
         elif c is not None and not isinstance(c, str): raise ApiError(400, "content must be text or a list of text parts")
         if m["role"] in ("system", "developer"):  # the template takes them only at the start
             system.append(c or "")
             continue
         r = {"role": "tool" if m["role"] == "function" else m["role"], "content": c or ""}
+        if r["role"] == "tool":
+            for k in ("tool_call_id", "name"):
+                if isinstance(m.get(k), str): r[k] = m[k]
         if m["role"] == "assistant":
             think = m.get("reasoning_content", m.get("reasoning"))
             if isinstance(think, str): r["reasoning_content"] = think
@@ -296,7 +393,7 @@ def clean_messages(messages):
                 if isinstance(a, str):
                     try: a = json.loads(a)
                     except ValueError: a = {"arguments": a}
-                calls.append({"function": {"name": f["name"], "arguments": a if isinstance(a, dict) else {"arguments": a}}})
+                calls.append(({"id": t["id"]} if isinstance(t.get("id"), str) else {}) | {"function": {"name": f["name"], "arguments": a if isinstance(a, dict) else {"arguments": a}}})
             if calls: r["tool_calls"] = calls
         out.append(r)
     if not out: raise ApiError(400, "there is no user message")
@@ -379,20 +476,168 @@ class Parser:
         return {"index": self.calls, "id": "call_" + uuid.uuid4().hex[:24], "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
 
 
+class InkParser:
+    """The same for Inkling. The engine passes its control tokens on as U+F8FF and their name."""
+    MARK, KINDS = re.compile("\uf8ff<\\|([a-z0-9_]+)\\|>"), {"content_thinking": "reasoning", "content_text": "content", "content_invoke_tool_json": "call"}
+
+    OPEN = "<|message_model|><|content_text|>"
+
+    def __init__(self, tools, stops, raw=False, opened=False):
+        self.kind, self.buf, self.stops, self.stopped, self.calls, self.tools, self.raw = "content" if raw or opened else None, "", [s for s in stops if s], False, 0, {t["function"]["name"] for t in tools}, raw
+
+    def feed(self, text, last=False):
+        out = []
+        self.buf += text
+        while not self.stopped:
+            m = self.MARK.search(self.buf)
+            body = self.buf[:m.start()] if m else self.buf
+            if self.kind == "call":
+                if not m and not last: break
+                out.append(self.call(body))
+            elif self.kind:
+                stops = self.stops if self.kind == "content" else []
+                if hit := min(((i, s) for s in stops if (i := body.find(s)) >= 0), default=None): body, self.stopped = body[:hit[0]], True
+                elif not m and not last:  # hold back what may be the start of a mark or a stop text
+                    cut = body.rfind("\uf8ff")
+                    keep = max([len(body) - cut if cut >= 0 else 0] + [k for s in stops for k in range(1, min(len(s), len(body) + 1)) if body.endswith(s[:k])])
+                    body = body[:len(body) - keep]
+                    if body: out.append((self.kind, body))
+                    self.buf = self.buf[len(body):]
+                    break
+                if body: out.append((self.kind, body))
+            if not m:
+                if last or self.stopped: self.buf = ""
+                break
+            self.buf = self.buf[m.end():]
+            if not self.raw: self.kind = self.KINDS.get(m[1])  # between a message's start and its kind is only a name
+        return out
+
+    def call(self, raw):
+        try:
+            v = json.loads(raw)
+            name, args = v["name"], v.get("args", {})
+            if name not in self.tools or not isinstance(args, dict): raise ValueError
+        except (ValueError, KeyError, TypeError, AttributeError): return "content", raw  # cut off, or no tool of ours: never run
+        self.calls += 1
+        return "call", {"index": self.calls - 1, "id": "call_" + uuid.uuid4().hex[:24], "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+
+
 # ---------------------------------------------------------------- HTTP
 
 class App:
-    def __init__(self, args):
-        self.args, self.engine, self.records, self.sensors = args, Engine(args), collections.deque(maxlen=100), Sensors()
-        self.samples, self.name = collections.deque(maxlen=900), args.name or pathlib.Path(args.model).stem
+    def __init__(self, args, models):
+        self.args, self.engines, self.records, self.sensors = args, [Engine(m) for m in models], collections.deque(maxlen=100), Sensors()
+        self.engine = self.engines[0]  # the one used last
+        self.samples, self.waiting, self.turn = collections.deque(maxlen=900), collections.deque(), threading.Condition()
+        self.space = workspace.Workspace(args.workspace, pathlib.Path(args.keep_dir or HERE.parent / "cache") / "undo", args.skills) if args.workspace else None
+        self.omni = omni.Omni(args.llama_server, args.omni, args.omni_mmproj, args.omni_device, free=self.sensors.free_gib) if args.omni else None
         threading.Thread(target=self.sample, daemon=True).start()
 
+    def pick(self, name):
+        """The engine for the model a request names. With one model, any name will do."""
+        name = str(name or "").removesuffix(QUIET)
+        for e in self.engines:
+            if name == e.name: return e
+        if not name or len(self.engines) == 1: return self.engine
+        raise ApiError(404, f"there is no model named {name}. There is: " + ", ".join(e.name for e in self.engines), "model_not_found")
+
+    @contextlib.contextmanager
+    def helper(self):
+        """The omni model, to use at once when it runs on the CPU. On the GPU it takes turns with the replies."""
+        if not self.omni: raise ApiError(501, "no omni model is set up, so this server cannot hear or speak", "no_omni")
+        if self.omni.running() and self.omni.where == "cpu":
+            yield self.omni
+            return
+        me = object()
+        with self.turn:
+            self.waiting.append(me)
+            while self.waiting[0] is not me: self.turn.wait(0.5)
+        try: yield self.omni
+        finally:
+            with self.turn:
+                self.waiting.remove(me)
+                self.turn.notify_all()
+
+    def generate(self, e, build, gone, rec):
+        """Waits for its turn, loads the model if needed, and yields the events of one reply. The GPU does one reply at a time, in the order
+        they were asked for. build() makes the prompt, once the model is there. Without it the model is only loaded."""
+        me, beat = object(), time.time()
+        with self.turn: self.waiting.append(me)
+        try:
+            while True:
+                with self.turn:
+                    if self.waiting[0] is not me: self.turn.wait(0.5)
+                    first = self.waiting[0] is me
+                if gone(): return
+                if first: break
+                if time.time() - beat > 8:
+                    beat = time.time()
+                    yield {"ev": "beat"}
+            for _ in self.bring(e, rec, build is None):
+                if gone(): return
+                if time.time() - beat > 8:
+                    beat = time.time()
+                    yield {"ev": "beat"}
+            self.engine, e.used = e, time.time()
+            if build: yield from e.generate(*build(), gone, rec)
+        finally:
+            with self.turn:
+                self.waiting.remove(me)
+                self.turn.notify_all()
+
+    def bring(self, e, rec, asked):
+        """Loads e, and unloads others when they do not fit beside it, the one used longest ago first. Yields while it waits.
+        asked: a person pressed Load, so a model that failed or was unloaded by hand may start again."""
+        def pause():
+            time.sleep(0.2)
+            return None
+        while e.state == "unloading": yield pause()
+        if e.state == "ready": return
+        if not asked:
+            if e.state == "failed" or (e.held and e.state == "stopped"): raise e.down()
+            if any(o.state == "failed" and RESET in o.error for o in self.engines): raise ApiError(503, "no model is loaded automatically after a graphics driver restart: check the machine, then load one by hand", "engine_failed")
+        rec["state"], self.engine = "loading", e
+        if self.omni and self.omni.device == "gpu":  # first, so that the model sizes itself around it
+            try: self.omni.start()
+            except omni.OmniError as x: print(x, file=sys.stderr, flush=True)
+        elif self.omni and self.omni.where == "gpu": self.omni.stop()  # it comes back when needed, where there is room then
+        while e.state != "loading":
+            others = sorted((o for o in self.engines if o is not e and o.state in ("loading", "ready", "unloading")), key=lambda o: o.used)
+            if any(o.state != "ready" for o in others): yield pause()
+            elif not others or (e.args.vram_gib and self.sensors.free_gib() >= e.args.vram_gib + 1): e.start(); break
+            else:
+                t = threading.Thread(target=others[0].stop)
+                t.start()
+                while t.is_alive(): yield pause()
+        while e.state == "loading": yield pause()
+        beside = [o for o in self.engines if o is not e and o.state == "ready"]
+        if e.state == "failed" and beside and RESET not in e.error:  # it did not fit beside the others after all
+            for o in beside:
+                t = threading.Thread(target=o.stop)
+                t.start()
+                while t.is_alive(): yield pause()
+            e.start()
+            while e.state == "loading": yield pause()
+        if e.state != "ready": raise e.down()
+
+    def load(self, e):
+        def work():
+            try:
+                for _ in self.generate(e, None, lambda: False, {}): pass
+            except ApiError as x: print(x.message, file=sys.stderr, flush=True)
+        threading.Thread(target=work, daemon=True).start()
+
+    def close(self):
+        ts = [threading.Thread(target=e.stop) for e in (*self.engines, *([self.omni] if self.omni else []))]
+        for t in ts: t.start()
+        for t in ts: t.join()
+
     def sample(self):
-        e, w0, t0 = self.engine, 0, time.time()
+        w0, t0 = 0, time.time()
         while True:
             time.sleep(1)
-            t, w = time.time(), e.write_total
-            s = {"t": round(t, 2), "read": round(e.read_rate, 1), "write": round((w - w0) / (t - t0), 1)}
+            t, w = time.time(), sum(e.write_total for e in self.engines)
+            s = {"t": round(t, 2), "read": round(max(e.read_rate for e in self.engines), 1), "write": round((w - w0) / (t - t0), 1)}
             try: s.update(self.sensors.read())
             except OSError: pass
             self.samples.append(s)
@@ -403,8 +648,8 @@ class App:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi: raise ApiError(400, f"{key} must be a number from {lo} to {hi}")
         return v
 
-    def sampling(self, b):
-        i, a, n = self.engine.info, self.args, self.number
+    def sampling(self, b, e):
+        i, a, n = e.info, e.args, self.number
         most = b.get("max_completion_tokens") if b.get("max_completion_tokens") is not None else b.get("max_tokens")
         if most is not None and (isinstance(most, bool) or not isinstance(most, int)): raise ApiError(400, "max_tokens must be a whole number")
         if b.get("n") not in (None, 1): raise ApiError(400, "n must be 1")
@@ -421,19 +666,23 @@ class App:
         if not isinstance(s, list) or not all(isinstance(x, str) for x in s) or len(s) > 16: raise ApiError(400, "stop must be text, or up to 16 texts")
         return s
 
-    def prompt(self, b):
-        if self.engine.template is None or self.engine.state != "ready": raise self.engine.down()
+    def prompt(self, b, e, check=False):
+        if e.template is None: raise e.down()
         tools = b.get("tools") or []
         if not isinstance(tools, list) or not all(isinstance(t, dict) and isinstance(t.get("function"), dict) and isinstance(t["function"].get("name"), str) for t in tools): raise ApiError(400, "tools must be a list of functions with names")
         if b.get("tool_choice") == "none": tools = []
         kw = b.get("chat_template_kwargs")
         kw = kw if isinstance(kw, dict) else {}
         think = kw.get("enable_thinking")
-        if think is None: think = not self.args.no_think and b.get("reasoning_effort") not in ("none", "minimal") and not str(b.get("model", "")).endswith(QUIET)
+        if think is None: think = not e.args.no_think and b.get("reasoning_effort") not in ("none", "minimal") and not str(b.get("model", "")).endswith(QUIET)
         more = {"preserve_thinking": True} if kw.get("preserve_thinking") else {}
-        try: text = self.engine.template.render(messages=plain(clean_messages(b.get("messages"))), tools=plain(tools) or None, add_generation_prompt=True, enable_thinking=bool(think), **more)
+        if e.ink: more["reasoning_effort"] = b.get("reasoning_effort") if think and b.get("reasoning_effort") in ("minimal", "low", "medium", "high", "xhigh", "max") else 0.9 if think else "none"
+        if e.efforts and think and (much := {"low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh"}.get(str(b.get("reasoning_effort")))): more["reasoning_effort"] = much  # Qwen4
+        see = Media(e, self.omni, check)
+        try: text = e.template.render(messages=plain(clean_messages(b.get("messages"), see)), tools=plain(tools) or None, add_generation_prompt=True, enable_thinking=bool(think), **more)
         except jinja2.TemplateError as x: raise ApiError(400, f"the chat template rejected these messages: {x}")
-        return text, bool(think), tools
+        if e.ink and not think and not tools: text += InkParser.OPEN  # it thinks even at effort 0, unless its text has already begun
+        return text, bool(think), tools, see.images
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -495,18 +744,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/monitor": path = "/"
         if path in WEB:
             name, kind = WEB[path]
-            policy = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+            policy = "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
             return self.reply(200, (HERE / "web" / name).read_bytes(), kind, (("Content-Security-Policy", policy),))
         if path in ("/health", "/v1/health"): return self.reply(200 if e.state == "ready" else 503, {"status": "ok" if e.state == "ready" else e.state})
         if path in ("/v1/models", "/models"):
-            ctx = app.args.context
-            return self.reply(200, {"object": "list", "data": [{"id": name, "object": "model", "created": int(e.started), "owned_by": "balrog4arc", "context_length": ctx, "max_model_len": ctx, "meta": {"n_ctx": ctx, "n_ctx_train": e.info.get("trained_context")}} for name in (app.name, app.name + QUIET)]})
+            row = lambda o, name: {"id": name, "object": "model", "created": int(o.started), "owned_by": "balrog4arc", "state": "loaded" if o.state == "ready" else "not-loaded", "context_length": o.args.context, "max_model_len": o.args.context,
+                                   "meta": {"n_ctx": o.args.context, "n_ctx_train": o.info.get("trained_context")}}
+            return self.reply(200, {"object": "list", "data": [row(o, name) for o in app.engines for name in (o.name, o.name + QUIET)]})
+        if path == "/api/tools": return self.reply(200, self.app.space.about() if self.app.space else {"folder": None, "tools": [], "system": ""})
         if path == "/api/state":
             m = re.search(r"(?:^|&)since=([0-9.]{1,20})(?:&|$)", urlsplit(self.path).query)
             since = float(m[1]) if m and m[1].count(".") < 2 and m[1] != "." else 0
             rows = [{k: v for k, v in r.items() if k not in ("input", "output")} for r in reversed(list(app.records))]
-            return self.reply(200, {"now": time.time(), "model": app.name, "state": e.state, "error": e.error, "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": app.args.context,
-                                    "kv": app.args.kv, "draft": app.args.draft if app.args.mtp else 0, "queued": max(0, len(e.waiting) - 1), "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
+            return self.reply(200, {"now": time.time(), "model": e.name, "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
+                                    "kv": e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "vision": bool(o.args.mmproj or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.space.root) if app.space else None, "queued": max(0, len(app.waiting) - 1), "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
         if path.startswith("/api/requests/"):
             for r in list(app.records):
                 if r["id"] == path.rsplit("/", 1)[1]: return self.reply(200, r)
@@ -532,16 +783,67 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(b, dict): raise ApiError(400, "the request must be a JSON object")
         return b
 
+    @staticmethod
+    def voice(v):
+        v = v.get("voice") if isinstance(v, dict) else v
+        return "male" if v in ("male", "echo", "onyx", "fable", "ash", "ballad", "verse", "cedar") else "female"
+
+    def form(self):
+        """The fields of a multipart form."""
+        n = self.headers.get("Content-Length", "")
+        if not n.isdigit() or int(n) > BODY_LIMIT: raise ApiError(413, "the request is too large, or has no Content-Length")
+        raw = b"Content-Type: " + self.headers.get("Content-Type", "").encode("latin1") + b"\r\n\r\n" + self.rfile.read(int(n))
+        m = email.parser.BytesParser(policy=email.policy.HTTP).parsebytes(raw)
+        if not m.is_multipart(): raise ApiError(400, "send the recording as multipart/form-data")
+        return {p.get_param("name", header="content-disposition"): p.get_payload(decode=True) for p in m.iter_parts()}
+
+    def sounds(self, path):
+        """Speech to text, text to speech, and videos taken apart for the chat page."""
+        app = self.app
+        try:
+            if path == "/v1/audio/transcriptions":
+                f = self.form()
+                if not f.get("file"): raise ApiError(400, "the form needs a file")
+                with app.helper() as h: text = h.hear(f["file"])
+                if (f.get("response_format") or b"").decode("utf8", "replace").strip() == "text": return self.reply(200, text.encode("utf8"), "text/plain; charset=utf-8")
+                return self.reply(200, {"text": text})
+            b = self.body()
+            if path == "/v1/audio/speech":
+                text, kind = b.get("input"), b.get("response_format") or "wav"
+                if not isinstance(text, str) or not text.strip() or len(text) > 20000: raise ApiError(400, "input must be a text of up to 20,000 characters")
+                kinds = {"wav": ("audio/wav", []), "mp3": ("audio/mpeg", ["-f", "mp3"]), "flac": ("audio/flac", ["-f", "flac"]), "opus": ("audio/ogg", ["-c:a", "libopus", "-f", "ogg"])}
+                if kind not in kinds: raise ApiError(400, "response_format can be wav, mp3, flac or opus")
+                with app.helper() as h: wav = h.speak(omni.sayable(text) or text, self.voice(b))
+                return self.reply(200, omni.convert(wav, kinds[kind][1]) if kinds[kind][1] else wav, kinds[kind][0])
+            raw, e = omni.media(b, "video"), app.pick(b.get("model"))
+            with app.helper() as h:
+                if not e.args.mmproj: return self.reply(200, {"text": h.watch(raw), "images": []})
+                shots, said, length = h.frames(raw, 8)
+            self.reply(200, {"text": f"{length:.0f} seconds. The pictures are from " + ", ".join(f"{at:.0f} s" for at, _ in shots) + (f". What is said in it: {said}" if said else ". Nothing is said in it."), "images": [u for _, u in shots]})
+        except omni.OmniError as x: raise ApiError(400, str(x))
+
     def post(self, path):
-        b, e = self.body(), self.app.engine
+        if path in ("/v1/audio/transcriptions", "/v1/audio/speech", "/api/watch"): return self.sounds(path)
+        b = self.body()
+        if path == "/api/tools/call":
+            if not self.app.space: raise ApiError(404, "this server was started without --workspace")
+            try:
+                a = b.get("arguments")
+                if isinstance(a, str): a = json.loads(a or "{}")
+                if not isinstance(a, dict): raise ValueError
+                if b.get("approved") is not True and (what := self.app.space.asks(b.get("name"), a)): return self.reply(200, {"ask": what})
+                return self.reply(200, {"ok": True, "output": self.app.space.call(b.get("name"), a, self.gone)})
+            except workspace.ToolError as x: return self.reply(200, {"ok": False, "output": f"Error: {x}"})
+            except ValueError: return self.reply(200, {"ok": False, "output": "Error: the arguments are not right for this tool"})
+        e = self.app.pick(b.get("model"))
         if path in ("/v1/chat/completions", "/chat/completions"): return self.complete(path, b, True)
         if path in ("/v1/completions", "/completions"): return self.complete(path, b, False)
-        if path == "/api/engine/start": e.start()
-        elif path == "/api/engine/stop": e.stop()
+        if path == "/api/engine/start": self.app.load(e)
+        elif path == "/api/engine/stop": e.stop(hold=True)
         elif path == "/api/tokenize":
-            text = self.app.prompt(b)[0] if "messages" in b else b.get("text", "")
+            text, _, _, images = self.app.prompt(b, e, check=needs_helper(b["messages"], e)) if "messages" in b else (b.get("text", ""), 0, 0, [])
             if not isinstance(text, str): raise ApiError(400, "text must be text")
-            return self.reply(200, {"tokens": e.count(text)})
+            return self.reply(200, {"tokens": e.count(text) + sum(w * h // pictures.CELL ** 2 - 1 for _, w, h, _ in images)})
         else: raise ApiError(404, "not found")
         self.reply(200, {"state": e.state})
 
@@ -566,20 +868,26 @@ class Handler(BaseHTTPRequestHandler):
 
     def complete(self, path, b, chat):
         app, stream = self.app, bool(b.get("stream"))
-        p, stops = app.sampling(b), app.stops(b)
-        if chat: text, think, tools = app.prompt(b)
+        e, stops = app.pick(b.get("model")), app.stops(b)
+        app.sampling(b, e)  # finds mistakes before the request has to wait
+        text, think, tools, images = None, False, [], []
+        aloud = chat and "audio" in (b.get("modalities") or [])
+        if aloud and not app.omni: raise ApiError(400, "no omni model is set up, so there is no voice for audio replies", "no_omni")
+        if chat and e.template and not needs_helper(b.get("messages"), e): text, think, tools, images = app.prompt(b, e)
+        elif chat: clean_messages(b.get("messages"), Media(e, app.omni, check=True))
         else:
-            text, think, tools = b.get("prompt"), False, []
+            text = b.get("prompt")
             if isinstance(text, list) and len(text) == 1: text = text[0]
             if not isinstance(text, str) or not text: raise ApiError(400, "prompt must be one non-empty text")
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         shown = {k: v for k, v in b.items() if k != "tools"} | ({"tools": [t["function"]["name"] for t in tools]} if tools else {})
-        shown = json.dumps(shown, ensure_ascii=False, indent=1)
+        shown = json.dumps(pictures.shorten(shown), ensure_ascii=False, indent=1)
         if len(shown) > 400000: shown = shown[:200000] + "\n[cut]\n" + shown[-200000:]
-        rec = {"id": rid, "t": time.time(), "path": path, "state": "queued", "stream": stream, "tools": len(tools), "input": shown, "output": ""}
+        rec = {"id": rid, "t": time.time(), "path": path, "state": "queued", "model": e.name, "stream": stream, "tools": len(tools), "input": shown, "output": ""}
         app.records.append(rec)
-        base = {"id": rid, "object": "chat.completion.chunk" if chat and stream else "chat.completion" if chat else "text_completion", "created": int(time.time()), "model": app.name}
-        parser, said = Parser(think, tools, stops), {"reasoning": [], "content": [], "call": []}
+        base = {"id": rid, "object": "chat.completion.chunk" if chat and stream else "chat.completion" if chat else "text_completion", "created": int(time.time()), "model": e.name}
+        parse = lambda: InkParser(tools, stops, not chat, chat and not think and not tools) if e.ink else Parser(think, tools, stops)
+        parser, said = parse(), {"reasoning": [], "content": [], "call": []}
         opt, end, finish = b.get("stream_options") or {}, None, "stop"
 
         def delta(d, why=None, **more):
@@ -592,7 +900,14 @@ class Handler(BaseHTTPRequestHandler):
                 said[k].append(v)
                 if stream: delta({"tool_calls": [v]} if k == "call" else {"reasoning_content": v} if k == "reasoning" else {"content": v})
 
-        run = app.engine.generate(text, p, self.gone, rec)
+        def build():  # the model's own template and defaults are known once it has been loaded
+            nonlocal parser, text, think, tools, images
+            if text is None:
+                text, think, tools, images = app.prompt(b, e)
+            parser = parse()
+            return text, app.sampling(b, e), images
+
+        run = app.generate(e, build, self.gone, rec)
         try:
             for m in run:
                 ev = m["ev"]
@@ -618,8 +933,14 @@ class Handler(BaseHTTPRequestHandler):
             usage = {"prompt_tokens": prompt, "completion_tokens": made, "total_tokens": prompt + made, "prompt_tokens_details": {"cached_tokens": cached}}
             per = lambda n, ms: round(n * 1e3 / ms, 1) if ms and n > 0 else None
             timings = {"cache_n": cached, "prompt_n": read, "prompt_ms": m.get("read_ms"), "prompt_per_second": per(read, m.get("read_ms")), "predicted_n": made, "predicted_ms": m.get("write_ms"), "predicted_per_second": per(made - 1, m.get("write_ms")),
-                       "first_token_ms": m.get("first_ms"), "draft_rounds": m.get("rounds", 0) if app.args.mtp else 0, "draft_n_accepted": m.get("drafted", 0)}
+                       "first_token_ms": m.get("first_ms"), "draft_rounds": m.get("rounds", 0) if e.args.mtp else 0, "draft_n_accepted": m.get("drafted", 0)} | ({"image_n": len(images), "image_ms": m.get("see_ms")} if images else {})
             rec.update(state="completed", finish=finish, timings=timings, made=made)
+            sound = None
+            if aloud and (words := omni.sayable("".join(said["content"]))):
+                try:
+                    with app.helper() as h: sound = {"id": "audio-" + rid, "data": base64.b64encode(h.speak(words, self.voice(b.get("audio")))).decode(), "transcript": words, "format": "wav"}
+                except omni.OmniError as x: raise ApiError(500, str(x))
+                if stream: delta({"audio": sound})
             if stream:
                 delta({}, finish, timings=timings)
                 if opt.get("include_usage"): self.event(base | {"choices": [], "usage": usage})
@@ -627,7 +948,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             body = "".join(said["content"])
             if chat:
-                msg = {"role": "assistant", "content": body or (None if said["call"] else "")}
+                msg = {"role": "assistant", "content": body or (None if said["call"] else "")} | ({"audio": sound} if sound else {})
                 if said["reasoning"]: msg["reasoning_content"] = "".join(said["reasoning"])
                 if said["call"]: msg["tool_calls"] = [{k: v for k, v in c.items() if k != "index"} for c in said["call"]]
                 choice = {"index": 0, "message": msg}
@@ -650,22 +971,56 @@ class Listener(ThreadingHTTPServer):
     def handle_error(self, request, client_address): pass
 
 
+def read_models(a):
+    """The models of a --models file, as options like the command line's. %NAME% stands for an environment variable."""
+    try:
+        listed = json.loads(pathlib.Path(a.models).read_text("utf8"))
+        rows = listed["models"]
+        if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.llama_server, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision", "server")), h.get("device", "auto")
+    except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
+    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "image_tokens": "image_tokens", "context": "context", "kv": "kv", "batch": "batch", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think"}
+    out = []
+    for r in rows:
+        if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
+        m = argparse.Namespace(**vars(a))
+        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template") else v)
+        if not m.name or not m.model: sys.exit(f"{a.models}: each model needs an id and a file")
+        lost = [f for f in (m.model, m.mtp, m.mmproj, m.template) if f and not pathlib.Path(f).is_file()]
+        if lost: print(f"left out {m.name}: cannot find {lost[0]}", file=sys.stderr, flush=True)
+        elif any(m.name == o.name for o in out): sys.exit(f"{a.models}: two models are called {m.name}")
+        else: out.append(m)
+    if not out: sys.exit(f"none of the models in {a.models} was found")
+    return out
+
+
 def main():
     a = argparse.ArgumentParser(description="Chat page, monitor and OpenAI-compatible API for balrog4arc.")
     o = a.add_argument
-    o("model", help="the GGUF file")
+    o("model", nargs="?", help="the GGUF file")
+    o("--models", help="a JSON file with several models, swapped as requests ask for them (see models.json)")
     o("--port", type=int, default=8484)
     o("--host", default="127.0.0.1", help="another address opens the server to the network, and then needs --api-key")
     o("--api-key", default=os.environ.get("BALROG_API_KEY"), help="also read from BALROG_API_KEY")
     o("-c", "--context", type=int, default=131072, help="tokens of context (default 131072)")
     o("--mtp", help="GGUF with the MTP layer or a DFlash2 drafter")
     o("--draft", type=int, default=1, choices=(1, 2, 3, 7), help="tokens per draft (default 1: best at long context; 3 is best at short; 7 with a DFlash2 drafter)")
+    o("--mmproj", help="GGUF with the model's vision encoder, for images")
+    o("--template", help="a chat template file (jinja), for models whose GGUF has none")
+    o("--image-tokens", type=int, default=1024, help="most tokens for one image, 16 to 4096; 1024 is about one megapixel (default 1024)")
+    o("--workspace", help="a project folder the chat page may work in: the model gets tools to read, change and search files and to run commands there")
+    o("--skills", help="a folder of skills (name/SKILL.md), besides the ones in skills/ and in the workspace's .balrog/skills")
+    o("--omni", help="GGUF of LFM3-Omni: describes images for models without a vision encoder, hears, speaks and watches videos")
+    o("--omni-mmproj", help="its mmproj file")
+    o("--llama-server", help="llama.cpp's llama-server program, which runs the omni model")
+    o("--omni-device", choices=("auto", "gpu", "cpu"), default="auto", help="auto: on the GPU if 4 GiB of VRAM are free when it is needed, otherwise the CPU (default). gpu: always, loaded before the main model, which gets 3 GiB less")
     o("--batch", type=int, default=1024, help="tokens per pass when reading (default 1024)")
     o("--kv", default="int8", help="cache format (default int8)")
     o("--kv-in-vram", type=int, default=0, help="tokens of cache to keep in VRAM (default: all)")
     o("--vram-gib", type=float, default=0, help="cap VRAM use")
     o("--checkpoints", type=int, default=16, help="points a conversation can go back to without reading it again, in system RAM (default 16)")
     o("--park-gib", type=float, default=8, help="system RAM for conversations put aside while another runs (default 8)")
+    o("--keep-gib", type=float, help="disk space for conversations saved when a model is unloaded (default 8 with --models, otherwise 0: none)")
+    o("--keep-dir", default=str(ROOT / "cache"), help="where to save them (default: cache, beside the server). They hold what was said")
     o("--temp", type=float, help="default temperature (default: the model's own)")
     o("--no-think", action="store_true", help="do not think unless a request asks for it")
     o("--open", action=argparse.BooleanOptionalAction, default=False, help="open the chat page in the browser")
@@ -673,16 +1028,25 @@ def main():
     a = a.parse_args()
     for f in (sys.stdout, sys.stderr): f.reconfigure(encoding="utf8", errors="replace")
     if a.host not in ("127.0.0.1", "localhost", "::1") and not a.api_key: sys.exit("--host opens the server to the network: set an --api-key too")
-    if not pathlib.Path(a.model).is_file(): sys.exit(f"cannot find {a.model}")
-    Handler.app = app = App(a)
+    if bool(a.model) == bool(a.models): sys.exit("give one model file, or --models with a list")
+    if a.keep_gib is None: a.keep_gib = 8 if a.models else 0
+    listed = read_models(a) if a.models else [a]
+    if a.omni and (lost := [f for f in (a.omni, a.omni_mmproj, a.llama_server) if not f or not pathlib.Path(f).is_file()]):
+        print(f"no omni model: cannot find {lost[0] or 'one of its three files'}", file=sys.stderr, flush=True)
+        a.omni = None
+    try: Handler.app = app = App(a, listed)
+    except workspace.ToolError as x: sys.exit(str(x))
+    for m in app.engines:
+        if not pathlib.Path(m.args.model).is_file(): sys.exit(f"cannot find {m.args.model}")
     try: web = Listener((a.host, a.port), Handler)
     except OSError as x: sys.exit(f"cannot use port {a.port}: {x}")
-    app.engine.start()
+    app.load(app.engine)
     print(f"balrog4arc: http://{a.host}:{a.port}  (API: http://{a.host}:{a.port}/v1)", flush=True)
     if a.open: webbrowser.open(f"http://127.0.0.1:{a.port}/")
+    if hasattr(signal, "SIGBREAK"): signal.signal(signal.SIGBREAK, signal.default_int_handler)  # Ctrl+Break and a closed window end it in order, too
     try: web.serve_forever()
     except KeyboardInterrupt: print("stopping", flush=True)
-    finally: app.engine.stop()
+    finally: app.close()
 
 
 if __name__ == "__main__": main()

@@ -34,4 +34,22 @@ for bad in ([], [{"role": "x"}], [{"role": "user", "content": [{"type": "image_u
     try: s.clean_messages(bad)
     except s.ApiError as x: assert x.status == 400
     else: raise AssertionError(bad)
+# Inkling
+U = "\uf8ff"
+def ink(text, want, **k):
+    for step in range(1, len(text) + 1):
+        p, got = s.InkParser(k.get("tools", TOOLS), k.get("stops", ()), k.get("raw", False)), {"reasoning": "", "content": "", "call": []}
+        for a, v in [x for i in range(0, len(text), step) for x in p.feed(text[i:i + step])] + p.feed("", True):
+            if a == "call": got[a].append((v["function"]["name"], json.loads(v["function"]["arguments"])))
+            else: got[a] += v
+        assert tuple(got.values()) == want, (step, got, want)
+said = f"{U}<|message_model|>{U}<|content_thinking|>a <|b|> c{U}<|end_message|>{U}<|message_model|>{U}<|content_text|>Hi.\n{U}<|end_message|>"
+one = f'{U}<|message_model|>write{U}<|content_invoke_tool_json|>{{"name":"write","args":{{"path":"x","n":5}}}}'
+ink(said + one + f"{U}<|end_message|>", ("a <|b|> c", "Hi.\n", [("write", {"path": "x", "n": 5})]))
+ink(said + one[:-6], ("a <|b|> c", "Hi.\n" + one[one.index("{"):-6], []))                             # cut off: never run
+ink(said + one, ("a <|b|> c", "Hi.\n" + one[one.index("{"):], []), tools=[])                          # no such tool
+ink(said, ("a <|b|> c", "H", []), stops=["i."])
+ink(f"x{U}<|end_message|>y", ("", "xy", []), raw=True)
+t = s.compile_template("{% for m in messages %}{% generation %}{{ m.a | tojson(sort_keys=true, separators=(',', ':')) }}{% endgeneration %}{% endfor %}")
+assert t.render(messages=[{"a": {"b": 1, "a": 2}}]) == '{"a":2,"b":1}'
 print("parser: all checks pass")

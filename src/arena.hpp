@@ -29,18 +29,18 @@ struct Slot { int arena; uint64_t offset; };
 
 class VramArenas {
 public:
-    // Windows moves whole allocations to system RAM without an error. At a 12.4 GiB total it did that to a
-    // 3.75 GiB arena, but kept every 1 GiB arena resident (src/diag_vram.cpp).
-    static constexpr uint64_t kMaxArena = 1024 * MiB;
+    // Windows moves whole allocations to system RAM without an error, and the larger they are, the earlier it does. Of 14.6 GiB free it kept
+    // 13.6 GiB resident in blocks of 256 MiB, but moved 1.0 GiB of it in blocks of 512 MiB and 1.6 GiB in blocks of 1 GiB (src/diag_vram.cpp).
+    // Anything larger than a block gets its own.
+    static constexpr uint64_t kArena = 256 * MiB, kMaxArena = 1024 * MiB;
 
     // limit = 0 means "everything that is free, minus the reserve".
-    VramArenas(sycl::queue q, uint64_t reserve, uint64_t limit = 0, uint64_t max_arena = kMaxArena) : q_(std::move(q)), reserve_(reserve) {
+    VramArenas(sycl::queue q, uint64_t reserve, uint64_t limit = 0, uint64_t max_arena = kMaxArena) : q_(std::move(q)), reserve_(reserve), max_(max_arena) {
         free_at_start_ = free_vram(q_);
         if (free_at_start_ <= reserve) throw BudgetError("only " + fmt_gib(free_at_start_) + " of VRAM is free, not more than the " + fmt_gib(reserve) + " reserve");
         uint64_t most = free_at_start_ - reserve;
         if (limit > most) throw BudgetError("asked for " + fmt_gib(limit) + " of VRAM, but only " + fmt_gib(most) + " is safe (" + fmt_gib(free_at_start_) + " free, " + fmt_gib(reserve) + " reserve)");
         budget_ = limit ? limit : most;
-        for (uint64_t left = budget_; left >= 64 * MiB;) { uint64_t c = std::min(left, max_arena); arenas_.push_back({c, 0, nullptr}); left -= c; }
     }
     ~VramArenas() { release(); }
     VramArenas(const VramArenas&) = delete; VramArenas& operator=(const VramArenas&) = delete;
@@ -49,15 +49,18 @@ public:
         if (committed_) throw std::logic_error("VRAM is already committed; nothing may be added");
         bytes = (bytes + 63) & ~uint64_t(63);
         for (int i = 0; i < int(arenas_.size()); i++) if (arenas_[i].cap - arenas_[i].used >= bytes) { Slot s{i, arenas_[i].used}; arenas_[i].used += bytes; return s; }
-        return std::nullopt;
+        if (bytes > max_ || planned() + bytes > budget_) return std::nullopt;
+        uint64_t caps = 0; for (auto& a : arenas_) caps += a.cap; const uint64_t left = budget_ > caps ? budget_ - caps : 0; if (left < bytes) return std::nullopt;
+        arenas_.push_back({std::max(bytes, std::min(kArena, left)), bytes, nullptr}); return Slot{int(arenas_.size()) - 1, 0};
     }
     Slot plan(uint64_t bytes, const std::string& what) {
-        auto s = try_plan(bytes); if (!s) throw FitError(what + " (" + fmt_gib(bytes) + ") does not fit in the " + fmt_gib(budget_) + " VRAM budget, in pieces of at most " + fmt_gib(kMaxArena) + "; " + fmt_gib(planned()) + " is already planned");
+        auto s = try_plan(bytes); if (!s) throw FitError(what + " (" + fmt_gib(bytes) + ") does not fit in the " + fmt_gib(budget_) + " VRAM budget, in pieces of at most " + fmt_gib(max_) + "; " + fmt_gib(planned()) + " is already planned");
         return *s;
     }
     void commit() {
-        for (auto& a : arenas_) {
-            if (!a.used) continue;
+        std::vector<Arena*> order; for (auto& a : arenas_) if (a.used) order.push_back(&a); std::stable_sort(order.begin(), order.end(), [](const Arena* a, const Arena* b) { return a->used > b->used; });  // the large ones while there is the most room
+        for (Arena* p : order) {
+            Arena& a = *p;
             a.base = static_cast<uint8_t*>(sycl::aligned_alloc_device(4096, a.used, q_));
             if (!a.base) { release(); throw BudgetError("the driver refused a " + fmt_gib(a.used) + " allocation"); }
         }
@@ -77,6 +80,6 @@ public:
 
 private:
     struct Arena { uint64_t cap, used; uint8_t* base; };
-    sycl::queue q_; uint64_t reserve_, budget_ = 0, free_at_start_ = 0; std::vector<Arena> arenas_; bool committed_ = false;
+    sycl::queue q_; uint64_t reserve_, max_, budget_ = 0, free_at_start_ = 0; std::vector<Arena> arenas_; bool committed_ = false;
 };
 } // namespace b4a

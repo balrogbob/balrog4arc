@@ -229,9 +229,9 @@ template <int D, int H, int KVH, KvQ KF, KvQ VF, int T, int ROT> void attn_score
 
 // Combines the parts of each head, applies the sigmoid gate, and quantizes for the output projection.
 // With act = float*, the values are stored as they are.
-template <int D, int H, KvQ VF, int T, class Act = ActK, int ROT> void attn_out(sycl::queue& q, const float* qg, const Step<ROT>* st, int parts, int runs, const float* pmax, const float* psum, const float* pval, Act act) {
+template <int D, int H, KvQ VF, int T, class Act = ActK, int ROT> void attn_out(sycl::queue& q, const float* qg, const Step<ROT>* st, int parts, int runs, const float* pmax, const float* psum, const float* pval, Act act, const int* listed = nullptr) {  // listed: blocks of 4 positions in use, for kernels_qwen4.hpp
     q.parallel_for(sycl::nd_range<1>(T * H * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-        auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), h = it.get_group_linear_id(), tok = h / H, used = st[tok].pos / (16 * runs) + 1; constexpr int V = D / 16;
+        auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), h = it.get_group_linear_id(), tok = h / H, used = listed ? (listed[tok] + 3) / 4 : st[tok].pos / (16 * runs) + 1; constexpr int V = D / 16;
         float M = -std::numeric_limits<float>::infinity(); for (int c = ln; c < used; c += 16) M = sycl::fmax(M, pmax[h * parts + c]); M = sycl::reduce_over_group(sg, M, sycl::maximum<float>());
         float v[V], S = 0; _Pragma("unroll") for (int j = 0; j < V; j++) v[j] = 0;
         for (int c = 0; c < used; c++) { const int t = h * parts + c; const float w = sycl::exp(pmax[t] - M); S += w * psum[t]; const float* p = pval + size_t(t) * D; _Pragma("unroll") for (int j = 0; j < V; j++) v[j] += w * p[j * 16 + ln]; }

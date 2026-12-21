@@ -50,6 +50,10 @@ button, input, textarea { font: inherit; color: inherit; }
 .msg.user { align-self: flex-end; max-width: 85%; background: var(--st-accent-tint); border-radius: var(--st-r-md); padding: 10px 14px; white-space: pre-wrap; max-height: 40vh; overflow: auto; }
 .msg .foot { display: flex; gap: var(--st-s-3); align-items: center; margin-top: 6px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); font-variant-numeric: tabular-nums; flex-wrap: wrap; }
 .msg .foot button, .code button { background: none; border: 0; padding: 2px 0; cursor: pointer; color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.tool { border: 1px solid var(--st-line, currentColor); border-radius: var(--st-r-md); padding: 8px 12px; margin-top: 8px; font-size: var(--st-fs-sm); }
+.tool summary { cursor: pointer; overflow-wrap: anywhere; }
+.tool pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; margin: 8px 0 0; }
+.tool .ask { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
 .msg .error { color: var(--st-danger-text); }
 details.thought { margin-bottom: var(--st-s-3); color: var(--st-ink-muted); font-size: var(--st-fs-md); }
 details.thought summary { cursor: pointer; }
@@ -60,6 +64,9 @@ textarea, input[type="number"], input[type="password"] { width: 100%; background
 .check { display: inline-flex; align-items: center; gap: 6px; font-size: var(--st-fs-md); padding: 0 6px; }
 .files { display: flex; gap: 6px; flex-wrap: wrap; }
 .files:empty { display: none; }
+.files img { height: 20px; vertical-align: middle; margin-right: 6px; border-radius: 3px; }
+.msg .pictures { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.msg .pictures img { max-height: 220px; max-width: 100%; border-radius: 6px; }
 .settings { display: flex; flex-direction: column; gap: var(--st-s-3); background: var(--st-surface); border: 1px solid var(--st-line); border-radius: var(--st-r-md); padding: var(--st-s-4); }
 .settings label { flex: 1; min-width: 170px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
 .settings label > * { margin-top: 4px; color: var(--st-ink); font-size: var(--st-fs-md); }

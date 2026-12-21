@@ -1,0 +1,13 @@
+@echo off
+rem SmolSwarm-9B (i1-Q4_K_M) with the settings that work best on a 16 GB Arc A770M (results-smolswarm-a770m.txt):
+rem   131,072 tokens of context, int8 cache, all in VRAM with 7 GiB to spare. No drafter exists for it.
+rem The model paths come from local-paths.bat. Extra options can follow, for example: start-smolswarm.bat --port 9000 --no-open
+setlocal
+if not exist "%~dp0local-paths.bat" (
+  echo Copy local-paths.example.bat to local-paths.bat and put your model paths in it.
+  pause
+  exit /b 1
+)
+call "%~dp0local-paths.bat"
+python "%~dp0serve\server.py" "%SMOLSWARM%" -c 131072 --kv int8 --batch 2048 --open %*
+if errorlevel 1 pause

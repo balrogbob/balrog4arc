@@ -1,0 +1,19 @@
+Qwen3.8-35B-A3B-Distill-APEX-Mini on an A770M, 2026-12-20. 131,072-token window, int8 cache, all in VRAM. CPU power limit 25 W.
+400 greedy tokens after a short prompt. The expert profile was made from four texts, among them these two prompts.
+Every draft count gave the same tokens as no drafting.
+
+code, 0 drafts: generated 400, 81.9 tok/s (12.21 ms each)
+code, 1 drafts: generated 400, 107.3 tok/s (9.32 ms each)
+code, 2 drafts: generated 400, 115.4 tok/s (8.67 ms each)
+code, 3 drafts: generated 400, 114.2 tok/s (8.76 ms each)
+prose, 0 drafts: generated 400, 81.2 tok/s (12.31 ms each)
+prose, 1 drafts: generated 400, 97.6 tok/s (10.25 ms each)
+prose, 2 drafts: generated 400, 96.8 tok/s (10.33 ms each)
+prose, 3 drafts: generated 400, 90.8 tok/s (11.02 ms each)
+Reading 7,520 tokens in batches of 2,048: 1,530 tok/s.
+Pictures: all checks passed (text, shapes and their places, photo, two pictures, long text with a big picture).
+
+After VRAM was taken in blocks of 256 MiB (13.65 GiB in use, no expert left without a place in VRAM), same prompts and window:
+code:  no drafts 82.8 tok/s, 2 drafts 118.4        prose: no drafts 82.6, 2 drafts 100.7        same tokens as without drafting
+Qwen3.6-35B-A3B-APEX-I-Mini with the same change:
+code:  no drafts 80.9 tok/s, 1 draft 102.8         prose: no drafts 79.5, 1 draft 97.6          same tokens as without drafting

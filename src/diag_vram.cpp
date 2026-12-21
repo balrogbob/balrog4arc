@@ -22,7 +22,7 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0); uint64_t reserve = (argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 1024) * MiB; if (reserve < 512 * MiB) { printf("refusing a reserve under 512 MiB\n"); return 1; }
     sycl::device dev; for (auto& p : sycl::platform::get_platforms()) if (p.get_backend() == sycl::backend::ext_oneapi_level_zero) for (auto& d : p.get_devices()) if (d.has(sycl::aspect::ext_intel_matrix)) dev = d;
     sycl::queue q(dev, sycl::property::queue::in_order{}); auto* out = sycl::malloc_device<uint32_t>(65536, q);
-    for (uint64_t chunk : {3840 * MiB, 1024 * MiB, 256 * MiB}) {
+    for (uint64_t chunk : {1024 * MiB, 512 * MiB, 256 * MiB, 128 * MiB}) {
         uint64_t start = free_vram(q), want = start - reserve, got = 0; std::vector<std::pair<uint32_t*, uint64_t>> v; printf("chunks of %llu MiB, %.2f GiB free, asking for %.2f GiB\n", (unsigned long long)(chunk / MiB), gib(start), gib(want)); dxgi("before");
         while (want - got >= 64 * MiB) { uint64_t n = std::min(chunk, want - got); auto* p = (uint32_t*)sycl::aligned_alloc_device(4096, n, q); if (!p) { printf("  driver refused at %.2f GiB\n", gib(got)); break; } q.memset(p, 1, n).wait(); v.push_back({p, n}); got += n; }
         uint64_t left = free_vram(q), slow = 0; dxgi("after"); int ns = 0;

@@ -1,0 +1,8 @@
+SmolSwarm-9B.i1-Q4_K_M on an A770M, 2026-12-20. 131,072-token window, int8 cache, all in VRAM (7.35 GiB in use). CPU power limit 25 W. No drafter.
+
+Generating, short prompt (16,384 window):   48.0 tok/s
+Generating, 7,300 tokens of text before it: 43.5 tok/s code, 42.1 prose
+Generating, 114,000 tokens before it:       32.5 tok/s code, 31.7 prose
+Reading 7,326 tokens:                       1,472 tok/s
+Reading 114,046 tokens:                     732 tok/s
+Recall: 20 of 20 codes hidden in 7,326 tokens, 20 of 20 in 114,046 tokens.

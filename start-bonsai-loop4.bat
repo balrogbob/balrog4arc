@@ -9,5 +9,7 @@ if not exist "%~dp0local-paths.bat" (
   exit /b 1
 )
 call "%~dp0local-paths.bat"
-python "%~dp0serve\server.py" "%LOOP4%" --mtp "%LOOP4_DFLASH%" --draft 7 -c 131072 --kv int8/int4 --batch 2048 --open %*
+set "EYES="
+if defined LOOP4_VISION set EYES=--mmproj "%LOOP4_VISION%"
+python "%~dp0serve\server.py" "%LOOP4%" --mtp "%LOOP4_DFLASH%" %EYES% --draft 7 -c 131072 --kv int8/int4 --batch 2048 --open %*
 if errorlevel 1 pause

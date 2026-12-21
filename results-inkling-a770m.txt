@@ -1,0 +1,17 @@
+Inkling-2-Mini (IQ3_S) with its DSpark drafter (Q8_0) on an Arc A770M 16 GB, 25 W CPU limit, 2026-12-20/21
+98,304 tokens of context, int8 cache, everything in VRAM: 12.59 GiB, 2.06 GiB left. Loads in 9 s.
+
+Against llama.cpp's probabilities for the same file (2,560 tokens, perplexity 5.2504):
+  passes of 1 and 8 tokens    KL 0.0070, same first choice 96.4%, perplexity 5.2171
+  batches of 1,024            KL 0.0077, same first choice 96.2%, perplexity 5.2711
+
+Writing 400 tokens after a short prompt, greedy       code          prose
+  without drafts                                      32.0 tok/s    32.1 tok/s
+  with up to 7 drafts                                 70.6 tok/s    41.0 tok/s
+  drafts right per round                              3.17          1.30
+The text is the same with and without drafts.
+
+Reading        7,616 tokens    771 tok/s (32K context, no drafter)
+              67,487 tokens    546 tok/s (with the drafter)
+              88,265 tokens    495 tok/s (with the drafter)
+After 88,265 tokens: 20 of 20 hidden numbers found; code 32.3 tok/s, prose 19.0 tok/s.

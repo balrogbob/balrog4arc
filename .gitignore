@@ -13,3 +13,5 @@ __pycache__/
 local-paths.bat
 *.exe
 *.dll
+# conversations saved when a model is unloaded: private
+cache/

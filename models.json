@@ -1,0 +1,14 @@
+{
+ "models": [
+  {"id": "qwen3.6-35b-a3b", "file": "%QWEN36%", "drafter": "%QWEN36_MTP%", "draft": 1, "vision": "%QWEN36_VISION%", "context": 131072, "kv": "int8", "batch": 2048},
+  {"id": "qwen3.8-35b-a3b-distill", "file": "%DISTILL38%", "drafter": "%QWEN36_MTP%", "draft": 2, "vision": "%DISTILL38_VISION%", "context": 131072, "kv": "int8", "batch": 2048},
+  {"id": "bonsai-2.5-27b-loop4", "file": "%LOOP4%", "drafter": "%LOOP4_DFLASH%", "draft": 7, "vision": "%LOOP4_VISION%", "context": 131072, "kv": "int8/int4", "batch": 2048},
+  {"id": "bonsai-2-27b-swift-unc", "file": "%SWIFT_UNC%", "drafter": "%LOOP4_DFLASH%", "draft": 3, "vision": "%SWIFT_UNC_VISION%", "context": 131072, "kv": "int8/int4", "batch": 2048},
+  {"id": "qwen3.8-27b-ascii-condensed", "file": "%CONDENSED%", "drafter": "%LOOP4_DFLASH%", "draft": 7, "context": 65536, "kv": "int8/int4", "batch": 2048},
+  {"id": "swift-1.5-27b", "file": "%SWIFT15%", "drafter": "%LOOP4_DFLASH%", "draft": 7, "context": 65536, "kv": "int8/int4", "batch": 2048},
+  {"id": "smolswarm-9b", "file": "%SMOLSWARM%", "context": 131072, "kv": "int8", "batch": 2048},
+  {"id": "inkling-2-mini", "file": "%INKLING%", "drafter": "%INKLING_DSPARK%", "draft": 7, "template": "%INKLING_TEMPLATE%", "context": 98304, "kv": "int8", "batch": 1024},
+  {"id": "qwen4-35b-a3b", "file": "%QWEN4%", "drafter": "%QWEN4_DFLASH%", "draft": 3, "vision": "%QWEN4_VISION%", "context": 131072, "kv": "int8", "batch": 1024}
+ ],
+ "omni": {"file": "%OMNI%", "vision": "%OMNI_VISION%", "server": "%LLAMA_SERVER%", "device": "auto"}
+}

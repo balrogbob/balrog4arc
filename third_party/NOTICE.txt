@@ -30,6 +30,14 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
 
       YaRN position scaling (engine.hpp) follows its formula, which comes from https://github.com/jquesnelle/yarn, MIT,
       (c) 2023 Jeffrey Quesnelle and Bowen Peng.
+      Its llama-server program, installed separately, runs the omni model (serve/omni.py). None of it is included here.
+      The vision encoder (vision_qwen.cpp) follows tools/mtmd/models/qwen3vl.cpp, and the image sizes (serve/pictures.py) its
+      mtmd-image.cpp, which in turn follows the Qwen processor in Hugging Face transformers, Apache-2.0.
+      The Q2_K, Q4_0, IQ1_S, IQ1_M and IQ4_NL block layouts and their decoding (iq_formats.hpp, mixed_format.hpp).
+      Inkling-2 and its loop (kernels_inkling.hpp, engine_inkling.hpp) follow src/models/inkling2.cpp and inkling2-loop.cpp;
+      the DSpark drafter (draft_spark.hpp) follows src/models/dspark.cpp; Qwen4's hyper-connections, sparse attention and
+      n-gram memory (kernels_qwen4.hpp, ngram.hpp) follow src/models/qwen4exp.cpp and llama-memory-hybrid-idx.cpp.
+
   llama-cpp-turboquant-SYCL, MIT, by balrogbob    https://github.com/balrogbob/llama-cpp-turboquant-SYCL
       The design of the tq4, tq3 and tq2 cache formats: rotation in groups of 128, levels for a Gaussian, and the
       length-preserving scale. A fork of llama.cpp. The method is TurboQuant, arXiv 2504.19874.
@@ -37,6 +45,7 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       One fp16 scale per 64 values in the int8 cache, the mixed int8/int4 format, and keeping part of the cache in system RAM.
       How the MTP layer is wired (embedding first, then the normalized hidden state) was checked against its q36_engine.cu.
       The web page's plan, a chat with a monitor that lists every request, follows its interface. The page's code is our own.
+      The DFlash2 pack format (DF2P) and its draft_vocab.bin, as made for Qwen4, are read by draft_flash.hpp; the reader is our own.
 
   PrismML's llama.cpp build (a fork of llama.cpp; the fork's own license has not been checked)
       The PTQ1_0 and PQ2_0 ternary formats (kernels_ternary.hpp). Our decoder was worked out from the files and the output of its

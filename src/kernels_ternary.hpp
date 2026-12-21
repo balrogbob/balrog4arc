@@ -140,11 +140,11 @@ template <int K, int T> void tern_rates(sycl::queue& q, const float* wa, const f
     });
 }
 // Per-head norm and gate of a recurrent layer. The output matrix was folded with the value heads that share a key head side by side.
-template <int D, int KH, int VH> void tern_gdn_out(sycl::queue& q, const float* o, const float* z, const float* w, float eps, float* to, int n) {
+template <int D, int KH, int VH, bool GROUPED = true, bool SIGMOID = false> void tern_gdn_out(sycl::queue& q, const float* o, const float* z, const float* w, float eps, float* to, int n) {
     q.parallel_for(sycl::nd_range<1>(size_t(n) * VH * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-        auto sg = it.get_sub_group(); const size_t all = it.get_group_linear_id(), tok = all / VH; const int h = int(all % VH), p = h % KH * (VH / KH) + h / KH; float v[D / 16], n2 = 0;
+        auto sg = it.get_sub_group(); const size_t all = it.get_group_linear_id(), tok = all / VH; const int h = int(all % VH), p = GROUPED ? h % KH * (VH / KH) + h / KH : h; float v[D / 16], n2 = 0;
         _Pragma("unroll") for (int j = 0; j < D / 16; j++) { v[j] = blk1(sg, o + all * D + j * 16); n2 += v[j] * v[j]; } const float r = sycl::rsqrt(sum_sg(sg, n2) / D + eps);
-        _Pragma("unroll") for (int j = 0; j < D / 16; j++) put1(sg, to + (tok * VH + p) * D + j * 16, v[j] * r * blk1(sg, w + j * 16) * silu(blk1(sg, z + all * D + j * 16)));
+        _Pragma("unroll") for (int j = 0; j < D / 16; j++) put1(sg, to + (tok * VH + p) * D + j * 16, v[j] * r * blk1(sg, w + j * 16) * (SIGMOID ? sigmoid(blk1(sg, z + all * D + j * 16)) : silu(blk1(sg, z + all * D + j * 16))));
     });
 }
 

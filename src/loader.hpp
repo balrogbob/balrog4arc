@@ -5,6 +5,7 @@
 #include "gguf.hpp"
 #include "dense_formats.hpp"
 #include "ternary_format.hpp"
+#include "mixed_format.hpp"
 #include <atomic>
 #include <chrono>
 #include <exception>
@@ -21,7 +22,7 @@ template <class Fn> bool with_fmt(uint32_t t, Fn&& f) {
     switch (t) {
         case 16: f.template operator()<Fmt::IQ2_XXS>(); return true; case 17: f.template operator()<Fmt::IQ2_XS>(); return true;
         case 22: f.template operator()<Fmt::IQ2_S>(); return true;   case 18: f.template operator()<Fmt::IQ3_XXS>(); return true;
-        case 21: f.template operator()<Fmt::IQ3_S>(); return true;   default: return false;
+        case 21: f.template operator()<Fmt::IQ3_S>(); return true;   case 29: f.template operator()<Fmt::IQ1_M>(); return true;   default: return false;
     }
 }
 
@@ -65,7 +66,7 @@ struct LoadOptions {
     std::string profile;              // Q4EP expert usage counts; empty = no ranking
 };
 
-struct DenseTensor { const Gguf* from = nullptr; const uint8_t* ptr = nullptr; uint32_t type = 0; std::vector<uint64_t> dims; uint64_t bytes = 0, hash = 0; bool vram = true, packed = false, ternary = false, unpack = false; };  // unpack: stored as floats
+struct DenseTensor { const Gguf* from = nullptr; const uint8_t* ptr = nullptr; uint32_t type = 0; std::vector<uint64_t> dims; uint64_t bytes = 0, hash = 0; bool vram = true, packed = false, ternary = false, unpack = false, mixed = false, as_q8 = false; std::string src; uint64_t row0 = 0; };  // unpack: stored as floats. src, row0: rows of a larger matrix in the file
 struct ExpertLayer {
     uint32_t gu_type = 0, dn_type = 0; uint64_t gu_bytes = 0, dn_bytes = 0;  // one expert in the file
     uint64_t up_off = 0, dn_off = 0, end = 0, blob = 0;                      // one expert in memory
@@ -113,8 +114,8 @@ public:
     void build_expert(int l, int e, uint8_t* dst, const uint8_t* layer) const {
         const auto& L = moe[l]; const uint64_t g = L.gu_bytes * experts; const uint8_t *gate = layer + e * L.gu_bytes, *up = gate + g, *down = layer + 2 * g + e * L.dn_bytes;
         if (L.kind == ExpertLayer::IQ) {
-            with_fmt(L.gu_type, [&]<Fmt F> { const size_t rb = row_bytes<F>(2048); for (int r = 0; r < 512; r++) { repack_row<F>(gate + r * rb, dst + r * rb, 2048); repack_row<F>(up + r * rb, dst + L.up_off + r * rb, 2048); } });
-            with_fmt(L.dn_type, [&]<Fmt F> { const size_t rb = row_bytes<F>(512); for (int r = 0; r < 2048; r++) repack_row<F>(down + r * rb, dst + L.dn_off + r * rb, 512); });
+            with_fmt(L.gu_type, [&]<Fmt F> { const size_t rb = row_bytes<F>(2048), fb = file_bytes<F>(2048); for (int r = 0; r < 512; r++) { repack_row<F>(gate + r * fb, dst + r * rb, 2048); repack_row<F>(up + r * fb, dst + L.up_off + r * rb, 2048); } });
+            with_fmt(L.dn_type, [&]<Fmt F> { const size_t rb = row_bytes<F>(512), fb = file_bytes<F>(512); for (int r = 0; r < 2048; r++) repack_row<F>(down + r * fb, dst + L.dn_off + r * rb, 512); });
         } else if (L.kind == ExpertLayer::KQuant) {
             with_dfmt(L.gu_type, [&]<DFmt F> { pack_matrix<F>(gate, dst, 0, 512, 2048); pack_matrix<F>(up, dst + L.up_off, 0, 512, 2048); });
             with_dfmt(L.dn_type, [&]<DFmt F> { pack_matrix<F>(down, dst + L.dn_off, 0, 2048, 512); });
@@ -137,6 +138,7 @@ public:
     }
 
 private:
+    bool plain = false, hyper = false;  // a dense model with ordinary weights, or a Qwen4 one: their matrices go to kernels_mixed.hpp
     std::vector<uint8_t*> host_; std::map<std::string, Slot> dense_slot_;
     void release_host() { for (auto* p : host_) sycl::free(p, q); host_.clear(); if (expert_table) sycl::free(expert_table, q); expert_table = nullptr; }
     uint8_t* host(uint64_t n) { auto* p = sycl::aligned_alloc_host<uint8_t>(4096, n, q); if (!p) throw BudgetError("could not pin " + fmt_gib(n) + " of system RAM"); host_.push_back(p); return p; }
@@ -144,10 +146,10 @@ private:
     void describe() {
         layers = int(file.arch_int("block_count", 0) - file.arch_int("nextn_predict_layers", 0));  // the MTP layer is unused: we draft with DFlash2
         experts = int(file.arch_int("expert_count", 0));
-        if (!experts) { describe_ternary(); return; }
+        if (!experts) { if (file.ints.count("prism.hadamard.version")) describe_ternary(); else { if (layers <= 0 || side) throw std::runtime_error(file.path + ": not a model this engine supports"); plain = true; blocks = layers; moe.resize(blocks); } return; }
         if (layers <= 0 || file.arch_int("embedding_length", 0) != 2048 || file.arch_int("expert_feed_forward_length", 0) != 512)
             throw std::runtime_error(file.path + ": not a model this engine supports (needs experts of 2048 x 512)");
-        blocks = layers + (side ? 1 : 0); moe.resize(blocks);
+        hyper = file.strs.at("general.architecture") == "qwen4exp"; blocks = layers + (side ? 1 : 0); moe.resize(blocks);
         if (side) { const std::string b = "blk." + std::to_string(layers) + ".nextn.eh_proj.weight"; if (side->arch_int("block_count", 0) != layers + 1 || side->arch_int("expert_count", 0) != experts || !side->has(b)) throw std::runtime_error(side->path + ": not an MTP layer for this model"); }
         for (int l = 0; l < blocks; l++) {
             auto& L = moe[l]; const Gguf& file = l < layers ? this->file : *side; L.from = &file; std::string b = "blk." + std::to_string(l) + ".ffn_"; const Tensor *t[3] = {&file.at(b + "gate_exps.weight"), &file.at(b + "up_exps.weight"), &file.at(b + "down_exps.weight")};
@@ -155,7 +157,7 @@ private:
             if (t[0]->type != t[1]->type) throw std::runtime_error(file.path + ": gate and up formats differ in layer " + std::to_string(l));
             L.gu_type = t[0]->type; L.dn_type = t[2]->type; L.gu_bytes = t[0]->bytes / experts; L.dn_bytes = t[2]->bytes / experts;
             uint64_t gu = L.gu_bytes, dn = L.dn_bytes; auto iq = []<Fmt F> {};
-            if (with_fmt(L.gu_type, iq) && with_fmt(L.dn_type, iq)) L.kind = ExpertLayer::IQ;
+            if (with_fmt(L.gu_type, iq) && with_fmt(L.dn_type, iq)) { L.kind = ExpertLayer::IQ; with_fmt(L.gu_type, [&]<Fmt F> { gu = 512 * row_bytes<F>(2048); }); with_fmt(L.dn_type, [&]<Fmt F> { dn = 2048 * row_bytes<F>(512); }); }
             else if (dense_supported(L.gu_type, 2048, 512) && dense_supported(L.dn_type, 512, 2048)) { L.kind = ExpertLayer::KQuant;
                 with_dfmt(L.gu_type, [&]<DFmt F> { gu = 512 * unit_bytes<F>(2048); }); with_dfmt(L.dn_type, [&]<DFmt F> { dn = 2048 * unit_bytes<F>(512); }); }
             L.up_off = gu; L.dn_off = 2 * gu; L.end = L.dn_off + dn; L.blob = (L.end + 63) & ~uint64_t(63);
@@ -191,6 +193,14 @@ private:
             if (n.find("_exps.") != std::string::npos) continue;
             const bool block = n.rfind("blk.", 0) == 0; if (f == &file ? block && std::stoi(n.substr(4)) >= layers : !block) continue;
             DenseTensor d; d.from = f; d.type = t.type; d.dims = t.dims; d.bytes = t.bytes; d.vram = n != "token_embd.weight";  // one row per token: read it from RAM
+            const bool small = hyper && n.find("ple_conv1d") != std::string::npos; if ((plain || hyper) && d.vram && d.type != 0 && d.dims.size() == 2 && (d.dims[0] % 256 == 0 || small)) {  // some files keep two matrices as one
+                auto add = [&](const std::string& name, uint64_t row0, uint64_t rows) { DenseTensor p = d; p.src = n; p.row0 = row0; p.dims[1] = rows;
+                    if (small || name.find("ssm_alpha") != std::string::npos || name.find("ssm_beta") != std::string::npos) { p.unpack = true; p.bytes = p.dims[0] * rows * 4; }
+                    else { p.mixed = true; const uint64_t K = p.dims[0]; if (!with_mfmt(p.type, [&]<MFmt F> { p.bytes = m_bytes<F>(rows, int(K)); })) { p.as_q8 = true; p.bytes = m_bytes<MFmt::Q8_0>(rows, int(K)); } }
+                    dense_slot_[name] = vram.plan(p.bytes, "dense tensor " + name); dense_bytes += p.bytes; dense[name] = std::move(p); };
+                const size_t dot = n.rfind('.', n.size() - 8) + 1; const std::string at = n.substr(0, dot), what = n.substr(dot); const uint64_t qkv = uint64_t(2 * file.arch_int("ssm.group_count", 0) + file.arch_int("ssm.time_step_rank", 0)) * uint64_t(file.arch_int("ssm.state_size", 0)), half = d.dims[1] / 2;
+                if (what == "attn_qkv_gate.weight") { if (!qkv || qkv >= d.dims[1]) throw std::runtime_error(n + ": unexpected shape"); add(at + "attn_qkv.weight", 0, qkv); add(at + "attn_gate.weight", qkv, d.dims[1] - qkv); }
+                else if (what == "ssm_beta_alpha.weight") { add(at + "ssm_beta.weight", 0, half); add(at + "ssm_alpha.weight", half, half); } else add(n, 0, d.dims[1]); continue; }
             if (tern_type(d.type) && d.vram) {  // matrices that want transformed inputs stay ternary; the two small ones that do not become floats
                 if (folded.count(n)) { if (d.dims.size() != 2 || !tern_width(d.dims[0]) || d.dims[1] % 16) throw std::runtime_error(n + ": no ternary kernel for this shape"); d.ternary = true; d.bytes = tern_bytes(d.dims[1], int(d.dims[0])); }
                 else { if (d.bytes > 4 * MiB) throw std::runtime_error(n + ": a ternary matrix without its transform"); d.unpack = true; d.bytes = d.dims[0] * d.dims[1] * 4; } }
@@ -231,8 +241,12 @@ private:
         for (auto& p : st.p) if (!(p = sycl::malloc_host<uint8_t>(stage, q))) throw BudgetError("could not pin staging memory");
         sycl::event busy[2]; int k = 0; std::vector<uint8_t> raw;
         for (auto& [n, d] : dense) {
-            const Gguf& f = *d.from; const Tensor& t = f.at(n); busy[k].wait(); uint8_t* b = d.vram ? st.p[k] : const_cast<uint8_t*>(d.ptr);
-            if (d.ternary || d.unpack) { raw.resize(t.bytes); read_bulk(f, t.offset, raw.data(), t.bytes); const double s = secs(); const int K = int(d.dims[0]), N = int(d.dims[1]); const size_t rb = t.bytes / N;
+            const Gguf& f = *d.from; const Tensor& t = f.at(d.src.empty() ? n : d.src); busy[k].wait(); uint8_t* b = d.vram ? st.p[k] : const_cast<uint8_t*>(d.ptr);
+            if (!d.src.empty()) { const int K = int(d.dims[0]), N = int(d.dims[1]), U = K / 256; const size_t rb = t.bytes / t.dims[1]; raw.resize(rb * N); read_bulk(f, t.offset + d.row0 * rb, raw.data(), raw.size()); const double s = secs();
+                if (d.unpack) { parallel_for(N, [&](int r) { any_row(d.type, raw.data() + r * rb, K, reinterpret_cast<float*>(b) + size_t(r) * K); }); d.type = 0; }
+                else { if (d.as_q8) { std::vector<uint8_t> q8(size_t(N) * K / 32 * 34); parallel_for(N, [&](int r) { std::vector<float> x(K); any_row(d.type, raw.data() + r * rb, K, x.data()); to_q8(x.data(), K, q8.data() + size_t(r) * K / 32 * 34); }); raw.swap(q8); d.type = 8; }
+                    std::memset(b, 0, d.bytes); const size_t row = raw.size() / N; with_mfmt(d.type, [&]<MFmt F> { parallel_for((N + 63) / 64, [&](int g) { for (int r = g * 64; r < std::min(N, g * 64 + 64); r++) for (int u = 0; u < U; u++) m_pack<F>(raw.data() + r * row + u * (row / U), b + (size_t(r / 16) * U + u) * m_unit<F>(), r % 16); }); }); } pack_s += secs() - s; }
+            else if (d.ternary || d.unpack) { raw.resize(t.bytes); read_bulk(f, t.offset, raw.data(), t.bytes); const double s = secs(); const int K = int(d.dims[0]), N = int(d.dims[1]); const size_t rb = t.bytes / N;
                 with_tfmt(d.type, [&]<TFmt F> { if (d.ternary) parallel_for(64, [&](int i) { for (int g = int(int64_t(N / 16) * i / 64); g < int(int64_t(N / 16) * (i + 1) / 64); g++) tern_pack<F>(raw.data() + size_t(g) * 16 * rb, b + size_t(g) * tern_group(K), K); });
                     else for (int r = 0; r < N; r++) tern_row<F>(raw.data() + r * rb, K, reinterpret_cast<float*>(b) + size_t(r) * K); }); if (d.unpack) d.type = 0; pack_s += secs() - s; }
             else if (!d.packed) read_bulk(f, t.offset, b, t.bytes);

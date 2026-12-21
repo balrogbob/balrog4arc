@@ -1,4 +1,4 @@
-// Byte-level BPE with the "qwen35" splitting rules, from the vocabulary inside the GGUF.
+// Byte-level BPE with the "qwen35" ("qwen4" is the same) or the GPT-4o splitting rules ("inkling2"), from the vocabulary inside the GGUF.
 #pragma once
 #include "gguf.hpp"
 #include "unicode_ranges.hpp"
@@ -17,6 +17,19 @@ class Tokenizer {
     static void decode(const std::string& s, std::vector<uint32_t>& c, std::vector<size_t>& at) {
         for (size_t i = 0; i < s.size();) { uint8_t b = uint8_t(s[i]); int n = b < 0x80 ? 1 : b >> 5 == 6 ? 2 : b >> 4 == 14 ? 3 : b >> 3 == 30 ? 4 : 0; uint32_t v = n == 1 ? b : n ? b & (0xFF >> (n + 1)) : 0; bool ok = n && i + n <= s.size(); for (int k = 1; ok && k < n; k++) { ok = (uint8_t(s[i + k]) & 0xC0) == 0x80; v = v << 6 | (uint8_t(s[i + k]) & 63); } at.push_back(i); c.push_back(ok ? v : 0xFFFD); i += ok ? n : 1; }
         at.push_back(s.size()); }
+    // GPT-4o: a word also ends where a capital follows a small letter, and takes its 's or 'll with it. Digits come in threes.
+    static std::vector<std::string> split4o(const std::string& s) {
+        std::vector<uint32_t> c; std::vector<size_t> at; decode(s, c, at); const size_t n = c.size(); std::vector<std::string> out; auto word = [&](size_t i) { return i < n && (L(c[i]) || M(c[i])); }; auto up = [&](size_t i) { return c[i] >= 'A' && c[i] <= 'Z'; }; auto small = [&](size_t i) { return c[i] >= 'a' && c[i] <= 'z'; };
+        auto sym = [&](size_t k) { return k < n && !S(c[k]) && !L(c[k]) && !N(c[k]); }; auto low = [&](size_t i) { return i < n && c[i] < 128 ? c[i] | 32 : 0u; };
+        for (size_t i = 0; i < n;) { size_t e = i; const bool nl = c[i] == 13 || c[i] == 10; const size_t a = !nl && !L(c[i]) && !N(c[i]) && word(i + 1) ? i + 1 : i;
+            if (word(a)) { size_t k = a; while (word(k) && !small(k)) k++; if (!word(k)) { size_t p = k; while (p > a && up(p - 1)) p--; if (p > a) k = p - 1; } while (word(k) && !up(k)) k++; e = k;
+                if (e + 1 < n && c[e] == '\'') { const uint32_t x = low(e + 1), y = low(e + 2); if (x == 's' || x == 't' || x == 'm' || x == 'd') e += 2; else if ((x == 'r' && y == 'e') || (x == 'v' && y == 'e') || (x == 'l' && y == 'l')) e += 3; } }
+            else if (N(c[i])) { while (e < n && e < i + 3 && N(c[e])) e++; }
+            else if (sym(i) || (c[i] == ' ' && sym(i + 1))) { e = i + 1; while (sym(e)) e++; while (e < n && (c[e] == 13 || c[e] == 10 || c[e] == '/')) e++; }
+            else { size_t k = i, last = 0; while (k < n && S(c[k])) { if (c[k] == 13 || c[k] == 10) last = k + 1; k++; } e = last ? last : k == n || k - i == 1 ? k : k - 1; }
+            if (e == i) e = i + 1; out.push_back(s.substr(at[i], at[e] - at[i])); i = e; }
+        return out; }
+    bool gpt4o_ = false, whole_ = false;  // also: a piece that is a token as a whole is never taken apart
     static std::vector<std::string> split(const std::string& s) {
         std::vector<uint32_t> c; std::vector<size_t> at; decode(s, c, at); const size_t n = c.size(); std::vector<std::string> out; auto low = [&](size_t i) { return i < n ? (c[i] | 32) : 0u; };
         for (size_t i = 0; i < n;) { size_t e = i; const bool nl = c[i] == 13 || c[i] == 10;
@@ -34,14 +47,14 @@ class Tokenizer {
         if (auto it = seen_.find(piece); it != seen_.end()) { out.insert(out.end(), it->second.begin(), it->second.end()); return; }
         const size_t from = out.size(); bpe_(piece, out); if (piece.size() <= 64) { if (seen_.size() > 200000) seen_.clear(); seen_.emplace(piece, std::vector<int>(out.begin() + from, out.end())); } }
     void bpe_(const std::string& piece, std::vector<int>& out) const {
-        std::vector<std::string> w; for (unsigned char b : piece) w.push_back(byte_[b]);
+        std::vector<std::string> w; for (unsigned char b : piece) w.push_back(byte_[b]); if (whole_) { std::string whole; for (auto& x : w) whole += x; if (auto it = id_.find(whole); it != id_.end()) { out.push_back(it->second); return; } }
         while (w.size() > 1) { int best = INT32_MAX; size_t bi = 0; for (size_t i = 0; i + 1 < w.size(); i++) { auto it = rank_.find(w[i] + " " + w[i + 1]); if (it != rank_.end() && it->second < best) { best = it->second; bi = i; } } if (best == INT32_MAX) break; w[bi] += w[bi + 1]; w.erase(w.begin() + bi + 1); }
         for (auto& x : w) { auto it = id_.find(x); if (it == id_.end()) throw std::runtime_error("text has a byte sequence the vocabulary lacks"); out.push_back(it->second); } }
 
 public:
     int eos = -1; std::string chat_template;
     explicit Tokenizer(const Gguf& g) {
-        auto it = g.strs.find("tokenizer.ggml.pre"); if (it == g.strs.end() || it->second != "qwen35") throw std::runtime_error("unsupported tokenizer");
+        auto it = g.strs.find("tokenizer.ggml.pre"); if (it == g.strs.end() || (it->second != "qwen35" && it->second != "qwen4" && it->second != "inkling2")) throw std::runtime_error("unsupported tokenizer"); gpt4o_ = it->second == "inkling2"; whole_ = it->second != "qwen35";
         text_ = g.str_arrays.at("tokenizer.ggml.tokens"); type_ = g.int_arrays.at("tokenizer.ggml.token_type"); auto& mr = g.str_arrays.at("tokenizer.ggml.merges"); for (size_t i = 0; i < mr.size(); i++) rank_.emplace(mr[i], int(i));
         for (size_t i = 0; i < text_.size(); i++) { id_.emplace(text_[i], int(i)); if (type_[i] == 3 || type_[i] == 4) special_.push_back({text_[i], int(i)}); } std::sort(special_.begin(), special_.end(), [](auto& a, auto& b) { return a.first.size() > b.first.size(); });
         int extra = 0; for (int b = 0; b < 256; b++) { uint32_t c = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174 ? uint32_t(b) : 256u + extra++; byte_[b] = utf8(c); unbyte_[c] = uint8_t(b); }
@@ -51,13 +64,15 @@ public:
     static constexpr const char* kPlain = "\xEF\xA3\xBF";  // U+F8FF, which is removed
     std::vector<int> encode(const std::string& s) const {
         std::vector<int> out; size_t from = 0; bool first[256] = {}; for (auto& sp : special_) if (!sp.first.empty()) first[uint8_t(sp.first[0])] = true;
-        auto text = [&](size_t a, size_t b) { std::string p = s.substr(a, b - a); for (size_t i; (i = p.find(kPlain)) != std::string::npos;) p.erase(i, 3); for (auto& x : split(p)) bpe(x, out); };
+        auto text = [&](size_t a, size_t b) { std::string p = s.substr(a, b - a); for (size_t i; (i = p.find(kPlain)) != std::string::npos;) p.erase(i, 3); for (auto& x : gpt4o_ ? split4o(p) : split(p)) bpe(x, out); };
         for (size_t i = 0; i < s.size();) { const std::pair<std::string, int>* hit = nullptr; if (first[uint8_t(s[i])]) for (auto& sp : special_) if (!sp.first.empty() && s.compare(i, sp.first.size(), sp.first) == 0) { hit = &sp; break; }  // longest first
             if (!hit) { i++; continue; } if (i > from) text(from, i); out.push_back(hit->second); from = i += hit->first.size(); }
         if (from < s.size()) text(from, s.size()); return out; }
     int find(const std::string& name) const { auto it = id_.find(name); return it == id_.end() ? -1 : it->second; }
     std::string decode(int id) const {
-        if (id < 0 || id >= int(text_.size())) return ""; if (type_[id] == 3) return ""; if (type_[id] == 4) return text_[id]; std::vector<uint32_t> c; std::vector<size_t> at; decode(text_[id], c, at); std::string s; for (uint32_t x : c) { auto it = unbyte_.find(x); if (it != unbyte_.end()) s += char(it->second); } return s; }
+        if (id < 0 || id >= int(text_.size())) return ""; if (type_[id] == 3 && text_[id].rfind("<|", 0) == 0) return ""; if (type_[id] == 3 || type_[id] == 4) return text_[id];  /* Qwen4 counts <think> and <tool_call> as control tokens */ std::vector<uint32_t> c; std::vector<size_t> at; decode(text_[id], c, at); std::string s; for (uint32_t x : c) { auto it = unbyte_.find(x); if (it != unbyte_.end()) s += char(it->second); } return s; }
+    // For the server: with Inkling, control tokens tell thinking, text and tool calls apart. They come out as their names after a U+F8FF, which plain text never has.
+    std::string decode_marked(int id) const { return id >= 0 && id < int(text_.size()) && type_[id] == 3 && find("<|content_invoke_tool_json|>") >= 0 ? "\xEF\xA3\xBF" + text_[id] : decode(id); }
     bool is_end(int id) const { if (id == eos) return true; if (id < 0 || id >= int(text_.size())) return false; auto& t = text_[id]; return t == "<|im_end|>" || t == "<|endoftext|>"; }
 };
 } // namespace b4a

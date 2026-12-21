@@ -19,8 +19,8 @@ $("tab-chat").onclick = () => tab("chat");
 $("tab-monitor").onclick = () => tab("monitor");
 
 const headers = () => ({ "Content-Type": "application/json", ...(settings.key ? { Authorization: "Bearer " + settings.key } : {}) });
-async function api(path, body) {
-  const r = await fetch(path, { headers: headers(), cache: "no-store", ...(body ? { method: "POST", body: JSON.stringify(body) } : {}) }), v = await r.json();
+async function api(path, body, signal) {
+  const r = await fetch(path, { headers: headers(), cache: "no-store", signal, ...(body ? { method: "POST", body: JSON.stringify(body) } : {}) }), v = await r.json();
   if (!r.ok) throw new Error(r.status === 401 ? "This server needs an API key. Enter it under Settings." : v.error?.message || "HTTP " + r.status);
   return v;
 }
@@ -52,27 +52,56 @@ $("new").onclick = fresh;
 function draw() {
   const log = $("log"); log.replaceChildren();
   if (!chat.msgs.length) { const e = el("div", "empty"); e.append(el("h1", "", "What can I help with?"), el("p", "muted", "The model runs on this computer. Nothing you type leaves it.")); log.append(e); }
-  for (const m of chat.msgs) log.append(message(m));
+  for (const m of chat.msgs) if (m.role !== "tool") log.append(message(m));
   $("scroll").scrollTop = $("scroll").scrollHeight; meter();
 }
 function message(m) {
   const box = el("div", "msg " + m.role); m.box = undefined; Object.defineProperty(m, "box", { value: box, enumerable: false, configurable: true, writable: true });
-  if (m.role === "user") { box.textContent = m.content; return box; }
+  if (m.role === "user") {
+    box.textContent = m.content;
+    if (m.images) { const p = el("div", "pictures"); p.append(...m.images.map(u => { const i = el("img"); i.src = u; i.alt = "Attached image"; return i; })); box.prepend(p); }
+    return box;
+  }
   fill(m); return box;
 }
 function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a second
   const box = m.box, old = box.querySelector("details"); box.replaceChildren();
   if (m.think) { const d = el("details", "thought"), t = el("div", "", m.think); d.open = live && !m.content ? (old ? old.open : true) : old && m.touched ? old.open : false; d.append(el("summary", "", live && !m.content ? "Thinking…" : "Thoughts"), t); d.querySelector("summary").onclick = () => { m.touched = true; }; box.append(d); if (live) t.scrollTop = t.scrollHeight; }
   if (m.content) box.append(markdown(m.content));
+  for (const k of m.calls || []) box.append(callBox(k));
   if (m.error) box.append(el("p", "error", m.error));
   const foot = el("div", "foot");
   if (live) foot.append(el("span", "", m.note || ""));
   else {
     if (m.stats) foot.append(el("span", "", m.stats));
+    if (m.content && state?.omni) { const s = el("button", "", "Read aloud"); s.type = "button"; s.onclick = () => aloud(s, m.content); foot.append(s); }
     if (m.content) { const c = el("button", "", "Copy"); c.type = "button"; c.onclick = () => copy(c, m.content); foot.append(c); }
-    if (chat && m === chat.msgs[chat.msgs.length - 1]) { const r = el("button", "", "Try again"); r.type = "button"; r.onclick = () => { if (busy) return; chat.msgs.pop(); draw(); reply(); }; foot.append(r); }
+    if (chat && m === chat.msgs[chat.msgs.length - 1]) { const r = el("button", "", "Try again"); r.type = "button"; r.onclick = () => { if (busy) return; while (chat.msgs.length && chat.msgs[chat.msgs.length - 1].role !== "user") chat.msgs.pop(); draw(); reply(); }; foot.append(r); }
   }
   box.append(foot);
+}
+// One use of a tool: what was asked for, what came back, and the question when it needs the user's consent.
+const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", run: "Ran", git: "Ran git", skill: "Read the skill" };
+function callBox(k) {
+  const box = el("div", "tool"), d = el("details"), a = k.args || {}, what = a.command || a.arguments || a.path || a.pattern || a.name || "";
+  d.append(el("summary", "", (k.state === "failed" ? "Failed: " : k.state === "refused" ? "Not allowed: " : k.output === undefined ? "Wants: " : "") + (TELL[k.name] || k.name) + " " + String(what).split("\n")[0].slice(0, 160)));
+  const more = Object.entries(a).filter(([n, v]) => v !== what || String(v).includes("\n")).map(([n, v]) => n + ": " + (typeof v === "string" ? v : JSON.stringify(v))).join("\n\n"); if (more) d.append(el("pre", "", more)); if (k.output !== undefined) d.append(el("pre", "", k.output));
+  box.append(d);
+  if (k.decide) { const r = el("div", "ask"), yes = el("button", "btn primary small", "Allow"), no = el("button", "btn small", "Don't allow"); yes.type = no.type = "button"; yes.onclick = () => k.decide(true); no.onclick = () => k.decide(false); d.open = true; r.append(el("span", "", "Allow this?"), el("code", "", k.asks), yes, no); box.append(r); }
+  return box;
+}
+let space = null;
+async function tools() { try { space = await api("/api/tools"); } catch { space = null; } const on = !!space?.folder; $("ws-box").hidden = $("free-box").hidden = !on; if (on) { $("ws-name").textContent = "Work in " + space.folder.split(/[\\/]/).pop(); $("ws-box").title = space.folder; } }
+$("ws").checked = !!settings.ws; $("ws").onchange = () => { settings.ws = $("ws").checked; store.set("settings", settings); };
+// "Run without asking" is deliberately not remembered: it holds until the page is closed.
+async function useTool(c, m, k, stop) {
+  const call = approved => api("/api/tools/call", { name: k.name, arguments: k.args, approved }, stop.signal), redraw = () => { if (c === chat) fill(m); };
+  let r = await call($("free").checked);
+  if (r.ask) {
+    const yes = await new Promise((ok, no) => { k.asks = r.ask; k.decide = ok; redraw(); $("scroll").scrollTop = $("scroll").scrollHeight; stop.signal.addEventListener("abort", () => no(new DOMException("", "AbortError")), { once: true }); }).finally(() => { delete k.decide; delete k.asks; });
+    redraw(); r = yes ? await call(true) : { ok: false, refused: true, output: "The user did not allow this. Do not try it again in another way; ask them or go on without it." };
+  }
+  k.output = r.output; k.state = r.refused ? "refused" : r.ok ? "done" : "failed"; c.msgs.push({ role: "tool", id: k.id, content: r.output }); redraw(); if (chats.includes(c)) save();
 }
 async function copy(b, text) { try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; } catch { b.textContent = "Could not copy"; } setTimeout(() => { b.textContent = "Copy"; }, 1500); }
 $("log").onclick = e => { const b = e.target.closest("[data-copy]"); if (b) copy(b, b.closest(".code").querySelector("pre").textContent); };
@@ -80,10 +109,60 @@ function meter() { const u = [...chat.msgs].reverse().find(m => m.used); $("mete
 
 // ---------------------------------------------------------------- sending
 function showFiles() {
-  $("files").replaceChildren(...files.map(f => { const b = el("button", "btn small", f.name + "  ×"); b.type = "button"; b.setAttribute("aria-label", "Remove " + f.name); b.onclick = () => { files = files.filter(x => x !== f); showFiles(); }; return b; }));
+  $("files").replaceChildren(...files.map(f => { const b = el("button", "btn small", f.name + "  ×"); if (f.image) { const i = el("img"); i.src = f.image; i.alt = ""; b.prepend(i); } b.type = "button"; b.setAttribute("aria-label", "Remove " + f.name); b.onclick = () => { files = files.filter(x => x !== f); showFiles(); }; return b; }));
 }
+// The server scales images down to about a megapixel anyway. Doing it here keeps the saved chats small.
+async function picture(f) {
+  const b = await createImageBitmap(f), k = Math.min(1, Math.sqrt(1.1e6 / (b.width * b.height))), c = el("canvas"); c.width = Math.max(1, Math.round(b.width * k)); c.height = Math.max(1, Math.round(b.height * k));
+  const g = c.getContext("2d"); g.imageSmoothingQuality = "high"; g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.drawImage(b, 0, 0, c.width, c.height); return c.toDataURL("image/jpeg", 0.92);
+}
+const fenceFor = t => "`".repeat(Math.max(3, ...[...t.matchAll(/`+/g)].map(m => m[0].length + 1)));
+const base64 = f => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result.slice(r.result.indexOf(",") + 1)); r.onerror = no; r.readAsDataURL(f); });
+async function heard(f, name) {
+  const body = new FormData(); body.append("file", f, name); const h = headers(); delete h["Content-Type"];
+  const r = await fetch("/v1/audio/transcriptions", { method: "POST", headers: h, body }), v = await r.json(); if (!r.ok) throw new Error(v.error?.message || "HTTP " + r.status); return v.text;
+}
+// Recordings and videos are turned into words and pictures when they are added, so a chat stores no sound or film.
+async function addMedia(f) {
+  const wait = { name: f.name + (f.type.startsWith("audio/") ? ": listening…" : ": watching…"), pending: true }; files.push(wait); showFiles();
+  try {
+    if (f.size > 45e6) throw new Error("it is larger than 45 MB");
+    if (f.type.startsWith("audio/")) { const said = await heard(f, f.name); if (files.includes(wait)) files.push({ name: f.name, media: "Recording: " + f.name + "\nIt says: " + (said || "nothing that could be understood") }); }
+    else { const v = await api("/api/watch", { data: await base64(f), model: wanted() }); if (files.includes(wait)) files.push({ name: f.name, media: "Video: " + f.name + "\n" + v.text, images: v.images }); }
+  } catch (e) { notice(f.name + " could not be read: " + e.message); }
+  files = files.filter(x => x !== wait); showFiles();
+}
+let voice = null;
+async function aloud(b, text) {
+  if (voice) { const old = voice; voice = null; old.stop(); if (old.b === b) return; }
+  const me = voice = { b, stop() { this.gone = true; this.player?.pause(); if (this.url) URL.revokeObjectURL(this.url); b.textContent = "Read aloud"; } };
+  b.textContent = "Getting ready…";
+  try {
+    const r = await fetch("/v1/audio/speech", { method: "POST", headers: headers(), body: JSON.stringify({ input: text.slice(0, 20000) }) }); if (!r.ok) throw new Error((await r.json()).error?.message || "HTTP " + r.status);
+    const sound = await r.blob(); if (me.gone) return;
+    me.player = new Audio(me.url = URL.createObjectURL(sound)); me.player.onended = () => { me.stop(); if (voice === me) voice = null; }; await me.player.play(); b.textContent = "Stop reading";
+  } catch (e) { if (!me.gone) { me.stop(); voice = null; notice("This cannot be read aloud: " + e.message); } }
+}
+let mic = null;
+$("mic").onclick = async () => {
+  if (mic) { mic.stop(); return; }
+  let s; try { s = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch { notice("The browser gives no access to a microphone."); return; }
+  const parts = [], m = mic = new MediaRecorder(s); m.ondataavailable = e => parts.push(e.data);
+  m.onstop = async () => {
+    mic = null; s.getTracks().forEach(t => t.stop()); $("mic").textContent = "Listening…"; $("mic").disabled = true;
+    try { const said = await heard(new Blob(parts, { type: m.mimeType }), "speech"); if (said) { input.value = (input.value.trim() + " " + said).trim(); grow(); } else notice("Nothing could be understood."); } catch (e) { notice("The recording could not be read: " + e.message); }
+    $("mic").textContent = "Speak"; $("mic").disabled = false; input.focus();
+  };
+  m.start(); $("mic").textContent = "Stop recording";
+};
+const sees = () => state?.models?.find(m => m.id === (wanted() || state.model))?.vision;
 async function addFiles(all) {
   for (const f of all) {
+    if (/^image\/(png|jpeg|webp|gif|bmp)$/.test(f.type)) {
+      if (!sees()) { notice("This model has no vision encoder set up, so it cannot read " + f.name + "."); continue; }
+      try { files.push({ name: f.name || "image", image: await picture(f) }); } catch { notice(f.name + " cannot be read as an image."); } continue;
+    }
+    if (/^(audio|video)\//.test(f.type)) { if (state?.omni) addMedia(f); else notice("No omni model is set up, so " + f.name + " cannot be read."); continue; }
     if (f.size > 4e6) { notice(f.name + " is larger than 4 MB."); continue; }
     const text = await f.text(); if (text.includes("\0")) { notice(f.name + " is not a text file."); continue; } files.push({ name: f.name, text });
   }
@@ -95,24 +174,44 @@ addEventListener("dragover", e => { if (e.dataTransfer?.types.includes("Files"))
 addEventListener("drop", e => { if (e.dataTransfer?.files.length) { e.preventDefault(); addFiles(e.dataTransfer.files); } });
 
 const input = $("input");
+input.onpaste = e => { const f = [...(e.clipboardData?.files || [])].filter(x => x.type.startsWith("image/")); if (f.length) { e.preventDefault(); addFiles(f); } };
 function grow() { input.style.height = "auto"; input.style.height = input.scrollHeight + 2 + "px"; }
 input.oninput = grow;
 input.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!busy) $("composer").requestSubmit(); } };
 $("composer").onsubmit = e => {
   e.preventDefault(); if (busy) { busy.abort(); return; }
+  if (files.some(f => f.pending)) { notice("Wait until the attached files are read."); return; }
   const text = input.value.trim(); if (!text && !files.length) return;
-  const fenceFor = t => "`".repeat(Math.max(3, ...[...t.matchAll(/`+/g)].map(m => m[0].length + 1)));
-  const content = [...files.map(f => "File: " + f.name + "\n" + fenceFor(f.text) + "\n" + f.text + "\n" + fenceFor(f.text)), text].filter(Boolean).join("\n\n");
+  const images = files.flatMap(f => f.image ? [f.image] : f.images || []), content = [...files.filter(f => !f.image).map(f => f.media || "File: " + f.name + "\n" + fenceFor(f.text) + "\n" + f.text + "\n" + fenceFor(f.text)), text].filter(Boolean).join("\n\n");
   if (!chats.includes(chat)) { chat.title = (text || files[0].name).slice(0, 60); chats.unshift(chat); }
-  files = []; showFiles(); input.value = ""; grow(); notice(""); chat.msgs.push({ role: "user", content }); draw(); list(); reply();
+  files = []; showFiles(); input.value = ""; grow(); notice(""); chat.msgs.push({ role: "user", content, ...(images.length ? { images } : {}) }); draw(); list(); reply();
 };
 
 async function reply() {
-  const c = chat, m = { role: "assistant", content: "", think: "" }, stop = new AbortController(), began = performance.now(); let dirty = true, timer = 0;
-  const messages = [...(settings.system.trim() ? [{ role: "system", content: settings.system }] : []), ...c.msgs.filter(x => !x.error || x.content).map(x => ({ role: x.role, content: x.content }))];
-  const body = { messages, stream: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think } };
+  const c = chat, stop = busy = new AbortController(); $("send").textContent = "Stop"; let last = "", same = 0;
+  try {
+    for (let i = 0; i < 100; i++) {
+      const m = await turn(c, stop); if (!m.calls) break;
+      for (const k of m.calls) {
+        const now = k.name + JSON.stringify(k.args); same = now === last ? same + 1 : 0; last = now;
+        if (same >= 4) { m.error = "Stopped: the model keeps making the same call."; if (c === chat) fill(m); return; }
+        await useTool(c, m, k, stop);
+      }
+    }
+  } catch (e) { if (e.name !== "AbortError") notice(e.message); }
+  finally {  // every call needs an answer, or the next message would not make sense to the model
+    for (const m of c.msgs) for (const k of m.calls || []) if (k.output === undefined) { k.output = "Stopped by the user."; k.state = "failed"; c.msgs.splice(c.msgs.indexOf(m) + 1 + m.calls.indexOf(k), 0, { role: "tool", id: k.id, content: k.output }); if (c === chat && m.box) fill(m); }
+    busy = null; $("send").textContent = "Send"; if (chats.includes(c)) save();
+  }
+}
+// One reply of the model. It ends with text, or with calls of tools.
+async function turn(c, stop) {
+  const m = { role: "assistant", content: "", think: "" }, began = performance.now(), work = settings.ws && space?.folder, system = [settings.system.trim(), work ? space.system : ""].filter(Boolean).join("\n\n"); let dirty = true, timer = 0;
+  const messages = [...(system ? [{ role: "system", content: system }] : []), ...c.msgs.filter(x => !x.error || x.content || x.calls).map(x => x.role === "tool" ? { role: "tool", tool_call_id: x.id, content: x.content } : ({ role: x.role, ...(x.calls ? { reasoning_content: x.think || "", tool_calls: x.calls.map(k => ({ id: k.id, type: "function", function: { name: k.name, arguments: JSON.stringify(k.args) } })) } : {}), content: x.images ? [...x.images.map(url => ({ type: "image_url", image_url: { url } })), ...(x.content ? [{ type: "text", text: x.content }] : [])] : x.content }))];
+  const body = { model: wanted(), messages, stream: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think } };
   if (settings.temp !== "") body.temperature = Number(settings.temp); if (settings.max !== "") body.max_tokens = Number(settings.max);
-  c.msgs.push(m); busy = stop; $("send").textContent = "Stop"; $("log").append(message(m)); m.note = "Waiting…";
+  if (work) body.tools = space.tools;
+  c.msgs.push(m); if (c === chat) $("log").append(message(m)); m.note = "Waiting…";
   const scroll = $("scroll"), show = () => { if (!dirty) return; dirty = false; const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m, true); if (end) scroll.scrollTop = scroll.scrollHeight; };
   timer = setInterval(show, 100); show(); scroll.scrollTop = scroll.scrollHeight;
   try {
@@ -127,16 +226,19 @@ async function reply() {
         if (v.prompt_progress) { const p = v.prompt_progress; m.note = "Reading, " + num(p.processed) + " of " + num(p.total) + " tokens"; }
         if (v.usage) m.used = v.usage.total_tokens;
         const ch = v.choices?.[0]; if (!ch) continue; const d = ch.delta;
+        for (const t of d.tool_calls || []) { let args = {}; try { args = JSON.parse(t.function.arguments || "{}"); } catch { args = { arguments: t.function.arguments }; } (m.calls ||= []).push({ id: t.id, name: t.function.name, args }); m.note = "Using tools…"; }
         if (d.reasoning_content || d.content) { m.think += d.reasoning_content || ""; m.content += d.content || ""; m.note = "Writing…"; }
         if (v.timings) { const t = v.timings; m.stats = num(t.predicted_n) + " tokens" + (t.predicted_per_second ? " at " + one(t.predicted_per_second) + " tok/s" : "") + ", first token after " + secs(t.first_token_ms / 1000); if (ch.finish_reason === "length") m.stats += ", cut at the length limit"; }
       }
     }
     if (!done) throw new Error("The connection to the server was lost.");
   } catch (e) {
+    delete m.calls;
     if (e.name === "AbortError") m.stats = "Stopped after " + secs((performance.now() - began) / 1000); else m.error = e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message;
   }
-  clearInterval(timer); busy = null; $("send").textContent = "Send"; delete m.note; if (!m.think) delete m.think;
+  clearInterval(timer); delete m.note; if (!m.think) delete m.think;
   if (chats.includes(c)) { save(); } if (c === chat) { const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m); if (end) scroll.scrollTop = scroll.scrollHeight; meter(); }
+  return m;
 }
 
 // ---------------------------------------------------------------- monitor
@@ -165,15 +267,15 @@ const bar = (id, part) => { $(id).firstElementChild.style.width = Math.max(0, Ma
 function monitor() {
   const s = state, st = s.status, r = s.requests.find(q => q.state === "reading" || q.state === "writing"), cur = s.samples.length ? s.samples[s.samples.length - 1] : samples[samples.length - 1] || {};
   $("m-model").textContent = s.model; $("m-sub").textContent = [num(s.context) + " tokens of context", s.kv + " cache", s.draft ? "drafting " + s.draft + (s.draft > 1 ? " tokens" : " token") : "no drafting"].join(", ");
-  $("load").hidden = s.state === "ready" || s.state === "loading"; $("unload").hidden = !$("load").hidden; $("unload").disabled = s.state !== "ready";
-  $("t-now").textContent = s.state === "loading" ? "Loading" : s.state !== "ready" ? (s.state === "failed" ? "Stopped by an error" : "Not loaded") : r ? (r.state === "reading" ? "Reading" : "Writing") : "Idle";
+  const pick = s.models.find(m => m.id === wanted()) || s; $("load").hidden = ["ready", "loading", "unloading"].includes(pick.state); $("load").textContent = s.models.length > 1 ? "Load " + wanted() : "Load model"; $("unload").hidden = !$("load").hidden && s.state !== "ready"; $("unload").disabled = s.state !== "ready";
+  $("t-now").textContent = s.state === "loading" ? "Loading" : s.state === "unloading" ? "Unloading" : s.state !== "ready" ? (s.state === "failed" ? "Stopped by an error" : "Not loaded") : r ? (r.state === "reading" ? "Reading" : "Writing") : "Idle";
   $("t-now-bar").hidden = !(r && r.state === "reading"); if (r && r.state === "reading") bar("t-now-bar", r.at / r.prompt);
   $("t-now-note").textContent = s.state === "loading" ? secs(s.loading_s) + " so far" : r ? (r.state === "reading" ? num(r.at) + " of " + num(r.prompt) + " tokens" : num(r.made) + " tokens written") + (s.queued ? ", " + s.queued + " waiting" : "") : "";
   const on = s.state === "ready", used = on ? (r ? (r.state === "reading" ? r.at : r.prompt + (r.made || 0)) : st.pos) || 0 : 0;
   $("t-ctx").textContent = on ? num(used) : "–"; bar("t-ctx-bar", used / s.context); $("t-ctx-note").textContent = on ? "of " + num(s.context) + (st.marks ? ", " + st.marks + (st.marks > 1 ? " checkpoints" : " checkpoint") + " to go back to" : "") + (st.parked ? ". " + st.parked + (st.parked > 1 ? " other chats" : " other chat") + " kept in RAM" : "") : "";
   $("t-mem").textContent = cur.vram_used_gib ? one(cur.vram_used_gib) + " GiB" : on ? one(st.vram_gib) + " GiB" : "–"; bar("t-mem-bar", cur.vram_gib ? cur.vram_used_gib / cur.vram_gib : 0);
-  $("t-mem-note").textContent = on ? "Experts " + one(st.experts_gib) + ", cache and work space " + one(st.runtime_gib) + ", rest of the model " + one(st.dense_gib) : "";
-  const inV = on ? st.experts - st.experts_in_ram : 0; $("t-exp").textContent = on && st.experts ? (100 * inV / st.experts).toFixed(1) + "%" : "–"; bar("t-exp-bar", on ? inV / st.experts : 0); $("t-exp-note").textContent = on ? num(st.experts_in_ram) + " of " + num(st.experts) + " in system RAM" : "";
+  $("t-mem-note").textContent = on ? (st.experts ? "Experts " + one(st.experts_gib) + ", cache" : "Cache") + " and work space " + one(st.runtime_gib) + ", rest of the model " + one(st.dense_gib) : "";
+  const inV = on ? st.experts - st.experts_in_ram : 0; $("t-exp").textContent = on && st.experts ? (100 * inV / st.experts).toFixed(1) + "%" : "–"; bar("t-exp-bar", on && st.experts ? inV / st.experts : 0); $("t-exp-note").textContent = on && !st.experts ? "This model has none" : on ? num(st.experts_in_ram) + " of " + num(st.experts) + " in system RAM" : "";
   for (const c of CHARTS) if (c.hover === null) plot(c);
   $("r-none").hidden = s.requests.length > 0; $("r-table").hidden = !s.requests.length; const focus = document.activeElement?.dataset?.id;
   $("r-table").tBodies[0].replaceChildren(...s.requests.slice(0, 50).map(q => {
@@ -182,13 +284,22 @@ function monitor() {
     else { td(num(q.prompt), "n"); td(num(q.cached), "n"); td(num(t.prompt_per_second), "n"); td(t.first_token_ms ? secs(t.first_token_ms / 1000) : "–", "n"); td(num(q.made), "n"); td(one(t.predicted_per_second), "n"); td(secs(live ? s.now - q.t : q.took), "n"); }
     const b = el("button", "btn small", "View"), last_ = el("td"); b.dataset.id = q.id; b.onclick = () => look(q.id); last_.append(b); tr.append(last_); return tr;
   })); if (focus) document.querySelector(`[data-id="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
-  $("c-url").textContent = location.origin + "/v1"; $("c-model").textContent = s.model;
+  $("m-omni").textContent = s.omni ? "Omni model: " + ({ idle: "not started, it starts when it is needed", cpu: "ready on the CPU", gpu: "ready on the GPU" })[s.omni] : ""; $("c-url").textContent = location.origin + "/v1"; $("c-model").textContent = s.models.map(m => m.id).join(", ");
 }
 async function look(id) { seen = id; try { detail = await api("/api/requests/" + encodeURIComponent(id)); } catch (e) { notice(e.message); return; } showDetail(); $("r-detail").scrollIntoView({ block: "nearest" }); }
-function showDetail() { $("r-detail").hidden = !detail; if (!detail) return; $("d-title").textContent = new Date(detail.t * 1000).toLocaleTimeString() + "  " + detail.path; $("d-in").setAttribute("aria-pressed", pane === "input"); $("d-out").setAttribute("aria-pressed", pane === "output"); $("d-text").textContent = detail[pane] || "Nothing yet"; }
+function showDetail() { $("r-detail").hidden = !detail; if (!detail) return; $("d-title").textContent = new Date(detail.t * 1000).toLocaleTimeString() + "  " + detail.path + "  " + detail.model; $("d-in").setAttribute("aria-pressed", pane === "input"); $("d-out").setAttribute("aria-pressed", pane === "output"); $("d-text").textContent = detail[pane] || "Nothing yet"; }
 $("d-in").onclick = () => { pane = "input"; showDetail(); }; $("d-out").onclick = () => { pane = "output"; look(seen); }; $("d-close").onclick = () => { detail = null; showDetail(); };
-$("load").onclick = () => api("/api/engine/start", {}).then(poll, e => notice(e.message));
-$("unload").onclick = () => { $("unload").disabled = true; api("/api/engine/stop", {}).then(poll, e => notice(e.message)); };
+$("load").onclick = () => api("/api/engine/start", { model: wanted() }).then(poll, e => notice(e.message));
+$("unload").onclick = () => { $("unload").disabled = true; api("/api/engine/stop", { model: state.model }).then(poll, e => notice(e.message)); };
+
+// With several models, the chosen one answers. The server loads it when a message needs it.
+const wanted = () => state?.models.some(m => m.id === store.get("model", "")) ? store.get("model", "") : state?.model;
+function models() {
+  $("mic").hidden = !state.omni || !navigator.mediaDevices?.getUserMedia || !window.MediaRecorder;
+  const box = $("model"), all = state.models; box.hidden = all.length < 2; if (document.activeElement === box) return;
+  box.replaceChildren(...all.map(m => { const o = el("option", "", m.id + (m.state === "ready" ? " (loaded)" : "")); o.value = m.id; o.selected = m.id === wanted(); return o; }));
+}
+$("model").onchange = () => { store.set("model", $("model").value); $("model").blur(); poll(); };
 
 let pollTimer = 0, polling = false;
 async function poll() {
@@ -196,12 +307,12 @@ async function poll() {
   try {
     const s = await api("/api/state?since=" + (last ? last.toFixed(2) : 0)); if (state && s.now < last) samples = []; state = s; samples.push(...s.samples); if (samples.length > 900) samples = samples.slice(-900); if (samples.length) last = samples[samples.length - 1].t;
     if (pageError.startsWith("Cannot reach") || pageError.startsWith("This server needs")) pageError = "";
-    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => q.state === "writing" || q.state === "reading"); $("pill").dataset.state = s.state === "loading" ? "wait" : s.state;
-    $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) : "Writing, " + one(now.write)) + " tok/s" : "Ready";
+    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => q.state === "writing" || q.state === "reading"); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models();
+    $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) : "Writing, " + one(now.write)) + " tok/s" : "Ready";
     showNotice(); if (chat) meter(); if (!$("monitor").hidden) monitor();
   } catch (e) { $("pill").dataset.state = "failed"; $("pill-text").textContent = "No connection"; notice(e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message); }
   polling = false; pollTimer = setTimeout(poll, document.hidden ? 5000 : 1000);
 }
 addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 addEventListener("resize", () => { if (state && !$("monitor").hidden) CHARTS.forEach(plot); });
-fresh(); if (location.pathname === "/monitor") tab("monitor"); poll();
+fresh(); if (location.pathname === "/monitor") tab("monitor"); poll(); tools(); $("s-key").addEventListener("change", tools);

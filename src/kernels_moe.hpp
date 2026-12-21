@@ -69,6 +69,9 @@ inline float row_dot(const sycl::sub_group& sg, int ln, const uint8_t* row, cons
                 uint32_t ix = (q[0] >> (8 * l)) & 255u;
                 if constexpr (F == Fmt::IQ2_S) ix |= ((h >> (2 * l)) & 3u) << 8;
                 if constexpr (F == Fmt::IQ2_XS) ix |= ((spare >> (8 * l)) & 1u) << 8;
+                if constexpr (F == Fmt::IQ1_M) {  // weights of -1, 0 and 1, each moved up or down by one eighth
+                    const uint32_t a = s >> (4 * l); const auto e = reinterpret_cast<const sycl::vec<uint32_t, 2>*>(tab)[ix | (a & 7u) << 8];
+                    auto shift = [&](uint32_t v) { return a & 8 ? ((v ^ 0x80808080u) - 0x01010101u) ^ 0x80808080u : ((v ^ 0x80808080u) + 0x01010101u) ^ 0x80808080u; }; int& to = l >= 2 ? a1 : a0; to = dp4(shift(e[0]), x[i][2 * l], to); to = dp4(shift(e[1]), x[i][2 * l + 1], to); continue; }
                 const auto g = reinterpret_cast<const sycl::vec<uint32_t, 2>*>(tab)[ix];
                 int& a = (Tr<F>::sc_bits == 8 && l >= 2) ? a1 : a0;
                 a = dp4(apply_sign(g[0], (s >> (8 * l)) & 15u), x[i][2 * l], a);
@@ -77,6 +80,7 @@ inline float row_dot(const sycl::sub_group& sg, int ln, const uint8_t* row, cons
         }
         float t;
         if constexpr (F == Fmt::IQ3_S) t = float(a0) * float(1 + 2 * ((sc >> (4 * i)) & 15u));
+        else if constexpr (F == Fmt::IQ1_M) t = (float(a0) * float(2 * ((s >> 16) & 7u) + 1) + float(a1) * float(2 * ((s >> 19) & 7u) + 1)) * 0.125f;
         else if constexpr (Tr<F>::sc_bits == 8) { const uint32_t c = sc >> (8 * i); t = (float(a0) * (0.5f + float(c & 15u)) + float(a1) * (0.5f + float((c >> 4) & 15u))) * 0.25f; }
         else { const uint32_t c = (spare * 0x01020408u) >> 24 & 15u; t = float(a0) * (0.5f + float(c)) * (Tr<F>::wide ? 0.25f : 0.5f); }
         acc += t * xd[i];

@@ -1,0 +1,39 @@
+Qwen4-35B-A3B (GSQ-RCO IQ3_XXS) with its n-gram table (PLE Q8_0, on disk) and the DFlash2 pack drafter, on an Arc A770M 16 GB, 25 W CPU limit, 2026-12-20
+131,072 tokens of context, int8 cache, all in VRAM: 13.67 GiB with the drafter, 1.21 GiB left; 117 of 10,240 experts in RAM. Loads in about 10 s.
+The n-gram table (21 GB) stays on disk; its rows are read as needed, 0.14 ms per token.
+
+Against llama.cpp's probabilities for the same file (CPU build, b13368):
+  64 tokens          KL 0.025, perplexity 13.38 (llama.cpp 14.07)
+  1,024 tokens       KL 0.030 in batches, 0.026 in short passes
+  4,096 tokens       KL 0.052 in batches, 0.056 in short passes; perplexity 3.39 / 3.36 (llama.cpp 3.37); same first choice 93%
+                     (sparse attention picks blocks from here on)
+
+Writing 400 tokens after a short prompt, greedy, 8K context      code          prose
+  without drafts                                                 42.1 tok/s    42.1 tok/s
+  with 3 drafts                                                  59.5 tok/s    44.4 tok/s
+  with 7 drafts                                                  54.4 tok/s    40.8 tok/s
+The text is the same with and without drafts.
+
+Through the server, 128K context, 300 tokens after a long prompt  code          prose
+  after 7,894 tokens, without drafts                             36.9 tok/s    37.2 tok/s
+  after 7,894 tokens, 1 draft                                    42.5 tok/s    36.9 tok/s
+  after 7,894 tokens, 3 drafts                                   48.3 tok/s    36.0 tok/s
+  after 114,057 tokens, 3 drafts                                 42.9 tok/s    31.2 tok/s
+
+Reading        7,894 tokens     984 tok/s (batches of 1,024)
+             114,057 tokens     634 tok/s
+Hidden numbers found: 20 of 20 after 7,894 tokens, 20 of 20 after 114,057 tokens. llama.cpp (CPU) also found 20 of 20 after 7,889.
+
+Images (mmproj BF16, 0.20 GiB): all picture tests pass except one: after 300 lines of text and a large picture it read the
+picture right but gave the wrong shelf for line 200.
+Chat, memory of the conversation and tool calls pass.
+serve/test_api.py: all checks pass but one: a follow-up on a live conversation said "**Record 12:**" where a cold read said
+"Record 12:", same facts. The same follow-up run alone matched exactly, with and without drafts.
+The server now also keeps a checkpoint where the first non-system message starts, as Qwen4's template adds a system message of its own.
+
+Where the time goes in one pass of 1 token: the parts sum to 18.8 ms, a whole pass takes 21-23 ms. The rest is launching
+many small kernels (2.2 ms of CPU time per pass, 3.9 with the drafter) and the first read of expert memory.
+
+Fixed on the way: es::reduce with bit_or gave a wrong answer in the batched attention, so batches skipped blocks that
+were chosen (recall was 8 of 20 at 7,894 tokens, and reading looked faster than it was); and a 32-bit shift by 32 in the
+block choice.

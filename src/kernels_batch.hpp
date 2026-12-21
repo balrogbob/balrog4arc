@@ -98,10 +98,13 @@ template <auto F, int K> B4A_ESIMD void unpack(const uint8_t* row, int i, int h,
         } else {
             U8 q = w.template select<8, 1>(h * 8);
 #pragma unroll
-            for (int l = 0; l < 4; l++) { U8 ix = (q >> (8 * l)) & 255; if constexpr (F == Fmt::IQ2_S) ix |= ((hi >> (2 * l)) & 3) << 8; if constexpr (F == Fmt::IQ2_XS) ix |= ((spare >> (8 * l)) & 1) << 8; U8 off = ix * 8;
-                es::simd<uint32_t, 16> g = es::gather<uint32_t, 16, 2>(t, off); v.template select<8, 1>(l * 16) = with_sign(g.template select<8, 1>(0), (s >> (8 * l)) & 15); v.template select<8, 1>(l * 16 + 8) = with_sign(g.template select<8, 1>(8), (s >> (8 * l + 4)) & 15); }
+            for (int l = 0; l < 4; l++) { U8 ix = (q >> (8 * l)) & 255; if constexpr (F == Fmt::IQ2_S) ix |= ((hi >> (2 * l)) & 3) << 8; if constexpr (F == Fmt::IQ2_XS) ix |= ((spare >> (8 * l)) & 1) << 8; if constexpr (F == Fmt::IQ1_M) ix |= ((s >> (4 * l)) & 7) << 8; U8 off = ix * 8;
+                es::simd<uint32_t, 16> g = es::gather<uint32_t, 16, 2>(t, off);
+                if constexpr (F == Fmt::IQ1_M) { U8 down = ((s >> (4 * l + 3)) & 1) * 0x02020202u; for (int k = 0; k < 2; k++) { U8 x = g.template select<8, 1>(k * 8); x = (((x ^ 0x80808080u) + 0x01010101u) - down) ^ 0x80808080u; v.template select<8, 1>(l * 16 + k * 8) = x; } continue; }
+                v.template select<8, 1>(l * 16) = with_sign(g.template select<8, 1>(0), (s >> (8 * l)) & 15); v.template select<8, 1>(l * 16 + 8) = with_sign(g.template select<8, 1>(8), (s >> (8 * l + 4)) & 15); }
         }
         if constexpr (F == Fmt::IQ3_S) ws = d * es::convert<float>(sc * 2 + 1);
+        else if constexpr (F == Fmt::IQ1_M) ws = one_scale<9>(v, d * 0.125f * es::convert<float>(U8(((s >> 16) & 7) * 2 + 1)), d * 0.125f * es::convert<float>(U8(((s >> 19) & 7) * 2 + 1)));
         else if constexpr (Tr<F>::sc_bits == 8) ws = one_scale<43>(v, d * 0.25f * (es::convert<float>(sc & 15) + 0.5f), d * 0.25f * (es::convert<float>(sc >> 4) + 0.5f));
         else ws = d * (es::convert<float>(((spare * 0x01020408u) >> 24) & 15) + 0.5f) * (Tr<F>::wide ? 0.25f : 0.5f);
     }
@@ -296,7 +299,7 @@ template <KvQ F, bool QUERY> B4A_ESIMD es::simd<uint32_t, 64> cached_row(const u
                 for (int a = 0; a < 16 / WG; a++) w.template select<WG, 1>(a * WG * 4 + i * WG) = u.template select<WG, 1>(a * WG); } }
         return w; }
 }
-template <class R, int D, int H, int KVH, KvQ KF, KvQ VF> void attn_batch(sycl::queue& q, const uint32_t* qi, const float* qs, KvHalf kc, KvHalf vc, int p0, int n, float* out) {
+template <class R, int D, int H, int KVH, KvQ KF, KvQ VF> void attn_batch(sycl::queue& q, const uint32_t* qi, const float* qs, KvHalf kc, KvHalf vc, int p0, int n, float* out, const uint32_t* bits = nullptr) {  // bits: which blocks of 4 positions each token may see, [128 positions][token]
     static_assert(D == 256); const int NB = n / 16, NG = (NB + 3) / 4;
     launch_esimd<64, 4 * 6400 + 32768>(q, size_t(NG) * H, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         constexpr int TEAM = 6400, ROWS = 4 * TEAM; es::slm_init<ROWS + 32768>(); constexpr int G = kv_scales(KF), ST = 8 / G, VG = kv_scales(VF); constexpr float none = -std::numeric_limits<float>::infinity();
@@ -307,6 +310,8 @@ template <class R, int D, int H, int KVH, KvQ KF, KvQ VF> void attn_batch(sycl::
             for (int t = 0; t < 2; t++) qsc.template select<32, 1>(t * 32) = es::block_load<float, 32>(qs + (block + t) * 32); }
         es::simd<float, 256> acc = 0.0f; es::simd<float, 16> M = none, S = 0.0f; es::simd<int, 16> tp(p1, 1);  // acc: [group of 8 tokens][channel][token]
         for (int base = 0; base <= end; base += 128) { const int p = base + me * 8; const bool work = on && p <= last;
+            es::simd<uint32_t, 16> sees = 0xFFFFFFFFu; if (bits) { es::simd<uint32_t, 64> all = es::block_load<uint32_t, 64>(bits + size_t(base / 128) * n + g / H * 64, es::properties{es::alignment<4>}); es::simd<uint32_t, 16> any = all.template select<16, 1>(0) | all.template select<16, 1>(16) | all.template select<16, 1>(32) | all.template select<16, 1>(48);
+                es::simd<uint32_t, 8> a8 = any.template select<8, 1>(0) | any.template select<8, 1>(8); es::simd<uint32_t, 4> a4 = a8.template select<4, 1>(0) | a8.template select<4, 1>(4); if ((uint32_t(a4[0]) | uint32_t(a4[1]) | uint32_t(a4[2]) | uint32_t(a4[3])) == 0) continue;  /* by hand: es::reduce with bit_or gives a wrong answer here */ sees = all.template select<16, 1>((id >> 4) * 16); }  // none of the 64 tokens looks here
 #pragma unroll
             for (int r = 0; r < 2; r++) { const int x = id * 2 + r; if (base + x > end) break; es::simd<uint32_t, 64> w = cached_row<KF, true>(reinterpret_cast<const uint8_t*>(kc.row<KF, KVH>(base + x, kvh))), v;  // [8 positions][step][position][word]
 #pragma unroll
@@ -330,6 +335,11 @@ template <class R, int D, int H, int KVH, KvQ KF, KvQ VF> void attn_batch(sycl::
                 if (base + 127 > p1)
 #pragma unroll
                     for (int k = 0; k < 8; k++) s.template select<16, 1>(k * 16).merge(es::simd<float, 16>(none), tp < p + k);
+                if (bits)  // very low instead of -inf, so that differences stay finite
+#pragma unroll
+                    for (int k = 0; k < 2; k++) { es::simd_mask<16> hidden = ((sees >> (me * 2 + k)) & 1) == 0;
+#pragma unroll
+                        for (int j = 0; j < 4; j++) s.template select<16, 1>((k * 4 + j) * 16).merge(es::simd<float, 16>(-1e30f), hidden); }
 #pragma unroll
                 for (int k = 0; k < 8; k++) m = es::max(m, es::simd<float, 16>(s.template select<16, 1>(k * 16)));
             }

@@ -1,6 +1,6 @@
 # balrog4arc
 
-balrog4arc is an LLM inference engine written from scratch for the Intel Arc A770M and A770 (16 GB), using SYCL on Level Zero under Windows. It runs one purpose-built module per model quant, and it is experimental. Qwen3.6-35B-A3B and Ternary-Bonsai-2.5-27B-Loop4 run today. Qwen4-35B-A3B is the main target and does not run yet. The design and the open milestones are in [DESIGN.md](DESIGN.md).
+balrog4arc is an LLM inference engine written from scratch for the Intel Arc A770M and A770 (16 GB), using SYCL on Level Zero under Windows. It runs one purpose-built module per model quant, and it is experimental. Nine models run today, Qwen4-35B-A3B among them; they are listed in [Models](#models). Each has a start file that launches the server with its tested settings. The design and the open milestones are in [DESIGN.md](DESIGN.md).
 
 It comes with a chat page, a live monitor and an OpenAI-compatible API, so coding tools can use it.
 
@@ -59,7 +59,7 @@ serve.bat "path\to\model.gguf" --mtp "path\to\mtp.gguf"
 
 Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat` do all of this with the settings that tested best for each model: copy `local-paths.example.bat` to `local-paths.bat`, put your model paths in it, and double-click. The server needs Python 3.10 or newer with `jinja2`, and a module built as described in [Build and run](#build-and-run).
 
-- **Chat:** thinking shown apart, code blocks, text files as attachments. Chats stay in the browser.
+- **Chat:** thinking shown apart, code blocks, text files and images as attachments. Chats stay in the browser.
 - **Monitor:** reading and writing speed, GPU temperature and power, video memory, and every request with its input and output.
 - **API:** `/v1/chat/completions` with streaming and tool calls, `/v1/completions` and `/v1/models`. Use `http://127.0.0.1:8484/v1` as the base URL. An example for opencode is in [tests/coding-task/opencode.example.json](tests/coding-task/opencode.example.json).
 - **Quick answers:** add `:no-think` to the model name to skip thinking. This suits a tool's small jobs, such as titles.
@@ -71,6 +71,7 @@ Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat
 | `--batch N` | 2,048 reads 5 to 12% faster than the default 1,024, for about 0.1 GiB of VRAM. |
 | `--checkpoints N` | Points a conversation can go back to, in system RAM (default 16). |
 | `--park-gib X` | System RAM for conversations put aside while another runs (default 8). |
+| `--mmproj F`, `--image-tokens N` | The model's vision encoder, and the most tokens one image may take (default 1,024, about a megapixel). |
 | `--no-think`, `--temp T` | Defaults for requests that do not say. |
 | `--port N`, `--host H`, `--api-key K` | Where to listen. Only this computer can connect, unless you set a host and a key. |
 
@@ -78,7 +79,67 @@ Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat
 
 **If the GPU fails:** the engine is a separate process, so the page stays up and says what happened, including whether Windows restarted the graphics driver. It does not start the engine again until you ask.
 
-Not supported: images, `response_format`, `logprobs`, `logit_bias`, more than one reply per request, and forcing a tool with `tool_choice`. Requests take turns.
+Not supported: `response_format`, `logprobs`, `logit_bias`, more than one reply per request, and forcing a tool with `tool_choice`. Requests take turns.
+
+### Several models behind one address
+
+`start-all-models.bat` offers every model in [models.json](models.json). `/v1/models` lists them, the chat page has a picker, and a request for a model that is not loaded brings it in:
+
+1. The reply that is running finishes.
+2. If both models fit in VRAM, the new one loads beside the old one. That is only tried for models with a `vram_gib` limit in `models.json`.
+3. Otherwise the old model saves its conversations to files, unloads, and the new one loads.
+4. When a model comes back, it compares the prompt with the start of every saved conversation and loads the one that matches best.
+
+Measured with prompts of 14,000 tokens, both models at a 131,072-token context: a swap took 13 to 16 s from the request to the answer, and 13,984 tokens were already in place afterwards. Reading the saved conversation took 0.1 to 0.3 s of that.
+
+Saved conversations are in `cache/`, up to 8 GiB (`--keep-gib`, 0 turns it off). **They hold what was said**, so treat the folder as private.
+
+### Images
+
+Build the encoder once with `build_vision.bat` and give the server the model's `mmproj` file. It needs Pillow (`pip install pillow`). Qwen3.6 and Bonsai use the same kind of encoder.
+
+- **Speed:** 0.24 s for 640 x 448 pixels, 0.84 s for a megapixel.
+- **Memory:** 0.21 GiB of VRAM. The weights wait in system RAM and are copied over layer by layer.
+- **Once per image:** later questions about the same image find it in the context.
+- **Data URLs only.** The server does not fetch images from the web.
+
+### Hearing, speaking, video, and images for models without vision
+
+A small second model, LFM3-Omni-2B, gives these to every model. It runs in llama.cpp's server (b13368 or newer) as a process of its own. Put the three paths in `local-paths.bat`, and have `ffmpeg` in the PATH.
+
+| Message part or endpoint | What happens |
+| --- | --- |
+| `input_audio` | The recording is written down and goes to the main model as text. |
+| `input_video` | Eight pictures and the soundtrack in words. A model without vision gets a description instead. |
+| `image_url`, model without vision | The omni model describes the image, with the question in mind. |
+| `"modalities": ["text", "audio"]` | The reply comes with a WAV of it. |
+| `/v1/audio/transcriptions`, `/v1/audio/speech` | Speech to text and text to speech. |
+
+The chat page takes recordings and videos as files, has a Speak button, and can read replies aloud.
+
+| Time for | CPU (25 W) | GPU |
+| --- | ---: | ---: |
+| an image, 512 tokens | 7.9 s | 1.1 s |
+| a recording of 6.7 s | 2.0 s | 0.9 s |
+| saying a short sentence (2.6 s and 2.2 s of sound) | 2.6 s | 1.6 s |
+| a video of 10 s | 56 s | 7.1 s |
+
+`--omni-device auto` (the default) uses the GPU only if 4 GiB of VRAM are free when the omni model is first needed. `gpu` loads it before the main model and keeps it there: the main model gets 3 GiB less.
+
+The main model sees only the omni model's words. Details that a 2B model misses or gets wrong are lost, so use the model's own `mmproj` where there is one.
+
+### Work in a folder
+
+`--workspace C:\path\to\project` gives the chat page tools for that folder: list, find, search, read, write, edit, delete, run commands, git, and skills. Turn on **Work in ...** under the message box.
+
+- **It asks first** before it runs a command, deletes something, or uses git to change something. Settings has a switch to stop asking; it is off again when the page is reloaded.
+- **Commands run in a sandbox.** They run at Windows' low integrity level and can write only to the workspace. They get a time limit, 8 GiB of memory and none of your environment's other variables.
+- **The sandbox does not stop reading.** A command can still read your files and use the network. Look at what you allow.
+- **The folder is marked** so that low-integrity programs can write to it. To undo that: `icacls C:\path\to\project /setintegritylevel (OI)(CI)M /T`.
+- **Undo:** files that the file tools change or delete are copied to `cache/undo` first. Changes made by commands are not.
+- **Skills** are folders with a `SKILL.md` (name and description at the top, instructions below). They are read from `skills/`, from the workspace's `.balrog/skills`, and from `--skills`. An `AGENTS.md` in the workspace is read too.
+
+`python serve/test_workspace.py` checks the limits, including attempts to leave the folder.
 
 ## A real coding session
 
@@ -200,6 +261,32 @@ Full context, through the server, after reading 114,046 tokens of text in a 131,
 build_module.bat bonsai-2.5-27b-loop4
 ```
 
+## Models
+
+Each model has its own module, built for that file's quant, and its own start file (`start-<model>.bat`). The paths go in `local-paths.bat`; `local-paths.example.bat` shows the names. All of them are listed in `models.json`, so the server can swap between them ([Several models behind one address](#several-models-behind-one-address)).
+
+Writing speed after a short prompt, greedy, alone and with the drafter. Long context: the most text read through the server, the reading speed, and how many of 20 hidden numbers the model found afterwards.
+
+| Model (quant) | Drafter | Code | Prose | Long context | Recall |
+|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B (APEX-I-Mini) | MTP layer, 1 draft | 80.9 → 102.8 tok/s | 79.5 → 97.6 | 126K at 576 tok/s | 24 of 24 (another test, [results-recall](results-recall-a770m.txt)) |
+| Qwen3.8-35B-A3B Distill (Mini) | the MTP layer of Qwen3.6, 2 drafts | 82.8 → 118.4 | 82.6 → 100.7 | 7.5K at 1,530 tok/s (longer not tested) | not tested |
+| Qwen4-35B-A3B (GSQ-RCO IQ3_XXS) | DFlash2 pack, 3 drafts | 42.1 → 59.5 | 42.1 → 44.4 | 114K at 634 tok/s | 20 of 20 |
+| Inkling-2-Mini (IQ3_S) | DSpark (Q8_0), 7 drafts | 32.0 → 70.6 | 32.1 → 41.0 | 88K at 495 tok/s | 20 of 20 |
+| Ternary-Bonsai-2.5-27B-Loop4 (PTQ1_0) | DFlash2 of ASCII-Condensed | 29.9 → 44.3 | 29.9 → 29.7 (story) | 114K at 224 tok/s | 20 of 20 |
+| Ternary-Bonsai-2-27B swift_unc | DFlash2 of ASCII-Condensed, 3 drafts | 31.1 → 41.3 | 31.1 → 35.1 | 114K at 239 tok/s | 20 of 20 |
+| Qwen3.8-27B-ASCII-Condensed | its DFlash2 | 15.3 → 37.5 | 15.3 → 29.7 | 58K at 260 tok/s | 20 of 20 |
+| Swift-1.5-27B | DFlash2 of ASCII-Condensed | 15.0 → 33.5 | 15.0 → 33.0 | 58K at 238 tok/s | 20 of 20 |
+| SmolSwarm-9B | none | 48 | 48 | 114K at 732 tok/s | 20 of 20 |
+
+For each model, the start file sets the context so that the whole cache stays in VRAM.
+
+**Qwen4** brings three things no other model here has: hyper-connections (four streams instead of one, mixed at every layer), sparse attention that picks the best 2,048 blocks of four positions for each token past 4K, and an n-gram memory: a 21 GB table that stays on disk and is read 64 rows at a time as tokens arrive (0.14 ms per token). Against llama.cpp's CPU build, KL is 0.025 to 0.056 and the perplexity matches (3.39 against 3.37 over 4,096 tokens). It falls short of the 60 tok/s DESIGN.md set as the goal: a pass of one token launches many small kernels. Details: [results-qwen4-a770m.txt](results-qwen4-a770m.txt).
+
+**Inkling-2-Mini** writes in its own chat format, which the server turns into OpenAI messages and tool calls; its DSpark drafter guesses up to seven tokens. Its own vision tower is not supported; images go through the omni helper instead. Details: [results-inkling-a770m.txt](results-inkling-a770m.txt).
+
+The drafters of other models work through the vocabulary matching described above. The Qwen3.8 Distill has no MTP layer of its own and uses Qwen3.6's.
+
 ## Prompt reading
 
 These figures are for Qwen3.6. Bonsai Loop4 reads a 2,933-token prompt at 495 tok/s.
@@ -285,13 +372,14 @@ The main options from the usage text in [src/balrog.cpp](src/balrog.cpp):
 - GPU: Intel Arc A770M, 16 GB. The desktop runs on this card. Its HDMI and DisplayPort outputs are wired to it, and the integrated Iris Xe is disabled.
 - GPU driver: 32.0.101.8626.
 - OS: Windows 10.
-- Model files: Qwen3.6-35B-A3B-APEX-I-Mini; Ternary-Bonsai-2.5-27B-Loop4-PTQ1_0 with the drafter Qwen3.8-27B-ASCII-Condensed-DFlash2-Q2_K_S-MIX.
+- Model files: Qwen3.6-35B-A3B-APEX-I-Mini; Ternary-Bonsai-2.5-27B-Loop4-PTQ1_0 with the drafter Qwen3.8-27B-ASCII-Condensed-DFlash2-Q2_K_S-MIX; the files named in [Models](#models).
 
 All measurements were made on this one machine with these model files. The lodging and long-context speed figures use blank cache rows, which the engine reads in full. This is the slowest case.
 
 ## Known limits
 
-- Qwen4-35B-A3B does not run yet. Its n-gram table, hyper-connections and sparse attention are still to be built.
+- Qwen4-35B-A3B writes at 42 tok/s alone and 59 with its drafter, short of DESIGN.md's goal of 60 alone. Its n-gram table must sit on a fast SSD beside the model. Its multi-token head (MTP.strata) and Loop adapter are not used.
+- Qwen4 differs more between reading in batches and in short passes (KL about 0.05) than the other models. In the API test, a follow-up on a live conversation gave the same answer as a cold read but in other formatting (bold or not). Its facts were the same.
 - Long contexts were tested by recall, not against a reference engine. The longest context really filled with text for that test was 35,544 tokens. The full native window (262K) has only been tested with gaps.
 - Bonsai Loop4 reads long texts more slowly than Qwen3.6: 114,046 tokens took 8.5 minutes. It has not been tried in a coding tool yet.
 - Only the A770M has been tested. The desktop A770 should run the same binary, but this is not measured.

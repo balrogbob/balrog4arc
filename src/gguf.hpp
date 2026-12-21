@@ -33,7 +33,7 @@ inline BlockInfo block_info(uint32_t t) {
         case 8: return {32, 34, "Q8_0"};   case 10: return {256, 84, "Q2_K"}; case 11: return {256, 110, "Q3_K"};
         case 12: return {256, 144, "Q4_K"}; case 13: return {256, 176, "Q5_K"}; case 14: return {256, 210, "Q6_K"};
         case 16: return {256, 66, "IQ2_XXS"}; case 17: return {256, 74, "IQ2_XS"}; case 18: return {256, 98, "IQ3_XXS"};
-        case 19: return {256, 50, "IQ1_S"}; case 20: return {32, 18, "IQ4_NL"}; case 21: return {256, 110, "IQ3_S"};
+        case 19: return {256, 50, "IQ1_S"}; case 20: return {32, 18, "IQ4_NL"}; case 42: return {64, 18, "Q2_0"}; case 21: return {256, 110, "IQ3_S"};
         case 22: return {256, 82, "IQ2_S"}; case 23: return {256, 136, "IQ4_XS"}; case 29: return {256, 56, "IQ1_M"};
         case 30: return {1, 2, "BF16"};
         case 142: return {128, 34, "PQ2_0"}; case 143: return {128, 28, "PTQ1_0"};  // PrismML ternary
@@ -51,9 +51,11 @@ public:
     std::map<std::string, Tensor> tensors;
 
     // partial: accept an unfinished download (tests only); check complete() before reading a tensor.
-    explicit Gguf(const std::string& p, bool partial = false) : path(p), partial_(partial) {
+    // other: the first 4 bytes of another format to accept; such a file is only opened, and `foreign` is set.
+    bool foreign = false;
+    explicit Gguf(const std::string& p, bool partial = false, const char* other = nullptr) : path(p), partial_(partial) {
         open_file();
-        try { parse(); } catch (...) { close_file(); throw; }
+        try { char m[4] = {}; if (other && file_size >= 4) read(0, m, 4); if (other && !std::memcmp(m, other, 4)) foreign = true; else parse(); } catch (...) { close_file(); throw; }
     }
     ~Gguf() { close_file(); }
     Gguf(const Gguf&) = delete; Gguf& operator=(const Gguf&) = delete;
@@ -118,7 +120,7 @@ private:
         if (t == 9) {
             auto et = get<uint32_t>(); auto n = get<uint64_t>();
             if (et == 8) { const bool keep = key.rfind("tokenizer.ggml.", 0) == 0 || key.rfind("prism.hadamard.", 0) == 0; auto* v = keep ? &str_arrays[key] : nullptr; for (uint64_t i = 0; i < n; i++) { auto s = str(); if (v) v->push_back(std::move(s)); } return; }
-            if ((et == 4 || et == 5) && (key == "tokenizer.ggml.token_type" || key == "dflash.target_layers" || key.rfind("prism.hadamard.", 0) == 0)) { auto& v = int_arrays[key]; if (n > (file_size - pos_) / 4) fail("bad array in " + key); for (uint64_t i = 0; i < n; i++) v.push_back(get<int32_t>()); return; }
+            if ((et == 4 || et == 5) && (key == "tokenizer.ggml.token_type" || key == "dflash.target_layers" || key.ends_with(".rope.dimension_sections") || key.rfind("prism.hadamard.", 0) == 0)) { auto& v = int_arrays[key]; if (n > (file_size - pos_) / 4) fail("bad array in " + key); for (uint64_t i = 0; i < n; i++) v.push_back(get<int32_t>()); return; }
             int z = scalar_size(et); if (!z || n > (file_size - pos_) / z) fail("bad array in " + key); pos_ += n * z; return;
         }
         switch (t) {
