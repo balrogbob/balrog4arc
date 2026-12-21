@@ -18,12 +18,34 @@ struct HJob { const half* w; const half* x; float* y; };
 struct HJobs { HJob j[3]; };
 inline size_t half_size(int N, int K) { return size_t((N + 7) / 8) * K * 8; }
 inline void half_pack(const float* row, int r, int K, half* dst) { half* g = dst + size_t(r / 8) * K * 8; for (int k = 0; k < K; k++) g[(k / 16 * 64 + (k % 16) / 2 * 8 + r % 8) * 2 + k % 2] = half(row[k]); }
+// The same for 64 columns and many rows, which must be a multiple of 8: one thread takes G blocks of 8 rows. With a thread per block, a batch of 1024
+// tokens started 221,000 threads of 4 matrix steps each for the loop's controllers. On the A770M that step was the first one unfinished in a driver reset.
+inline void half_up(sycl::queue& q, int J, HJobs jobs, int N, int n) {
+    constexpr int K = 64; const int R = N / 8, B = (n + 7) / 8, G = std::min(n <= 8 ? 4 : 16, R), P = (R + G - 1) / G; if (N % 8) throw std::logic_error("half_up: bad shape");
+    const half *w0 = jobs.j[0].w, *w1 = jobs.j[1].w, *w2 = jobs.j[2].w, *x0 = jobs.j[0].x, *x1 = jobs.j[1].x, *x2 = jobs.j[2].x; float *y0 = jobs.j[0].y, *y1 = jobs.j[1].y, *y2 = jobs.j[2].y;
+    q.parallel_for(sycl::nd_range<1>(size_t(J) * P * B, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        const int id = int(it.get_global_linear_id()), first = id % P * G, b = id / P % B, at = id / P / B; const half *w = (at == 0 ? w0 : at == 1 ? w1 : w2) + size_t(first) * K * 8, *x = (at == 0 ? x0 : at == 1 ? x1 : x2) + size_t(b) * 8 * K; float* y = (at == 0 ? y0 : at == 1 ? y1 : y2) + size_t(b) * 8 * N;
+        es::simd<uint32_t, 256> xv;  // [16 columns][token][pair]
+#pragma unroll
+        for (int s = 0; s < 4; s++)
+#pragma unroll
+            for (int t = 0; t < 8; t++) xv.template select<8, 1>(s * 64 + t * 8) = ld<8>(x + t * K + s * 16);
+        const int end = std::min(first + G, R), tokens = std::min(8, n - b * 8);
+        for (int r = first; r < end; r++, w += K * 8) { es::simd<float, 64> acc = 0.0f;
+#pragma unroll
+            for (int s = 0; s < 4; s++) { es::simd<uint32_t, 64> wv = ld<64>(w + s * 128), xs = xv.template select<64, 1>(s * 64); acc = es::xmx::dpas<8, 8, float>(acc, es::simd<half, 128>(wv.template bit_cast_view<half>()), es::simd<half, 128>(xs.template bit_cast_view<half>())); }
+#pragma unroll
+            for (int t = 0; t < 8; t++) if (t < tokens) es::block_store<float, 8>(y + size_t(t) * N + r * 8, es::simd<float, 8>(acc.template select<8, 1>(t * 8)), es::properties{es::alignment<4>}); }
+    });
+}
 // y[t][N] = W x[t] for J matrices of the same shape. Q threads share 8 rows. Rows of y past N - 1 are not written.
 template <int Q> void half_mm(sycl::queue& q, int J, HJobs jobs, int N, int K, int n) {
-    const int R = (N + 7) / 8, B = (n + 7) / 8, S = K / 16 / Q; if (K % 16 || K / 16 % Q) throw std::logic_error("half_mm: bad shape");
+    const int R = (N + 7) / 8, B = (n + 7) / 8, S = K / 16 / Q; if (K % 16 || K / 16 % Q) throw std::logic_error("half_mm: bad shape"); if constexpr (Q == 1) if (K == 64 && N % 8 == 0) return half_up(q, J, jobs, N, n);
+    // Chosen from plain values: indexing an array of jobs put it in private memory.
+    const half *w0 = jobs.j[0].w, *w1 = jobs.j[1].w, *w2 = jobs.j[2].w, *x0 = jobs.j[0].x, *x1 = jobs.j[1].x, *x2 = jobs.j[2].x; float *y0 = jobs.j[0].y, *y1 = jobs.j[1].y, *y2 = jobs.j[2].y;
     q.parallel_for(sycl::nd_range<1>(size_t(J) * R * B * Q, Q), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        if constexpr (Q > 1) es::slm_init<Q * 256>(); const int me = int(it.get_local_linear_id()), id = int(it.get_group_linear_id()), r = id % R, b = id / R % B; const HJob j = jobs.j[id / R / B];
-        const half* w = j.w + (size_t(r) * K / 16 + me * S) * 128; const half* x = j.x + size_t(b) * 8 * K + me * S * 16; es::simd<float, 64> acc = 0.0f;  // [token][row]
+        if constexpr (Q > 1) es::slm_init<Q * 256>(); const int me = int(it.get_local_linear_id()), id = int(it.get_group_linear_id()), r = id % R, b = id / R % B, at = id / R / B; const half *jw = at == 0 ? w0 : at == 1 ? w1 : w2, *jx = at == 0 ? x0 : at == 1 ? x1 : x2; float* jy = at == 0 ? y0 : at == 1 ? y1 : y2;
+        const half* w = jw + (size_t(r) * K / 16 + me * S) * 128; const half* x = jx + size_t(b) * 8 * K + me * S * 16; es::simd<float, 64> acc = 0.0f;  // [token][row]
         for (int s = 0; s < S; s++, w += 128, x += 16) { es::simd<uint32_t, 64> wv = ld<64>(w), xv;
 #pragma unroll
             for (int t = 0; t < 8; t++) xv.template select<8, 1>(t * 8) = ld<8>(x + t * K);
@@ -31,7 +53,7 @@ template <int Q> void half_mm(sycl::queue& q, int J, HJobs jobs, int N, int K, i
         if constexpr (Q > 1) { es::slm_block_store<float, 64>(me * 256, acc); es::barrier(); if (me) return; for (int o = 1; o < Q; o++) acc += es::slm_block_load<float, 64>(o * 256); }
         const int left = N - r * 8;
 #pragma unroll
-        for (int t = 0; t < 8; t++) if (b * 8 + t < n) { float* y = j.y + size_t(b * 8 + t) * N + r * 8; es::simd<float, 8> v = acc.template select<8, 1>(t * 8); if (left >= 8) es::block_store<float, 8>(y, v, es::properties{es::alignment<4>}); else es::scatter<float, 8>(y, es::simd<uint32_t, 8>(0u, 4u), v, es::simd<uint32_t, 8>(0u, 1u) < uint32_t(left)); }
+        for (int t = 0; t < 8; t++) if (b * 8 + t < n) { float* y = jy + size_t(b * 8 + t) * N + r * 8; es::simd<float, 8> v = acc.template select<8, 1>(t * 8); if (left >= 8) es::block_store<float, 8>(y, v, es::properties{es::alignment<4>}); else es::scatter<float, 8>(y, es::simd<uint32_t, 8>(0u, 4u), v, es::simd<uint32_t, 8>(0u, 1u) < uint32_t(left)); }
     });
 }
 

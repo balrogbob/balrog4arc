@@ -133,7 +133,7 @@ template <class C> class Engine {
     void steer(const Layer& l, int n, int c0, int k, int inputs, const float* s0, const float* s1, std::array<const float*, 3> norms, ink::Inputs out) {
         using namespace ink; const size_t N8 = size_t((n + 7) / 8 * 8); messages(q, n, k, s0, s1, l.msg + size_t(c0) * E, PL, inputs, MSG, Z); lap("messages"); HJobs a{}, b{};
         for (int c = 0; c < k; c++) { a.j[c] = {l.down[c0 + c], Z + c * N8 * 2 * E, LOWF + c * size_t(n) * RANK}; b.j[c] = {l.gf[c0 + c], LOW + c * N8 * RANK, GF + c * size_t(n) * 2 * E}; }
-        small(k, a, RANK, 2 * E, n); for (int c = 0; c < k; c++) to_half(q, LOWF + c * size_t(n) * RANK, LOW + c * N8 * RANK, size_t(n) * RANK); small(k, b, 2 * E, RANK, n); lap("controllers"); control(q, n, k, PL, inputs, MSG, GF, norms, out); lap("control");
+        small(k, a, RANK, 2 * E, n); lap("controllers, down"); for (int c = 0; c < k; c++) to_half(q, LOWF + c * size_t(n) * RANK, LOW + c * N8 * RANK, size_t(n) * RANK); lap("controllers, to half"); small(k, b, 2 * E, RANK, n); lap("controllers, up"); control(q, n, k, PL, inputs, MSG, GF, norms, out); lap("control");
     }
     static ink::Mix blend(const std::vector<const float*>& blocks, const float* query, int queries) { ink::Mix m{}; m.states = int(blocks.size()); for (size_t i = 0; i < blocks.size(); i++) m.state[i] = blocks[i]; m.query = query; m.queries = queries; return m; }
     void visit(int vi, int n, std::vector<const float*>& blocks, const float* s0, const float* s1, float* keep) {
@@ -169,7 +169,21 @@ template <class C> class Engine {
     float *host_x = nullptr, *host_logits = nullptr, *host_tau = nullptr, *bulk_x = nullptr, *bulk_tau = nullptr; ink::Win* host_win = nullptr; int* host_next = nullptr; int turn = 0, pos = 0, last_next = 0, proposed = 0; const float* given = nullptr;
     uint64_t bulk_n = 0; double bulk_s = 0, lap_t = 0; bool prof = std::getenv("B4A_PROF") != nullptr, timing = false; std::map<std::string, double> laps;
     static double secs() { return Model::secs(); }
-    void lap(const char* name) { if (!timing) return; q.wait_and_throw(); const double t = secs(); laps[name] += t - lap_t; lap_t = t; }
+    // With B4A_TRACE set, prompt batches wait after every kernel, so that a GPU error names the one that failed. Without it, the visit.
+    bool tracing = std::getenv("B4A_TRACE") != nullptr, traced = false; int at_visit = -1;
+    // With B4A_MARKS set, the GPU itself writes to main memory after every kernel of a batch. That names the kernel that failed without the waits
+    // of B4A_TRACE, which can hide a failure. seen: how many marks were read before the visit ended, to show that they arrive in time.
+    bool marking = std::getenv("B4A_MARKS") != nullptr, marked = false; volatile uint32_t* crumb = nullptr; std::vector<const char*> steps;
+    std::string marks() {
+        if (!marked || !crumb) return ""; q.ext_oneapi_prod(); uint32_t last = *crumb, seen = 0; const double a = secs(); while (last < steps.size() && secs() - a < 8) { const uint32_t now = *crumb; if (now != last) seen++, last = now; }
+        std::string s = ", " + std::to_string(last) + " of " + std::to_string(steps.size()) + " steps done (" + std::to_string(seen) + " seen live), last done: " + (last ? steps[last - 1] : "none") + ", then: " + (last < steps.size() ? steps[last] : "none"); return s;
+    }
+    void put_mark(const char* name) {
+        if (!crumb) crumb = sycl::malloc_host<uint32_t>(16, q); if (steps.empty()) *crumb = 0; steps.push_back(name); uint32_t* p = const_cast<uint32_t*>(crumb); const uint32_t v = uint32_t(steps.size());
+        q.parallel_for(sycl::nd_range<1>(1, 1), [=](sycl::nd_item<1>) SYCL_ESIMD_KERNEL { es::block_store<uint32_t, 1>(p, es::simd<uint32_t, 1>(v), es::properties{es::cache_hint_L1<es::cache_hint::uncached>, es::cache_hint_L2<es::cache_hint::uncached>, es::alignment<4>}); });
+    }
+    void check(const char* name, int n) { const std::string m = marks(); try { q.wait_and_throw(); } catch (std::exception& x) { throw std::runtime_error(std::string(x.what()) + " (batch of " + std::to_string(n) + " at position " + std::to_string(pos) + ", visit " + std::to_string(at_visit) + ", " + name + m + ")"); } if (marked && at_visit == 20 && !pos) fprintf(stderr, "marks work: %s\n", m.c_str()); steps.clear(); }
+    void lap(const char* name) { if (marked) put_mark(name); if (traced) check(name, 0); if (!timing) return; q.wait_and_throw(); const double t = secs(); laps[name] += t - lap_t; lap_t = t; }
     void embed(int id, float* o) const {
         if (id < 0) { std::memcpy(o, given + size_t(-1 - id) * E, size_t(E) * 4); return; } if (id >= C::VOCAB) throw std::runtime_error("token " + std::to_string(id) + " is outside the vocabulary"); any_row(emb_type, emb_store.data() + size_t(id) * emb_row, E, o);
         double s = 0; for (int i = 0; i < E; i++) s += double(o[i]) * o[i]; const float f = float(1 / std::sqrt(s / E + ink::EPS)); for (int i = 0; i < E; i++) o[i] *= f * tok_norm[i]; }
@@ -181,10 +195,11 @@ template <class C> class Engine {
         upload(t, n, T, host_x + size_t(s) * W * E, host_tau + s * W, host_win + s); q.ext_oneapi_graph(*graphs[T]); passes[T]++; if (sp) sp->row = n - 1;
     }
     template <class Fn> std::unique_ptr<Graph> record(Fn&& f) { ex::command_graph g{q.get_context(), q.get_device()}; g.begin_recording(q); try { f(); } catch (...) { g.end_recording(q); throw; } g.end_recording(q); return std::make_unique<Graph>(g.finalize()); }
+    // It waits after every visit: all 48 in one go are 1.3 to 2.1 s of queued work per batch.
     void bulk(const int* t, int n) {
         if (pos + n > ctx) throw std::runtime_error("the context is full"); const double a = secs();
         for (int i = 0; i < n;) { const int k = std::min(cap, n - i); q.wait_and_throw(); parallel_for(k, [&](int j) { embed(t[i + j], bulk_x + size_t(j) * E); }, 8); for (int j = 0; j < k; j++) bulk_tau[j] = tau(pos + j); host_win[0].pos = pos;
-            q.memcpy(X, bulk_x, size_t(k) * E * 4); q.memcpy(TAU, bulk_tau, size_t(k) * 4); q.memcpy(WIN, host_win, sizeof(ink::Win)); q.wait(); lap_t = secs(); timing = prof; body(k, false); if (sp) { show(k); sp->row = k - 1; } timing = false; q.wait_and_throw(); pos += k; i += k; } bulk_n += n; bulk_s += secs() - a;
+            q.memcpy(X, bulk_x, size_t(k) * E * 4); q.memcpy(TAU, bulk_tau, size_t(k) * 4); q.memcpy(WIN, host_win, sizeof(ink::Win)); at_visit = -1; check("upload", k); lap_t = secs(); timing = prof; traced = tracing; marked = marking; at_visit = 0; body(k, false, [&](int v) { check("whole visit", k); at_visit = v + 1; }); if (sp) { show(k); sp->row = k - 1; } check("drafter", k); traced = marked = timing = false; pos += k; i += k; } bulk_n += n; bulk_s += secs() - a;
     }
 
 public:

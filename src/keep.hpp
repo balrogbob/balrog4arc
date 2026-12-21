@@ -22,7 +22,7 @@ inline std::string file_mark(const std::string& path) {
 
 class Keeper {
     static constexpr char MAGIC[9] = "B4AKEEP1";
-    static constexpr uint64_t SPARE = 8ull << 30;  // disk space that is always left free
+    static constexpr uint64_t SPARE = 1ull << 30;  // disk space that is always left free
     using File = std::unique_ptr<FILE, int (*)(FILE*)>;
     std::filesystem::path dir; std::string key; uint64_t most = 0;
 
@@ -65,15 +65,20 @@ public:
         for (auto& n : list) if (within(have, n.have)) { touch(n); return false; }  // already there
         uint64_t total = 8 + 8 + key.size() + 8 + 8 + have.size() * 4 + 8 + marks.size() * 4; for (auto& b : blobs) total += 16 + b.head_size + b.size; if (total > most) return false;
         auto drop = [&](size_t i) { std::error_code e; std::filesystem::remove(std::filesystem::u8path(list[i].path), e); list.erase(list.begin() + i); };
-        for (size_t i = list.size(); i--;) if (within(list[i].have, have)) drop(i);  // the new one continues it
         // Make room: the files of every model in the folder count, and the one used longest ago goes first.
         std::error_code e; struct Old { std::filesystem::path p; uint64_t n; std::filesystem::file_time_type t; }; std::vector<Old> old; uint64_t used = 0; for (auto& f : std::filesystem::directory_iterator(dir, e)) if (f.path().extension() == ".b4ak") { old.push_back({f.path(), f.file_size(e), f.last_write_time(e)}); used += old.back().n; }
-        std::sort(old.begin(), old.end(), [](auto& a, auto& b) { return a.t < b.t; }); size_t k = 0; auto space = [&] { const auto s = std::filesystem::space(dir, e); return e ? uint64_t(0) : uint64_t(s.available); };
+        std::sort(old.begin(), old.end(), [](auto& a, auto& b) { return a.t < b.t; }); size_t k = 0;
+        std::stable_partition(old.begin(), old.end(), [&](const Old& o) { const auto p = text(o.p); return std::any_of(list.begin(), list.end(), [&](const Entry& n) { return n.path == p && within(n.have, have); }); });  // but first of all those that the new one continues
+        auto space = [&] { const auto s = std::filesystem::space(dir, e); return e ? uint64_t(0) : uint64_t(s.available); };
+        // Check first that it can fit at all, so that nothing is deleted for a save that then fails.
+        auto full = [&] { fprintf(stderr, "not enough disk space to save a conversation: it needs %.1f GiB and %.1f GiB is free, of which %.0f GiB stays free\n", total / 1073741824.0, space() / 1073741824.0, SPARE / 1073741824.0); return false; };
+        if (space() + used < total + SPARE) return full();
         while (k < old.size() && (used + total > most || space() < total + SPARE)) { std::filesystem::remove(old[k].p, e); used -= old[k].n; const auto gone = text(old[k].p); std::erase_if(list, [&](const Entry& n) { return n.path == gone; }); k++; }
-        if (space() < total + SPARE) { fprintf(stderr, "not enough disk space to save a conversation (%.1f GiB, with 8 GiB left free)\n", total / 1073741824.0); return false; }
+        if (space() < total + SPARE) return full();
         std::filesystem::path p; const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); for (int i = 0;; i++) { p = dir / (std::to_string(stamp) + "-" + std::to_string(i) + ".b4ak"); if (!std::filesystem::exists(p, e)) break; } auto part = p; part.replace_extension(".part");
         bool ok = false; { File f(_wfopen(part.c_str(), L"wb"), fclose); const std::vector<char> kv(key.begin(), key.end()); if (f) { ok = put(f.get(), MAGIC, 8) && put(f.get(), kv) && put(f.get(), &total, 8) && put(f.get(), have) && put(f.get(), marks); for (auto& b : blobs) { const uint64_t h[2] = {b.head_size, b.size}; ok = ok && put(f.get(), h, 16) && put(f.get(), b.head, b.head_size) && put(f.get(), b.data, b.size); } ok = fflush(f.get()) == 0 && ok; } }
         if (ok) { std::filesystem::rename(part, p, e); ok = !e; } if (!ok) { std::filesystem::remove(part, e); fprintf(stderr, "could not write a saved conversation\n"); return false; }
+        for (size_t i = list.size(); i--;) if (within(list[i].have, have)) drop(i);  // the new one continues it
         if (Entry n; head(p, n)) list.push_back(std::move(n)); return true;
     }
 };

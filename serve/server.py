@@ -4,7 +4,7 @@ Each model runs as a separate process (balrog.exe --serve), so a GPU failure nev
 offers several. A request for one that is not loaded waits for the running reply, then the models swap. Conversations go to files meanwhile.
 Needs Python 3.10+ and jinja2, and Pillow to read images. Nothing here talks to any other machine.
 """
-import argparse, base64, codecs, collections, contextlib, ctypes, datetime, email.parser, email.policy, hmac, json, os, pathlib, queue, random, re, select, signal, socket, subprocess, sys, threading, time, uuid, webbrowser
+import argparse, base64, codecs, collections, contextlib, ctypes, datetime, email.parser, email.policy, hmac, json, os, pathlib, queue, random, re, select, signal, socket, subprocess, sys, threading, time, types, uuid, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -112,12 +112,36 @@ class Sensors:
         return out
 
 
+class Journal:
+    """What the server did and when, in a file, so that a crash can be traced afterwards. Models, sizes and engine messages, never what was said."""
+    LIMIT = 1 << 20
+
+    def __init__(self): self.f, self.lock = None, threading.Lock()
+
+    def open(self, path):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_file() and path.stat().st_size > self.LIMIT: path.replace(path.with_suffix(".old.log"))
+            self.f = open(path, "a", encoding="utf8", errors="replace", buffering=1)
+        except OSError as x: print(f"no server log: {x}", file=sys.stderr, flush=True)
+
+    def __call__(self, *words):
+        if not self.f: return
+        with self.lock:
+            try: self.f.write(datetime.datetime.now().isoformat(" ", "milliseconds") + " " + " ".join(str(w) for w in words) + "\n")
+            except (OSError, ValueError): pass
+
+
+journal = Journal()
+
+
 # ---------------------------------------------------------------- the engine process
 
 class Engine:
     def __init__(self, args):
         self.args, self.lock, self.name = args, threading.RLock(), args.name or pathlib.Path(args.model).stem
         self.proc, self.state, self.error = None, "stopped", ""  # stopped, loading, ready, unloading, failed
+        self.broke = False  # it failed in the middle of its work or with a driver restart, not because it could not be loaded
         self.fitted, self.held, self.used = 0.0, False, 0.0  # held: unloaded by hand, so requests do not bring it back. fitted: the VRAM use that last worked
         self.info, self.status, self.live = {}, {}, {}
         self.ids, self.log = iter(range(1, 1 << 62)), collections.deque(maxlen=200)
@@ -143,13 +167,15 @@ class Engine:
             base = pathlib.Path(os.environ.get("ONEAPI_ROOT", r"C:\Program Files (x86)\Intel\oneAPI"))
             libs = [base / p for p in ("compiler/2025.3/bin", "2025.3/bin", "umf/latest/bin", "tcm/latest/bin", "tbb/latest/bin")]
             env["PATH"] = os.pathsep.join([str(p) for p in libs if p.is_dir()] + [env.get("PATH", "")])
-            self.state, self.error, self.status, self.started, self.held = "loading", "", {}, time.time(), False
+            self.state, self.error, self.status, self.started, self.held, self.broke = "loading", "", {}, time.time(), False, False
             self.log.clear()
+            self.heard = threading.Event()
             try:
                 self.proc = subprocess.Popen(self.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, creationflags=HIDDEN | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
             except OSError as x:
                 self.state, self.error = "failed", f"could not start balrog.exe: {x}"
                 return
+            journal(self.name, "loading, process", self.proc.pid)
             threading.Thread(target=self.hear, args=(self.proc,), daemon=True).start()
             threading.Thread(target=self.errors, args=(self.proc,), daemon=True).start()
 
@@ -160,12 +186,14 @@ class Engine:
             if hold: self.held = True
             if not p or p.poll() is not None: return
             self.state = "unloading"
+            journal(self.name, "unloading")
             try: self.send(b"quit\n")
             except OSError: pass
         try: p.wait(600)
         except subprocess.TimeoutExpired:
             p.kill()
             p.wait(30)
+        self.heard.wait(30)  # hear() decides whether it ended well
         with self.lock:
             if p is self.proc and self.state == "unloading": self.state = "stopped"
 
@@ -178,9 +206,15 @@ class Engine:
         for raw in p.stderr:
             s = raw.decode("utf8", "replace").rstrip()
             self.log.append(s)
+            journal(self.name, "|", s)
             print(s, file=sys.stderr, flush=True)
 
     def hear(self, p):
+        heard = self.heard
+        try: self.listen(p)
+        finally: heard.set()
+
+    def listen(self, p):
         why = ""
         for raw in p.stdout:
             try: m = json.loads(raw)
@@ -200,12 +234,17 @@ class Engine:
             elif ev == "fatal": why = bytes.fromhex(m["hex"]).decode("utf8", "replace"); continue  # the waiting request hears of it below
             if q := self.live.get(m.get("id")): q.put(m)
         code = p.wait()
+        journal(self.name, "process", p.pid, "ended, exit code", code, "while", self.state)
         if p is not self.proc: return
-        if self.state not in ("stopped", "unloading"):
+        if self.state == "unloading" and code: time.sleep(1)  # a driver restart may reach the event log a moment later
+        # A restart during the unload counts as a failure, too: the next model must not load onto a driver that has just broken down.
+        if self.state not in ("stopped", "unloading") or (code and driver_resets(self.started)):
             time.sleep(0.2)
             tail = [s for s in self.log if s.startswith(("ERROR", "REFUSED"))]
             self.error = (why or (tail[-1] if tail else f"the engine stopped without a message (exit code {code})")) + driver_resets(self.started)
+            self.broke = self.state == "ready" or RESET in self.error
             self.state = "failed"
+            journal(self.name, "failed:", self.error)
         self.status = {}
         for q in list(self.live.values()): q.put({"ev": "fatal"})
 
@@ -559,6 +598,11 @@ class App:
         self.cpu = Cpu()
         self.engine = self.engines[0]  # the one used last
         self.samples, self.waiting, self.turn = collections.deque(maxlen=900), collections.deque(), threading.Condition()
+        self.revived, self.saved = collections.deque(maxlen=self.REVIVALS), pathlib.Path(args.keep_dir) / "settings.json"
+        self.auto_restart = args.auto_restart
+        if self.auto_restart is None:
+            try: self.auto_restart = json.loads(self.saved.read_text("utf8")).get("auto_restart") is True
+            except (OSError, ValueError, AttributeError): self.auto_restart = False
         self.space = workspace.Workspace(args.workspace, pathlib.Path(args.keep_dir or HERE.parent / "cache") / "undo", args.skills) if args.workspace else None
         self.omni = omni.Omni(args.llama_server, args.omni, args.omni_mmproj, args.omni_device, free=self.sensors.free_gib) if args.omni else None
         threading.Thread(target=self.sample, daemon=True).start()
@@ -571,6 +615,48 @@ class App:
         if not name or len(self.engines) == 1: return self.engine
         raise ApiError(404, f"there is no model named {name}. There is: " + ", ".join(e.name for e in self.engines), "model_not_found")
 
+    REVIVALS, SPAN = 3, 600  # with auto_restart: at most 3 restarts in 10 minutes. Many driver restarts in a row can freeze the machine
+    SETTLE = 5  # seconds that the graphics driver gets to come back
+
+    def set_auto_restart(self, on):
+        self.auto_restart = on
+        journal("auto restart", "on" if on else "off")
+        try:
+            self.saved.parent.mkdir(parents=True, exist_ok=True)
+            self.saved.write_text(json.dumps({"auto_restart": on}), "utf8")
+        except OSError as x: raise ApiError(500, f"it is on until the server stops, but could not be saved: {x}" if on else f"could not save the setting: {x}")
+
+    def revive(self):
+        """After a crash, with auto_restart: may the engines start again? If so, forgets the failure. Only the request at work calls this."""
+        bad = [e for e in self.engines if e.state == "failed" and e.broke]
+        if not self.auto_restart or not bad: return False
+        now = time.time()
+        if len(self.revived) == self.REVIVALS and now - self.revived[0] < self.SPAN:
+            journal("no auto restart:", self.REVIVALS, "in the last", self.SPAN // 60, "minutes already")
+            return False
+        self.revived.append(now)
+        for e in bad:
+            print(f"[{e.name}] crashed, starting it again", file=sys.stderr, flush=True)
+            journal(e.name, "auto restart", len(self.revived))
+            with e.lock: e.state, e.error, e.broke = "stopped", "", False
+        return True
+
+    PATIENCE = 60  # seconds that a request may be passed by others whose model is already loaded
+
+    def leave(self, me):
+        """Takes a request out of the line. If it had its turn, the next one is chosen: requests for the loaded model go first, in the order they
+        came, so that a swap happens once and not for every request. Then the model asked for first. waiting[0] is always the one at work."""
+        with self.turn:
+            had = self.waiting[0] is me
+            self.waiting.remove(me)
+            if had and self.waiting:
+                old = self.waiting[0]
+                if old.e and old.e.state != "ready" and time.time() - old.t < self.PATIENCE:
+                    if near := next((w for w in self.waiting if w.e and w.e.state == "ready"), None):
+                        self.waiting.remove(near)
+                        self.waiting.appendleft(near)
+            self.turn.notify_all()
+
     @contextlib.contextmanager
     def helper(self):
         """The omni model, to use at once when it runs on the CPU. On the GPU it takes turns with the replies."""
@@ -578,20 +664,18 @@ class App:
         if self.omni.running() and self.omni.where == "cpu":
             yield self.omni
             return
-        me = object()
+        me = types.SimpleNamespace(e=None, t=time.time())
         with self.turn:
             self.waiting.append(me)
             while self.waiting[0] is not me: self.turn.wait(0.5)
         try: yield self.omni
-        finally:
-            with self.turn:
-                self.waiting.remove(me)
-                self.turn.notify_all()
+        finally: self.leave(me)
 
     def generate(self, e, build, gone, rec):
-        """Waits for its turn, loads the model if needed, and yields the events of one reply. The GPU does one reply at a time, in the order
-        they were asked for. build() makes the prompt, once the model is there. Without it the model is only loaded."""
-        me, beat = object(), time.time()
+        """Waits for its turn, loads the model if needed, and yields the events of one reply. The GPU does one reply at a time; leave()
+        says in which order. build() makes the prompt, once the model is there. Without it the model is only loaded."""
+        beat = time.time()
+        me = types.SimpleNamespace(e=e, t=beat)
         with self.turn: self.waiting.append(me)
         try:
             while True:
@@ -603,17 +687,38 @@ class App:
                 if time.time() - beat > 8:
                     beat = time.time()
                     yield {"ev": "beat"}
-            for _ in self.bring(e, rec, build is None):
-                if gone(): return
-                if time.time() - beat > 8:
-                    beat = time.time()
-                    yield {"ev": "beat"}
-            self.engine, e.used = e, time.time()
-            if build: yield from e.generate(*build(), gone, rec)
+            job, said, made, again = None, "", 0, False
+            while True:
+                try:
+                    for _ in self.bring(e, rec, build is None):
+                        if gone(): return
+                        if time.time() - beat > 8:
+                            beat = time.time()
+                            yield {"ev": "beat"}
+                    self.engine, e.used = e, time.time()
+                    journal(e.name, "request goes on," if again else "request begins," if build else "loaded by hand,", len(self.waiting) - 1, "waiting")
+                    if not build: return
+                    job = job or build()
+                    text, p, images = job
+                    # After a crash the reply so far becomes part of the prompt, and the model goes on from there.
+                    for m in e.generate(text + said, dict(p, max=p["max"] - made) if made else p, images, gone, rec):
+                        if m["ev"] in ("text", "end"): said += m["text"]
+                        if m["ev"] == "text": made += m["n"]
+                        elif m["ev"] == "start" and again and before: rec["prompt"], rec["cached"] = before, min(before, rec["cached"])
+                        elif m["ev"] == "end" and again: m["made"] = made
+                        yield m
+                    return
+                except ApiError:
+                    if again or gone() or (job and made >= job[1]["max"]) or not self.revive(): raise
+                    again, before = True, rec.get("prompt")
+                    rec["state"], rec["restarted"] = "restarting", True
+                    end = time.time() + self.SETTLE
+                    while time.time() < end:
+                        time.sleep(0.2)
+                        if gone(): return
         finally:
-            with self.turn:
-                self.waiting.remove(me)
-                self.turn.notify_all()
+            journal(e.name, "request ends:", " ".join(f"{k} {rec[k]}" for k in ("state", "prompt", "cached", "made") if k in rec))
+            self.leave(me)
 
     def bring(self, e, rec, asked):
         """Loads e, and unloads others when they do not fit beside it, the one used longest ago first. Yields while it waits.
@@ -639,6 +744,7 @@ class App:
                 t = threading.Thread(target=others[0].stop)
                 t.start()
                 while t.is_alive(): yield pause()
+                if others[0].state == "failed" and RESET in others[0].error: raise others[0].down()
         while e.state == "loading": yield pause()
         beside = [o for o in self.engines if o is not e and o.state == "ready"]
         if e.state == "failed" and beside and RESET not in e.error:  # it did not fit beside the others after all
@@ -789,7 +895,7 @@ class Handler(BaseHTTPRequestHandler):
             since = float(m[1]) if m and m[1].count(".") < 2 and m[1] != "." else 0
             rows = [{k: v for k, v in r.items() if k not in ("input", "output")} for r in reversed(list(app.records))]
             return self.reply(200, {"now": time.time(), "model": e.name, "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
-                                    "kv": e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "vision": bool(o.args.mmproj or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.space.root) if app.space else None, "queued": max(0, len(app.waiting) - 1), "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
+                                    "kv": e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "vision": bool(o.args.mmproj or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.space.root) if app.space else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
         if path.startswith("/api/requests/"):
             for r in list(app.records):
                 if r["id"] == path.rsplit("/", 1)[1]: return self.reply(200, r)
@@ -857,6 +963,10 @@ class Handler(BaseHTTPRequestHandler):
     def post(self, path):
         if path in ("/v1/audio/transcriptions", "/v1/audio/speech", "/api/watch"): return self.sounds(path)
         b = self.body()
+        if path == "/api/settings":
+            if not isinstance(b.get("auto_restart"), bool): raise ApiError(400, "auto_restart must be true or false")
+            self.app.set_auto_restart(b["auto_restart"])
+            return self.reply(200, {"auto_restart": self.app.auto_restart})
         if path == "/api/tools/call":
             if not self.app.space: raise ApiError(404, "this server was started without --workspace")
             try:
@@ -1055,6 +1165,7 @@ def main():
     o("--park-gib", type=float, default=8, help="system RAM for conversations put aside while another runs (default 8)")
     o("--keep-gib", type=float, help="disk space for conversations saved when a model is unloaded (default 8 with --models, otherwise 0: none)")
     o("--keep-dir", default=str(ROOT / "cache"), help="where to save them (default: cache, beside the server). They hold what was said")
+    o("--auto-restart", action=argparse.BooleanOptionalAction, help="after a crash of the engine or the graphics driver, load the model again and go on with the reply: once per request, at most 3 times in 10 minutes (default: as last set on the monitor page, at first off)")
     o("--temp", type=float, help="default temperature (default: the model's own)")
     o("--no-think", action="store_true", help="do not think unless a request asks for it")
     o("--open", action=argparse.BooleanOptionalAction, default=False, help="open the chat page in the browser")
@@ -1074,13 +1185,18 @@ def main():
         if not pathlib.Path(m.args.model).is_file(): sys.exit(f"cannot find {m.args.model}")
     try: web = Listener((a.host, a.port), Handler)
     except OSError as x: sys.exit(f"cannot use port {a.port}: {x}")
+    journal.open(ROOT / "cache" / f"server-{a.port}.log")
+    journal("server started,", len(app.engines), "models")
     app.load(app.engine)
     print(f"balrog4arc: http://{a.host}:{a.port}  (API: http://{a.host}:{a.port}/v1)", flush=True)
     if a.open: webbrowser.open(f"http://127.0.0.1:{a.port}/")
     if hasattr(signal, "SIGBREAK"): signal.signal(signal.SIGBREAK, signal.default_int_handler)  # Ctrl+Break and a closed window end it in order, too
     try: web.serve_forever()
     except KeyboardInterrupt: print("stopping", flush=True)
-    finally: app.close()
+    finally:
+        journal("server stopping")
+        app.close()
+        journal("server stopped")
 
 
 if __name__ == "__main__": main()

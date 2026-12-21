@@ -4,6 +4,34 @@ balrog4arc is an LLM inference engine written from scratch for the Intel Arc A77
 
 It comes with a chat page, a live monitor and an OpenAI-compatible API, so coding tools can use it.
 
+## 🚀 Run a whole team of agents on one graphics card
+
+**balrog4arc remembers every agent's context, so agents can take turns on one model without reading everything again.** Most agent requests repeat tens of thousands of tokens: the system prompt, the tool descriptions and the work so far. Without a cache for each agent, every switch between them can mean reading all of that from the start. Here an agent picks up where it left off.
+
+Five agents from a coding tool, sharing one Inkling-2-Mini on an A770M laptop chip, in real use:
+
+| 58 requests in a row | |
+|---|---|
+| Prompt tokens the agents sent | 2,082,081 |
+| **Taken from saved context** | **1,849,319 (88.8%)** |
+| Actually read | 232,762 |
+| First request, nothing saved yet (34,656 tokens) | 58.8 s |
+| **Median request with saved context (38,453 tokens)** | **9.5 s, reply included** |
+
+**Those 58 requests took 13 minutes of work. Reading the reused tokens again would have added about 50 more**, at the speed of that first request. The agents still run one at a time, but each turn is short, because only the new part of its prompt has to be read. Every request is in [results-agents-a770m.txt](results-agents-a770m.txt).
+
+**It is backed by storage, and it is automatic:**
+
+- **In VRAM:** the conversation that is running.
+- **In system RAM:** the other agents' conversations, up to 8 GiB (`--park-gib`), along with points inside each one to go back to.
+- **On disk:** when a model is swapped out or the server closes, its conversations are saved to files, up to 8 GiB (`--keep-gib`). When the model comes back, even after a restart, it finds the saved conversation that best matches the new prompt and carries on. With 14,000 tokens in context, loading that took 0.1 to 0.3 s.
+
+So one agent can run on Inkling and the next on SmolSwarm: requests queue up, the server swaps the models, and each finds its context again. There is nothing to call and no slot to manage; any tool that uses the OpenAI-compatible API gets it. The start files for a single model save to disk only if you add `--keep-gib 8`; `start-all-models.bat` does it by default.
+
+Other engines have pieces of this. llama.cpp can write a conversation to a file and load it again when a client asks for it, and server engines such as vLLM can keep context on SSDs with add-ons like LMCache. Here it is built in, on by default with several models, and made for one 16 GB card at home.
+
+Limits: a crash loses what was only in RAM, and conversations that no longer fit the limits are dropped, oldest first. **The files hold what was said**, so treat `cache/` as private.
+
 ## 🎉 New: a looped Bonsai with a drafter that speaks another vocabulary!
 
 **Ternary-Bonsai-2.5-27B-Loop4 now runs with DFlash2 drafting, and writes about 48% faster for it!** This is a dense 27B model with ternary weights that runs four of its layers twice. Its drafter was made for a *different* model, Qwen3.8-27B, and knows only 129,006 tokens where Bonsai knows 248,320. We match the two by the text of each token, shift the layers the drafter listens to past the loop, and it works!
@@ -32,7 +60,7 @@ These figures are for Qwen3.6.
 - **Read** a 126K-token text in 3.6 minutes. The engine's earlier path took 25.7.
 - **Write** at 59 to 101 tok/s in a short chat through the server, and about 46 tok/s with 126K tokens in context.
 - **Work in a coding tool.** In opencode it fixed three bugs and added two features to a small project in 6 min 53 s, and passed 7 of 7 tests it had not seen. It did not solve a harder task. Both are described in [A real coding session](#a-real-coding-session).
-- **Remember.** Going back in a conversation, or switching between two, does not mean reading everything again.
+- **Remember.** Going back in a conversation, or switching between several agents, does not mean reading everything again: [88.8% of 2 million prompt tokens](#-run-a-whole-team-of-agents-on-one-graphics-card) came from saved context.
 
 ## Speedups at a glance
 
@@ -69,11 +97,11 @@ The same files and the same text, on the A770M. llama.cpp is the Vulkan build b1
 
 Each point links to where it was measured.
 
+- **Context that outlives the model, in RAM and on disk**: five agents sharing one model took 88.8% of their prompt tokens from saved context ([Run a whole team of agents](#-run-a-whole-team-of-agents-on-one-graphics-card)); going back, switching conversations, or swapping models keeps what was read; a swap with 14,000 tokens in context took 13 to 16 s and kept 13,984 of them ([Several models behind one address](#several-models-behind-one-address)).
 - **Int8 prompt kernels on the XMX units**: 4 to 9 times llama.cpp's reading speed (above), and 576 tok/s over a 126K-token text where 4-token passes gave 81.8 ([Prompt reading](#prompt-reading)).
 - **Experts that move while it runs**: experts that did not fit sit in the empty rows of the KV cache until the context needs them, 63.8 → 78.5 tok/s, with no restart ([Expert lodging](#expert-lodging)). A usage profile places the most-used experts in VRAM: 63.8-66.9 → 72.1-81.0.
 - **Drafting that never changes the text**: MTP layers, DFlash2 and DSpark drafters, checked token for token against plain greedy output; up to 2.3 times faster writing, including drafters made for another model's vocabulary ([Bonsai Loop4 and DFlash2](#bonsai-loop4-and-dflash2)).
 - **Long contexts in 16 GB**: 114K to 126K tokens with all of them found again (20 of 20 or 24 of 24 hidden numbers), and eight cache formats down to 2-bit TurboQuant ([TurboQuant and the other cache formats](#turboquant-and-the-other-cache-formats)).
-- **Conversations that are not read twice**: going back, switching conversations, or swapping models keeps what was read; a swap with 14,000 tokens in context took 13 to 16 s and kept 13,984 of them ([Several models behind one address](#several-models-behind-one-address)).
 - **One module per model quant**, built for that file's formats, so each model gets kernels for exactly what it holds ([Build and run](#build-and-run)).
 
 ## Chat page, monitor and API
@@ -103,6 +131,10 @@ Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat
 **Why going back needs care:** 30 of Qwen3.6's 40 layers keep a running state that cannot be rewound. The server saves that state at the start of messages, about 80 MB each time, and goes back to the nearest one. In the coding session below, 97% of all prompt tokens were already in place.
 
 **If the GPU fails:** the engine is a separate process, so the page stays up and says what happened, including whether Windows restarted the graphics driver. It does not start the engine again until you ask.
+
+With **Restart after a crash and resume** on the monitor page (or `--auto-restart`), it does: the model loads again and the reply goes on from where it stopped, while other requests stay in line. It is off at first. Each request gets one restart, and there are at most 3 in 10 minutes, because many driver restarts in a row can freeze a PC. A long chat that was not saved yet has to be read again.
+
+`cache/server-<port>.log` lists loads, swaps, requests and errors with their times, but not what was said.
 
 Not supported: `response_format`, `logprobs`, `logit_bias`, more than one reply per request, and forcing a tool with `tool_choice`. Requests take turns.
 

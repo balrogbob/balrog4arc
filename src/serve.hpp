@@ -30,7 +30,7 @@ class Server {
     struct Mark { int pos; std::shared_ptr<B4aMark> m; };
     struct Parked { std::vector<int> have; std::vector<Mark> marks; std::shared_ptr<B4aMark> all; uint64_t bytes = 0; };
     Keeper files;                   // conversations kept in files, for the next time this model is loaded
-    const B4aModule* M; B4aEngine* e; const Tokenizer& tok; const int vocab; const ServeOptions o; char err[1024] = "";
+    const B4aModule* M; B4aEngine* e; const Tokenizer& tok; const int vocab; const ServeOptions o; char err[1024] = ""; bool copied = true;
     std::vector<int> have;          // the tokens in the context. An image row has an id above all tokens, made from the image's content
     static constexpr int ROW = 1 << 30; std::deque<std::pair<std::string, std::shared_ptr<std::vector<float>>>> seen;  // images already turned into rows, newest last
     std::vector<Mark> marks;        // checkpoints along them, in order
@@ -104,7 +104,7 @@ class Server {
     // Writes the conversations in RAM and the one in the context to files. Called when the engine is about to close.
     void keep_all() {
         if (!files.on()) return; const double t0 = now();
-        if (int(have.size()) >= Keeper::LEAST) { const uint64_t need = M->bytes(e); MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys > need + (4ull << 30)) if (std::shared_ptr<B4aMark> m(M->mark(e, 1, err, sizeof err), [f = M->unmark](B4aMark* k) { if (k) f(k); }); m) parked.push_back({have, marks, m, need}); }
+        if (int(have.size()) >= Keeper::LEAST) { const uint64_t need = M->bytes(e); MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys > need + (4ull << 30)) if (std::shared_ptr<B4aMark> m(M->mark(e, 1, err, sizeof err), [f = M->unmark](B4aMark* k) { if (k) f(k); }); m) parked.push_back({have, marks, m, need}); else fprintf(stderr, "could not copy the last conversation from the GPU: %s\n", err), copied = false; }
         // Each with its first checkpoint and its last three. The newest conversations that fit together are written, newest last.
         struct Out { const Parked* p; std::vector<int> at; std::vector<Keeper::Blob> b; }; std::vector<Out> all; uint64_t sum = 0;
         for (size_t i = parked.size(); i--;) {
@@ -189,7 +189,7 @@ public:
         for (;;) { Job j; { std::unique_lock<std::mutex> l(mu); cv.wait(l, [&] { return closed || !jobs.empty(); }); if (closed) break; j = std::move(jobs.front()); jobs.pop_front(); }
             try { if (j.kind == "tok") say("{\"ev\":\"count\",\"id\":%lld,\"n\":%zu}", j.id, tok.encode(j.text).size()); else { current = j.id; generate(j); current = -1; } }
             catch (std::exception& x) { say("{\"ev\":\"fatal\",\"id\":%lld,\"hex\":\"%s\"}", j.id, hex(x.what()).c_str()); fprintf(stderr, "ERROR: %s\n", x.what()); fflush(nullptr); std::_Exit(4); } }  // after a GPU error nothing in the engine can be trusted
-        ear.join(); try { keep_all(); } catch (std::exception& x) { fprintf(stderr, "could not save the conversations: %s\n", x.what()); } return 0;
+        ear.join(); try { keep_all(); } catch (std::exception& x) { fprintf(stderr, "could not save the conversations: %s\n", x.what()); } return copied ? 0 : 5;
     }
 };
 } // namespace b4a

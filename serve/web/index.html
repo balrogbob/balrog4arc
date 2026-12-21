@@ -66,6 +66,10 @@
       <button class="btn" id="unload" type="button" disabled>Unload model</button>
       <button class="btn primary" id="load" type="button" hidden>Load model</button>
     </div>
+    <div>
+      <label class="check"><input type="checkbox" id="revive" disabled> Restart after a crash and resume</label>
+      <p class="muted small">If the engine or the graphics driver crashes, the model loads again and the reply goes on. Waiting requests stay in line. Once per request, at most 3 times in 10 minutes.</p>
+    </div>
     <div class="tiles">
       <div class="card"><h2>Now</h2><p class="value" id="t-now">–</p><div class="bar" id="t-now-bar" hidden><i></i></div><p class="muted small" id="t-now-note"></p></div>
       <div class="card"><h2>Context in use</h2><p class="value" id="t-ctx">–</p><div class="bar" id="t-ctx-bar"><i></i></div><p class="muted small" id="t-ctx-note"></p></div>
