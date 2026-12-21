@@ -1,6 +1,7 @@
 // Dense models in mixed formats (mixed_format.hpp) for Xe-HPG. Works for every width that is a multiple of 256: the width only sets how
 // long the loops run. The same unpacking serves both kernels: a few tokens with all threads on one matrix, or a prompt in slices.
 #pragma once
+#include <array>
 #include "kernels_batch.hpp"
 #include "mixed_format.hpp"
 
@@ -126,6 +127,25 @@ template <MFmt F, int T> void mixed_mv(sycl::queue& q, const uint8_t* w, int N, 
         if (g >= R) return;
 #pragma unroll
         for (int t = 0; t < T; t++) m_store(y + size_t(t) * N + g * 16, N - g * 16, acc.template select<16, 1>(t * 16));
+    });
+}
+// Up to four matrices of one format that read the same input, in one launch: the rows of part i follow those of part i - 1.
+struct MvPart { const uint8_t* w = nullptr; int N = 0; float* y = nullptr; };
+template <MFmt F, int T, int NP> void mixed_mvs(sycl::queue& q, std::array<MvPart, NP> parts, int K, int Q, ActM x, const void* tab) {
+    constexpr int TAB = m_table<F>(), SLM = TAB + kMaxGroup * 64 * T; static_assert(T <= 8 && SLM <= kMaxSlm && NP >= 1 && NP <= 4); if (K % 256 || Q < 1 || Q > 32 || K / 256 % Q) throw std::logic_error("mixed_mvs: bad shape");
+    std::array<int, NP + 1> first{}; for (int i = 0; i < NP; i++) first[i + 1] = first[i] + (parts[i].N + 15) / 16; const int R = first[NP], C = K / 256 / Q;
+    const int P = std::min(R, TAB ? kMaxGroup / Q : 1), WG = P * Q;
+    q.parallel_for(sycl::nd_range<1>(size_t((R + P - 1) / P) * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        es::slm_init<SLM>(); const int me = int(it.get_local_linear_id()), p = me % Q, g = int(it.get_group_linear_id()) * P + me / Q; m_load_table<F>(tab, me, WG); es::simd<float, 16 * T> acc = 0.0f;
+        int k = 0;
+#pragma unroll
+        for (int i = 1; i < NP; i++) k += g >= first[i];
+        const int row = g - first[k]; const MvPart part = parts[k];
+        if (g < R) m_product<F, T, 1>(tab, part.w + size_t(row) * (K / 256) * m_unit<F>(), x.q, x.d, x.s, size_t(K), p * C, (p + 1) * C, acc);
+        if (Q > 1) { es::slm_block_store<float, 16 * T>(TAB + me * 64 * T, acc); es::barrier(); if (p) return; for (int o = 1; o < Q; o++) acc += es::slm_block_load<float, 16 * T>(TAB + (me + o) * 64 * T); }
+        if (g >= R) return;
+#pragma unroll
+        for (int t = 0; t < T; t++) m_store(part.y + size_t(t) * part.N + row * 16, part.N - row * 16, acc.template select<16, 1>(t * 16));
     });
 }
 // The same for n tokens, a multiple of 16. A thread multiplies 16 rows by 16 tokens.

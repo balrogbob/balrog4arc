@@ -48,6 +48,30 @@ inline void mix_out(sycl::queue& q, int n, const float* xn, const float* gate, T
         if (o.b.q) _Pragma("unroll") for (int m = 0; m < 4; m++) store_block<E>(sg, ln, b * 4 + m, v[2 * m], v[2 * m + 1], o.b.at(int(t), E));
     });
 }
+// low_in, the up matrix (Q8_0 as packed by m_pack, LOW columns, R rows) and mix_out in one kernel, for a few tokens. The SiLU values stay
+// floats. A work-group of 32 sub-groups takes 128 positions of one token: sub-group 8 s + r makes rows s E + at + 16 r + lane of the up
+// matrix and gates them with xn, and sub-group 0 adds the four streams and writes what mix_out writes.
+inline void mix_up(sycl::queue& q, int n, const float* lo, int stride, const uint8_t* up, const float* xn, To o) {
+    constexpr int UNIT = 256 + 8 * 64 * 8; static_assert(LOW == 256);
+    q.submit([&](sycl::handler& cg) { sycl::local_accessor<float, 1> act(LOW, cg), part(S * 8 * 16, cg);
+        cg.parallel_for(sycl::nd_range<1>(size_t(n) * 16 * 512, 512), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), me = sg.get_group_linear_id(), id = int(it.get_local_linear_id()), b = int(it.get_group_linear_id() % 16), at = b * 128; const size_t t = it.get_group_linear_id() / 16;
+            if (id < LOW) act[id] = silu(0.25f * lo[t * stride + id]); sycl::group_barrier(it.get_group());
+            { const int s = me / 8, r = me % 8;
+                const uint8_t* u = up + size_t((s * E + at) / 16 + r) * UNIT; const auto* sc = reinterpret_cast<const sycl::half*>(u); const auto* pl = reinterpret_cast<const uint32_t*>(u + 256); float g = 0;
+                for (int j = 0; j < 8; j++) { float a = 0;
+                    _Pragma("unroll") for (int k = 0; k < 8; k++) { const uint32_t w = pl[(j * 8 + k) * 16 + ln]; const int c = j * 32 + k * 4;
+                        a += float(int8_t(w)) * act[c] + float(int8_t(w >> 8)) * act[c + 1] + float(int8_t(w >> 16)) * act[c + 2] + float(int8_t(w >> 24)) * act[c + 3]; }
+                    g += float(sc[j * 16 + ln]) * a; }
+                const size_t p = t * R + s * E + at + r * 16 + ln; part[(s * 8 + r) * 16 + ln] = 0.25f * xn[p] * sigmoid(g); }
+            sycl::group_barrier(it.get_group()); if (me) return;
+            float v[8]; _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] = part[r * 16 + ln] + part[(8 + r) * 16 + ln] + part[(16 + r) * 16 + ln] + part[(24 + r) * 16 + ln];
+            if (o.f) _Pragma("unroll") for (int r = 0; r < 8; r++) put(sg, o.f + t * E + at + r * 16, v[r]);
+            if (o.m.q) m_quant<E>(sg, ln, v, t, b, o.m);
+            if (o.k.q) _Pragma("unroll") for (int m = 0; m < 4; m++) store_block<E>(sg, ln, b * 4 + m, v[2 * m], v[2 * m + 1], o.k.at(int(t), E));
+            if (o.b.q) _Pragma("unroll") for (int m = 0; m < 4; m++) store_block<E>(sg, ln, b * 4 + m, v[2 * m], v[2 * m + 1], o.b.at(int(t), E));
+        }); });
+}
 // SiLU(gate) * up of the shared expert, scaled by its own gate.
 inline void shared_act(sycl::queue& q, int n, const float* g, const float* u, const float* w, const float* x, ActM o) {
     q.parallel_for(sycl::nd_range<1>(size_t(n) * FF / 8, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {

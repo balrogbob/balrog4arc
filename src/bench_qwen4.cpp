@@ -9,11 +9,11 @@
 using namespace b4a; using namespace b4a::q4;
 static int bad = 0;
 static void check(const char* what, double err, double limit) { printf("%-28s %s (error %.2g, limit %.2g)\n", what, err <= limit ? "ok" : "WRONG", err, limit); bad += !(err <= limit); }
-// Usage: bench_qwen4 [position of the first token, a multiple of 8; default 3000]
+// Usage: bench_qwen4 [position of the first token, rounded down to a multiple of 16; default 3008]
 int main(int argc, char** argv) {
     sycl::queue q{sycl::gpu_selector_v, sycl::property::queue::in_order()}; std::mt19937 rng(7); std::normal_distribution<float> nd; auto dev = [&]<class T>(T, size_t n) { auto* p = sycl::malloc_device<T>(n, q); q.memset(p, 0, n * sizeof(T)).wait(); return p; };
     auto up = [&](const std::vector<float>& v) { auto* p = sycl::malloc_device<float>(v.size(), q); q.memcpy(p, v.data(), v.size() * 4).wait(); return p; }; auto down = [&]<class T>(const T* p, size_t n) { std::vector<T> v(n); q.memcpy(v.data(), p, n * sizeof(T)).wait(); return v; }; auto rnd = [&](size_t n) { std::vector<float> v(n); for (auto& x : v) x = nd(rng); return v; };
-    const int N = 64, P0 = argc > 1 ? std::atoi(argv[1]) / 8 * 8 : 3000; const float eps = 1e-6f;  // tokens, and the position of the first
+    const int N = 64, P0 = argc > 1 ? std::atoi(argv[1]) / 16 * 16 : 3008; const float eps = 1e-6f;  // tokens, and the position of the first
     std::vector<Step<ROT>> st(P0 + N); for (int p = 0; p < P0 + N; p++) { st[p].pos = p; for (int i = 0; i < 32; i++) { const double a = p * std::pow(1e7, -double(i) / 32); st[p].c[i] = float(std::cos(a)); st[p].s[i] = float(std::sin(a)); } }
     auto* dst = sycl::malloc_device<Step<ROT>>(st.size(), q); q.memcpy(dst, st.data(), st.size() * sizeof(st[0])).wait();
     // Block keys: all positions at once, then the last ones again in passes of 8 through the ring.
@@ -39,6 +39,16 @@ int main(int argc, char** argv) {
     const int T = 8; auto x = rnd(size_t(T) * R), y1 = rnd(size_t(T) * E), y2 = rnd(size_t(T) * E), lo = rnd(size_t(T) * LO), w = rnd(R), gt = rnd(size_t(T) * R); float* dx = up(x); auto *xn = dev(0.f, size_t(T) * R), *nf = dev(0.f, size_t(T) * E); ActM o{dev(int8_t(), size_t(T) * R), dev(0.f, size_t(T) * R / 128), dev(0.f, size_t(T) * R / 16)};
     fold_norm(q, T, dx, up(y1), up(y2), up(lo), up(w), eps, o, xn); mix_out(q, T, xn, up(gt), {{}, {}, {}, nf}); const auto gx = down(dx, size_t(T) * R), gf = down(nf, size_t(T) * E); e = e2 = 0; for (int t = 0; t < T; t++) { std::vector<double> m(E); for (int s = 0; s < S; s++) { double a = 0; std::vector<double> v(E); for (int i = 0; i < E; i++) { v[i] = x[(size_t(t) * S + s) * E + i] + (y1[size_t(t) * E + i] + y2[size_t(t) * E + i]) * 2 / (1 + std::exp(-0.25 * lo[t * LO + LOW + s])); e = std::max(e, std::fabs(v[i] - gx[(size_t(t) * S + s) * E + i])); a += v[i] * v[i]; }
         for (int i = 0; i < E; i++) m[i] += 0.25 * v[i] / std::sqrt(a / E + eps) * w[s * E + i] / (1 + std::exp(-double(gt[(size_t(t) * S + s) * E + i]))); } for (int i = 0; i < E; i++) e2 = std::max(e2, std::fabs(m[i] - gf[size_t(t) * E + i])); } check("streams: add a block", e, 1e-4); check("streams: mix", e2, 1e-4);
+        { // the up matrix as packed Q8_0, and mix_up against plain arithmetic
+          std::mt19937 g(5); std::uniform_int_distribution<int> qd(-127, 127); std::uniform_real_distribution<float> sd(0.001f, 0.02f); std::vector<uint8_t> file(size_t(R) * 8 * 34), packed(size_t(R / 16) * (256 + 8 * 64 * 8)); std::vector<float> W(size_t(R) * LOW);
+          for (int r = 0; r < R; r++) for (int j = 0; j < 8; j++) { uint8_t* b = &file[(size_t(r) * 8 + j) * 34]; const sycl::half d = sycl::half(sd(g)); std::memcpy(b, &d, 2); for (int k = 0; k < 32; k++) { const int8_t v = int8_t(qd(g)); b[2 + k] = uint8_t(v); W[size_t(r) * LOW + j * 32 + k] = float(d) * v; } }
+          for (int r = 0; r < R; r++) m_pack<MFmt::Q8_0>(&file[size_t(r) * 8 * 34], &packed[size_t(r / 16) * (256 + 8 * 64 * 8)], r % 16);
+          auto* upd = dev(uint8_t(), packed.size()); q.memcpy(upd, packed.data(), packed.size()).wait(); auto* nf2 = dev(0.f, size_t(T) * E); auto* lod = up(lo);
+          mix_up(q, T, lod, LO, upd, xn, {{}, {}, {}, nf2}); const auto got = down(nf2, size_t(T) * E), gxn = down(xn, size_t(T) * R); double e3 = 0, big = 0;
+          for (int t = 0; t < T; t++) { std::vector<double> a(LOW); for (int k = 0; k < LOW; k++) { const double z = 0.25 * lo[size_t(t) * LO + k]; a[k] = z / (1 + std::exp(-z)); }
+              for (int i = 0; i < E; i++) { double m = 0; for (int s = 0; s < S; s++) { double gg = 0; const float* wr = &W[size_t(s * E + i) * LOW]; for (int k = 0; k < LOW; k++) gg += wr[k] * a[k]; m += 0.25 * gxn[size_t(t) * R + s * E + i] / (1 + std::exp(-gg)); }
+                  e3 = std::max(e3, std::fabs(m - got[size_t(t) * E + i])); big = std::max(big, std::fabs(m)); } }
+          check("streams: fused up and mix", e3 / big, 1e-4); }
     // IQ1_M: our decoder against the one ported from ggml.
     e = 0; std::uniform_int_distribution<int> byte(0, 255); for (int r = 0; r < 200; r++) { uint8_t b[56]; for (auto& v : b) v = uint8_t(byte(rng)); b[55] = uint8_t((b[55] & 15) | 0x30); b[53] = uint8_t(b[53] & 0x7F); float f[256], z[16]; int8_t v[256]; any_row(29, b, 256, f); decode_block<Fmt::IQ1_M>(b, v, z); double big = 1e-30; for (int i = 0; i < 256; i++) big = std::max(big, double(std::fabs(f[i]))); for (int i = 0; i < 256; i++) e = std::max(e, std::fabs(z[i / 16] * v[i] - f[i]) / big); } check("IQ1_M decoder", e, 1e-5);
     printf(bad ? "%d WRONG\n" : "all ok\n", bad); return bad != 0;

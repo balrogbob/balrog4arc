@@ -136,6 +136,14 @@ template <class C> class Engine {
         if (!d.mixed || !pick(typename C::Mixed{}, [&](auto k) { return uint32_t(MTr<decltype(k)::F>::type) == d.type; }, [&](auto k) { f(k, d.ptr, int(d.dims[0]), int(d.dims[1]), tab); })) throw std::runtime_error(n + ": this module was not built with a kernel for it");
     }
     template <int T> void mat(const std::string& n, ActD x, float* y) { if constexpr (!TERN) mixed_at(n, [&](auto k, const uint8_t* w, int K, int N, const void* tab) { mixed_mv<decltype(k)::F, T>(q, w, N, K, mixed_split(K, N), x, y, tab); }); else tern_at(n, [&](auto k, const uint8_t* w) { using D = decltype(k); tern_mv<D::K, tern_split<D::K, D::N, T>(), T>(q, w, D::N, x, y); }); }
+    // Several matrices that read the same input: one launch when they share a format and a width (B4A_FUSE=0 turns this off), otherwise one each.
+    template <int T, size_t NP> void mats(const std::array<std::string, NP>& names, ActD x, const std::array<float*, NP>& ys) {
+        static const bool fuse = [] { const char* s = std::getenv("B4A_FUSE"); return !s || std::atoi(s) != 0; }();
+        if constexpr (!TERN) if (fuse) { const auto& d0 = m.dense.at(names[0]); bool same = d0.mixed; for (auto& n : names) { const auto& d = m.dense.at(n); same = same && d.mixed && d.type == d0.type && d.dims[0] == d0.dims[0]; }
+            if (same) { std::array<MvPart, NP> parts; int N = 0; for (size_t i = 0; i < NP; i++) { const auto& d = m.dense.at(names[i]); parts[i] = {d.ptr, int(d.dims[1]), ys[i]}; N += int(d.dims[1]); }
+                mixed_at(names[0], [&](auto k, const uint8_t*, int K, int, const void* tab) { mixed_mvs<decltype(k)::F, T, int(NP)>(q, parts, K, mixed_split(K, N), x, tab); }); return; } }
+        for (size_t i = 0; i < NP; i++) mat<T>(names[i], x, ys[i]);
+    }
     void mat_b(const std::string& n, ActD x, int T, float* y) { if constexpr (!TERN) mixed_at(n, [&](auto k, const uint8_t* w, int K, int N, const void* tab) { mixed_batch<decltype(k)::F>(q, w, N, K, x, T, y, tab); }); else tern_at(n, [&](auto k, const uint8_t* w) { using D = decltype(k); if constexpr (D::N < C::VOCAB) tern_batch<D::K>(q, w, D::N, x, T, y); else throw std::logic_error("no prompt kernel for the output matrix"); }); }
     template <int K, class Load> static void input(sycl::queue& q, int n, const float* sign, ActD o, Load load) { if constexpr (TERN) tern_input<K>(q, n, sign, o, load); else mixed_input<K>(q, n, o, load); }
     static void norm(sycl::queue& q, int n, float* x, const float* y, const float* w, const float* sign, float eps, ActD o, float* nf) { if constexpr (TERN) tern_norm<E>(q, n, x, y, w, sign, eps, o, nf); else mixed_norm<E>(q, n, x, y, w, eps, o, nf); }
@@ -196,6 +204,8 @@ template <class C> class Engine {
     // Adds what the last block left to the streams, and mixes them into the next one's input.
     template <int T, class V> void mix(const std::string& name, const V& v, int n, float* x, const float* y1, const float* y2, float* lo, q4::To to) {
         const bool last = name == "output_hc"; q4::fold_norm(q, n, x, y1, y2, lo, f32(name + "_norm.weight"), C::EPS, v.HX, v.XN); mul<T>(name + (last ? "_down.weight" : "_down_inject.weight"), v.HX, n, lo);
+        if constexpr (T > 0 && !TERN) { static const bool fused = [] { const char* s = std::getenv("B4A_MIXUP"); return !s || std::atoi(s) != 0; }(); const auto& u = m.dense.at(name + "_up.weight");
+            if (fused && u.mixed && u.type == uint32_t(MTr<MFmt::Q8_0>::type) && u.dims[0] == q4::LOW && u.dims[1] == q4::R) { q4::mix_up(q, n, lo, last ? q4::LOW : q4::LO, u.ptr, v.XN, to); return; } }  // B4A_MIXUP=0: three kernels
         q4::low_in(q, n, lo, last ? q4::LOW : q4::LO, v.HL); mul<T>(name + "_up.weight", v.HL, n, v.GT); q4::mix_out(q, n, v.XN, v.GT, to);
     }
     bool tapped(int l) const { return fl && std::find(taps.begin(), taps.end(), l) != taps.end(); }
@@ -213,11 +223,11 @@ template <class C> class Engine {
         const auto* st = win->s; auto w = [&](const char* s) { return f32(blk_(l, s)); }; const bool rec = recurrent(l), folded = before<T>(l, *this, T, 0, X, Y1, Y2, LO, GR, st, 0) || l == 0;
         mix<T>(blk_(l, "hc_attn"), *this, T, X, folded ? nullptr : Y1, Y2, LO, {TA, {}, {}, rec ? NF : nullptr});
         if (rec) {
-            mat<T>(blk_(l, "attn_qkv.weight"), TA, QK); mat<T>(blk_(l, "attn_gate.weight"), TA, Z); tern_rates<E, T>(q, w("ssm_alpha.weight"), w("ssm_beta.weight"), C::V_HEADS, NF, AL, BE);
+            mats<T, 2>({blk_(l, "attn_qkv.weight"), blk_(l, "attn_gate.weight")}, TA, {QK, Z}); tern_rates<E, T>(q, w("ssm_alpha.weight"), w("ssm_beta.weight"), C::V_HEADS, NF, AL, BE);
             gdn_conv<C::STATE, C::K_HEADS, C::V_HEADS, T>(q, QK, hist(l), w("ssm_conv1d.weight"), proj(l), C::EPS, win); gdn_state<C::STATE, C::K_HEADS, C::V_HEADS, T>(q, proj(l), AL, w("ssm_dt.bias"), w("ssm_a"), BE, alpha_beta(l), state(l), O, win);
             tern_gdn_out<C::STATE, C::K_HEADS, C::V_HEADS, false, true>(q, O, Z, w("ssm_norm.weight"), C::EPS, GO, T);
         } else {
-            mat<T>(blk_(l, "attn_q.weight"), TA, QG); mat<T>(blk_(l, "attn_k.weight"), TA, KI); mat<T>(blk_(l, "attn_v.weight"), TA, VI); mat<T>(blk_(l, "indexer.k_proj.weight"), TA, RK); q4::raw_store(q, T, RK, st, raws[l]); q4::pool(q, T, st, raws[l], w("indexer.k_norm.weight"), C::EPS, keys[l]);
+            mats<T, 4>({blk_(l, "attn_q.weight"), blk_(l, "attn_k.weight"), blk_(l, "attn_v.weight"), blk_(l, "indexer.k_proj.weight")}, TA, {QG, KI, VI, RK}); q4::raw_store(q, T, RK, st, raws[l]); q4::pool(q, T, st, raws[l], w("indexer.k_norm.weight"), C::EPS, keys[l]);
             const bool some = bucket > DENSE_CTX; if (some) { float* qs = KQ + size_t(T) * q4::IH * q4::ID; const int blocks = (bucket + 3) / 4; mat<T>(blk_(l, "indexer.q_proj.weight"), TA, KQ); q4::queries(q, T, st, KQ, w("indexer.q_norm.weight"), C::EPS, qs); q4::score(q, T, st, qs, keys[l], blocks, SC); q4::select(q, T, st, SC, blocks, PICK, PICKS, nullptr, 0); parts = (q4::LIST + 3) / 4; }
             with_kv(l, [&]<KvQ K, KvQ V> { attn_prepare<C::HEAD_DIM, C::HEADS, C::KV_HEADS, C::ROPE_DIM, K, V, T>(q, QG, KI, VI, w("attn_q_norm.weight"), w("attn_k_norm.weight"), C::EPS, st, QI, QS, kcs[l], vcs[l]);
                 if (some) q4::attn_listed<C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, T>(q, QI, QS, kcs[l], vcs[l], st, PICK, PICKS, parts, PM, PS, PV); else attn_score<C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, T>(q, QI, QS, kcs[l], vcs[l], st, parts, runs, PM, PS, PV);
@@ -225,7 +235,7 @@ template <class C> class Engine {
         }
         plain(q, T, GO, nullptr, TO); mat<T>(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), TO, Y1); mix<T>(blk_(l, "hc_ffn"), *this, T, X, Y1, nullptr, LO, {TA, A, {}, NF});
         const float* router = w("ffn_gate_inp.weight"); if constexpr (T == 1) float_mv<float, E, 16>(q, router, C::EXPERTS, NF, LG); else float_mv_n<E, 16, T>(q, router, C::EXPERTS, NF, LG); route<C::EXPERTS, C::EXPERTS_USED, T>(q, LG, IDS, WT, USES + l * C::EXPERTS); experts<T>(l);
-        mat<T>(blk_(l, "ffn_gate_shexp.weight"), TA, G5); mat<T>(blk_(l, "ffn_up_shexp.weight"), TA, U5); q4::shared_act(q, T, G5, U5, w("ffn_gate_inp_shexp.weight"), NF, TD); mat<T>(blk_(l, "ffn_down_shexp.weight"), TD, Y2);
+        mats<T, 2>({blk_(l, "ffn_gate_shexp.weight"), blk_(l, "ffn_up_shexp.weight")}, TA, {G5, U5}); q4::shared_act(q, T, G5, U5, w("ffn_gate_inp_shexp.weight"), NF, TD); mat<T>(blk_(l, "ffn_down_shexp.weight"), TD, Y2);
     }
     void layer_hb(int l, int n, bool keys_only) {
         auto w = [&](const char* s) { return f32(blk_(l, s)); }; const bool rec = recurrent(l);
@@ -289,7 +299,7 @@ template <class C> class Engine {
     std::string mtp(const char* n) const { return blk_(C::LAYERS, n); }
     template <int T> void kernels(Kind k, int parts, int runs) {
         if constexpr (HYPER) {
-            if (k == Body) { q4::spread(q, T, EMB, X); for (int l = 0; l < C::LAYERS; l++) layer_h<T>(l, WIN, parts, runs); mix<T>("output_hc", *this, T, X, Y1, Y2, LO, {TA, {}, {}, nullptr}); }
+            if (k == Body) { if (piece_lo == 0) q4::spread(q, T, EMB, X); for (int l = piece_lo; l < piece_hi; l++) layer_h<T>(l, WIN, parts, runs); if (piece_hi == C::LAYERS) mix<T>("output_hc", *this, T, X, Y1, Y2, LO, {TA, {}, {}, nullptr}); }
             else if (k == Head) { mat<T>("output.weight", TA, LOGIT); for (int t = 0; t < T; t++) argmax(q, LOGIT + size_t(t) * C::VOCAB, C::VOCAB, TMP, NEXT + t); } else throw std::logic_error("no draft layer"); return; } else {
         if constexpr (!MOE) {
             if (k == Body) { for (int l = 0; l < C::LAYERS; l++) layer_t<T>(l, X, l == 0, WIN, parts, runs); norm(q, T, X, Y1, f32("output_norm.weight"), sign<E>(), C::EPS, TA, nullptr); }
@@ -375,9 +385,19 @@ template <class C> class Engine {
     static void shape(int cap, int& parts, int& runs) { parts = std::min(256, cap / 16); runs = (cap + 16 * parts - 1) / (16 * parts); }
     void prepare(int rows) {  // rows: how many cache rows the coming pass may touch
         if (rows <= bucket) return; int b = 256; while (b < rows && b < 4096) b *= 4; if (b < rows) b = (rows + 4095) / 4096 * 4096; bucket = std::min(b, ctx);
-        q.wait_and_throw(); for (auto& k : graphs) for (auto& g : k) g.reset();
+        q.wait_and_throw(); for (auto& k : graphs) for (auto& g : k) g.reset(); for (auto& k : pieces) for (auto& g : k) g.reset();
     }
+    // Qwen4's body is ~1,000 kernels: submitting one graph of them costs the CPU ~2 ms, and the GPU waits for it. In pieces, the GPU
+    // starts on the first while the CPU submits the rest. B4A_PIECES sets how many (default 1: 2 to 8 pieces measured slower).
+    int piece_lo = 0, piece_hi = C::LAYERS; static constexpr int MAX_PIECES = 8; std::unique_ptr<Graph> pieces[W + 1][MAX_PIECES];
+    static int piece_count() { static const int n = [] { const char* s = std::getenv("B4A_PIECES"); const int v = s ? std::atoi(s) : 1; return v < 1 ? 1 : v > MAX_PIECES ? MAX_PIECES : v; }(); return n; }
     void launch(Kind k, int T) {
+        if constexpr (HYPER) if (k == Body && piece_count() > 1) {
+            const int n = piece_count(); const double s = Model::secs();
+            for (int i = 0; i < n; i++) { auto& g = pieces[T][i]; if (!g) { const double t0 = Model::secs(); q.wait_and_throw(); int parts, runs; shape(bucket, parts, runs); piece_lo = C::LAYERS * i / n; piece_hi = C::LAYERS * (i + 1) / n;
+                    try { g = record([&] { kernels(k, T, parts, runs); }); } catch (...) { piece_lo = 0; piece_hi = C::LAYERS; throw; } piece_lo = 0; piece_hi = C::LAYERS; record_s += Model::secs() - t0; }
+                q.ext_oneapi_graph(*g); }
+            if (prof) { launch_s[k] += Model::secs() - s; launches[k]++; } return; }
         auto& g = graphs[k][T]; if (!g) { const double t = Model::secs(); q.wait_and_throw(); int parts, runs; shape(bucket, parts, runs); g = record([&] { kernels(k, T, parts, runs); }); record_s += Model::secs() - t; }
         if (!prof) { q.ext_oneapi_graph(*g); return; } const double s = Model::secs(); q.ext_oneapi_graph(*g); launch_s[k] += Model::secs() - s; launches[k]++;
     }

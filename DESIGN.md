@@ -90,7 +90,7 @@ run.bat balrog "path\to\model.gguf" --chat -p "Hello"
   5 expert formats, in a 1.3 MB DLL.
 - `balrog.exe` has no GPU code. It hashes the tensor names, types and shapes of a GGUF and loads the module with the same hash.
 - The boundary is plain C (`src/module_api.h`), so a second module can run beside the first (planned for LFM3 omni).
-- If Windows moves part of our VRAM to system RAM at startup, the module tries again with 256 MiB less, up to six times.
+- If Windows moves part of our VRAM to system RAM at startup, the module tries again with 256 MiB less (512 MiB after four tries), up to ten times.
 
 ## Qwen3.6 text generation (milestone 3, first half)
 
@@ -319,9 +319,10 @@ Each one has a pass condition. Speed is not claimed without a saved log.
 3. **Correct plain decode. Done on Qwen3.6**, judged by probabilities rather than exact text (see above). **Qwen4: done the same
    way**, against llama.cpp's CPU build: KL 0.025-0.056 up to 4,096 tokens, perplexity 3.39 against 3.37. The golden token IDs were
    not used; llama.cpp's probabilities are a stricter check.
-4. **Fast plain decode.** Pass: over 60 tok/s. **Qwen3.6 passes at 72-81. Qwen4 fails at 42** (59 with 3 drafts on code). A pass of one
-   token sums to 18.8 ms in its parts and takes 21-23 ms whole; launching its many small kernels costs 2.2 ms of CPU time. Fewer, larger
-   kernels for the hyper-connections are the next step.
+4. **Fast plain decode.** Pass: over 60 tok/s. **Qwen3.6 passes at 72-81. Qwen4 fails at 44** (57 with 3 drafts on code). A pass of one
+   token sums to about 19 ms in its parts and takes 22-23 ms whole: each of its ~1,000 small kernels costs at least 5 us on the GPU.
+   Fusing the SiLU, up matrix and stream mix of the hyper-connections into one kernel gained 5%; splitting the graph, fusing matrices
+   that share an input, and a wider norm did not help (results-qwen4-a770m.txt).
 5. **XMX prefill. Built.** Accuracy matches the 4-token path, and it is 7x faster over 126K tokens. The llama.cpp speed on this
    machine is not logged yet, so the original pass condition is open.
 6. **DFlash2 drafting. Built for Bonsai Loop4**, 48% faster over seven prompts. Pass: token-for-token identical to plain greedy decode.

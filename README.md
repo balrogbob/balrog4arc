@@ -271,7 +271,7 @@ Writing speed after a short prompt, greedy, alone and with the drafter. Long con
 |---|---|---|---|---|---|
 | Qwen3.6-35B-A3B (APEX-I-Mini) | MTP layer, 1 draft | 80.9 → 102.8 tok/s | 79.5 → 97.6 | 126K at 576 tok/s | 24 of 24 (another test, [results-recall](results-recall-a770m.txt)) |
 | Qwen3.8-35B-A3B Distill (Mini) | the MTP layer of Qwen3.6, 2 drafts | 82.8 → 118.4 | 82.6 → 100.7 | 7.5K at 1,530 tok/s (longer not tested) | not tested |
-| Qwen4-35B-A3B (GSQ-RCO IQ3_XXS) | DFlash2 pack, 3 drafts | 42.1 → 59.5 | 42.1 → 44.4 | 114K at 634 tok/s | 20 of 20 |
+| Qwen4-35B-A3B (GSQ-RCO IQ3_XXS) | DFlash2 pack, 3 drafts | 44.0 → 57.0 | 42.8 → 46.1 | 114K at 634 tok/s | 20 of 20 |
 | Inkling-2-Mini (IQ3_S) | DSpark (Q8_0), 7 drafts | 32.0 → 70.6 | 32.1 → 41.0 | 88K at 495 tok/s | 20 of 20 |
 | Ternary-Bonsai-2.5-27B-Loop4 (PTQ1_0) | DFlash2 of ASCII-Condensed | 29.9 → 44.3 | 29.9 → 29.7 (story) | 114K at 224 tok/s | 20 of 20 |
 | Ternary-Bonsai-2-27B swift_unc | DFlash2 of ASCII-Condensed, 3 drafts | 31.1 → 41.3 | 31.1 → 35.1 | 114K at 239 tok/s | 20 of 20 |
@@ -378,7 +378,7 @@ All measurements were made on this one machine with these model files. The lodgi
 
 ## Known limits
 
-- Qwen4-35B-A3B writes at 42 tok/s alone and 59 with its drafter, short of DESIGN.md's goal of 60 alone. Its n-gram table must sit on a fast SSD beside the model. Its multi-token head (MTP.strata) and Loop adapter are not used.
+- Qwen4-35B-A3B writes at 43-44 tok/s alone and 46-57 with its drafter, short of DESIGN.md's goal of 60 alone. Its n-gram table must sit on a fast SSD beside the model. Its multi-token head (MTP.strata) and Loop adapter are not used.
 - Qwen4 differs more between reading in batches and in short passes (KL about 0.05) than the other models. In the API test, a follow-up on a live conversation gave the same answer as a cold read but in other formatting (bold or not). Its facts were the same.
 - Long contexts were tested by recall, not against a reference engine. The longest context really filled with text for that test was 35,544 tokens. The full native window (262K) has only been tested with gaps.
 - Bonsai Loop4 reads long texts more slowly than Qwen3.6: 114,046 tokens took 8.5 minutes. It has not been tried in a coding tool yet.

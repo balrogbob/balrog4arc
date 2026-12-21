@@ -37,3 +37,26 @@ many small kernels (2.2 ms of CPU time per pass, 3.9 with the drafter) and the f
 Fixed on the way: es::reduce with bit_or gave a wrong answer in the batched attention, so batches skipped blocks that
 were chosen (recall was 8 of 20 at 7,894 tokens, and reading looked faster than it was); and a 32-bit shift by 32 in the
 block choice.
+
+Fewer launches, 2026-12-20 evening (400 tokens, code prompt, 8K context, no drafter; same text in every run):
+  one graph, matrices one by one               41.1 / 42.0 tok/s
+  matrices that read the same input fused      41.8 tok/s   (qkv+gate, q+k+v+indexer key, shared gate+up; B4A_FUSE=0 turns it off)
+  the body graph in 2 / 4 / 8 pieces            41.3 / 39.9 / 37.0 tok/s   (B4A_PIECES; default 1)
+Submitting the graph does not hold the GPU up; the time is lost on the GPU between kernels.
+Parts of a pass of 1 token (B4A_PROF): hyper-connection read 5.25 ms (fold 1.57, down 1.37, silu 0.44, up 1.16, mix 0.71),
+qkv 1.64, z 0.98, out 1.36, experts 2.80, shared expert 2.01, head 1.57, the rest 3.9; together 19.5 ms, whole pass 22.9 ms.
+The smallest kernel costs about 5 us; fold_norm costs 20 us, as one token gives it only 4 work-groups.
+Tried and removed: the norm of the hyper-connection read as 32 work-groups (each summing its whole stream, results into a second
+buffer) instead of 4. It matched the old kernel in bench_qwen4, but the model ran at 29.6-30.5 tok/s against 41.9-42.3: reading the
+stream again in every group costs far more than the 15 us it was to save.
+
+Fused SiLU, up matrix and stream mix (q4::mix_up; B4A_MIXUP=0 for the three kernels), 400 tokens, code prompt, 8K, no drafter:
+  three kernels       41.6 / 41.4 / 42.3 / 42.3 tok/s
+  one kernel          44.6 / 44.6 tok/s   (32 sub-groups per 128 positions; a first try with 8 ran at 40.3)
+The SiLU values now stay floats instead of int8, so the text changes. Against llama.cpp, 1,024 tokens in short passes:
+  three kernels       KL 0.0257, same top token 90.2%, perplexity 8.17 (llama.cpp 8.13)
+  one kernel          KL 0.0253, same top token 91.8%, perplexity 8.09
+With the fused kernel, 400 tokens at 8K:      code          prose
+  without drafts                               44.0 tok/s    42.8 tok/s
+  with 3 drafts                                57.0 tok/s    46.1 tok/s
+The text is the same with and without drafts.
