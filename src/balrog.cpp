@@ -70,6 +70,7 @@ static const char* kUsage =
     "  --top              print the scores of the 5 likeliest tokens after the prompt\n"
     "  --batch N          tokens per pass when reading a prompt: a multiple of 32 up to 2048 (default 1024), 0 = 4 at a time\n"
     "  --mtp F            draft with the MTP layer in this GGUF (greedy only)      --draft N  tokens per draft, 1 to 3 (default 3)\n"
+    "                     (Qwen4: give the model file itself; --draft 1, 3 or 7)\n"
     "                     or the DFlash2 drafter in it, for models it fits: --draft 1, 3 or 7 (default 7)\n"
     "  --save-session F   save the conversation after the prompt      --load-session F  start from one; the prompt is added to it\n"
     "  --serve            run as the engine behind serve/server.py    --checkpoints N  points to go back to, kept in system RAM (default 16)\n"

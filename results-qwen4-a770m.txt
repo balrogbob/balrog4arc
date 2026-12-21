@@ -60,3 +60,18 @@ With the fused kernel, 400 tokens at 8K:      code          prose
   without drafts                               44.0 tok/s    42.8 tok/s
   with 3 drafts                                57.0 tok/s    46.1 tok/s
 The text is the same with and without drafts.
+
+Drafting with Qwen4's own MTP layer (blk.40 of the model file; --mtp <model file>), 400 tokens, 8K context, greedy:
+                    code          prose         rounds right for 0, 1, 2 ... tokens    drafting + checking per round
+  no drafter        43.4 tok/s    41.7
+  MTP, 1 draft      65.4          59.1          19/190                                 2.61 + 25.55 ms
+  MTP, 2 drafts     58.1          43.4          2/4/130  (text differed: a pass of 3 ran as 8; now refused)
+  MTP, 3 drafts     76.6          58.1          12/13/17/78                            7.77 + 34.07 ms
+  MTP, 7 drafts     75.5                        12/13/14/5/5/4/6/26                    18.31 + 40.31 ms
+  DFlash2, 3        55.8          38.6          32/27/25/36
+The text of 1, 3 and 7 drafts is the same as without. The streams normed together (B4A_MTP_HNORM=all, Strata's default) or one by
+one (default, as llama.cpp): 75.1 against 74.3 tok/s on code, acceptance about the same.
+Through the server, 131K context, int8, 3 drafts:
+  8,603 tokens read at 858.5 tok/s, 20 of 20 found; at depth code 66.5, prose 35.1 tok/s
+  114,057 tokens read at 565.9 tok/s, 20 of 20 found; at depth code 55.6, prose 30.5 tok/s
+  VRAM 13.87 GiB (DFlash2: 13.67)

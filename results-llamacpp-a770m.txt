@@ -1,0 +1,17 @@
+llama.cpp (Vulkan build b13368) against balrog4arc on the A770M, the same files and text. 2026-12-20.
+llama.cpp: 8 threads, low priority, all layers on the GPU. llama.cpp's SYCL build was not used: it crashes on this machine.
+
+llama-bench, -ngl 99 -t 8 -r 2:
+  SmolSwarm-9B.i1-Q4_K_M (5.29 GiB)          pp512 680.91 +- 1.97   pp8192 382.77 +- 3.22   tg128 39.14 +- 0.03
+  Qwen3.6-35B-A3B-APEX-I-Mini (13.32 GiB)    pp512 224.44 +- 0.98   pp8192 173.70 +- 0.67   tg128 50.79 +- 0.09
+llama-server, Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS with --ple Qwen4-35B-A3B-PLE-Q8_0.gguf, -ngl 99, llama.cpp's own fitting, -c 16384
+(llama-bench cannot take the n-gram table). The first request is a warm-up and is left out:
+  538-token prompt 133.1 tok/s, then 32 tokens written at 33.6 tok/s
+  9,677-token prompt 151.8 tok/s
+
+balrog4arc, balrog.exe -c 16384 --kv int8, the first 512 and 9,664 tokens of the same text:
+  SmolSwarm (batches of 2,048)     512: 1,293.9 and 1,596.5 tok/s (two runs)   9,664: 1,530.7 tok/s
+  Qwen3.6 (batches of 2,048)       512: 1,018.7 tok/s                          9,664: 1,610.2 tok/s
+  Qwen4 (batches of 1,024)         512: 849.6 tok/s                            9,664: 1,041.2 tok/s
+Writing (400 tokens after a short prompt, from the README's tables): SmolSwarm 48, Qwen3.6 80.9 (102.8 with MTP),
+Qwen4 43.4 (76.6 with its MTP layer).

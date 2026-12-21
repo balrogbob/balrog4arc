@@ -16,8 +16,8 @@ struct Config {
     using Mixed = List<MFmtC<MFmt::Q8_0>, MFmtC<MFmt::Q4_K>, MFmtC<MFmt::Q5_K>, MFmtC<MFmt::Q6_K>, MFmtC<MFmt::IQ4_XS>>;
     using Dense = List<>;
     using GateUpIQ = List<FmtC<Fmt::IQ2_XXS>, FmtC<Fmt::IQ2_XS>, FmtC<Fmt::IQ3_XXS>, FmtC<Fmt::IQ3_S>, FmtC<Fmt::IQ2_S>, FmtC<Fmt::IQ1_M>>;
-    using GateUpK = List<>;
+    using GateUpK = List<DFmtC<DFmt::Q4_K>>;
     using DownIQ = List<FmtC<Fmt::IQ2_XXS>, FmtC<Fmt::IQ2_XS>, FmtC<Fmt::IQ3_XXS>, FmtC<Fmt::IQ3_S>, FmtC<Fmt::IQ2_S>>;
-    using DownK = List<>;
+    using DownK = List<DFmtC<DFmt::Q4_K>>;
 };
 } // namespace b4a

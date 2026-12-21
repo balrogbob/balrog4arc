@@ -48,8 +48,33 @@ Each row shows a measured before and after. Numbers come from the logs linked in
 | Batched prompt reading | 81.8 tok/s (126K-token text, 4 tokens per pass) | 576 tok/s (batches of 2,048) | Reads up to 2,048 tokens per pass on the XMX units. 1,125 tok/s over the first 32K. See [Prompt reading](#prompt-reading). |
 | DFlash2 drafting (Bonsai Loop4) | 29.9 tok/s (seven prompts) | 44.3 tok/s | Drafts up to 7 tokens with a small second model. See [Bonsai Loop4 and DFlash2](#bonsai-loop4-and-dflash2). |
 | MTP drafting | 81.0 tok/s (coding), 81.4 (prose) | 104.7 (coding), 92.2 (prose) | Drafts tokens with the MTP layer and checks them in one pass. See [MTP drafting](#mtp-drafting). |
+| Qwen4's own MTP layer | 43.4 tok/s (code), 41.7 (prose) | 76.6 (code), 58.1 (prose) | 3 drafts from blk.40 of the model file; DFlash2 gave 55.8 and 38.6. See [Models](#models). |
+| One kernel for Qwen4's stream mix | 42.3 tok/s | 44.6 tok/s | SiLU, the up matrix and the mix of the four streams in one kernel instead of three. |
 
 The machine and model are described in [Test setup](#test-setup).
+
+## Against llama.cpp on this card
+
+The same files and the same text, on the A770M. llama.cpp is the Vulkan build b13368, which runs on this card; its SYCL build crashes on this machine. SmolSwarm and Qwen3.6 were measured with `llama-bench` (pp512, pp8192, tg128, all layers on the GPU, which they fit). Qwen4 needs its n-gram table passed with `--ple`, which only `llama-server` takes, so it was measured there with llama.cpp's own fitting (prompts of 538 and 9,677 tokens). Ours: `balrog.exe` on the first 512 and 9,664 tokens of the same text, context 16,384, int8 cache. Writing speeds for ours are from the [Models](#models) table.
+
+| Model | Reading ~512 tokens | Reading ~9.7K tokens | Writing | Writing, with our drafter |
+|---|---|---|---|---|
+| SmolSwarm-9B (Q4_K_M) | 681 → 1,597 tok/s (2.3x) | 383 → 1,531 (4.0x) | 39.1 → 48 (1.2x) | |
+| Qwen3.6-35B-A3B (APEX-I-Mini) | 224 → 1,019 (4.5x) | 174 → 1,610 (9.3x) | 50.8 → 80.9 (1.6x) | 102.8 (2.0x) |
+| Qwen4-35B-A3B (GSQ-RCO IQ3_XXS) | 133 → 850 (6.4x) | 152 → 1,041 (6.9x) | 33.6 → 43.4 (1.3x) | 76.6 (2.3x) |
+
+**Reading prompts is where the difference is: 4 to 9 times faster at 9.7K tokens.** llama.cpp leaves Arc's matrix units unused under Windows (its Vulkan build turns them off on Alchemist, because Intel's driver fails its tests), while our prompt kernels run int8 on them. Writing is 1.2 to 1.6 times faster alone and up to 2.3 times with a drafter: there both engines mostly wait on memory. Raw numbers: [results-llamacpp-a770m.txt](results-llamacpp-a770m.txt).
+
+## What sets it apart
+
+Each point links to where it was measured.
+
+- **Int8 prompt kernels on the XMX units**: 4 to 9 times llama.cpp's reading speed (above), and 576 tok/s over a 126K-token text where 4-token passes gave 81.8 ([Prompt reading](#prompt-reading)).
+- **Experts that move while it runs**: experts that did not fit sit in the empty rows of the KV cache until the context needs them, 63.8 → 78.5 tok/s, with no restart ([Expert lodging](#expert-lodging)). A usage profile places the most-used experts in VRAM: 63.8-66.9 → 72.1-81.0.
+- **Drafting that never changes the text**: MTP layers, DFlash2 and DSpark drafters, checked token for token against plain greedy output; up to 2.3 times faster writing, including drafters made for another model's vocabulary ([Bonsai Loop4 and DFlash2](#bonsai-loop4-and-dflash2)).
+- **Long contexts in 16 GB**: 114K to 126K tokens with all of them found again (20 of 20 or 24 of 24 hidden numbers), and eight cache formats down to 2-bit TurboQuant ([TurboQuant and the other cache formats](#turboquant-and-the-other-cache-formats)).
+- **Conversations that are not read twice**: going back, switching conversations, or swapping models keeps what was read; a swap with 14,000 tokens in context took 13 to 16 s and kept 13,984 of them ([Several models behind one address](#several-models-behind-one-address)).
+- **One module per model quant**, built for that file's formats, so each model gets kernels for exactly what it holds ([Build and run](#build-and-run)).
 
 ## Chat page, monitor and API
 
@@ -271,7 +296,7 @@ Writing speed after a short prompt, greedy, alone and with the drafter. Long con
 |---|---|---|---|---|---|
 | Qwen3.6-35B-A3B (APEX-I-Mini) | MTP layer, 1 draft | 80.9 → 102.8 tok/s | 79.5 → 97.6 | 126K at 576 tok/s | 24 of 24 (another test, [results-recall](results-recall-a770m.txt)) |
 | Qwen3.8-35B-A3B Distill (Mini) | the MTP layer of Qwen3.6, 2 drafts | 82.8 → 118.4 | 82.6 → 100.7 | 7.5K at 1,530 tok/s (longer not tested) | not tested |
-| Qwen4-35B-A3B (GSQ-RCO IQ3_XXS) | DFlash2 pack, 3 drafts | 44.0 → 57.0 | 42.8 → 46.1 | 114K at 634 tok/s | 20 of 20 |
+| Qwen4-35B-A3B (GSQ-RCO IQ3_XXS) | its own MTP layer, 3 drafts | 43.4 → 76.6 | 41.7 → 58.1 | 114K at 566 tok/s | 20 of 20 |
 | Inkling-2-Mini (IQ3_S) | DSpark (Q8_0), 7 drafts | 32.0 → 70.6 | 32.1 → 41.0 | 88K at 495 tok/s | 20 of 20 |
 | Ternary-Bonsai-2.5-27B-Loop4 (PTQ1_0) | DFlash2 of ASCII-Condensed | 29.9 → 44.3 | 29.9 → 29.7 (story) | 114K at 224 tok/s | 20 of 20 |
 | Ternary-Bonsai-2-27B swift_unc | DFlash2 of ASCII-Condensed, 3 drafts | 31.1 → 41.3 | 31.1 → 35.1 | 114K at 239 tok/s | 20 of 20 |
@@ -282,6 +307,32 @@ Writing speed after a short prompt, greedy, alone and with the drafter. Long con
 For each model, the start file sets the context so that the whole cache stays in VRAM.
 
 **Qwen4** brings three things no other model here has: hyper-connections (four streams instead of one, mixed at every layer), sparse attention that picks the best 2,048 blocks of four positions for each token past 4K, and an n-gram memory: a 21 GB table that stays on disk and is read 64 rows at a time as tokens arrive (0.14 ms per token). Against llama.cpp's CPU build, KL is 0.025 to 0.056 and the perplexity matches (3.39 against 3.37 over 4,096 tokens). It falls short of the 60 tok/s DESIGN.md set as the goal: a pass of one token launches many small kernels. Details: [results-qwen4-a770m.txt](results-qwen4-a770m.txt).
+
+**Qwen4 has two drafters.** `start-qwen4-mtp.bat` drafts with the MTP layer inside the model file (`blk.40`: give `--mtp` the model file itself). `start-qwen4.bat` uses the DFlash2 pack. 400 tokens after a short prompt, greedy, same text in every row ([results-qwen4](results-qwen4-a770m.txt)):
+
+| Qwen4 | Code | Prose | Rounds with 0, 1, 2, 3 … guesses right | Drafting + checking per round |
+|---|---|---|---|---|
+| no drafter | 43.4 tok/s | 41.7 | | |
+| MTP, 1 draft | 65.4 | 59.1 | 19/190 | 2.6 + 25.6 ms |
+| MTP, 3 drafts | **76.6** | **58.1** | 12/13/17/78 | 7.8 + 34.1 ms |
+| MTP, 7 drafts | 75.5 | | 12/13/14/5/5/4/6/26 | 18.3 + 40.3 ms |
+| DFlash2, 3 drafts | 55.8 | 38.6 | 32/27/25/36 | |
+
+After a long prompt, through the server, 3 drafts:
+
+| Qwen4 | Reading | Recall | Code at depth | Prose at depth |
+|---|---|---|---|---|
+| MTP, 8.6K tokens | 858 tok/s | 20 of 20 | 66.5 tok/s | 35.1 |
+| MTP, 114K tokens | 566 tok/s | 20 of 20 | 55.6 | 30.5 |
+| DFlash2, 7.9K tokens | 984 tok/s | 20 of 20 | 48.3 | 36.0 |
+| DFlash2, 114K tokens | 634 tok/s | 20 of 20 | 42.9 | 31.2 |
+
+The quirks:
+- **1, 3 or 7 drafts only**, with either drafter. Qwen4's passes are built for 1, 2, 4 and 8 tokens, so a draft of 2 (a pass of 3) ran as a pass of 8: slower (58.1 tok/s on code, 43.4 on prose) and, worse, different text. It is now refused with a message.
+- **7 drafts are no faster than 3** (75.5 against 76.6). Each round of 7 accepts more (4.7 tokens against 3.3), but drafting reads the 248K-token head once per guess (2.6 ms each), and a pass of 8 reads more experts than a pass of 4. Per accepted token both come to 12.5 ms.
+- **MTP reads prompts about 12% slower** than DFlash2 (566 against 634 tok/s at 114K): it needs the last layer's full output, and it fills its own layer's cache while reading.
+- **On prose at depth the two are level**; MTP's lead is on code and short prompts.
+- MTP adds 0.2 GiB of VRAM over DFlash2 at 131K (13.87 against 13.67 GiB).
 
 **Inkling-2-Mini** writes in its own chat format, which the server turns into OpenAI messages and tool calls; its DSpark drafter guesses up to seven tokens. Its own vision tower is not supported; images go through the omni helper instead. Details: [results-inkling-a770m.txt](results-inkling-a770m.txt).
 
@@ -378,7 +429,7 @@ All measurements were made on this one machine with these model files. The lodgi
 
 ## Known limits
 
-- Qwen4-35B-A3B writes at 43-44 tok/s alone and 46-57 with its drafter, short of DESIGN.md's goal of 60 alone. Its n-gram table must sit on a fast SSD beside the model. Its multi-token head (MTP.strata) and Loop adapter are not used.
+- Qwen4-35B-A3B writes at 43-44 tok/s alone (58-77 with its MTP layer), short of DESIGN.md's goal of 60 alone. Its n-gram table must sit on a fast SSD beside the model. Its Loop adapter is not used.
 - Qwen4 differs more between reading in batches and in short passes (KL about 0.05) than the other models. In the API test, a follow-up on a live conversation gave the same answer as a cold read but in other formatting (bold or not). Its facts were the same.
 - Long contexts were tested by recall, not against a reference engine. The longest context really filled with text for that test was 35,544 tokens. The full native window (262K) has only been tested with gaps.
 - Bonsai Loop4 reads long texts more slowly than Qwen3.6: 114,046 tokens took 8.5 minutes. It has not been tried in a coding tool yet.

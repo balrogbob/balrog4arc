@@ -94,7 +94,7 @@ def qwen4(path, name, kv, T, g):
     problems += [f'{k} is {g(k)}, not {v}' for k, v in want.items() if g(k) != v]; gram = g('ple.layers')
     if len(gram) != 1: problems.append('more than one layer with n-gram memory')
     for n, (t, d) in T.items():
-        if n in ('token_embd.weight', 'per_layer_token_embd.weight') or n.startswith('blk.') and int(n.split('.')[1]) >= layers or n.endswith(('ssm_beta_alpha.weight', 'ple_conv1d.weight')): continue
+        if n in ('token_embd.weight', 'per_layer_token_embd.weight') or n.startswith('blk.') and int(n.split('.')[1]) >= layers + 1 or n.endswith(('ssm_beta_alpha.weight', 'ple_conv1d.weight')): continue  # the MTP layer blk.<layers> counts: --mtp can draft with it
         if '_exps.' in n: (dn if 'down' in n else gu).add(t) if t in DENSE | IQ else problems.append(f'{n}: {FMT.get(t, t)}')
         elif len(d) == 2 and d[0] % 256 == 0 and (t in MIXED or t in AS_Q8): kinds.add(t if t in MIXED else 8)
         elif t != 0: problems.append(f'{n}: {FMT.get(t, t)} {d}')

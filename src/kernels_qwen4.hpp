@@ -72,6 +72,20 @@ inline void mix_up(sycl::queue& q, int n, const float* lo, int stride, const uin
             if (o.b.q) _Pragma("unroll") for (int m = 0; m < 4; m++) store_block<E>(sg, ln, b * 4 + m, v[2 * m], v[2 * m + 1], o.b.at(int(t), E));
         }); });
 }
+// The input of the MTP layer: row 4 t + s is [enorm(emb_t) | hnorm(stream s of h_t)], 2 E values, quantized. hnorm's norm covers the
+// stream alone when `each` (llama.cpp's graph) or all four streams of the token (Strata's default); its weight has R values either way.
+inline void mtp_in(sycl::queue& q, int n, const float* emb, const float* h, const float* we, const float* wh, bool each, float eps, ActM o) {
+    q.parallel_for(sycl::nd_range<1>(size_t(n) * S * 512, 512), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), b = sg.get_group_linear_id(), id = int(it.get_local_linear_id()); const size_t row = it.get_group_linear_id(), t = row / S; const int s = int(row % S);
+        const float *e = emb + t * E, *hs = h + t * R + (each ? s * E : 0); const int hn = each ? E : R; float ae = 0, ah = 0;
+        for (int i = id; i < E; i += 512) ae += e[i] * e[i]; for (int i = id; i < hn; i += 512) ah += hs[i] * hs[i];
+        ae = sycl::reduce_over_group(it.get_group(), ae, sycl::plus<float>()); ah = sycl::reduce_over_group(it.get_group(), ah, sycl::plus<float>());
+        const float fe = sycl::rsqrt(ae / E + eps), fh = sycl::rsqrt(ah / hn + eps); const int c = (b % 16) * 128; float v[8];
+        if (b < 16) { _Pragma("unroll") for (int r = 0; r < 8; r++) { const int i = c + r * 16 + ln; v[r] = e[i] * fe * we[i]; } }
+        else { _Pragma("unroll") for (int r = 0; r < 8; r++) { const int i = s * E + c + r * 16 + ln; v[r] = h[t * R + i] * fh * wh[i]; } }
+        m_quant<2 * E>(sg, ln, v, row, b, o);
+    });
+}
 // SiLU(gate) * up of the shared expert, scaled by its own gate.
 inline void shared_act(sycl::queue& q, int n, const float* g, const float* u, const float* w, const float* x, ActM o) {
     q.parallel_for(sycl::nd_range<1>(size_t(n) * FF / 8, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {

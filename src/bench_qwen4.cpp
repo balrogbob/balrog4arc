@@ -49,6 +49,16 @@ int main(int argc, char** argv) {
               for (int i = 0; i < E; i++) { double m = 0; for (int s = 0; s < S; s++) { double gg = 0; const float* wr = &W[size_t(s * E + i) * LOW]; for (int k = 0; k < LOW; k++) gg += wr[k] * a[k]; m += 0.25 * gxn[size_t(t) * R + s * E + i] / (1 + std::exp(-gg)); }
                   e3 = std::max(e3, std::fabs(m - got[size_t(t) * E + i])); big = std::max(big, std::fabs(m)); } }
           check("streams: fused up and mix", e3 / big, 1e-4); }
+        for (int each = 0; each < 2; each++) {  // the MTP input against the same rows made on the CPU and quantized by mixed_input
+          constexpr int K = 2 * E; auto emb = rnd(size_t(T) * E), we = rnd(E), wh = rnd(R); std::vector<float> ref(size_t(T) * S * K);
+          for (int t = 0; t < T; t++) { double ae = 0; for (int i = 0; i < E; i++) ae += double(emb[size_t(t) * E + i]) * emb[size_t(t) * E + i]; const double fe = 1 / std::sqrt(ae / E + eps);
+              for (int s = 0; s < S; s++) { double ah = 0; const int h0 = each ? s * E : 0, hn = each ? E : R; for (int i = 0; i < hn; i++) ah += double(x[size_t(t) * R + h0 + i]) * x[size_t(t) * R + h0 + i]; const double fh = 1 / std::sqrt(ah / hn + eps);
+                  float* r = &ref[(size_t(t) * S + s) * K]; for (int i = 0; i < E; i++) { r[i] = float(emb[size_t(t) * E + i] * fe * we[i]); r[E + i] = float(x[size_t(t) * R + s * E + i] * fh * wh[s * E + i]); } } }
+          const size_t rows = size_t(T) * S; ActM a{dev(int8_t(), rows * K), dev(0.f, rows * K / 128), dev(0.f, rows * K / 16)}, b{dev(int8_t(), rows * K), dev(0.f, rows * K / 128), dev(0.f, rows * K / 16)}; auto* rd = up(ref);
+          mtp_in(q, T, up(emb), up(x), up(we), up(wh), each, eps, a); mixed_input<K>(q, int(rows), b, [=](const sycl::sub_group& sg, size_t i) { return blk1(sg, rd + i); }); q.wait();
+          const auto qa = down(a.q, rows * K), qb = down(b.q, rows * K); const auto da = down(a.d, rows * K / 128), db = down(b.d, rows * K / 128); int dq = 0; double dd = 0;
+          for (size_t i = 0; i < qa.size(); i++) dq = std::max(dq, std::abs(int(qa[i]) - int(qb[i]))); for (size_t i = 0; i < da.size(); i++) dd = std::max(dd, double(std::fabs(da[i] - db[i]) / std::max(1e-9f, std::fabs(db[i]))));
+          check(each ? "MTP input, norm per stream: int8" : "MTP input, one norm: int8", dq, 1); check(each ? "MTP input, norm per stream: scales" : "MTP input, one norm: scales", dd, 1e-4); }
     // IQ1_M: our decoder against the one ported from ggml.
     e = 0; std::uniform_int_distribution<int> byte(0, 255); for (int r = 0; r < 200; r++) { uint8_t b[56]; for (auto& v : b) v = uint8_t(byte(rng)); b[55] = uint8_t((b[55] & 15) | 0x30); b[53] = uint8_t(b[53] & 0x7F); float f[256], z[16]; int8_t v[256]; any_row(29, b, 256, f); decode_block<Fmt::IQ1_M>(b, v, z); double big = 1e-30; for (int i = 0; i < 256; i++) big = std::max(big, double(std::fabs(f[i]))); for (int i = 0; i < 256; i++) e = std::max(e, std::fabs(z[i / 16] * v[i] - f[i]) / big); } check("IQ1_M decoder", e, 1e-5);
     printf(bad ? "%d WRONG\n" : "all ok\n", bad); return bad != 0;
