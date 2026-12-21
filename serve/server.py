@@ -35,6 +35,34 @@ class ApiError(Exception):
 
 # ---------------------------------------------------------------- GPU sensors
 
+class Cpu:
+    """CPU use, whole system and the engines' processes, in percent of all cores. Windows only; otherwise empty."""
+
+    def __init__(self):
+        self.k, self.last, self.cores = None, {}, os.cpu_count() or 1
+        try: self.k = ctypes.windll.kernel32; self.k.OpenProcess.restype = ctypes.c_void_p
+        except (AttributeError, OSError): pass
+
+    def read(self, pids):
+        if not self.k: return {}
+        f, out = (ctypes.c_uint64 * 4)(), {}
+        if self.k.GetSystemTimes(ctypes.byref(f, 0), ctypes.byref(f, 8), ctypes.byref(f, 16)):  # idle, kernel (with idle), user
+            now, old = (f[0], f[1] + f[2]), self.last.get("sys")
+            if old and now[1] > old[1]: out["cpu_pct"] = round(100 * (1 - (now[0] - old[0]) / (now[1] - old[1])), 1)
+            self.last["sys"] = now
+        t, busy, seen = time.perf_counter(), 0, False
+        for pid in pids:
+            h = self.k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h: continue
+            ok = self.k.GetProcessTimes(ctypes.c_void_p(h), ctypes.byref(f, 0), ctypes.byref(f, 8), ctypes.byref(f, 16), ctypes.byref(f, 24))
+            self.k.CloseHandle(ctypes.c_void_p(h))
+            if not ok: continue
+            old = self.last.get(pid); self.last[pid] = (t, f[2] + f[3])
+            if old and t > old[0]: busy += (f[2] + f[3] - old[1]) / 1e7 / (t - old[0]); seen = True
+        if seen: out["engine_cpu_pct"] = round(100 * busy / self.cores, 1)
+        return out
+
+
 class Sensors:
     """Temperature, power, load and memory of the Arc, from Level Zero Sysman. Read-only; every value is optional."""
 
@@ -100,6 +128,7 @@ class Engine:
         a = self.args
         c = [str(ROOT / "bin" / "balrog.exe"), a.model, "--serve", "-c", str(a.context), "--batch", str(a.batch), "--kv", a.kv, "--checkpoints", str(a.checkpoints), "--park-gib", str(a.park_gib)]
         if a.mtp: c += ["--mtp", a.mtp, "--draft", str(a.draft)]
+        if a.loop: c += ["--loop", a.loop, "--loop-passes", str(a.loop_passes)]
         if a.mmproj: c += ["--mmproj", a.mmproj, "--image-tokens", str(a.image_tokens)]
         if a.kv_in_vram: c += ["--kv-in-vram", str(a.kv_in_vram)]
         if a.vram_gib: c += ["--vram-gib", str(a.vram_gib)]
@@ -527,6 +556,7 @@ class InkParser:
 class App:
     def __init__(self, args, models):
         self.args, self.engines, self.records, self.sensors = args, [Engine(m) for m in models], collections.deque(maxlen=100), Sensors()
+        self.cpu = Cpu()
         self.engine = self.engines[0]  # the one used last
         self.samples, self.waiting, self.turn = collections.deque(maxlen=900), collections.deque(), threading.Condition()
         self.space = workspace.Workspace(args.workspace, pathlib.Path(args.keep_dir or HERE.parent / "cache") / "undo", args.skills) if args.workspace else None
@@ -640,6 +670,8 @@ class App:
             s = {"t": round(t, 2), "read": round(max(e.read_rate for e in self.engines), 1), "write": round((w - w0) / (t - t0), 1)}
             try: s.update(self.sensors.read())
             except OSError: pass
+            try: s.update(self.cpu.read([e.proc.pid for e in self.engines if e.proc and e.proc.poll() is None]))
+            except (OSError, AttributeError, ValueError): pass
             self.samples.append(s)
             w0, t0 = w, t
 
@@ -933,7 +965,7 @@ class Handler(BaseHTTPRequestHandler):
             usage = {"prompt_tokens": prompt, "completion_tokens": made, "total_tokens": prompt + made, "prompt_tokens_details": {"cached_tokens": cached}}
             per = lambda n, ms: round(n * 1e3 / ms, 1) if ms and n > 0 else None
             timings = {"cache_n": cached, "prompt_n": read, "prompt_ms": m.get("read_ms"), "prompt_per_second": per(read, m.get("read_ms")), "predicted_n": made, "predicted_ms": m.get("write_ms"), "predicted_per_second": per(made - 1, m.get("write_ms")),
-                       "first_token_ms": m.get("first_ms"), "draft_rounds": m.get("rounds", 0) if e.args.mtp else 0, "draft_n_accepted": m.get("drafted", 0)} | ({"image_n": len(images), "image_ms": m.get("see_ms")} if images else {})
+                       "first_token_ms": m.get("first_ms"), "draft_rounds": m.get("rounds", 0) if e.args.mtp else 0, "draft_n_accepted": m.get("drafted", 0), "draft_size": e.args.draft if e.args.mtp else 0} | ({"image_n": len(images), "image_ms": m.get("see_ms")} if images else {})
             rec.update(state="completed", finish=finish, timings=timings, made=made)
             sound = None
             if aloud and (words := omni.sayable("".join(said["content"]))):
@@ -978,14 +1010,14 @@ def read_models(a):
         rows = listed["models"]
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.llama_server, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision", "server")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
-    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "image_tokens": "image_tokens", "context": "context", "kv": "kv", "batch": "batch", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think"}
+    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "image_tokens": "image_tokens", "context": "context", "kv": "kv", "batch": "batch", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "loop": "loop", "loop_passes": "loop_passes"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
         m = argparse.Namespace(**vars(a))
-        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template") else v)
+        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "loop") else v)
         if not m.name or not m.model: sys.exit(f"{a.models}: each model needs an id and a file")
-        lost = [f for f in (m.model, m.mtp, m.mmproj, m.template) if f and not pathlib.Path(f).is_file()]
+        lost = [f for f in (m.model, m.mtp, m.mmproj, m.template, m.loop) if f and not pathlib.Path(f).is_file()]
         if lost: print(f"left out {m.name}: cannot find {lost[0]}", file=sys.stderr, flush=True)
         elif any(m.name == o.name for o in out): sys.exit(f"{a.models}: two models are called {m.name}")
         else: out.append(m)
@@ -1003,6 +1035,8 @@ def main():
     o("--api-key", default=os.environ.get("BALROG_API_KEY"), help="also read from BALROG_API_KEY")
     o("-c", "--context", type=int, default=131072, help="tokens of context (default 131072)")
     o("--mtp", help="GGUF with the MTP layer or a DFlash2 drafter")
+    o("--loop", help="Qwen4: its Loop adapter (Qwen4-35B-A3B-Loop.safetensors); the core layers run again on a second pass")
+    o("--loop-passes", type=int, default=2, choices=(2, 3), help="passes with --loop (default 2)")
     o("--draft", type=int, default=1, choices=(1, 2, 3, 7), help="tokens per draft (default 1: best at long context; 3 is best at short; 7 with a DFlash2 drafter)")
     o("--mmproj", help="GGUF with the model's vision encoder, for images")
     o("--template", help="a chat template file (jinja), for models whose GGUF has none")

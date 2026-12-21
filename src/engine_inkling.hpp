@@ -247,7 +247,7 @@ public:
         upload(&token, 1, 1, host_x, host_tau, host_win); std::vector<float> a(E); body(1, true, [&](int v) { dump(v); q.memcpy(a.data(), X, E * 4).wait_and_throw(); double s = 0; for (float x : a) s += x; printf("l_out-%d %.4f %.4f %.4f %.4f sum %.6f\n", v, a[0], a[1], a[2], a[E - 1], s); }); finish(1); int nx; q.memcpy(&nx, NEXT, 4).wait_and_throw(); printf("next %d\n", nx); fflush(stdout); pos++;
     }
     void save_profile(const std::string&) { throw std::runtime_error("this model keeps all its experts in VRAM and needs no profile"); }
-    struct Status { int pos, ctx, resident, experts, experts_ram, lodging; double planned, runtime, dense, hot, free; };
+    struct Status { int pos, ctx, resident, experts, experts_ram, lodging; double planned, runtime, dense, hot, free, uses = 0, uses_ram = 0, copied = 0; };
     Status status() { return {pos, ctx, ctx, LAYERS * ink::EXPERTS, 0, 0, gib(vram.planned()), gib(runtime_bytes), gib(dense_bytes), gib(hot_bytes), gib(free_vram(q))}; }
     std::string stats() {
         std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (" << ctx << " in VRAM, KV int8) | VRAM " << gib(vram.planned()) << " GiB (runtime " << gib(runtime_bytes) << ", dense " << gib(dense_bytes) << ", experts " << gib(hot_bytes) << "), free " << gib(free_vram(q)) << " GiB | recording " << record_s << " s";

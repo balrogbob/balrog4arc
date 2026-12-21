@@ -243,7 +243,7 @@ async function turn(c, stop) {
 
 // ---------------------------------------------------------------- monitor
 let state = null, samples = [], last = 0, seen = null, pane = "output", detail = null; const SPAN = 300;
-const CHARTS = [["read", "Reading speed", "tok/s", num, 100], ["write", "Writing speed", "tok/s", one, 10], ["temp_c", "GPU temperature", "°C", num, 100], ["power_w", "GPU power", "W", num, 50]].map(([key, title, unit, f, low]) => {
+const CHARTS = [["read", "Reading speed", "tok/s", num, 100], ["write", "Writing speed", "tok/s", one, 10], ["temp_c", "GPU temperature", "°C", num, 100], ["power_w", "GPU power", "W", num, 50], ["cpu_pct", "CPU use", "%", num, 100]].map(([key, title, unit, f, low]) => {
   const box = el("div", "card chart"), row = el("div", "row"), now = el("b"), svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"); row.append(el("h2", "", title + ", last 5 minutes"), now); box.append(row, svg); $("charts").append(box);
   const c = { key, title, unit, f, low, now, svg, hover: null }; svg.onpointermove = e => { c.hover = e.clientX - svg.getBoundingClientRect().left; plot(c); }; svg.onpointerleave = () => { c.hover = null; plot(c); }; return c;
 });
@@ -275,7 +275,20 @@ function monitor() {
   $("t-ctx").textContent = on ? num(used) : "–"; bar("t-ctx-bar", used / s.context); $("t-ctx-note").textContent = on ? "of " + num(s.context) + (st.marks ? ", " + st.marks + (st.marks > 1 ? " checkpoints" : " checkpoint") + " to go back to" : "") + (st.parked ? ". " + st.parked + (st.parked > 1 ? " other chats" : " other chat") + " kept in RAM" : "") : "";
   $("t-mem").textContent = cur.vram_used_gib ? one(cur.vram_used_gib) + " GiB" : on ? one(st.vram_gib) + " GiB" : "–"; bar("t-mem-bar", cur.vram_gib ? cur.vram_used_gib / cur.vram_gib : 0);
   $("t-mem-note").textContent = on ? (st.experts ? "Experts " + one(st.experts_gib) + ", cache" : "Cache") + " and work space " + one(st.runtime_gib) + ", rest of the model " + one(st.dense_gib) : "";
-  const inV = on ? st.experts - st.experts_in_ram : 0; $("t-exp").textContent = on && st.experts ? (100 * inV / st.experts).toFixed(1) + "%" : "–"; bar("t-exp-bar", on && st.experts ? inV / st.experts : 0); $("t-exp-note").textContent = on && !st.experts ? "This model has none" : on ? num(st.experts_in_ram) + " of " + num(st.experts) + " in system RAM" : "";
+  const inV = on ? st.experts - st.experts_in_ram : 0; $("t-exp").textContent = on && st.experts ? (100 * inV / st.experts).toFixed(1) + "%" : "–"; bar("t-exp-bar", on && st.experts ? inV / st.experts : 0); $("t-exp-note").textContent = on && !st.experts ? "This model has none" : on ? num(st.experts_in_ram) + " of " + num(st.experts) + " in system RAM" + (st.lodging ? ". " + num(st.lodging) + " more sit in cache space the context has not used yet; as it fills they move back to RAM, down to " + (100 * (inV - st.lodging) / st.experts).toFixed(1) + "% in VRAM" : "") : "";
+  // Drafts and prompt cache: the last 20 finished requests to the loaded model
+  const done = s.requests.filter(q => q.state === "completed" && q.model === s.model && q.timings).slice(0, 20), dr = done.filter(q => q.timings.draft_rounds > 0);
+  const rounds = dr.reduce((a, q) => a + q.timings.draft_rounds, 0), right = dr.reduce((a, q) => a + q.timings.draft_n_accepted, 0), tried = dr.reduce((a, q) => a + q.timings.draft_rounds * (q.timings.draft_size || s.draft || 1), 0);
+  $("t-draft").textContent = !on ? "–" : !s.draft ? "Off" : tried ? (100 * right / tried).toFixed(0) + "%" : "No requests yet"; bar("t-draft-bar", tried ? right / tried : 0);
+  $("t-draft-note").textContent = on && s.draft && rounds ? one((rounds + right) / rounds) + " tokens per step, " + num(right) + " of " + num(tried) + " drafted tokens kept, last " + dr.length + (dr.length > 1 ? " requests" : " request") : on && !s.draft ? "This model is not drafting" : "";
+  const asked = done.reduce((a, q) => a + q.prompt, 0), hit = done.reduce((a, q) => a + (q.cached || 0), 0), last_q = done[0];
+  $("t-cache").textContent = on && asked ? (100 * hit / asked).toFixed(0) + "%" : on ? "No requests yet" : "–"; bar("t-cache-bar", asked ? hit / asked : 0);
+  $("t-cache-note").textContent = on && asked ? "of prompt tokens already read, last " + done.length + (done.length > 1 ? " requests" : " request") + (last_q ? "; latest " + num(last_q.cached || 0) + " of " + num(last_q.prompt) : "") + (st.marks ? ". " + st.marks + (st.marks > 1 ? " checkpoints" : " checkpoint") : "") + (st.parked ? ", " + st.parked + (st.parked > 1 ? " chats" : " chat") + " kept in RAM" : "") : "";
+  // Expert cache, since the model loaded: runs whose weights were in VRAM, experts copied in from RAM, runs on the CPU (none yet: the GPU reads RAM experts over PCIe)
+  const xu = st.expert_uses; $("t-xc").textContent = !on ? "–" : !st.experts ? "No experts" : typeof xu !== "number" ? "–" : xu ? (100 * (1 - st.expert_uses_ram / xu)).toFixed(1) + "% in VRAM" : "No requests yet"; bar("t-xc-bar", xu ? 1 - st.expert_uses_ram / xu : 0);
+  $("t-xc-note").textContent = on && st.experts && typeof xu === "number" ? num(xu) + " expert runs since loading: " + num(xu - st.expert_uses_ram) + " from VRAM, " + num(st.expert_uses_ram) + " from system RAM. " + num(st.experts_copied) + " experts copied in for prompts, " + num(st.experts_cpu || 0) + " run on the CPU" : on && st.experts ? "Restart the server to see it" : "";
+  $("t-cpu").textContent = typeof cur.cpu_pct === "number" ? num(cur.cpu_pct) + "%" : "–"; bar("t-cpu-bar", (cur.cpu_pct || 0) / 100);
+  $("t-cpu-note").textContent = typeof cur.engine_cpu_pct === "number" ? "Engine " + one(cur.engine_cpu_pct) + "% of all cores (" + one(cur.engine_cpu_pct * (navigator.hardwareConcurrency || 1) / 100) + " cores busy)" : typeof cur.cpu_pct === "number" ? "Whole system" : "Restart the server to see it";
   for (const c of CHARTS) if (c.hover === null) plot(c);
   $("r-none").hidden = s.requests.length > 0; $("r-table").hidden = !s.requests.length; const focus = document.activeElement?.dataset?.id;
   $("r-table").tBodies[0].replaceChildren(...s.requests.slice(0, 50).map(q => {

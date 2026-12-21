@@ -59,6 +59,6 @@ static int rewind_to(B4aEngine* e, B4aMark* k, char* err, int en) { return guard
 static void unmark(B4aMark* k) { delete k; }
 static void pack(B4aMark* k, const void** h, uint64_t* hn, const void** d, uint64_t* n) { *h = static_cast<EngineT::MarkTop*>(k->m.get()); *hn = sizeof(EngineT::MarkTop); *d = k->m->data.get(); *n = k->m->size; }
 static B4aMark* unpack(B4aEngine* e, const void* h, uint64_t hn, void** d, uint64_t n, char* err, int en) { B4aMark* r = nullptr; guard(err, en, [&] { auto k = std::make_unique<B4aMark>(); k->m.reset(e->e->unpack(h, hn, n)); *d = k->m->data.get(); r = k.release(); }); return r; }
-static void status(B4aEngine* e, B4aStatus* s) { guard(nullptr, 0, [&] { auto a = e->e->status(); *s = {a.pos, a.ctx, a.resident, a.experts, a.experts_ram, a.lodging, int(e->e->mark_bytes(false) >> 20), a.planned, a.runtime, a.dense, a.hot, a.free}; }); }
+static void status(B4aEngine* e, B4aStatus* s) { guard(nullptr, 0, [&] { auto a = e->e->status(); *s = {a.pos, a.ctx, a.resident, a.experts, a.experts_ram, a.lodging, int(e->e->mark_bytes(false) >> 20), a.planned, a.runtime, a.dense, a.hot, a.free, a.uses, a.uses_ram, a.copied}; }); }
 
 extern "C" B4A_EXPORT const B4aModule* b4a_module(void) { static const B4aModule m = {info, open, eval, reset, seek, draft, session, save, trace, stats, close, read, propose, accept, mark, bytes, rewind_to, unmark, status, pack, unpack, feed}; return &m; }

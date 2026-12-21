@@ -9,7 +9,8 @@
   {"id": "smolswarm-9b", "file": "%SMOLSWARM%", "context": 131072, "kv": "int8", "batch": 2048},
   {"id": "inkling-2-mini", "file": "%INKLING%", "drafter": "%INKLING_DSPARK%", "draft": 7, "template": "%INKLING_TEMPLATE%", "context": 98304, "kv": "int8", "batch": 1024},
   {"id": "qwen4-35b-a3b", "file": "%QWEN4%", "drafter": "%QWEN4_DFLASH%", "draft": 3, "vision": "%QWEN4_VISION%", "context": 131072, "kv": "int8", "batch": 1024},
-  {"id": "qwen4-35b-a3b-mtp", "file": "%QWEN4%", "drafter": "%QWEN4%", "draft": 3, "vision": "%QWEN4_VISION%", "context": 131072, "kv": "int8", "batch": 1024}
+  {"id": "qwen4-35b-a3b-mtp", "file": "%QWEN4%", "drafter": "%QWEN4%", "draft": 3, "vision": "%QWEN4_VISION%", "context": 131072, "kv": "int8", "batch": 1024},
+  {"id": "qwen4-35b-a3b-loop", "file": "%QWEN4%", "drafter": "%QWEN4%", "draft": 3, "loop": "%QWEN4_LOOP%", "vision": "%QWEN4_VISION%", "context": 131072, "kv": "int8", "batch": 1024}
  ],
  "omni": {"file": "%OMNI%", "vision": "%OMNI_VISION%", "server": "%LLAMA_SERVER%", "device": "auto"}
 }

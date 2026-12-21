@@ -85,7 +85,7 @@ serve.bat "path\to\model.gguf" --mtp "path\to\mtp.gguf"
 Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat` do all of this with the settings that tested best for each model: copy `local-paths.example.bat` to `local-paths.bat`, put your model paths in it, and double-click. The server needs Python 3.10 or newer with `jinja2`, and a module built as described in [Build and run](#build-and-run).
 
 - **Chat:** thinking shown apart, code blocks, text files and images as attachments. Chats stay in the browser.
-- **Monitor:** reading and writing speed, GPU temperature and power, video memory, and every request with its input and output.
+- **Monitor:** reading and writing speed, GPU temperature and power, CPU use (the whole system and the engine), video memory, experts in VRAM (and how many lodge in unused cache, so you can see how far it drops as the context fills), the expert cache since loading (runs from VRAM and from RAM, experts copied in), drafts accepted, prompt cache hits, and every request with its input and output.
 - **API:** `/v1/chat/completions` with streaming and tool calls, `/v1/completions` and `/v1/models`. Use `http://127.0.0.1:8484/v1` as the base URL. An example for opencode is in [tests/coding-task/opencode.example.json](tests/coding-task/opencode.example.json).
 - **Quick answers:** add `:no-think` to the model name to skip thinking. This suits a tool's small jobs, such as titles.
 
@@ -290,6 +290,35 @@ build_module.bat bonsai-2.5-27b-loop4
 
 Each model has its own module, built for that file's quant, and its own start file (`start-<model>.bat`). The paths go in `local-paths.bat`; `local-paths.example.bat` shows the names. All of them are listed in `models.json`, so the server can swap between them ([Several models behind one address](#several-models-behind-one-address)).
 
+**The exact files.** Each module is built for one file's layout and quant, so the same file is the surest way to start; others of the same architecture and quant types may work. Author / repository is as on Hugging Face (`author/repository`).
+
+| Model | Name in local-paths.bat | Author / repository | File |
+|---|---|---|---|
+| Qwen3.6-35B-A3B | `QWEN36` | mudler / Qwen3.6-35B-A3B-APEX-GGUF | `Qwen3.6-35B-A3B-APEX-I-Mini.gguf` |
+|  | `QWEN36_VISION` | mudler / Qwen3.6-35B-A3B-APEX-GGUF | `mmproj.gguf` |
+|  | `QWEN36_MTP` (MTP layer, also used by the Distill) | MrFuzzihead / Qwen3.8-35B-A3B-Distill-APEX-GGUF | `mtp-Qwen3.8-35B-A3B-Distill-Q4_K_M.gguf` |
+| Qwen3.8-35B-A3B Distill | `DISTILL38` | MrFuzzihead / Qwen3.8-35B-A3B-Distill-APEX-GGUF | `Qwen3.8-35B-A3B-Distill-APEX-Mini.gguf` |
+|  | `DISTILL38_VISION` | MrFuzzihead / Qwen3.8-35B-A3B-Distill-APEX-GGUF | `mmproj-BF16.gguf` |
+| Qwen4-35B-A3B | `QWEN4` | ISTA-DASLab / Qwen4-35B-A3B-GSQ-RCO-GGUF | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (and -00002-of-00002 beside it) |
+|  | `QWEN4_DFLASH` | Strata's version, downloaded by Strata | `qwen4-35b-a3b-dflash2.q4_0-selq4.pack` |
+|  | `QWEN4_VISION` | ISTA-DASLab / Qwen4-35B-A3B-GSQ-RCO-GGUF | `mmproj-Qwen4-35B-A3B-BF16.gguf` |
+|  | `QWEN4_LOOP` | Strata's version, downloaded by Strata | `Qwen4-35B-A3B-Loop.safetensors` |
+| Ternary-Bonsai-2.5-27B Loop4 | `LOOP4` | AtomicChat / Ternary-Bonsai-2.5-27B-Loop4-GGUF | `Ternary-Bonsai-2.5-27B-Loop4-PTQ1_0.gguf` |
+|  | `LOOP4_DFLASH` | troed / Qwen3.8-27B-ASCII-Condensed | `Qwen3.8-27B-ASCII-Condensed-DFlash2-Q2_K_S-MIX.gguf` |
+|  | `LOOP4_VISION` | AtomicChat / Ternary-Bonsai-2.5-27B-Loop4-GGUF | `Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf` |
+| Ternary-Bonsai-2-27B swift_unc | `SWIFT_UNC` | hotdogs / Ternary-Bonsai-2-27B-Uncensored-Heretic-swift_unc | `Ternary-Bonsai-2-27B-Uncensored-Heretic-swift_unc-PQ2_0.gguf` |
+|  | `SWIFT_UNC_VISION` | hotdogs / Ternary-Bonsai-2-27B-Uncensored-Heretic-swift_unc | `Ternary-Bonsai-2-27B-mmproj-BF16.gguf` |
+| Qwen3.8-27B ASCII-Condensed | `CONDENSED` | troed / Qwen3.8-27B-ASCII-Condensed | `Qwen3.8-27B-ASCII-Condensed-IQ4_XS-3.84bpw.gguf` |
+| Swift-1.5-27B | `SWIFT15` | ukisai / Swift-1.5-Qwen3.8-27B-GSQ-RCO-GGUF | `Swift-1.5-Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf` |
+| SmolSwarm-9B | `SMOLSWARM` | mradermacher / SmolSwarm-9B-i1-GGUF | `SmolSwarm-9B.i1-Q4_K_M.gguf` |
+| Inkling-2-Mini | `INKLING` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` |
+|  | `INKLING_DSPARK` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `dspark-Inkling-2-Mini-Q8_0.gguf` |
+|  | `INKLING_TEMPLATE` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `chat_template.jinja` |
+| LFM3-Omni-2B (hearing, speaking) | `OMNI` | abliter8-ai / lfm3-2b-omni-abliter8-gguf | `LFM3-Omni-2B-Abliter8-Q6_K.gguf` |
+|  | `OMNI_VISION` | abliter8-ai / lfm3-2b-omni-abliter8-gguf | `mmproj-LFM3-Omni-2B-Abliter8-BF16.gguf` |
+
+The omni model runs in llama.cpp's `llama-server` (`LLAMA_SERVER`), not in this engine.
+
 Writing speed after a short prompt, greedy, alone and with the drafter. Long context: the most text read through the server, the reading speed, and how many of 20 hidden numbers the model found afterwards.
 
 | Model (quant) | Drafter | Code | Prose | Long context | Recall |
@@ -336,6 +365,18 @@ The quirks:
 - **MTP reads prompts about 12% slower** than DFlash2 (566 against 634 tok/s at 114K): it needs the last layer's full output, and it fills its own layer's cache while reading.
 - **On prose at depth the two are level**; MTP's lead is on code and short prompts.
 - MTP adds 0.2 GiB of VRAM over DFlash2 at 131K (13.87 against 13.67 GiB).
+
+**Qwen4's Loop adapter.** `start-qwen4-loop.bat` (or `--loop <Qwen4-35B-A3B-Loop.safetensors>`, models.json `"loop"`) runs layers 12-27 a second time on each token, from their input, with a small mixer between the passes and LoRAs on that second pass and on layers 28-39. The math follows Strata's dual-coda loop (`B4A_LOOP_PASSES=3` gives three passes, `B4A_LOOP_CODA=compact` the other coda). Each extra pass has its own caches for those layers, so drafts are checked and rolled back as usual: with either drafter the text is the same as without one. 400 tokens after a short prompt, greedy:
+
+| Qwen4 with the Loop | Code | Prose | Rounds with 0, 1, 2, 3 … guesses right (code) |
+|---|---|---|---|
+| no drafter | 28.0 tok/s | 27.4 | |
+| MTP, 1 draft | 41.3 | 40.0 | 24/188 |
+| MTP, 3 drafts | **48.0** | **44.9** | 19/16/13/78 |
+| MTP, 7 drafts | 41.8 | 36.5 | 18/17/12/7/9/6/7/20 |
+| DFlash2, 3 drafts | 32.0 | 28.8 | 44/23/17/35 |
+
+Through the server at 131K, MTP with 3 drafts: 10K tokens read at 508 tok/s, recall 20 of 20, code at depth 39.1 tok/s, prose 22.5; 125K tokens read at 340 tok/s, recall 20 of 20, code 31.6, prose 17.3. That is about 0.6 times the speed without the Loop, all the way. VRAM 13.41 GiB; the adapter (185 MiB) and the second pass's caches leave room for fewer experts (1,159 in RAM instead of 218). What it does for the quality of answers is not measured here.
 
 **Inkling-2-Mini** writes in its own chat format, which the server turns into OpenAI messages and tool calls; its DSpark drafter guesses up to seven tokens. Its own vision tower is not supported; images go through the omni helper instead. Details: [results-inkling-a770m.txt](results-inkling-a770m.txt).
 

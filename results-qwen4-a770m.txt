@@ -91,3 +91,17 @@ MTP head over the 106,299 tokens of Strata's draft_vocab.bin (B4A_DRAFT_VOCAB=<f
   3 drafts          78.0     70.9     14/21/19/72                     5.82 + 32.88 ms
   7 drafts          75.0     64.0     15/16/15/5/9/4/6/22             13.53 + 41.28 ms
 Each guess costs 1.98 ms instead of 2.64, but guesses outside the list are lost, and the speed is the same as with the whole head.
+
+Loop adapter (Qwen4-35B-A3B-Loop.safetensors, strata_dual_coda_loop_v1, 2 passes over layers 12-27, universal coda), 2026-12-21.
+400 tokens, 8K, greedy; with a drafter the text is the same as the Loop without one.
+                    code        prose       rounds right (code)              drafting + checking (code)
+  no drafter        28.0 tok/s  27.4
+  MTP, 1 draft      41.3        40.0        24/188                           2.85 + 40.86 ms
+  MTP, 3 drafts     48.0        44.9        19/16/13/78                      8.53 + 54.69 ms
+  MTP, 7 drafts     41.8        36.5        18/17/12/7/9/6/7/20              21.29 + 72.90 ms
+  DFlash2, 3        32.0        28.8        44/23/17/35                      5.22 + 57.18 ms
+Server, 131K context, int8, MTP with 3 drafts: 10,084 tokens read at 507.8 tok/s, recall 20 of 20, code at depth 39.1, prose 22.5;
+124,901 tokens read at 339.6 tok/s, recall 20 of 20, code 31.6, prose 17.3. VRAM 13.41 GiB, 1159 of 10496 experts in RAM (218 without the Loop).
+Kernels (bench_qwen4, against the CPU): mixer and LoRA errors under 4e-7. Per token: norm 22 us, mixer down 30, up 18, LoRA A 18, B 23.
+First version 23.2 tok/s alone; the LoRA up-projection took 53 us with one work-item per column, 94 with the matrix transposed, 23 with a
+sub-group per column.

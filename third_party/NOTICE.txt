@@ -49,6 +49,9 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       Qwen4's MTP layer (blk.40 of the model file): how eh_proj splits into an embedding and a hidden part applied to each stream,
       the two ways to normalize the streams, and the final mixer before the main head, from its docs/QWEN4_35B.md and core/mtp.cpp
       (the version of December 2026). Our kernels and engine code are our own.
+      Qwen4's Loop adapter (strata_dual_coda_loop_v1, loop_q4.hpp): the extra passes over the core layers from their input streams,
+      the cross-pass mixer, where its LoRAs apply, the coda's scale after </think>, and the file's layout, from its q4lite/q4_loop
+      and q4_engine.cu (the version of December 2026). Our kernels and engine code are our own.
 
   PrismML's llama.cpp build (a fork of llama.cpp; the fork's own license has not been checked)
       The PTQ1_0 and PQ2_0 ternary formats (kernels_ternary.hpp). Our decoder was worked out from the files and the output of its

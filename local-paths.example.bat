@@ -23,3 +23,4 @@ rem Qwen4 needs its n-gram table (Qwen4-35B-A3B-PLE-Q8_0.gguf) in the same folde
 set "QWEN4=C:\models\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
 set "QWEN4_DFLASH=C:\models\qwen4-35b-a3b-dflash2.q4_0-selq4.pack"
 set "QWEN4_VISION=C:\models\mmproj-Qwen4-35B-A3B-BF16.gguf"
+set "QWEN4_LOOP=C:\models\Qwen4-35B-A3B-Loop.safetensors"

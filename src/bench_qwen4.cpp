@@ -1,8 +1,10 @@
 // Checks the kernels of kernels_qwen4.hpp and the IQ1_M experts against plain CPU code, on random numbers.
 #define B4A_WINDOW 8
 #include "kernels_qwen4.hpp"
+#include "loop_q4.hpp"
 #include "mixed_format.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <random>
 #include <set>
@@ -61,5 +63,24 @@ int main(int argc, char** argv) {
           check(each ? "MTP input, norm per stream: int8" : "MTP input, one norm: int8", dq, 1); check(each ? "MTP input, norm per stream: scales" : "MTP input, one norm: scales", dd, 1e-4); }
     // IQ1_M: our decoder against the one ported from ggml.
     e = 0; std::uniform_int_distribution<int> byte(0, 255); for (int r = 0; r < 200; r++) { uint8_t b[56]; for (auto& v : b) v = uint8_t(byte(rng)); b[55] = uint8_t((b[55] & 15) | 0x30); b[53] = uint8_t(b[53] & 0x7F); float f[256], z[16]; int8_t v[256]; any_row(29, b, 256, f); decode_block<Fmt::IQ1_M>(b, v, z); double big = 1e-30; for (int i = 0; i < 256; i++) big = std::max(big, double(std::fabs(f[i]))); for (int i = 0; i < 256; i++) e = std::max(e, std::fabs(z[i / 16] * v[i] - f[i]) / big); } check("IQ1_M decoder", e, 1e-5);
+    {   // Loop adapter: the cross-pass mixer, and a LoRA with the coda's scale after </think>, for 3 and 20 tokens
+        auto rv = [&](size_t n, float s) { std::vector<float> v(n); for (auto& x : v) x = nd(rng) * s; return v; };
+        for (int n : {3, 20}) { constexpr int K = 8192, RK = 56, D = 2048, RL = 128; const auto h = rv(size_t(n) * K, 1), mm = rv(size_t(n) * K, 1), w1 = rv(K, 1), A = rv(size_t(RK) * K, 0.01f), B = rv(size_t(K) * RK, 0.1f), g = rv(K, 1);
+            float *dh = up(h), *dm = up(mm), *dw = up(w1), *dA = up(A), *dB = up(B), *dg = up(g), *ns = dev(0.0f, size_t(n) * K), *tmp = dev(0.0f, size_t(n) * RL);
+            q4loop::dual_norm(q, n, dh, dm, dw, ns, K, eps); q4loop::low_a(q, n, ns, K, dA, RK, K, tmp, true, nullptr, 1); q4loop::low_b(q, n, tmp, RK, dB, K, dh, K, dg); const auto got = down(dh, size_t(n) * K); double e = 0, big = 0;
+            for (int t = 0; t < n; t++) { std::vector<double> d(K), u(RK); double s = 0; for (int k = 0; k < K; k++) { d[k] = double(mm[size_t(t) * K + k]) - h[size_t(t) * K + k]; s += d[k] * d[k]; } const double inv = 1 / std::sqrt(s / K + eps); for (int k = 0; k < K; k++) d[k] *= inv * w1[k];
+                for (int r = 0; r < RK; r++) { double a = 0; for (int k = 0; k < K; k++) a += A[size_t(r) * K + k] * d[k]; u[r] = a / (1 + std::exp(-a)); }
+                for (int k = 0; k < K; k++) { double o = 0; for (int r = 0; r < RK; r++) o += B[size_t(k) * RK + r] * u[r]; const double want = h[size_t(t) * K + k] + g[k] * o; big = std::max(big, std::fabs(want)); e = std::max(e, std::fabs(want - got[size_t(t) * K + k])); } }
+            check(n == 3 ? "loop mixer, 3 tokens" : "loop mixer, 20 tokens", e / big, 1e-5);
+            const auto x = rv(size_t(n) * D, 1), y = rv(size_t(n) * D, 1), la = rv(size_t(RL) * D, 0.02f), lb = rv(size_t(D) * RL, 0.1f); std::vector<float> fl(n); for (int t = 0; t < n; t++) fl[t] = t % 2 ? 1.0f : 0.0f;
+            float *dx = up(x), *dy = up(y), *da = up(la), *db = up(lb), *df = up(fl); q4loop::low_a(q, n, dx, D, da, RL, D, tmp, false, df, 0.65f); q4loop::low_b(q, n, tmp, RL, db, D, dy, D, nullptr); const auto gy = down(dy, size_t(n) * D); e = 0; big = 0;
+            for (int t = 0; t < n; t++) { std::vector<double> u(RL); for (int r = 0; r < RL; r++) { double a = 0; for (int k = 0; k < D; k++) a += la[size_t(r) * D + k] * x[size_t(t) * D + k]; u[r] = a * (fl[t] > 0.5f ? 0.65 : 1); }
+                for (int k = 0; k < D; k++) { double o = y[size_t(t) * D + k]; for (int r = 0; r < RL; r++) o += lb[size_t(k) * RL + r] * u[r]; big = std::max(big, std::fabs(o)); e = std::max(e, std::fabs(o - gy[size_t(t) * D + k])); } }
+            check(n == 3 ? "loop LoRA, 3 tokens" : "loop LoRA, 20 tokens", e / big, 1e-5);
+            if (n == 3) for (int T : {1, 4}) { auto time = [&](auto f) { f(); q.wait(); const auto t0 = std::chrono::steady_clock::now(); for (int i = 0; i < 200; i++) f(); q.wait(); return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 200; };
+                printf("loop, %d token(s): norm %.1f us, mixer down %.1f, mixer up %.1f, LoRA A %.1f, LoRA B %.1f\n", T, time([&] { q4loop::dual_norm(q, T, dh, dm, dw, ns, K, eps); }), time([&] { q4loop::low_a(q, T, ns, K, dA, RK, K, tmp, true, nullptr, 1); }),
+                    time([&] { q4loop::low_b(q, T, tmp, RK, dB, K, dh, K, dg); }), time([&] { q4loop::low_a(q, T, dx, D, da, RL, D, tmp, false, df, 0.65f); }), time([&] { q4loop::low_b(q, T, tmp, RL, db, D, dy, D, nullptr); })); }
+            for (float* p : {dh, dm, dw, dA, dB, dg, ns, tmp, dx, dy, da, db, df}) sycl::free(p, q); }
+    }
     printf(bad ? "%d WRONG\n" : "all ok\n", bad); return bad != 0;
 }

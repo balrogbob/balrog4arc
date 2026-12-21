@@ -6,6 +6,7 @@
 #include "kernels_qwen4.hpp"
 #include "ngram.hpp"
 #include "draft_flash.hpp"
+#include "loop_q4.hpp"
 #include "loader.hpp"
 #include "module_lists.hpp"
 #include <sycl/ext/oneapi/experimental/graph.hpp>
@@ -67,10 +68,17 @@ template <class C> class Engine {
     static std::vector<uint64_t> parts_for(int ctx, int resident, const KvPair& f, int blocks, int batch) {  // per layer: recurrent state, or K, V and their scales; scratch last
         std::vector<uint64_t> v; for (int l = 0; l < blocks; l++) if (recurrent(l)) v.push_back(REC); else { for (KvQ h : {f.k, f.v}) v.push_back(uint64_t(resident) * C::KV_HEADS * kv_bytes(h)); v.push_back(uint64_t(resident) * C::KV_HEADS * 2 * (kv_scales(f.k) + kv_scales(f.v))); } if constexpr (HYPER) for (uint64_t n : hyper_parts(ctx, blocks)) v.push_back(n); v.push_back(SCRATCH); if (batch) v.push_back(Bulk().layout(nullptr, batch)); return v; }
     static int attn_layers(int blocks) { int n = 0; for (int l = 0; l < blocks; l++) n += !recurrent(l); return n; }
+    // Qwen4's Loop adapter (B4A_LOOP=<file>, B4A_LOOP_PASSES=2 or 3, B4A_LOOP_CODA=universal or compact): layers LC0 .. LC1 - 1 run
+    // again on each extra pass, with caches of their own, which are the last runtime parts before the DFlash2 drafter's.
+    static constexpr int LC0 = 12, LC1 = 28;
+    static std::string loop_file() { const char* s = std::getenv("B4A_LOOP"); return HYPER && s && *s && std::string(s) != "0" && std::string(s) != "none" ? std::string(s) : std::string(); }
+    static int loop_passes() { if (loop_file().empty()) return 1; const char* s = std::getenv("B4A_LOOP_PASSES"); return s && *s ? std::atoi(s) : 2; }
+    static std::vector<uint64_t> loop_parts(int ctx, int resident, const KvPair& f) { std::vector<uint64_t> v; for (int p = 1; p < loop_passes(); p++) for (int l = LC0; l < LC1; l++) if (recurrent(l)) v.push_back(REC); else {
+        for (KvQ h : {f.k, f.v}) v.push_back(uint64_t(resident) * C::KV_HEADS * kv_bytes(h)); v.push_back(uint64_t(resident) * C::KV_HEADS * 2 * (kv_scales(f.k) + kv_scales(f.v))); v.push_back(keys_bytes(ctx) + uint64_t(q4::RAW_RING) * q4::RAW * 4); } return v; }
     static bool is_gguf(const std::string& p) { FILE* f = std::fopen(p.c_str(), "rb"); char m[4] = {}; const bool ok = f && std::fread(m, 1, 4, f) == 4 && !std::memcmp(m, "GGUF", 4); if (f) std::fclose(f); return ok; }  // Qwen4: its MTP layer, not a DFlash2 pack
-    static LoadOptions with_parts(LoadOptions o, int ctx, int resident, const KvPair& f, bool share, int batch, Flash* fl) { if (fl) { o.draft = o.mtp; o.mtp.clear(); } const int blocks = C::LAYERS + !o.mtp.empty(); o.runtime_parts = parts_for(ctx, resident, f, blocks, batch); if (fl) for (uint64_t n : fl->parts(batch)) o.runtime_parts.push_back(n);
+    static LoadOptions with_parts(LoadOptions o, int ctx, int resident, const KvPair& f, bool share, int batch, Flash* fl) { if (fl) { o.draft = o.mtp; o.mtp.clear(); } const int blocks = C::LAYERS + !o.mtp.empty(); o.runtime_parts = parts_for(ctx, resident, f, blocks, batch); if constexpr (HYPER) if (!loop_file().empty()) { const char* cs = std::getenv("B4A_LOOP_CODA"); const uint64_t nb = uint64_t(std::max(batch, W)); o.reserve += q4loop::Adapter::vram(loop_file(), cs && *cs ? cs : "universal", loop_passes(), E, q4::S, std::max(SLICE, W)) + nb * (2 * q4::R + 1) * 4 + 16 * MiB; } for (uint64_t n : loop_parts(ctx, resident, f)) o.runtime_parts.push_back(n); if (fl) for (uint64_t n : fl->parts(batch)) o.runtime_parts.push_back(n);
         for (int l = 0, part = 0; l < blocks; l++) if (recurrent(l)) part++; else { for (KvQ h : {f.k, f.v}) { const uint64_t w = uint64_t(C::KV_HEADS) * kv_bytes(h); if (share) o.rooms.push_back({part, resident * w, w}); part++; } part++; }
-        o.extra_ram = uint64_t(ctx - resident) * (row_bytes(f.k) + row_bytes(f.v)) * attn_layers(blocks); return o; }
+        o.extra_ram = uint64_t(ctx - resident) * (row_bytes(f.k) + row_bytes(f.v)) * (attn_layers(blocks) + (loop_passes() - 1) * (attn_layers(LC1) - attn_layers(LC0))); return o; }
     using Graph = ex::command_graph<ex::graph_state::executable>; using Win = Window<C::ROPE_DIM>;
     enum Kind { Body, Head, MtpMain, MtpChain, MtpHead, KINDS };  // MtpMain reads the model's hidden states, MtpChain the layer's own
 
@@ -211,8 +219,8 @@ template <class C> class Engine {
     }
     bool tapped(int l) const { return fl && std::find(taps.begin(), taps.end(), l) != taps.end(); }
     // Before layer l: shows the drafter the state, and adds the n-gram memory. Returns whether the last block's output is now in the streams.
-    template <int T, class V> bool before(int l, const V& v, int n, int t0, float* x, const float* y1, const float* y2, const float* lo, const float* gram, const Step<C::ROPE_DIM>* st, int p0) {
-        if (!tapped(l) && l != C::GRAM_LAYER) return false; if (l) q4::fold_norm(q, n, x, y1, y2, lo, nullptr, C::EPS, {}, nullptr);
+    template <int T, class V> bool before(int l, const V& v, int n, int t0, float* x, const float* y1, const float* y2, const float* lo, const float* gram, const Step<C::ROPE_DIM>* st, int p0, bool pre = false) {
+        if (!tapped(l) && l != C::GRAM_LAYER) return false; if (l && !pre) q4::fold_norm(q, n, x, y1, y2, lo, nullptr, C::EPS, {}, nullptr);
         if (tapped(l)) { q4::mean(q, n, x, v.O); tap(l, v.O, n, t0); } if (l != C::GRAM_LAYER) return true;
         auto w = [&](const char* s) { return f32(blk_(l, s)); }; input<E>(q, n, nullptr, v.TA, [=](const sycl::sub_group& sg, size_t i) { return blk1(sg, gram + i); }); mul<T>(blk_(l, "ple_key.weight"), v.TA, n, v.GT); mul<T>(blk_(l, "ple_value.weight"), v.TA, n, v.O);
         q4::GramRows rows = gram_ring; if (!T) { rows = {v.XN, p0 - q4::GRAM_PAST, -1}; q4::copy_rows(q, gram_ring, rows, p0 - q4::GRAM_PAST, q4::GRAM_PAST); }
@@ -221,8 +229,9 @@ template <class C> class Engine {
     }
     static constexpr int DENSE_CTX = (q4::TOP + 1) * 4;  // in fewer tokens than this every block is kept
     template <int T> void layer_h(int l, const Win* win, int parts, int runs) {
-        const auto* st = win->s; auto w = [&](const char* s) { return f32(blk_(l, s)); }; const bool rec = recurrent(l), folded = before<T>(l, *this, T, 0, X, Y1, Y2, LO, GR, st, 0) || l == 0 || l == C::LAYERS;
-        mix<T>(blk_(l, "hc_attn"), *this, T, X, folded ? nullptr : Y1, Y2, LO, {TA, {}, {}, rec ? NF : nullptr});
+        const auto* st = win->s; auto w = [&](const char* s) { return f32(blk_(l, s)); }; const bool pre = std::exchange(pre_folded, false), lora = loop && loop->has(loop_pass, l);
+        const bool rec = recurrent(l), folded = before<T>(l, *this, T, 0, X, Y1, Y2, LO, GR, st, 0, pre) || pre || l == 0 || l == C::LAYERS;
+        mix<T>(blk_(l, "hc_attn"), *this, T, X, folded ? nullptr : Y1, Y2, LO, {TA, {}, {}, rec || lora ? NF : nullptr});
         if (rec) {
             mats<T, 2>({blk_(l, "attn_qkv.weight"), blk_(l, "attn_gate.weight")}, TA, {QK, Z}); tern_rates<E, T>(q, w("ssm_alpha.weight"), w("ssm_beta.weight"), C::V_HEADS, NF, AL, BE);
             gdn_conv<C::STATE, C::K_HEADS, C::V_HEADS, T>(q, QK, hist(l), w("ssm_conv1d.weight"), proj(l), C::EPS, win); gdn_state<C::STATE, C::K_HEADS, C::V_HEADS, T>(q, proj(l), AL, w("ssm_dt.bias"), w("ssm_a"), BE, alpha_beta(l), state(l), O, win);
@@ -234,14 +243,14 @@ template <class C> class Engine {
                 if (some) q4::attn_listed<C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, T>(q, QI, QS, kcs[l], vcs[l], st, PICK, PICKS, parts, PM, PS, PV); else attn_score<C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, T>(q, QI, QS, kcs[l], vcs[l], st, parts, runs, PM, PS, PV);
                 attn_out<C::HEAD_DIM, C::HEADS, V, T, float*>(q, QG, st, parts, runs, PM, PS, PV, GO, some ? PICKS : nullptr); });
         }
-        plain(q, T, GO, nullptr, TO); mat<T>(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), TO, Y1); mix<T>(blk_(l, "hc_ffn"), *this, T, X, Y1, nullptr, LO, {TA, A, {}, NF});
+        plain(q, T, GO, nullptr, TO); mat<T>(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), TO, Y1); if (lora) loop->lora(0, loop_pass, l, NF, Y1, T, FLAG); mix<T>(blk_(l, "hc_ffn"), *this, T, X, Y1, nullptr, LO, {TA, A, {}, NF});
         const float* router = w("ffn_gate_inp.weight"); if constexpr (T == 1) float_mv<float, E, 16>(q, router, C::EXPERTS, NF, LG); else float_mv_n<E, 16, T>(q, router, C::EXPERTS, NF, LG); route<C::EXPERTS, C::EXPERTS_USED, T>(q, LG, IDS, WT, USES + l * C::EXPERTS); experts<T>(l);
-        mats<T, 2>({blk_(l, "ffn_gate_shexp.weight"), blk_(l, "ffn_up_shexp.weight")}, TA, {G5, U5}); q4::shared_act(q, T, G5, U5, w("ffn_gate_inp_shexp.weight"), NF, TD); mat<T>(blk_(l, "ffn_down_shexp.weight"), TD, Y2);
+        mats<T, 2>({blk_(l, "ffn_gate_shexp.weight"), blk_(l, "ffn_up_shexp.weight")}, TA, {G5, U5}); q4::shared_act(q, T, G5, U5, w("ffn_gate_inp_shexp.weight"), NF, TD); mat<T>(blk_(l, "ffn_down_shexp.weight"), TD, Y2); if (lora) loop->lora(1, loop_pass, l, NF, Y2, T, FLAG);
     }
     void layer_hb(int l, int n, bool keys_only) {
-        auto w = [&](const char* s) { return f32(blk_(l, s)); }; const bool rec = recurrent(l);
+        auto w = [&](const char* s) { return f32(blk_(l, s)); }; const bool rec = recurrent(l), pre = std::exchange(pre_folded, false), lora = loop && loop->has(loop_pass, l);
         for (int s = 0; s < n; s += SLICE) { const int k = std::min(SLICE, n - s), p0 = pos + s; float *px = b.PX + size_t(s) * q4::R, *y = b.Y1 + size_t(s) * E, *y2 = b.Y2 + size_t(s) * E, *lo = b.LO + size_t(s) * q4::LO; const auto* st = b.ST + s;
-            const bool folded = before<0>(l, b, k, s, px, y, y2, lo, b.GR + size_t(s) * E, st, p0) || l == 0 || l == C::LAYERS; float* nf = b.NF + size_t(s) * E; lap("2 streams"); mix<0>(blk_(l, "hc_attn"), b, k, px, folded ? nullptr : y, y2, lo, {b.TA, {}, {}, rec ? nf : nullptr}); lap("2 streams");
+            const bool folded = before<0>(l, b, k, s, px, y, y2, lo, b.GR + size_t(s) * E, st, p0, pre) || pre || l == 0 || l == C::LAYERS; float* nf = b.NF + size_t(s) * E; lap("2 streams"); mix<0>(blk_(l, "hc_attn"), b, k, px, folded ? nullptr : y, y2, lo, {b.TA, {}, {}, rec || lora ? nf : nullptr}); lap("2 streams");
             if (rec) {
                 mat_b(blk_(l, "attn_qkv.weight"), b.TA, k, b.QK); mat_b(blk_(l, "attn_gate.weight"), b.TA, k, b.Z); lap("1 dense"); float_batch<E>(q, w("ssm_alpha.weight"), C::V_HEADS, nf, k, b.AL); float_batch<E>(q, w("ssm_beta.weight"), C::V_HEADS, nf, k, b.BE);
                 gdn_conv_batch<C::STATE, C::K_HEADS, C::V_HEADS>(q, b.QK, hist(l), w("ssm_conv1d.weight"), b.PJ, k, C::EPS); gdn_rates(q, b.AL, b.BE, w("ssm_dt.bias"), w("ssm_a"), C::V_HEADS, k); gdn_state_batch<C::STATE, C::K_HEADS, C::V_HEADS>(q, b.PJ, b.AL, b.BE, state(l), b.O, k);
@@ -254,9 +263,28 @@ template <class C> class Engine {
                 with_kv(l, [&]<KvQ K, KvQ V> { attn_prepare_batch<C::HEAD_DIM, C::HEADS, C::KV_HEADS, C::ROPE_DIM, K, V>(q, b.QK, ki, vi, w("attn_q_norm.weight"), w("attn_k_norm.weight"), C::EPS, st, b.QI, b.QS, kcs[l], vcs[l], k, keys_only); if (keys_only) return;
                     attn_batch<half, C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V>(q, b.QI, b.QS, kcs[l], vcs[l], p0, k, b.O, some ? BITS : nullptr); attn_out_batch<C::HEAD_DIM, C::HEADS, V, float*>(q, b.QK, b.O, k, b.GO); }); lap("4 attention"); if (keys_only) continue;
             }
-            plain(q, k, b.GO, nullptr, b.TO); mat_b(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), b.TO, k, y); lap("1 dense"); mix<0>(blk_(l, "hc_ffn"), b, k, px, y, nullptr, lo, {b.TA, {}, b.A.at(s, E), nf}); lap("2 streams");
-            mat_b(blk_(l, "ffn_gate_shexp.weight"), b.TA, k, b.G5); mat_b(blk_(l, "ffn_up_shexp.weight"), b.TA, k, b.U5); q4::shared_act(q, k, b.G5, b.U5, w("ffn_gate_inp_shexp.weight"), nf, b.TD); mat_b(blk_(l, "ffn_down_shexp.weight"), b.TD, k, y2); lap("1 dense"); }
+            plain(q, k, b.GO, nullptr, b.TO); mat_b(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), b.TO, k, y); if (lora) loop->lora(0, loop_pass, l, nf, y, k, FLAG + s); lap("1 dense"); mix<0>(blk_(l, "hc_ffn"), b, k, px, y, nullptr, lo, {b.TA, {}, b.A.at(s, E), nf}); lap("2 streams");
+            mat_b(blk_(l, "ffn_gate_shexp.weight"), b.TA, k, b.G5); mat_b(blk_(l, "ffn_up_shexp.weight"), b.TA, k, b.U5); q4::shared_act(q, k, b.G5, b.U5, w("ffn_gate_inp_shexp.weight"), nf, b.TD); mat_b(blk_(l, "ffn_down_shexp.weight"), b.TD, k, y2); if (lora) loop->lora(1, loop_pass, l, nf, y2, k, FLAG + s); lap("1 dense"); }
         if (keys_only) return; float_batch<E>(q, w("ffn_gate_inp.weight"), C::EXPERTS, b.NF, n, b.LG); route<C::EXPERTS, C::EXPERTS_USED, 1>(q, b.LG, b.IDS, b.WT, USES + l * C::EXPERTS, n); experts_b(l, n);
+    }
+    // The layers with the Loop adapter on: pass 0 over layers 0 .. LC1 - 1, the extra passes over the core from its input streams, then the coda.
+    template <int T> void looped(const Win* win, int parts, int runs) {
+        const size_t bytes = size_t(T) * q4::R * 4; auto fold = [&] { q4::fold_norm(q, T, X, Y1, Y2, LO, nullptr, C::EPS, {}, nullptr); };
+        for (int l = 0; l < LC1; l++) { if (l == LC0) { fold(); q.memcpy(ANC, X, bytes); pre_folded = true; } layer_h<T>(l, win, parts, runs); }
+        fold(); q.memcpy(MPV, X, bytes);
+        for (int p = 1; p < loop_T; p++) { use_pass(p); loop_pass = p; q.memcpy(X, ANC, bytes);
+            for (int l = LC0; l < LC1; l++) { if (l > LC0) fold(); loop->mixer(l, X, MPV, T); pre_folded = true; layer_h<T>(l, win, parts, runs); }
+            fold(); if (p + 1 < loop_T) q.memcpy(MPV, X, bytes); loop_pass = 0; use_pass(p); }
+        for (int l = LC1; l < C::LAYERS; l++) { if (l == LC1) pre_folded = true; layer_h<T>(l, win, parts, runs); }
+    }
+    void looped_b(int n) {
+        const size_t bytes = size_t(n) * q4::R * 4; auto fold = [&] { for (int s = 0; s < n; s += SLICE) { const int k = std::min(SLICE, n - s); q4::fold_norm(q, k, b.PX + size_t(s) * q4::R, b.Y1 + size_t(s) * E, b.Y2 + size_t(s) * E, b.LO + size_t(s) * q4::LO, nullptr, C::EPS, {}, nullptr); } };
+        for (int l = 0; l < LC1; l++) { if (l == LC0) { fold(); q.memcpy(ANC, b.PX, bytes); pre_folded = true; } layer_hb(l, n, false); }
+        fold(); q.memcpy(MPV, b.PX, bytes);
+        for (int p = 1; p < loop_T; p++) { use_pass(p); loop_pass = p; q.memcpy(b.PX, ANC, bytes);
+            for (int l = LC0; l < LC1; l++) { if (l > LC0) fold(); loop->mixer(l, b.PX, MPV, n); pre_folded = true; layer_hb(l, n, false); }
+            fold(); if (p + 1 < loop_T) q.memcpy(MPV, b.PX, bytes); loop_pass = 0; use_pass(p); }
+        for (int l = LC1; l < C::LAYERS; l++) { if (l == LC1) pre_folded = true; layer_hb(l, n, l == C::LAYERS - 1 && !recurrent(l) && !m.side); }
     }
     template <int T> std::string time_hyper() {
         int parts, runs; shape(bucket, parts, runs); std::ostringstream o; o.precision(2); o << std::fixed << "\n    pass of " << T << ":"; double all = 0; const Win* win = WIN; const auto* st = win->s; const bool some = bucket > DENSE_CTX; const int blocks = (bucket + 3) / 4;
@@ -344,7 +372,7 @@ template <class C> class Engine {
     }
     template <int T> void kernels(Kind k, int parts, int runs) {
         if constexpr (HYPER) {
-            if (k == Body) { if (piece_lo == 0) q4::spread(q, T, EMB, X); for (int l = piece_lo; l < piece_hi; l++) layer_h<T>(l, WIN, parts, runs); if (piece_hi == C::LAYERS) mix<T>("output_hc", *this, T, X, Y1, Y2, LO, {TA, {}, {}, nullptr}); }
+            if (k == Body) { if (piece_lo == 0) q4::spread(q, T, EMB, X); if (loop) looped<T>(WIN, parts, runs); else for (int l = piece_lo; l < piece_hi; l++) layer_h<T>(l, WIN, parts, runs); if (piece_hi == C::LAYERS) mix<T>("output_hc", *this, T, X, Y1, Y2, LO, {TA, {}, {}, nullptr}); }
             else if (k == Head) { mat<T>("output.weight", TA, LOGIT); for (int t = 0; t < T; t++) argmax(q, LOGIT + size_t(t) * C::VOCAB, C::VOCAB, TMP, NEXT + t); } else mtp_hyper<T>(k == MtpMain ? X : MH, parts, runs); return; } else {
         if constexpr (!MOE) {
             if (k == Body) { for (int l = 0; l < C::LAYERS; l++) layer_t<T>(l, X, l == 0, WIN, parts, runs); norm(q, T, X, Y1, f32("output_norm.weight"), sign<E>(), C::EPS, TA, nullptr); }
@@ -376,7 +404,7 @@ template <class C> class Engine {
         int total = 0; for (int e : order) { start[e] = total; total += (count[e] + 7) & ~7; } { auto next = start; for (int i = 0; i < n * U; i++) host_ent[next[host_ids[i]]++] = uint32_t(i); for (int e : order) for (; next[e] & 7; next[e]++) { host_ent[next[e]] = host_ent[next[e] - 1]; count[e]++; } }
         q.memcpy(b.ENT, host_ent, size_t(total) * 4); collect(q, b.ENT, total, b.A, b.AE); const int cap = int(STAGE / L.blob); auto is = [](uint32_t t) { return [t](auto f) { return ggml_type(decltype(f)::F) == t; }; }; int nj = 0;
         for (size_t i = 0; i < order.size();) { const int j0 = nj, e0 = start[order[i]]; int staged = 0, e1 = e0;
-            for (; i < order.size(); i++) { const int e = order[i]; const uint8_t* p = at[e]; if (!local[e]) { if (staged == cap) break; uint8_t* s = b.STG + size_t(staged++) * L.blob; q.memcpy(s, p, L.blob); p = s; } for (int k = 0; k < count[e]; k += kJob) host_job[nj++] = {p, start[e] + k, std::min(kJob, count[e] - k)}; e1 = start[e] + count[e]; }
+            for (; i < order.size(); i++) { const int e = order[i]; const uint8_t* p = at[e]; if (!local[e]) { if (staged == cap) break; uint8_t* s = b.STG + size_t(staged++) * L.blob; q.memcpy(s, p, L.blob); p = s; copied_n++; } for (int k = 0; k < count[e]; k += kJob) host_job[nj++] = {p, start[e] + k, std::min(kJob, count[e] - k)}; e1 = start[e] + count[e]; }
             Job* J = b.JOB + j0; const int k = nj - j0; q.memcpy(J, host_job + j0, size_t(k) * sizeof(Job)); lap("6 copy experts"); bool x, y;
             if (L.kind == ExpertLayer::IQ) { x = pick(typename C::GateUpIQ{}, is(L.gu_type), [&](auto f) { gate_up_batch<decltype(f)::F>(q, J, k, b.AE, b.HF, grids.at(L.gu_type)); }); lap("7 gate/up"); quant_batch(q, b.HF, e0, e1, b.H);
                 y = pick(typename C::DownIQ{}, is(L.dn_type), [&](auto f) { down_batch<decltype(f)::F>(q, J, k, b.ENT, b.WT, L.dn_off, b.H, b.YE, grids.at(L.dn_type)); }); }
@@ -409,12 +437,13 @@ template <class C> class Engine {
         if (pos + n > ctx) throw std::runtime_error("the context is full (" + std::to_string(ctx) + " tokens)"); q.wait_and_throw(); const double t0 = Model::secs(); lap(nullptr); m.make_room(pos + n); flush();
         const bool joined = prev.n == 1; if (m.side && prev.n > (HYPER ? 0 : 1)) { prepare(prev.pos + prev.n); catch_up(t[0]); }
         if (accepted) {  // apply what the last pass left pending, so that the recurrent state is up to date
-            upload(t, 1, pos, rope_pos, host_x, host_win, MX, WIN); for (int l = 0; l < C::LAYERS; l++) if (recurrent(l)) { gdn_conv<C::STATE, C::K_HEADS, C::V_HEADS, 0>(q, QK, hist(l), f32(blk_(l, "ssm_conv1d.weight")), proj(l), C::EPS, WIN); gdn_state<C::STATE, C::K_HEADS, C::V_HEADS, 0>(q, proj(l), AL, f32(blk_(l, "ssm_dt.bias")), f32(blk_(l, "ssm_a")), BE, alpha_beta(l), state(l), O, WIN); } accepted = 0; }
+            upload(t, 1, pos, rope_pos, host_x, host_win, MX, WIN); auto replay = [&](int l) { if (recurrent(l)) { gdn_conv<C::STATE, C::K_HEADS, C::V_HEADS, 0>(q, QK, hist(l), f32(blk_(l, "ssm_conv1d.weight")), proj(l), C::EPS, WIN); gdn_state<C::STATE, C::K_HEADS, C::V_HEADS, 0>(q, proj(l), AL, f32(blk_(l, "ssm_dt.bias")), f32(blk_(l, "ssm_a")), BE, alpha_beta(l), state(l), O, WIN); } }; for (int l = 0; l < C::LAYERS; l++) replay(l); loop_layers(replay); accepted = 0; }
         for (int i = 0; i < n; i++) if ((t[i] < 0 && !given) || t[i] >= C::VOCAB) throw std::runtime_error("token id out of range");
         parallel_for(n / 32, [&](int g) { for (int i = g * 32; i < g * 32 + 32; i++) { embed(t[i], host_px + size_t(i) * E); if (where) fill_step(host_st[i], pos + i, where + i * 3); else fill_step(host_st[i], pos + i, rope_pos + i); } }, 4);
         if constexpr (HYPER) { look_up(t, n, host_pg); q.memcpy(b.Y1, host_px, size_t(n) * E * 4); q4::spread(q, n, b.Y1, b.PX); q.memcpy(b.GR, host_pg, size_t(n) * E * 4); remember(t, n); } else
         q.memcpy(b.PX, host_px, size_t(n) * E * 4); q.memcpy(b.ST, host_st, size_t(n) * sizeof(*host_st)); lap("0 embed");
-        if constexpr (STEPS) { for (int l = 0; l < C::LAYERS; l++) { const bool ends = l == C::LAYERS - 1 && !recurrent(l) && !(HYPER && m.side); if constexpr (HYPER) layer_hb(l, n, ends); else layer_tb(l, b.PX, l == 0, n, ends); } prev.n = 0; if constexpr (HYPER) if (m.side) mtp_fill(t, n); if (fl) { fl->inject(n, pos, where ? then - n : rope_pos); lap("5 drafter"); } } else {
+        if constexpr (STEPS) { bool done = false; if constexpr (HYPER) if (loop) { set_flags(t, n, pos, host_flag + size_t(RING) * std::max(batch, W)); looped_b(n); done = true; }
+            if (!done) for (int l = 0; l < C::LAYERS; l++) { const bool ends = l == C::LAYERS - 1 && !recurrent(l) && !(HYPER && m.side); if constexpr (HYPER) layer_hb(l, n, ends); else layer_tb(l, b.PX, l == 0, n, ends); } prev.n = 0; if constexpr (HYPER) if (m.side) mtp_fill(t, n); if (fl) { fl->inject(n, pos, where ? then - n : rope_pos); lap("5 drafter"); } } else {
         for (int l = 0; l < C::LAYERS; l++) layer_b(l, b.PX, l == 0, n, !m.side && l == C::LAYERS - 1 && !recurrent(l));  // without MTP nothing reads the last layer's output
         if (m.side) {  // the MTP layer only needs its cache filled. Row i pairs token i's embedding with the hidden state before it, when there is one.
             add_norm_quant<E, 1>(q, b.PX, b.Y1, b.Y2, f32("output_norm.weight"), C::EPS, b.A, nullptr, n); const int s = joined ? 0 : 1; if (joined) q.memcpy(b.PX - E, X, E * 4); q.memcpy(X, b.PX + size_t(n - 1) * E, E * 4); float* hid = b.PX - (joined ? E : 0);
@@ -437,7 +466,7 @@ template <class C> class Engine {
     int piece_lo = 0, piece_hi = C::LAYERS; static constexpr int MAX_PIECES = 8; std::unique_ptr<Graph> pieces[W + 1][MAX_PIECES];
     static int piece_count() { static const int n = [] { const char* s = std::getenv("B4A_PIECES"); const int v = s ? std::atoi(s) : 1; return v < 1 ? 1 : v > MAX_PIECES ? MAX_PIECES : v; }(); return n; }
     void launch(Kind k, int T) {
-        if constexpr (HYPER) if (k == Body && piece_count() > 1) {
+        if constexpr (HYPER) if (k == Body && piece_count() > 1 && !loop) {
             const int n = piece_count(); const double s = Model::secs();
             for (int i = 0; i < n; i++) { auto& g = pieces[T][i]; if (!g) { const double t0 = Model::secs(); q.wait_and_throw(); int parts, runs; shape(bucket, parts, runs); piece_lo = C::LAYERS * i / n; piece_hi = C::LAYERS * (i + 1) / n;
                     try { g = record([&] { kernels(k, T, parts, runs); }); } catch (...) { piece_lo = 0; piece_hi = C::LAYERS; throw; } piece_lo = 0; piece_hi = C::LAYERS; record_s += Model::secs() - t0; }
@@ -463,21 +492,21 @@ template <class C> class Engine {
     // Starts a pass over n tokens at the end of the context. settle() then says how many of them were real.
     void pass(const int* t, int n) {
         if (pos + n > ctx) throw std::runtime_error("the context is full (" + std::to_string(ctx) + " tokens)"); prepare(pos + n); m.make_room(pos + n); flush(); catch_up(t[0]);
-        upload(t, n, pos, rope_pos, host_x, host_win, HYPER ? EMB : X, WIN, where); if constexpr (HYPER) { float* h = host_gram + size_t(slot) * W * E; look_up(t, n, h); q.memcpy(GR, h, size_t(n) * E * 4); } launch(Body, n); prev.pos = pos; prev.rope = rope_pos; std::copy(t, t + n, prev.t);
+        upload(t, n, pos, rope_pos, host_x, host_win, HYPER ? EMB : X, WIN, where); if constexpr (HYPER) { float* h = host_gram + size_t(slot) * W * E; look_up(t, n, h); q.memcpy(GR, h, size_t(n) * E * 4); if (loop) set_flags(t, n, pos, host_flag + size_t(slot) * std::max(batch, W)); } launch(Body, n); prev.pos = pos; prev.rope = rope_pos; std::copy(t, t + n, prev.t);
     }
     void settle(int n) { if constexpr (HYPER) remember(prev.t, n); prev.n = accepted = n; flip ^= 1; pos += n; rope_pos += n; }
     // What Qwen4 keeps besides: the rings, and with `all` the block keys.
     static constexpr size_t RAW_BYTES = size_t(q4::RAW_RING) * q4::RAW * 4, GRAM_BYTES = size_t(q4::GRAM_RING) * q4::R * 4;
-    template <class Fn> void hyper_state(int pos, bool all, Fn&& move) { move(gram_ring.p, GRAM_BYTES); for (int l = 0; l < C::LAYERS; l++) if (!recurrent(l)) { move(raws[l].p, RAW_BYTES); if (all && pos >= 4) move(keys[l], size_t(pos / 4) * q4::ID * 2); } }
-    size_t hyper_bytes(int pos, bool all) const { const size_t n = attn_layers(C::LAYERS); return sizeof past + GRAM_BYTES + n * (RAW_BYTES + (all ? size_t(pos / 4) * q4::ID * 2 : 0)); }
+    template <class Fn> void hyper_state(int pos, bool all, Fn&& move) { move(gram_ring.p, GRAM_BYTES); auto one = [&](int l) { if (!recurrent(l)) { move(raws[l].p, RAW_BYTES); if (all && pos >= 4) move(keys[l], size_t(pos / 4) * q4::ID * 2); } }; for (int l = 0; l < C::LAYERS; l++) one(l); loop_layers(one); }
+    size_t hyper_bytes(int pos, bool all) const { const size_t n = attn_layers(C::LAYERS) + size_t(loop_T - 1) * (attn_layers(LC1) - attn_layers(LC0)); return sizeof past + GRAM_BYTES + n * (RAW_BYTES + (all ? size_t(pos / 4) * q4::ID * 2 : 0)); }
     int proposed = 0; uint8_t* mark_buf = nullptr; static constexpr size_t MARK_STEP = 16 * MiB;
     void marked(auto& k, bool save) {
         if (!mark_buf) mark_buf = m.pin<uint8_t>(MARK_STEP); uint8_t* at = k.data.get();
         auto move = [&](void* p, size_t n) { auto* d = static_cast<uint8_t*>(p); for (size_t o = 0; o < n; o += MARK_STEP) { const size_t c = std::min(MARK_STEP, n - o); if (save) { q.memcpy(mark_buf, d + o, c).wait_and_throw(); std::memcpy(at, mark_buf, c); } else { std::memcpy(mark_buf, at, c); q.memcpy(d + o, mark_buf, c).wait_and_throw(); } at += c; } };
-        move(X, size_t(W) * E * 4); for (int l = 0; l < C::LAYERS; l++) if (recurrent(l)) move(state(l), REC);
+        move(X, size_t(W) * E * 4); auto one = [&](int l) { if (recurrent(l)) move(state(l), REC); }; for (int l = 0; l < C::LAYERS; l++) one(l); loop_layers(one);
         if constexpr (HYPER) { save ? std::memcpy(at, past, sizeof past) : std::memcpy(past, at, sizeof past); at += sizeof past; hyper_state(k.pos, k.whole, move); }
-        if (k.whole) for (int l = 0; l < m.blocks; l++) if (!recurrent(l)) for (KvHalf* h : {&kcs[l], &vcs[l]}) { const size_t w = size_t(C::KV_HEADS) * kv_bytes(h->fmt), c = size_t(C::KV_HEADS) * kv_scales(h->fmt) * 2; const int a = std::min(k.pos, resident), b = k.pos - a;
-            move(h->d[0], a * w); if (b) move(h->d[1], b * w); move(h->s[0], a * c); if (b) move(h->s[1], b * c); }
+        auto cache = [&](int l) { if (!recurrent(l)) for (KvHalf* h : {&kcs[l], &vcs[l]}) { const size_t w = size_t(C::KV_HEADS) * kv_bytes(h->fmt), c = size_t(C::KV_HEADS) * kv_scales(h->fmt) * 2; const int a = std::min(k.pos, resident), b = k.pos - a;
+            move(h->d[0], a * w); if (b) move(h->d[1], b * w); move(h->s[0], a * c); if (b) move(h->s[1], b * c); } }; if (k.whole) { for (int l = 0; l < m.blocks; l++) cache(l); loop_layers(cache); }
     }
     // Feeds `token` and `size` tokens guessed by the MTP layer in one pass. t receives them all.
     void guess(int token, int size, int* t) {
@@ -493,6 +522,27 @@ template <class C> class Engine {
         for (int i = 1; i < size; i++) { upload(t + i, 1, pos - 1 + i, rope_pos + i, host_mx, host_mwin, EMB, MWIN); launch(MtpChain, 1); q.memcpy(X, MX, E * 4); launch(MtpHead, 1); t[i + 1] = picked(); }
         draft_s += Model::secs() - t0; pass(t, size + 1); launch(Head, size + 1);
     }
+    std::unique_ptr<q4loop::Adapter> loop; int loop_T = 1, loop_pass = 0; bool pre_folded = false; int64_t think_end = INT64_MAX; float *ANC = nullptr, *MPV = nullptr, *FLAG = nullptr, *host_flag = nullptr;
+    struct LoopSet { int part = 0; KvHalf k{}, v{}; q4::RawRows raw{}; half* keys = nullptr; }; std::vector<std::vector<LoopSet>> loop_sets;  // [pass - 1][layer - LC0]
+    // Puts pass p's caches of the core layers in place of pass 0's, or back: a swap.
+    void use_pass(int p) { auto& s = loop_sets[p - 1]; for (int l = LC0; l < LC1; l++) { auto& e = s[l - LC0]; std::swap(part_of[l], e.part); if (!recurrent(l)) { std::swap(kcs[l], e.k); std::swap(vcs[l], e.v); std::swap(raws[l], e.raw); std::swap(keys[l], e.keys); } } }
+    // f(l) for each core layer with each extra pass's caches in place: for what saves, clears or advances every cache.
+    template <class F> void loop_layers(F&& f) { for (int p = 1; p < loop_T; p++) { use_pass(p); for (int l = LC0; l < LC1; l++) f(l); use_pass(p); } }
+    // Which of n tokens from position p0 come after the first </think>: the coda's LoRAs are scaled there.
+    void set_flags(const int* t, int n, int p0, float* h) { if (p0 == 0 || p0 <= think_end) think_end = INT64_MAX; for (int i = 0; i < n; i++) { if (think_end == INT64_MAX && t[i] == q4loop::THINK_END) think_end = p0 + i; h[i] = p0 + i >= think_end ? 1.0f : 0.0f; } q.memcpy(FLAG, h, size_t(n) * 4); }
+    void start_loop(const KvPair& kv) {
+        if constexpr (HYPER) {
+            const std::string file = loop_file(); if (file.empty()) return; loop_T = loop_passes(); const char* cs = std::getenv("B4A_LOOP_CODA");
+            std::fprintf(stderr, "[%s] loop adapter: loading\n", C::name); try { loop = std::make_unique<q4loop::Adapter>(q, file, cs && *cs ? cs : "universal", loop_T, E, q4::S, C::LAYERS, std::max(SLICE, W)); } catch (const std::exception& x) { throw std::runtime_error(std::string("loop adapter: ") + x.what()); } if (loop->c0 != LC0 || loop->c1 != LC1) throw std::runtime_error(file + ": its core is not layers 12-27");
+            const int nb = std::max(batch, W); ANC = loop->buffer(size_t(nb) * q4::R); MPV = loop->buffer(size_t(nb) * q4::R); FLAG = loop->buffer(nb); host_flag = m.pin<float>(size_t(RING + 1) * nb);
+            size_t i = m.runtime_ptrs.size() - (fl ? Flash::PARTS : 0) - loop_parts(ctx, resident, kv).size(); const size_t in_ram = size_t(ctx - resident); loop_sets.assign(loop_T - 1, std::vector<LoopSet>(LC1 - LC0));
+            for (auto& set : loop_sets) for (int l = LC0; l < LC1; l++) { LoopSet& e = set[l - LC0]; e.part = int(i); if (recurrent(l)) { i++; continue; }
+                for (int h = 0; h < 2; h++) { KvHalf& k = h ? e.v : e.k; k.fmt = h ? kv.v : kv.k; k.split = resident; const size_t w = size_t(C::KV_HEADS) * kv_bytes(k.fmt); k.d[0] = reinterpret_cast<int8_t*>(m.runtime_ptrs[i + h]);
+                    k.s[0] = reinterpret_cast<half*>(m.runtime_ptrs[i + 2]) + (h ? size_t(resident) * C::KV_HEADS * kv_scales(kv.k) : 0); k.d[1] = in_ram ? m.pin<int8_t>(in_ram * row_bytes(k.fmt)) : nullptr; k.s[1] = in_ram ? reinterpret_cast<half*>(k.d[1] + in_ram * w) : nullptr; }
+                uint8_t* hp = m.runtime_ptrs[i + 3]; e.raw = {reinterpret_cast<float*>(hp), 0, q4::RAW_RING - 1}; e.keys = reinterpret_cast<half*>(hp + RAW_BYTES); i += 4; }
+            std::fprintf(stderr, "[%s] loop adapter: %s\n", C::name, loop->summary.c_str());
+        }
+    }
     int picked(int row = 0) { q.memcpy(host_next, NEXT + row, 4).wait_and_throw(); return *host_next; }
 
 public:
@@ -501,7 +551,7 @@ public:
         set_rope(scale); kcs.resize(m.blocks); vcs.resize(m.blocks); part_of.resize(m.blocks); int part = 0; const size_t in_ram = size_t(ctx - resident);
         for (int l = 0; l < m.blocks; l++) { part_of[l] = part; if (recurrent(l)) { part++; continue; } for (int i = 0; i < 2; i++) { KvHalf& k = i ? vcs[l] : kcs[l]; k.fmt = i ? kv.v : kv.k; k.split = resident; const size_t w = size_t(C::KV_HEADS) * kv_bytes(k.fmt);
             k.d[0] = reinterpret_cast<int8_t*>(m.runtime_ptrs[part++]); k.s[0] = reinterpret_cast<half*>(m.runtime_ptrs[part_of[l] + 2]) + (i ? size_t(resident) * C::KV_HEADS * kv_scales(kv.k) : 0); k.d[1] = in_ram ? m.pin<int8_t>(in_ram * row_bytes(k.fmt)) : nullptr; k.s[1] = in_ram ? reinterpret_cast<half*>(k.d[1] + in_ram * w) : nullptr; } part++; }
-        const size_t parts_n = m.runtime_ptrs.size() - (fl ? Flash::PARTS : 0); scratch = m.runtime_ptrs[parts_n - (batch ? 2 : 1)]; if (batch) { check_device(q.get_device()); const size_t n = size_t(batch), U = C::EXPERTS_USED; b.layout(m.runtime_ptrs[parts_n - 1], batch); host_px = m.pin<float>((n + 1) * E); host_st = m.pin<Step<C::ROPE_DIM>>(n); if constexpr (MOE) host_ids = m.pin<int>(n * U); if constexpr (MOE) host_ent = m.pin<uint32_t>(n * U + PAD); if constexpr (MOE) host_job = m.pin<Job>(n * U / 32 + C::EXPERTS + 1); }
+        const size_t parts_n = m.runtime_ptrs.size() - (fl ? Flash::PARTS : 0) - loop_parts(ctx, resident, kv).size(); scratch = m.runtime_ptrs[parts_n - (batch ? 2 : 1)]; if (batch) { check_device(q.get_device()); const size_t n = size_t(batch), U = C::EXPERTS_USED; b.layout(m.runtime_ptrs[parts_n - 1], batch); host_px = m.pin<float>((n + 1) * E); host_st = m.pin<Step<C::ROPE_DIM>>(n); if constexpr (MOE) host_ids = m.pin<int>(n * U); if constexpr (MOE) host_ent = m.pin<uint32_t>(n * U + PAD); if constexpr (MOE) host_job = m.pin<Job>(n * U / 32 + C::EXPERTS + 1); }
         if constexpr (HYPER) { grams = std::make_unique<Ngram<C>>(path); const int first = int(parts_n) - (batch ? 2 : 1) - attn_layers(m.blocks) - 1; keys.resize(m.blocks); raws.resize(m.blocks); int i = first; for (int l = 0; l < m.blocks; l++) if (!recurrent(l)) { uint8_t* p = m.runtime_ptrs[i++]; raws[l] = {reinterpret_cast<float*>(p), 0, q4::RAW_RING - 1}; keys[l] = reinterpret_cast<half*>(p + RAW_BYTES); }
             gram_ring = {reinterpret_cast<float*>(m.runtime_ptrs[i]), 0, q4::GRAM_RING - 1}; SC = gram_ring.p + GRAM_BYTES / 4; BITS = reinterpret_cast<uint32_t*>(SC + size_t(sub(ctx)) * (ctx / 4 + 16)); host_gram = m.pin<float>(size_t(RING) * W * E); if (batch) host_pg = m.pin<float>(size_t(batch) * E);
             XN = take<float>(W * q4::R); GT = take<float>(W * q4::R); LO = take<float>(W * q4::LO); GR = take<float>(W * E); RK = take<float>(W * q4::ID); KQ = take<float>(W * q4::IH * q4::ID * 2); PICK = take<int>(W * q4::LIST); PICKS = take<int>(W); HX = act_t(q4::R); HL = act_t(q4::LOW); if (m.side) { HE = act_t(q4::S * 2 * E); MH = take<float>(q4::R); } TA = act_t(E); TO = act_t(AD); TD = act_t(C::FF); GO = take<float>(W * AD); }
@@ -516,12 +566,12 @@ public:
         for (auto& L : m.moe) for (uint32_t t : {L.gu_type, L.dn_type}) if (!grids.count(t)) with_fmt(t, [&]<Fmt F> { auto g = grid_table<F>(); auto* p = take<uint32_t>(g.size()); q.memcpy(p, g.data(), g.size() * 4).wait(); grids[t] = p; });
         if constexpr (STEPS && !TERN) [&]<class... M>(List<M...>) { ([&] { const auto v = m_table_data(MTr<M::F>::type); if (v.empty() || (MOE && grids.count(uint32_t(MTr<M::F>::type)))) return; auto* p = take<uint32_t>(v.size() / 4); q.memcpy(p, v.data(), v.size()).wait(); grids[uint32_t(MTr<M::F>::type)] = p; }(), ...); }(typename C::Mixed{});
         if (fl && E != 2048 && E != 5120) throw std::runtime_error("the DFlash2 drafter does not fit this model");
-        if (fl) { fl->load(&m.runtime_ptrs[parts_n], batch, m.file.str_arrays.at("tokenizer.ggml.tokens"), [&](int id, float* o) { embed(id, o); });
+        if (fl) { fl->load(&m.runtime_ptrs[m.runtime_ptrs.size() - Flash::PARTS], batch, m.file.str_arrays.at("tokenizer.ggml.tokens"), [&](int id, float* o) { embed(id, o); });
             for (int l : fl->layers()) taps.push_back(std::getenv("B4A_TAPS_PLAIN") ? l : l < 32 || C::LAYERS < 64 ? l : l + C::LAYERS - 64); }  // Loop4 has 4 more layers than the model the drafter was made for, between its layers 20 and 34
-        reset(); prepare(1);
+        start_loop(kv); reset(); prepare(1);
     }
     ~Engine() { try { q.wait(); } catch (...) {} if (sub_head) sycl::free(sub_head, q); if (sub_map) sycl::free(sub_map, q); }
-    void reset() { q.wait_and_throw(); pos = rope_pos = accepted = flip = prev.n = 0; earning = 2; resting = 0; if (fl) fl->clear(); for (int l = 0; l < C::LAYERS; l++) if (recurrent(l)) q.memset(state(l), 0, REC); if constexpr (HYPER) { past[0] = past[1] = -1; hyper_state(0, false, [&](void* p, size_t n) { q.memset(p, 0, n); }); } m.settle(); q.wait_and_throw(); }
+    void reset() { q.wait_and_throw(); pos = rope_pos = accepted = flip = prev.n = 0; earning = 2; resting = 0; if (fl) fl->clear(); auto clear = [&](int l) { if (recurrent(l)) q.memset(state(l), 0, REC); }; for (int l = 0; l < C::LAYERS; l++) clear(l); loop_layers(clear); think_end = INT64_MAX; if constexpr (HYPER) { past[0] = past[1] = -1; hyper_state(0, false, [&](void* p, size_t n) { q.memset(p, 0, n); }); } m.settle(); q.wait_and_throw(); }
 
     // Tokens mixed with image rows, see module_api.h. The drafters see such a stretch at plain positions, which can only cost them a few guesses.
     void feed(const int* t, int n, const float* rows, const int* at, int next) {
@@ -564,7 +614,8 @@ public:
     // always valid: for putting one conversation aside while another uses the context.
     struct MarkTop { int pos, rope, accepted, flip, last, pn, pp, pr, pt[W]; bool whole; }; struct Mark : MarkTop { std::unique_ptr<uint8_t[]> data; size_t size = 0; };
     size_t mark_bytes(bool whole) const { return mark_bytes(whole, pos); }
-    size_t mark_bytes(bool whole, int pos) const { size_t n = size_t(W) * E * 4; if (whole) for (int l = 0; l < m.blocks; l++) if (!recurrent(l)) n += size_t(pos) * (row_bytes(kcs[l].fmt) + row_bytes(vcs[l].fmt)); for (int l = 0; l < C::LAYERS; l++) if (recurrent(l)) n += REC; if constexpr (HYPER) n += hyper_bytes(pos, whole); return n; }
+    size_t mark_bytes(bool whole, int pos) const { size_t n = size_t(W) * E * 4; if (whole) for (int l = 0; l < m.blocks; l++) if (!recurrent(l)) n += size_t(pos) * (row_bytes(kcs[l].fmt) + row_bytes(vcs[l].fmt)); for (int l = 0; l < C::LAYERS; l++) if (recurrent(l)) n += REC; for (int p = 1; p < loop_T; p++) for (int l = LC0; l < LC1; l++) n += recurrent(l) ? REC : whole ? size_t(pos) * (row_bytes(kcs[l].fmt) + row_bytes(vcs[l].fmt)) : 0;
+        if constexpr (HYPER) n += hyper_bytes(pos, whole); return n; }
     Mark* mark(bool whole) {
         flush(); q.wait_and_throw(); auto k = std::make_unique<Mark>(Mark{{pos, rope_pos, accepted, flip, last_next, prev.n, prev.pos, prev.rope, {}, whole}, std::make_unique_for_overwrite<uint8_t[]>(mark_bytes(whole)), mark_bytes(whole)}); std::copy(prev.t, prev.t + W, k->pt);
         marked(*k, true); return k.release();
@@ -578,8 +629,14 @@ public:
         if (!k.whole && k.pos > pos) throw std::logic_error("cannot go forward to a checkpoint"); q.wait_and_throw(); if (k.whole) m.make_room(k.pos); marked(k, false);
         pos = k.pos; rope_pos = k.rope; accepted = k.accepted; flip = k.flip; last_next = k.last; prev.n = k.pn; prev.pos = k.pp; prev.rope = k.pr; std::copy(k.pt, k.pt + W, prev.t); proposed = 0; if (fl) fl->back(pos);
     }
-    struct Status { int pos, ctx, resident, experts, experts_ram, lodging; double planned, runtime, dense, hot, free; };
-    Status status() { return {pos, ctx, resident, int(m.hot + m.cold), int(m.cold) - int(m.lodging), int(m.lodging), gib(m.vram.planned()), gib(m.runtime_bytes), gib(m.dense_bytes), gib(m.hot_bytes), gib(free_vram(q))}; }
+    struct Status { int pos, ctx, resident, experts, experts_ram, lodging; double planned, runtime, dense, hot, free, uses = 0, uses_ram = 0, copied = 0; };
+    uint64_t copied_n = 0;  // experts copied from system RAM to the staging area, reading prompts
+    // Expert runs since loading: all of them, and those whose weights were in system RAM (not in VRAM, not lodged in unused cache).
+    void expert_use(double& all, double& cold) {
+        all = cold = 0; if constexpr (MOE) { std::vector<uint32_t> c(size_t(C::LAYERS) * C::EXPERTS); q.memcpy(c.data(), USES, c.size() * 4).wait_and_throw(); std::vector<uint8_t> in(c.size()); for (size_t i = 0; i < m.lodging; i++) if (m.lodgers[i].id < int(in.size())) in[m.lodgers[i].id] = 1; for (int l = 0; l < C::LAYERS; l++) for (int e = 0; e < C::EXPERTS; e++) { double n = c[size_t(l) * C::EXPERTS + e]; all += n; if (!m.moe[l].vram[e] && !in[size_t(l) * C::EXPERTS + e]) cold += n; } }
+    }
+    Status status() { Status s = status0(); expert_use(s.uses, s.uses_ram); s.copied = double(copied_n); return s; }
+    Status status0() { return {pos, ctx, resident, int(m.hot + m.cold), int(m.cold) - int(m.lodging), int(m.lodging), gib(m.vram.planned()), gib(m.runtime_bytes), gib(m.dense_bytes), gib(m.hot_bytes), gib(free_vram(q))}; }
     // Saves or restores the whole conversation. The file does not depend on how the cache is split between VRAM and RAM.
     int session(const std::string& path, bool save) {
         flush(); q.wait_and_throw(); std::unique_ptr<FILE, int (*)(FILE*)> f(fopen(path.c_str(), save ? "wb" : "rb"), fclose); if (!f) throw std::runtime_error("cannot open " + path);
@@ -591,8 +648,8 @@ public:
         struct Staging { sycl::queue& q; uint8_t* p; ~Staging() { sycl::free(p, q); } } s{q, sycl::malloc_host<uint8_t>(64 * MiB, q)}; if (!s.p) throw std::runtime_error("no memory to copy the session");
         auto move = [&](void* p, size_t n) { auto* d = static_cast<uint8_t*>(p); for (size_t o = 0; o < n; o += 64 * MiB) { const size_t k = std::min<size_t>(64 * MiB, n - o); if (save) q.memcpy(s.p, d + o, k).wait_and_throw(); io(s.p, k); if (!save) q.memcpy(d + o, s.p, k).wait_and_throw(); } };
         move(X, size_t(W) * E * 4);
-        for (int l = 0; l < m.blocks; l++) if (recurrent(l)) move(state(l), REC); else for (KvHalf* k : {&kcs[l], &vcs[l]}) { const size_t w = size_t(C::KV_HEADS) * kv_bytes(k->fmt), c = size_t(C::KV_HEADS) * kv_scales(k->fmt) * 2; const int a = std::min(h.pos, resident), b = h.pos - a;
-            move(k->d[0], a * w); if (b) move(k->d[1], b * w); move(k->s[0], a * c); if (b) move(k->s[1], b * c); }
+        auto one = [&](int l) { if (recurrent(l)) move(state(l), REC); else for (KvHalf* k : {&kcs[l], &vcs[l]}) { const size_t w = size_t(C::KV_HEADS) * kv_bytes(k->fmt), c = size_t(C::KV_HEADS) * kv_scales(k->fmt) * 2; const int a = std::min(h.pos, resident), b = h.pos - a;
+            move(k->d[0], a * w); if (b) move(k->d[1], b * w); move(k->s[0], a * c); if (b) move(k->s[1], b * c); } }; for (int l = 0; l < m.blocks; l++) one(l); loop_layers(one);
         if constexpr (HYPER) { io(past, sizeof past); hyper_state(h.pos, true, move); }
         if (!save) { pos = h.pos; rope_pos = h.rope; accepted = h.accepted; flip = h.flip; last_next = h.next; prev.n = h.pn; prev.pos = h.pp; prev.rope = h.pr; std::copy(h.pt, h.pt + W, prev.t); if (fl) fl->clear(pos); }  // the DFlash2 drafter starts over, and has its window back after 2048 tokens
         return last_next;
@@ -600,8 +657,8 @@ public:
     // Continues at another position, with `cached` tokens in the cache. New rows are blank: they cost time but carry nothing.
     void seek(int cached, int position) {
         if (cached < pos || cached >= ctx || position < 0) throw std::runtime_error("cannot move there"); q.wait_and_throw(); m.make_room(cached); prev.n = 0;
-        for (int l = 0; l < m.blocks && cached > pos; l++) if (!recurrent(l)) for (KvHalf* k : {&kcs[l], &vcs[l]}) for (int f = 0; f < 2; f++) { const int a = std::max(pos, f ? resident : 0) - (f ? resident : 0), b = std::min(cached, f ? ctx : resident) - (f ? resident : 0); const size_t w = size_t(C::KV_HEADS) * kv_bytes(k->fmt), c = size_t(C::KV_HEADS) * kv_scales(k->fmt); if (b > a) { q.memset(k->d[f] + a * w, 0, (b - a) * w); q.memset(k->s[f] + a * c, 0, (b - a) * c * 2); } }
-        if constexpr (HYPER) for (int l = 0; l < C::LAYERS; l++) if (!recurrent(l) && cached > pos) q.memset(keys[l] + size_t(pos / 4) * q4::ID, 0, size_t(cached / 4 - pos / 4) * q4::ID * 2);
+        auto blank = [&](int l) { if (cached > pos && !recurrent(l)) for (KvHalf* k : {&kcs[l], &vcs[l]}) for (int f = 0; f < 2; f++) { const int a = std::max(pos, f ? resident : 0) - (f ? resident : 0), b = std::min(cached, f ? ctx : resident) - (f ? resident : 0); const size_t w = size_t(C::KV_HEADS) * kv_bytes(k->fmt), c = size_t(C::KV_HEADS) * kv_scales(k->fmt); if (b > a) { q.memset(k->d[f] + a * w, 0, (b - a) * w); q.memset(k->s[f] + a * c, 0, (b - a) * c * 2); } }
+            if (HYPER && l < C::LAYERS && !recurrent(l) && cached > pos) q.memset(keys[l] + size_t(pos / 4) * q4::ID, 0, size_t(cached / 4 - pos / 4) * q4::ID * 2); }; for (int l = 0; l < m.blocks; l++) blank(l); loop_layers(blank);
         q.wait_and_throw(); pos = cached; rope_pos = position; if (fl) fl->clear(pos);
     }
     void trace(int token) {
@@ -618,7 +675,7 @@ public:
         std::vector<uint32_t> c(size_t(C::LAYERS) * C::EXPERTS); q.memcpy(c.data(), USES, c.size() * 4).wait_and_throw(); FILE* f = fopen(path.c_str(), "wb"); uint32_t magic = 0x50453451u; bool ok = f && fwrite(&magic, 4, 1, f) == 1 && fwrite(c.data(), 4, c.size(), f) == c.size(); if (f) ok = fclose(f) == 0 && ok; if (!ok) throw std::runtime_error("could not write " + path);
     }
     std::string stats() {
-        std::vector<uint32_t> c(size_t(C::LAYERS) * C::EXPERTS); q.memcpy(c.data(), USES, c.size() * 4).wait_and_throw(); double all = 0, cold = 0; std::vector<uint8_t> in(c.size()); for (size_t i = 0; i < m.lodging; i++) if (m.lodgers[i].id < int(in.size())) in[m.lodgers[i].id] = 1; for (int l = 0; l < C::LAYERS; l++) for (int e = 0; e < C::EXPERTS; e++) { double n = c[size_t(l) * C::EXPERTS + e]; all += n; if (!m.moe[l].vram[e] && !in[size_t(l) * C::EXPERTS + e]) cold += n; }
+        double all, cold; expert_use(all, cold);
         std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (" << resident << " in VRAM, KV " << kv_text << (rope_scale > 1 ? ", positions scaled " + std::to_string(rope_scale).substr(0, 4) + "x" : "") << ") | VRAM " << gib(m.vram.planned()) << " GiB (runtime " << gib(m.runtime_bytes) << ", dense " << gib(m.dense_bytes); if constexpr (MOE) s << ", experts " << gib(m.hot_bytes); s << "), free " << gib(free_vram(q)) << " GiB | "; if constexpr (MOE) s << m.cold - int(m.lodging) << " of " << m.hot + m.cold << " experts in RAM (" << m.lodging << " more lodge in unused cache), used " << (all ? cold / all * C::LAYERS * C::EXPERTS_USED : 0) << " times per token | "; s << "recording " << record_s << " s";
         if (bulk_n) { s << " | " << bulk_n << " prompt tokens in batches of " << batch << " at " << double(bulk_n) / bulk_s << " tok/s"; for (auto& [k, t] : laps) s << "\n    " << k << ": " << t * 1e6 / double(bulk_n) << " us per token"; }
         if constexpr (HYPER) if (prof) { q.wait_and_throw(); for (int k = 0; k < 2; k++) if (launches[k]) s << "\n    launching a " << (k ? "head" : "body") << " takes the CPU " << launch_s[k] * 1e3 / launches[k] << " ms"; s << time_hyper<1>() << time_hyper<4>() << time_hyper<8>(); }
