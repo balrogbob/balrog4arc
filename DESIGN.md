@@ -319,7 +319,7 @@ Each one has a pass condition. Speed is not claimed without a saved log.
 3. **Correct plain decode. Done on Qwen3.6**, judged by probabilities rather than exact text (see above). **Qwen4: done the same
    way**, against llama.cpp's CPU build: KL 0.025-0.056 up to 4,096 tokens, perplexity 3.39 against 3.37. The golden token IDs were
    not used; llama.cpp's probabilities are a stricter check.
-4. **Fast plain decode.** Pass: over 60 tok/s. **Qwen3.6 passes at 72-81. Qwen4 fails at 44** (57 with 3 drafts on code). A pass of one
+4. **Fast plain decode.** Pass: over 60 tok/s. **Qwen3.6 passes at 72-81. Qwen4 fails at 44** (76-79 on code with its own MTP layer and 3 drafts). A pass of one
    token sums to about 19 ms in its parts and takes 22-23 ms whole: each of its ~1,000 small kernels costs at least 5 us on the GPU.
    Fusing the SiLU, up matrix and stream mix of the hyper-connections into one kernel gained 5%; splitting the graph, fusing matrices
    that share an input, and a wider norm did not help (results-qwen4-a770m.txt).

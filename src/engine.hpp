@@ -307,7 +307,30 @@ template <class C> class Engine {
             q4::mtp_in(q, T, EMB, h, f32(mtp("nextn.enorm.weight")), f32(mtp("nextn.hnorm.weight")), hnorm_each(), C::EPS, HE);
             if constexpr (T == 1) mat<4>(eh, HE, MX); else for (int i = 0; i < T * q4::S; i += 8) mat<8>(eh, row(i), MX + size_t(i) * E);
             std::swap(X, MX); try { layer_h<T>(C::LAYERS, MWIN, parts, runs); mix<T>(mtp("nextn.hc_head"), *this, T, X, Y1, Y2, LO, {TA, {}, {}, nullptr}); } catch (...) { std::swap(X, MX); throw; } std::swap(X, MX);
-            mat<T>("output.weight", TA, LOGIT); for (int t = 0; t < T; t++) argmax(q, LOGIT + size_t(t) * C::VOCAB, C::VOCAB, TMP, NEXT + t); }
+            if (sub_head) {  // only the tokens of draft_vocab.bin: a smaller read, mapped back to token ids
+                const int n = sub_n; mixed_at("output.weight", [&](auto k, const uint8_t*, int K, int, const void* tab) { mixed_mv<decltype(k)::F, T>(q, sub_head, n, K, mixed_split(K, n), TA, LOGIT, tab); });
+                for (int t = 0; t < T; t++) argmax(q, LOGIT + size_t(t) * n, n, TMP, NEXT + t); const int* mp = sub_map; int* nx = NEXT; q.parallel_for(sycl::range<1>(T), [=](sycl::id<1> i) { nx[i] = mp[nx[i]]; }); }
+            else { mat<T>("output.weight", TA, LOGIT); for (int t = 0; t < T; t++) argmax(q, LOGIT + size_t(t) * C::VOCAB, C::VOCAB, TMP, NEXT + t); } }
+    }
+    // The MTP head over the tokens of a list such as Strata's draft_vocab.bin, named by B4A_DRAFT_VOCAB. Off by default: with its
+    // 106,299 tokens a guess took 1.98 ms instead of 2.64, but fewer guesses were right and the speed did not change (results-qwen4).
+    uint8_t* sub_head = nullptr; int* sub_map = nullptr; int sub_n = 0;
+    void make_sub_head(const std::string& model) {
+        if constexpr (HYPER && !TERN) {
+            if (!m.side) return; std::string path; const char* e = std::getenv("B4A_DRAFT_VOCAB"); namespace fs = std::filesystem;
+            if (!e || !*e || std::string(e) == "none" || std::string(e) == "0") return; path = e; (void)model; (void)sizeof(fs::path);
+            if (path.empty()) return; std::vector<int> ids; { std::ifstream v(path, std::ios::binary); if (!v) throw std::runtime_error(path + ": cannot be read"); for (int32_t id; v.read(reinterpret_cast<char*>(&id), 4);) if (id >= 0 && id < C::VOCAB) ids.push_back(id); }
+            std::sort(ids.begin(), ids.end()); ids.erase(std::unique(ids.begin(), ids.end()), ids.end()); if (ids.empty() || int(ids.size()) >= C::VOCAB) return;
+            const auto& d = m.dense.at("output.weight"); if (!d.mixed || d.as_q8 || d.row0 || d.dims[1] != uint64_t(C::VOCAB)) { std::fprintf(stderr, "[%s] MTP head: %s not used, the head is not a whole packed matrix\n", C::name, path.c_str()); return; } const Tensor& tt = d.from->at("output.weight"); const size_t rb = tt.bytes / C::VOCAB; constexpr int K = E;
+            bool done = false; pick(typename C::Mixed{}, [&](auto k) { return uint32_t(MTr<decltype(k)::F>::type) == d.type; }, [&](auto k) { constexpr MFmt F = decltype(k)::F;
+                const int n = int(ids.size()); std::vector<uint8_t> packed(m_bytes<F>(n, K), 0), raw; constexpr int CH = 8192; size_t at = 0;
+                for (int r0 = 0; r0 < C::VOCAB && at < ids.size(); r0 += CH) { const int rows = std::min(CH, C::VOCAB - r0); if (ids[at] >= r0 + rows) continue; raw.resize(rows * rb); d.from->read(tt.offset + size_t(r0) * rb, raw.data(), raw.size());
+                    for (; at < ids.size() && ids[at] < r0 + rows; at++) for (int u = 0; u < K / 256; u++) m_pack<F>(raw.data() + size_t(ids[at] - r0) * rb + size_t(u) * MTr<F>::src, packed.data() + (size_t(at / 16) * (K / 256) + u) * m_unit<F>(), int(at % 16)); }
+                sub_head = sycl::malloc_device<uint8_t>(packed.size(), q); sub_map = sycl::malloc_device<int>(n, q); if (!sub_head || !sub_map) { if (sub_head) sycl::free(sub_head, q); if (sub_map) sycl::free(sub_map, q); sub_head = nullptr; sub_map = nullptr; return; }
+                q.memcpy(sub_head, packed.data(), packed.size()); q.memcpy(sub_map, ids.data(), size_t(n) * 4).wait_and_throw(); sub_n = n; done = true; });
+            if (!done) std::fprintf(stderr, "[%s] MTP head: %s not used (no kernel for the head's format, or no VRAM)\n", C::name, path.c_str());
+            if (done) std::fprintf(stderr, "[%s] MTP head: %d of %d tokens (%s)\n", C::name, sub_n, C::VOCAB, path.c_str());
+        }
     }
     // Fills the MTP layer's cache for a slice of a prompt: row i pairs token i's final streams with token i + 1's embedding, rotated for
     // i + 1. The last row waits for the next token, which catch_up() brings.
@@ -474,7 +497,7 @@ template <class C> class Engine {
 
 public:
     Engine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int keep, double scale, const KvPair& kv, bool share, int batch_) : q(qq), fl(STEPS && !o.mtp.empty() && !(HYPER && is_gguf(o.mtp)) ? new Flash(qq, o.mtp) : nullptr), ctx((context + 15) / 16 * 16), resident(std::min(ctx, (keep + 15) / 16 * 16)), m(qq, path, with_parts(o, ctx, resident, kv, share, batch_, fl.get())), batch(batch_) {
-        if (m.file.signature() != C::signature) throw std::runtime_error(path + ": this module was built for a different file");
+        if (m.file.signature() != C::signature) throw std::runtime_error(path + ": this module was built for a different file"); make_sub_head(path);
         set_rope(scale); kcs.resize(m.blocks); vcs.resize(m.blocks); part_of.resize(m.blocks); int part = 0; const size_t in_ram = size_t(ctx - resident);
         for (int l = 0; l < m.blocks; l++) { part_of[l] = part; if (recurrent(l)) { part++; continue; } for (int i = 0; i < 2; i++) { KvHalf& k = i ? vcs[l] : kcs[l]; k.fmt = i ? kv.v : kv.k; k.split = resident; const size_t w = size_t(C::KV_HEADS) * kv_bytes(k.fmt);
             k.d[0] = reinterpret_cast<int8_t*>(m.runtime_ptrs[part++]); k.s[0] = reinterpret_cast<half*>(m.runtime_ptrs[part_of[l] + 2]) + (i ? size_t(resident) * C::KV_HEADS * kv_scales(kv.k) : 0); k.d[1] = in_ram ? m.pin<int8_t>(in_ram * row_bytes(k.fmt)) : nullptr; k.s[1] = in_ram ? reinterpret_cast<half*>(k.d[1] + in_ram * w) : nullptr; } part++; }
@@ -497,7 +520,7 @@ public:
             for (int l : fl->layers()) taps.push_back(std::getenv("B4A_TAPS_PLAIN") ? l : l < 32 || C::LAYERS < 64 ? l : l + C::LAYERS - 64); }  // Loop4 has 4 more layers than the model the drafter was made for, between its layers 20 and 34
         reset(); prepare(1);
     }
-    ~Engine() { try { q.wait(); } catch (...) {} }
+    ~Engine() { try { q.wait(); } catch (...) {} if (sub_head) sycl::free(sub_head, q); if (sub_map) sycl::free(sub_map, q); }
     void reset() { q.wait_and_throw(); pos = rope_pos = accepted = flip = prev.n = 0; earning = 2; resting = 0; if (fl) fl->clear(); for (int l = 0; l < C::LAYERS; l++) if (recurrent(l)) q.memset(state(l), 0, REC); if constexpr (HYPER) { past[0] = past[1] = -1; hyper_state(0, false, [&](void* p, size_t n) { q.memset(p, 0, n); }); } m.settle(); q.wait_and_throw(); }
 
     // Tokens mixed with image rows, see module_api.h. The drafters see such a stretch at plain positions, which can only cost them a few guesses.
