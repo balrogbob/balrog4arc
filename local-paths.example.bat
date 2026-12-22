@@ -35,5 +35,7 @@ set "PUPS=C:\models\pack-of-pups-PTQ1_S.gguf"
 set "QWEN38_CODER=C:\models\Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf"
 set "SWIFT_FLASH=C:\models\Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
 set "QWEN38_FLASH=C:\models\Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
+rem Their drafter: python tools\pack_flash_mtp.py <folder with the MTP tensors of the original checkpoint> <this file>
+set "FLASH_MTP=C:\models\Qwen3.8-Flash-Next-MTP-IQ4.gguf"
 rem Optional: a copy of the n-gram table (part 2 of Flash Next or the Coder, the same in all three) on a drive that is fast at small reads.
 rem set "B4A_NGRAM=C:\models\Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf"

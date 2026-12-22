@@ -61,4 +61,6 @@ static void pack(B4aMark* k, const void** h, uint64_t* hn, const void** d, uint6
 static B4aMark* unpack(B4aEngine* e, const void* h, uint64_t hn, void** d, uint64_t n, char* err, int en) { B4aMark* r = nullptr; guard(err, en, [&] { auto k = std::make_unique<B4aMark>(); k->m.reset(e->e->unpack(h, hn, n)); *d = k->m->data.get(); r = k.release(); }); return r; }
 static void status(B4aEngine* e, B4aStatus* s) { guard(nullptr, 0, [&] { auto a = e->e->status(); *s = {a.pos, a.ctx, a.resident, a.experts, a.experts_ram, a.lodging, int(e->e->mark_bytes(false) >> 20), a.planned, a.runtime, a.dense, a.hot, a.free, a.uses, a.uses_ram, a.copied}; }); }
 
+// Not every module has it: tokens that will be read next, all of them, before the first read(). For what can be fetched from a drive meanwhile.
+extern "C" B4A_EXPORT void b4a_ahead(B4aEngine* e, const int* t, int n) { guard(nullptr, 0, [&] { [&](auto& x) { if constexpr (requires { x.ahead(t, n); }) x.ahead(t, n); }(*e->e); }); }
 extern "C" B4A_EXPORT const B4aModule* b4a_module(void) { static const B4aModule m = {info, open, eval, reset, seek, draft, session, save, trace, stats, close, read, propose, accept, mark, bytes, rewind_to, unmark, status, pack, unpack, feed}; return &m; }

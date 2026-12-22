@@ -23,3 +23,8 @@ Through the server, 46K tokens deep
   recall of 20 hidden numbers   18 of 20
   code 10.2 tok/s, prose 7.4 tok/s
 serve/test_api.py: all 30 checks pass, tool calls included. 10 conversations were saved in 4.4 s at shutdown.
+
+2026-12-22: the experts that were read through Windows' file cache (3,508, 11 GiB) are now held as pages of the file that Windows must keep. In use, Windows had
+dropped them, and answers came at less than 1 tok/s while the drive was read over and over. Now 0.00 GB are read from the drive during an answer:
+code 14.5 tok/s, prose 12.8 (300 tokens, 3 drafts, 25 W). 17,246 tokens read at 398 tok/s, 20 of 20 recall. All experts in RAM 12.5 minutes after
+the server is ready, 13.5 before, at 66 MB/s.

@@ -1,0 +1,68 @@
+// Computes experts that are not in VRAM on the CPU, from where they lie in RAM. Their results are small (10 KB a token), the experts are not (2 MB).
+#pragma once
+#include "cpu_kernels.hpp"
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace b4a::cpu {
+// CPUs with fast and slow cores: Windows 10 does not know which work belongs where, and puts threads of a quiet program on the slow ones.
+inline const std::vector<unsigned long>& fast_cores() {  // the CPU sets of the fastest class; empty if all are alike
+    static const std::vector<unsigned long> v = [] { std::vector<unsigned long> o;
+#ifdef _WIN32
+        ULONG n = 0; GetSystemCpuSetInformation(nullptr, 0, &n, GetCurrentProcess(), 0); std::vector<uint8_t> b(n); if (!n || !GetSystemCpuSetInformation(reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(b.data()), n, &n, GetCurrentProcess(), 0)) return o; int best = 0, all = 0;
+        auto each = [&](auto f) { for (ULONG at = 0; at < n;) { auto* c = reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(b.data() + at); if (c->Type == CpuSetInformation) f(c->CpuSet); at += c->Size; } }; each([&](auto& c) { best = std::max(best, int(c.EfficiencyClass)); all++; }); each([&](auto& c) { if (c.EfficiencyClass == best) o.push_back(c.Id); }); if (int(o.size()) == all) o.clear();
+#endif
+        return o; }();
+    return v;
+}
+inline void use_fast_cores() {  // this thread
+#ifdef _WIN32
+    if (const auto& c = fast_cores(); !c.empty()) SetThreadSelectedCpuSets(GetCurrentThread(), c.data(), ULONG(c.size())); THREAD_POWER_THROTTLING_STATE s{THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0}; SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &s, sizeof s);
+#endif
+}
+// Threads that stay awake during a pass (awake(true)), because a layer's work comes every millisecond or two, and sleep between passes. run() waits for the
+// work, not for the threads: one that is late or was put aside by the system finds nothing left to do and holds up nobody. (Waiting for all of them to report
+// back took 0.4 ms each time, 60 ms a pass.)
+class Pool {
+    struct Work { std::atomic<int> done{0}; int jobs = 0; void* what = nullptr; void (*call)(void*, int) = nullptr; };
+    std::vector<std::thread> t; Work work[8]; std::atomic<uint64_t> next{0}; uint32_t round = 0; std::atomic<uint32_t> up{0}; std::atomic<bool> stop{false};  // next: number of the round and of its next job
+    bool help() { const uint64_t v = next.fetch_add(1, std::memory_order_acq_rel); Work& w = work[(v >> 32) & 7]; const int i = int(uint32_t(v)); if (i >= w.jobs) return false; w.call(w.what, i); w.done.fetch_add(1, std::memory_order_release); return true; }
+    bool ready() const { const uint64_t v = next.load(std::memory_order_acquire); return int(uint32_t(v)) < work[(v >> 32) & 7].jobs; }
+    void live() { while (!stop) { if (ready()) { while (help()) {} } else if (up.load(std::memory_order_acquire)) for (int i = 0; i < 16; i++) _mm_pause(); else up.wait(0, std::memory_order_acquire); } }
+public:
+    explicit Pool(int n) { for (int i = 1; i < n; i++) t.emplace_back([this] { use_fast_cores(); live(); }); }
+    ~Pool() { stop = true; awake(true); for (auto& x : t) x.join(); }
+    int size() const { return int(t.size()) + 1; }
+    void awake(bool on) { up.store(on, std::memory_order_release); if (on) up.notify_all(); }
+    template <class F> void run(int n, F&& f) {  // jobs must be fewer than 2^31; a thread that comes late may still be counting up `next` of a round that is over
+        if (n <= 0) return; Work& w = work[++round & 7]; w.done.store(0, std::memory_order_relaxed); w.what = &f; w.call = [](void* p, int i) { (*static_cast<std::remove_reference_t<F>*>(p))(i); }; w.jobs = n; next.store(uint64_t(round) << 32, std::memory_order_release); while (help()) {} while (w.done.load(std::memory_order_acquire) < n) _mm_pause();
+    }
+};
+struct Expert { const uint8_t *gate, *up, *down; size_t card_gu, card_dn; uint32_t gu, dn; };  // card_*: bytes of 16 rows in the card's layout, 0: as in the file
+struct Use { int expert, token; float share; };  // expert: an index into a list of Experts; the uses are in its order
+
+// y[token] += share * expert(x[token]) for all uses. K -> FF -> K with SiLU. y must be zeroed by the caller. False: a format without kernels.
+template <int K, int FF> class Experts {
+    std::vector<float> g, u, h, d, s; std::vector<int8_t> q; static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+public:
+    double spent[4] = {}; std::atomic<int64_t> busy{0};  // seconds: gate and up, activation, down; and the threads' own time in the first (ns)
+    bool run(Pool& pool, const std::vector<Expert>& ex, const std::vector<Use>& uses, const Act* x, int T, float* y) {
+        const int N = int(uses.size()), M = int(ex.size()); if (!N) return true; constexpr int PART = 160, P = FF / PART; g.resize(size_t(N) * FF); u.resize(g.size()); h.resize(g.size()); q.resize(g.size()); d.resize(g.size() / 32); s.resize(d.size()); std::atomic<bool> ok{true}; double t = now(); auto lap = [&](int i) { const double n = now(); spent[i] += n - t; t = n; };
+        std::vector<int> first(M + 1, N); for (int i = N - 1; i >= 0; i--) first[uses[i].expert] = i; for (int e = M - 1; e >= 0; e--) if (first[e] == N) first[e] = first[e + 1];
+        pool.run(M * 2 * P, [&](int j) { const double t1 = now(); const int e = j / (2 * P), side = j / P % 2, a = j % P * PART, n = first[e + 1] - first[e]; if (n <= 0) return; Act in[8]; float* to[8]; for (int i = 0; i < n; i++) { in[i] = x[uses[first[e] + i].token]; to[i] = (side ? &u[0] : &g[0]) + size_t(first[e] + i) * FF; } if (!gate_rows(ex[e].gu, side ? ex[e].up : ex[e].gate, ex[e].card_gu, K, a, a + PART, in, n, to)) ok = false; busy += int64_t((now() - t1) * 1e9); }); lap(0);
+        pool.run(N, [&](int i) { const size_t o = size_t(i) * FF; silu_mul(&g[o], &u[o], &h[o], FF); to_int8(&h[o], FF, 32, &q[o], &d[o / 32], &s[o / 32]); }); lap(1);
+        constexpr int ROWS = 320; pool.run(T * (K / ROWS), [&](int j) { const int t = j / (K / ROWS), a = j % (K / ROWS) * ROWS; alignas(32) float out[K]; for (int i = 0; i < N; i++) if (uses[i].token == t) { const size_t o = size_t(i) * FF; const Expert& e = ex[uses[i].expert]; if (!down_rows(e.dn, e.down, e.card_dn, FF, a, a + ROWS, Act{&q[o], &d[o / 32], &s[o / 32]}, out)) { ok = false; return; } add_scaled(out + a, uses[i].share, y + size_t(t) * K + a, ROWS); } }); lap(2);
+        return ok;
+    }
+};
+} // namespace b4a::cpu

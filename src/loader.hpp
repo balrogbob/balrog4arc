@@ -9,6 +9,7 @@
 #include "ternary_format.hpp"
 #include "mixed_format.hpp"
 #include "kernels_wide.hpp"
+#include "cpu_experts.hpp"
 #include <atomic>
 #include <chrono>
 #include <exception>
@@ -45,13 +46,17 @@ template <class Fn> void parallel_for(int n, Fn&& f, int max_threads = 64) {
     for (auto& t : ts) t.join(); if (err) std::rethrow_exception(err);
 }
 
-inline uint64_t free_ram() {
+inline uint64_t ram_now() {
 #ifdef _WIN32
     MEMORYSTATUSEX s{}; s.dwLength = sizeof s; GlobalMemoryStatusEx(&s); return s.ullAvailPhys;
 #else
     return uint64_t(sysconf(_SC_AVPHYS_PAGES)) * uint64_t(sysconf(_SC_PAGESIZE));
 #endif
 }
+// --reserve-system-ram: GB that stay free for other programs when a model is loaded. The plans below leave about 5; what is asked for beyond that is taken off
+// here, so that every one of them sees less.
+inline int64_t ram_reserve_shift() { static const int64_t v = [] { const char* s = std::getenv("B4A_RESERVE_RAM"); if (!s || !*s) return int64_t(0); return int64_t((std::clamp(std::atof(s), 2.0, 1024.0) - 5) * double(GiB)); }(); return v; }
+inline uint64_t free_ram() { const int64_t v = int64_t(ram_now()) - ram_reserve_shift(); return v > 0 ? uint64_t(v) : 0; }
 
 // Part of a runtime block that fills up row by row, such as a KV cache. Until then experts can lodge in it.
 struct Room { int part; uint64_t bytes, row; };
@@ -123,11 +128,11 @@ public:
     uint8_t* where(int id) const { if (!fetching) return moe[id / experts].vram[id % experts] ? moe[id / experts].ptr[id % experts] : nullptr; const auto& L = moe[id / experts]; const int g = guest_of[id]; return L.tier[id % experts] == ExpertLayer::Fixed ? L.ptr[id % experts] : g >= 0 ? guests[g].at : nullptr; }
     // The experts that are only in the file are held in memory all the same, as pages of the file: those do not count against the limit on committed memory.
     // Windows' file cache alone let go of them. warm: its pages have been touched, so it can be packed from there.
-    std::string rank_file; std::map<const Gguf*, const uint8_t*> maps; std::vector<std::atomic<uint8_t>> warm; void touch(const uint8_t* p, uint64_t n) { static std::atomic<uint32_t> sink{0}; uint32_t s = 0; for (uint64_t i = 0; i < n; i += 4096) s += p[i]; s += p[n - 1]; sink += s; }
+    std::atomic<int> unlocked{0}; std::string rank_file; std::map<const Gguf*, const uint8_t*> maps; std::vector<std::atomic<uint8_t>> warm; void touch(const uint8_t* p, uint64_t n) { static std::atomic<uint32_t> sink{0}; uint32_t s = 0; for (uint64_t i = 0; i < n; i += 4096) s += p[i]; s += p[n - 1]; sink += s; }
     void hold_pages() {  // chooses which: the most used by the profile, as many as fit into the RAM that will be left
         warm = std::vector<std::atomic<uint8_t>>(size_t(blocks) * experts); for (auto& L : moe) for (auto* f : L.from) if (!maps.count(f)) maps[f] = f->map(); for (auto& [f, p] : maps) if (!p) return; uint64_t plain = 0; for (auto& L : moe) for (auto x : L.tier) if (x == ExpertLayer::Plain) plain += L.blob;
-        const uint64_t fr = free_ram(), later = plain + 6 * GiB; uint64_t room = fr > later ? fr - later : 0; int n = 0; for (int id : hot_order(rank_file)) if (const int l = id / experts; moe[l].tier[id % experts] == ExpertLayer::File && room >= raw_expert_bytes(l)) { room -= raw_expert_bytes(l); warm[id] = 1; n++; }
-        std::fprintf(stderr, "[experts] %d of those only in the file are held as its pages\n", n);
+        const uint64_t fr = free_ram(), later = plain + 2 * GiB; uint64_t room = fr > later ? fr - later : 0; int n = 0, only = 0; for (auto& L : moe) for (auto x : L.tier) only += x == ExpertLayer::File; for (int id : hot_order(rank_file)) if (const int l = id / experts; moe[l].tier[id % experts] == ExpertLayer::File && room >= raw_expert_bytes(l)) { room -= raw_expert_bytes(l); warm[id] = 1; n++; }
+        std::fprintf(stderr, "[experts] %d of those only in the file are held as its pages, %d have no place in RAM\n", n, std::max(0, only - n));
     }
     std::atomic<double> lift_read{0}, lift_pack{0}; std::atomic<int> lift_n{0};
     void lift(int id, uint8_t* to) {  // an expert that is not in pinned RAM, into it
@@ -156,7 +161,41 @@ public:
         if (!slow.empty()) { auto up = [&](int x) { lift(l * experts + in[slow[x]], port + size_t(slow[x]) * biggest); }; if (slow.size() < 3) for (int x = 0; x < int(slow.size()); x++) up(x); else parallel_for(int(slow.size()), up, 6); for (int i : slow) { come.push_back(bring_in(guests[to[i]].at, port + size_t(i) * biggest, L.blob)); from_plain++; } }
         for (int i = 0; i < k; i++) { port_ptr[i] = guests[to[i]].at; q.memcpy(expert_table + size_t(l) * experts + in[i], port_ptr + i, 8); } q.ext_oneapi_submit_barrier(come); fetched += k; fetch_s += secs() - t0;
     }
-    void make_room(int rows) { if (fetching) { if (rows > rows_now) { rows_now = rows; for (auto& g : guests) if (g.until < rows && g.id >= 0) { guest_of[g.id] = -1; g.id = -1; } } return; } while (lodging && lodgers[lodging - 1].until < rows) { const int id = lodgers[--lodging].id; q.fill(expert_table + id, moe[id / experts].ptr[id % experts], 1); } }
+    // ---- The same with the CPU computing what is not in VRAM, instead of bringing it in for one use. After a pass, the experts used most of late move into VRAM.
+    std::vector<float> heat; std::vector<uint32_t> heat_at; uint32_t tokens = 0; std::vector<int> missed; uint64_t computed = 0, moved_in = 0; double cpu_s = 0, move_s = 0;
+    float warmth(int id) const { return heat[id] * std::exp2(-float(tokens - heat_at[id]) / 64); }
+    // Splits a layer's choices: what is in VRAM the kernels find in the table; the rest comes back as work for the CPU, in the order of the experts.
+    // send: percent of the missing experts that cross the bus meanwhile and run on the GPU, those used most of late. They keep their place, so that the next
+    // tokens find them there. The caller submits the layer's kernels right after this.
+    int send = [] { const char* s = std::getenv("B4A_SPLIT"); return s ? std::clamp(std::atoi(s), 0, 100) : 12; }();
+    void split(int l, const int* ids, const float* share, int T, int U, std::vector<cpu::Expert>& ex, std::vector<cpu::Use>& uses) {
+        auto& L = moe[l]; clock_++; asked += T * U; ex.clear(); uses.clear(); int list[PORT], k = 0; for (int i = 0; i < T * U; i++) { const int e = ids[i], id = l * experts + e; if (e < 0 || e >= experts) throw std::runtime_error("the router chose expert " + std::to_string(e)); seen[id] = clock_; heat[id] = warmth(id) + 1; heat_at[id] = tokens;
+            if (L.tier[e] == ExpertLayer::Fixed) continue; if (const int g = guest_of[id]; g >= 0) { guests[g].used = clock_; continue; } int j = 0; while (j < k && list[j] != e) j++; if (j == k) list[k++] = e; }
+        if (const int most = (k * send + 50) / 100; most > 0) { int order[PORT], n = 0; for (int j = 0; j < k; j++) if (L.tier[list[j]] == ExpertLayer::Pinned) order[n++] = list[j]; std::sort(order, order + n, [&](int a, int b) { return heat[l * experts + a] > heat[l * experts + b]; }); int p = 0;
+            for (int i = 0; i < std::min(n, most); i++) { const int e = order[i], id = l * experts + e; int best = -1; for (int j = 0; j < int(guests.size()); j++) { auto& v = guests[j]; if (v.size >= L.blob && v.until >= rows_now && v.used != clock_ && (best < 0 || v.used < guests[best].used)) best = j; } if (best < 0) break;
+                Guest& v = guests[best]; if (v.id >= 0) { guest_of[v.id] = -1; port_ptr[p] = nullptr; q.memcpy(expert_table + v.id, port_ptr + p++, 8); } v.id = id; v.used = clock_; guest_of[id] = best; bring_in(v.at, L.home[e], L.blob); port_ptr[p] = v.at; q.memcpy(expert_table + id, port_ptr + p++, 8); moved_in++; list[std::find(list, list + k, e) - list] = list[k - 1]; k--; } std::sort(list, list + k); }
+        for (int j = 0; j < k; j++) missed.push_back(l * experts + list[j]);
+        const size_t gu16 = L.up_off / (ff / 16), dn16 = (L.end - L.dn_off) / (embd / 16); std::vector<int> cold; for (int j = 0; j < k; j++) { const int e = list[j], id = l * experts + e; if (L.tier[e] == ExpertLayer::File && !(!warm.empty() && warm[id])) cold.push_back(e); }
+        if (!cold.empty()) { std::vector<uint8_t*> at; std::vector<int> stay; for (size_t x = 0; x < cold.size(); x++) { const int g = give_way(L.blob); stay.push_back(g); if (g < 0) { at.push_back(port + x * biggest); continue; } const int was = pinned_ids[g]; auto& O = moe[was / experts]; at.push_back(O.home[was % experts]); O.home[was % experts] = nullptr; O.tier[was % experts] = ExpertLayer::File; pinned_ids[g] = l * experts + cold[x]; }
+            parallel_for(int(cold.size()), [&](int x) { lift(l * experts + cold[x], at[x]); }, 8); from_file += cold.size(); for (size_t x = 0; x < cold.size(); x++) { L.home[cold[x]] = at[x]; if (stay[x] >= 0) L.tier[cold[x]] = ExpertLayer::Pinned; } }
+        for (int j = 0; j < k; j++) { const int e = list[j]; cpu::Expert x; x.gu = L.gu_type; x.dn = L.dn_type; if (const uint8_t* h = L.home[e]) x = {h, h + L.up_off, h + L.dn_off, gu16, dn16, L.gu_type, L.dn_type}; else { const uint8_t* m[3]; for (int i = 0; i < 3; i++) m[i] = maps.at(L.from[i]) + L.src[i] + uint64_t(e) * (i < 2 ? L.gu_bytes : L.dn_bytes); x = {m[0], m[1], m[2], 0, 0, L.gu_type, L.dn_type}; }
+            ex.push_back(x); for (int i = 0; i < T * U; i++) if (ids[i] == e) { uses.push_back({j, i / U, share[i]}); computed++; } }
+        for (int e : cold) if (L.tier[e] == ExpertLayer::File) L.home[e] = nullptr;  // was only in the port
+    }
+    int moves_most = [] { const char* s = std::getenv("B4A_SWAPS"); return s ? std::clamp(std::atoi(s), 0, 80) : 8; }();
+    void retune() {  // B4A_TUNE names a file with "<percent> <moves>", read again every few passes: for trying splits without loading the model each time
+        static const char* path = std::getenv("B4A_TUNE"); static int n = 0; if (!path || n++ % 10) return; if (FILE* f = std::fopen(path, "r")) { int a, b; const int k = std::fscanf(f, "%d %d", &a, &b); if (k > 0) send = std::clamp(a, 0, 100); if (k > 1) moves_most = std::clamp(b, 0, 80); std::fclose(f); }
+    }
+    void move_in(int n) {  // between passes, the queue is idle. n: tokens of the last pass
+        retune(); if (missed.empty()) { tokens += n; return; } const double t0 = secs(); std::sort(missed.begin(), missed.end()); missed.erase(std::unique(missed.begin(), missed.end()), missed.end()); std::sort(missed.begin(), missed.end(), [&](int a, int b) { return warmth(a) > warmth(b); }); const int most = std::min({moves_most * std::max(1, (n + 1) / 2), PORT, int(missed.size())});
+        std::vector<std::pair<float, int>> weak; for (int j = 0; j < int(guests.size()); j++) if (guests[j].until >= rows_now) weak.push_back({guests[j].id < 0 ? -1.0f : warmth(guests[j].id), j}); const size_t w = std::min<size_t>(weak.size(), size_t(most) * 4); std::partial_sort(weak.begin(), weak.begin() + w, weak.end());
+        std::vector<std::pair<int, int>> go; size_t v = 0; for (int i = 0; i < most && v < w; i++) { const int id = missed[i]; const auto& L = moe[id / experts]; if (guest_of[id] >= 0) continue; size_t x = v; while (x < w && guests[weak[x].second].size < L.blob) x++; if (x == w) continue; if (warmth(id) <= weak[x].first * 1.1f + 0.2f) break; std::swap(weak[x], weak[v]); go.push_back({id, weak[v++].second}); }
+        std::vector<const uint8_t*> from(go.size()); std::vector<int> slow; for (int i = 0; i < int(go.size()); i++) { const int id = go[i].first; auto& L = moe[id / experts]; if (L.tier[id % experts] == ExpertLayer::Pinned) from[i] = L.home[id % experts]; else { from[i] = port + size_t(i) * biggest; slow.push_back(i); } }
+        parallel_for(int(slow.size()), [&](int x) { lift(go[slow[x]].first, port + size_t(slow[x]) * biggest); }, 10); size_t p = 0;
+        for (size_t i = 0; i < go.size(); i++) { auto [id, g] = go[i]; Guest& G = guests[g]; if (G.id >= 0) { guest_of[G.id] = -1; port_ptr[p] = nullptr; q.memcpy(expert_table + G.id, port_ptr + p++, 8); } G.id = id; G.used = ++clock_; guest_of[id] = g; bring_in(G.at, from[i], moe[id / experts].blob); port_ptr[p] = G.at; q.memcpy(expert_table + id, port_ptr + p++, 8); }
+        moved_in += go.size(); missed.clear(); tokens += n; move_s += secs() - t0;
+    }
+    void make_room(int rows) { if (fetching) { if (rows > rows_now) { rows_now = rows; for (auto& g : guests) if (g.until < rows && g.id >= 0) { guest_of[g.id] = -1; q.fill(expert_table + g.id, static_cast<uint8_t*>(nullptr), 1); g.id = -1; } } return; } while (lodging && lodgers[lodging - 1].until < rows) { const int id = lodgers[--lodging].id; q.fill(expert_table + id, moe[id / experts].ptr[id % experts], 1); } }
 
     Model(sycl::queue queue, const std::string& path, const LoadOptions& o) : q(queue), file(path), side(o.mtp.empty() ? nullptr : new Gguf(o.mtp)), vram(queue, o.reserve, o.limit) {
         if (const int64_t n = file.ints.count("split.count") ? file.ints.at("split.count") : 1; n > 1) if (const size_t p = path.rfind("-00001-of-"); p != std::string::npos) for (int i = 2; i <= n; i++) { char s[16]; std::snprintf(s, sizeof s, "-%05d-of-", i); const std::string other = path.substr(0, p) + s + path.substr(p + 10); if (std::filesystem::exists(other)) rest.push_back(std::make_unique<Gguf>(other)); }
@@ -219,7 +258,7 @@ private:
         if (!experts) { if (file.ints.count("prism.hadamard.version")) describe_ternary(); else { if (layers <= 0 || side) throw std::runtime_error(file.path + ": not a model this engine supports"); plain = true; blocks = layers; moe.resize(blocks); } return; }
         hyper = file.strs.at("general.architecture") == "qwen4exp"; embd = int(file.arch_int("embedding_length", 0)); ff = int(file.arch_int("expert_feed_forward_length", 0)); wide_ = hyper && embd == 2560 && ff == 640;
         if (layers <= 0 || (!wide_ && (embd != 2048 || ff != 512))) throw std::runtime_error(file.path + ": not a model this engine supports (needs experts of 2048 x 512, or of 2560 x 640 for Qwen4)");
-        if (wide_ && side) throw std::runtime_error(side->path + ": no MTP kernels for a model this wide"); blocks = layers + (side ? 1 : 0); moe.resize(blocks);
+        blocks = layers + (side ? 1 : 0); moe.resize(blocks);
         if (side) { const std::string b = "blk." + std::to_string(layers) + ".nextn.eh_proj.weight"; if (side->arch_int("block_count", 0) != layers + 1 || side->arch_int("expert_count", 0) != experts || !side->has(b)) throw std::runtime_error(side->path + ": not an MTP layer for this model"); }
         for (int l = 0; l < blocks; l++) {
             auto& L = moe[l]; const Gguf& file = l < layers ? this->file : *side; std::string b = "blk." + std::to_string(l) + ".ffn_"; const Tensor* t[3]; for (int i = 0; i < 3; i++) { const std::string n = b + (i == 0 ? "gate" : i == 1 ? "up" : "down") + "_exps.weight"; L.from[i] = &file; if (l < layers && !file.has(n)) for (auto& r : rest) if (r->has(n)) L.from[i] = r.get(); t[i] = &L.from[i]->at(n); }
@@ -261,7 +300,7 @@ private:
 public:
     static uint64_t free_commit() {
 #ifdef _WIN32
-        MEMORYSTATUSEX m{}; m.dwLength = sizeof m; GlobalMemoryStatusEx(&m); return m.ullAvailPageFile;
+        MEMORYSTATUSEX m{}; m.dwLength = sizeof m; GlobalMemoryStatusEx(&m); const uint64_t shift = uint64_t(std::max<int64_t>(0, ram_reserve_shift())); return m.ullAvailPageFile > shift ? m.ullAvailPageFile - shift : 0;
 #else
         return ~uint64_t(0) / 2;
 #endif
@@ -305,7 +344,7 @@ private:
             if (d.vram) { dense_slot_[n] = vram.plan(d.bytes, "dense tensor " + n); dense_bytes += d.bytes; } else ram += d.bytes;
             dense[n] = std::move(d);
         }
-        std::vector<std::pair<int, Slot>> hot_slots; std::vector<uint64_t> cold_count(blocks, 0); uint64_t all_bytes = 0; for (auto& L : moe) all_bytes += L.blob * experts, biggest = std::max(biggest, L.blob); fetching = o.homes && all_bytes > o.homes; int spare = 0; std::vector<Slot> spares; if (fetching) for (; spare < 96; spare++) if (auto s = vram.try_plan(biggest)) spares.push_back(*s); else break;  // places any expert fits in
+        std::vector<std::pair<int, Slot>> hot_slots; std::vector<uint64_t> cold_count(blocks, 0); uint64_t all_bytes = 0; for (auto& L : moe) all_bytes += L.blob * experts, biggest = std::max(biggest, L.blob); fetching = o.homes && all_bytes > o.homes; /* a smaller model (the Coder) is no faster with the CPU: its experts move after each token instead */ int spare = 0; std::vector<Slot> spares; if (fetching) for (; spare < 96; spare++) if (auto s = vram.try_plan(biggest)) spares.push_back(*s); else break;  // places any expert fits in
         const auto order = hot_order(rank_file = o.profile); std::vector<uint64_t> top; for (auto& r : o.rooms) top.push_back(r.bytes);
         struct Plan { int id, room; uint64_t at; int until; }; std::vector<Plan> plans;
         for (int id : order) { auto& L = moe[id / experts]; auto s = vram.try_plan(L.blob);
@@ -315,12 +354,13 @@ private:
         std::stable_sort(plans.begin(), plans.end(), [](auto& a, auto& b) { return a.until > b.until; });
         if (fetching) {
             for (auto& L : moe) L.tier.assign(experts, ExpertLayer::File), L.home.assign(experts, nullptr);
-            uint64_t kept = 0, own = 0; const uint64_t extra = PORT * biggest + 1 * GiB, taken = vram.planned() + o.homes + extra + o.extra_ram + ram + 6 * GiB, commit = free_commit(), fr = free_ram(), most = std::min(commit > taken ? commit - taken : 0, fr > o.homes + extra + o.extra_ram + ram + o.ram_reserve ? fr - (o.homes + extra + o.extra_ram + ram + o.ram_reserve) : 0);
+            uint64_t kept = 0, own = 0; const uint64_t extra = PORT * biggest + 1 * GiB, taken = vram.planned() + o.homes + extra + o.extra_ram + ram + 4 * GiB, commit = free_commit(), fr = free_ram(), most = std::min(commit > taken ? commit - taken : 0, fr > o.homes + extra + o.extra_ram + ram + o.ram_reserve ? fr - (o.homes + extra + o.extra_ram + ram + o.ram_reserve) : 0);
             if (fr < extra + o.extra_ram + ram + o.ram_reserve + 8 * GiB || commit < taken - o.homes) throw BudgetError("too little system RAM is free: " + fmt_gib(fr));
             // Those that stay in VRAM for good need no copy in RAM: as many as it takes for all others to have one, so that nothing is read from the drive again
             // and again. Fewer leaves more places to guests, and fetches less from RAM. B4A_FIXED: percent of the places.
-            const char* fs = std::getenv("B4A_FIXED"); const uint64_t used_ram = std::min<uint64_t>(o.homes, fr) + most + extra + o.extra_ram + ram + 6 * GiB + 512 * MiB, pages = fr > used_ram ? fr - used_ram : 0, covered = std::min<uint64_t>(o.homes, fr) + most + pages; size_t fixed = 0; uint64_t fixed_bytes = 0;
+            const char* fs = std::getenv("B4A_FIXED"); const uint64_t used_ram = std::min<uint64_t>(o.homes, fr) + most + extra + o.extra_ram + ram + 5 * GiB + 768 * MiB, pages = fr > used_ram ? fr - used_ram : 0, covered = std::min<uint64_t>(o.homes, fr) + most + pages; size_t fixed = 0; uint64_t fixed_bytes = 0;
             if (fs) fixed = hot_slots.size() * size_t(std::clamp(std::atoi(fs), 0, 90)) / 100; else while (fixed < hot_slots.size() * 7 / 10 && all_bytes > covered + fixed_bytes) fixed_bytes += moe[hot_slots[fixed++].first / experts].blob;
+            size_t mtp = 0; while (mtp < hot_slots.size() && hot_slots[mtp].first >= layers * experts) mtp++; if (mtp < size_t(blocks - layers) * experts) throw BudgetError("too little VRAM for the experts of the MTP layer"); fixed = std::max(fixed, mtp);  // they come first, and run without a look at what is there
             std::vector<uint8_t> is_fixed(size_t(blocks) * experts); for (size_t i = 0; i < fixed; i++) is_fixed[hot_slots[i].first] = 1; const uint64_t pinned = std::min(o.homes, fr - (extra + o.extra_ram + ram + o.ram_reserve));
             for (int id : order) { auto& L = moe[id / experts]; auto& t = L.tier[id % experts]; if (is_fixed[id]) t = ExpertLayer::Fixed; else if (kept + L.blob <= pinned) { t = ExpertLayer::Pinned; kept += L.blob; } else if (own + L.blob <= most) { t = ExpertLayer::Plain; own += L.blob; } }
             ram += kept + own; std::stable_sort(plans.begin(), plans.end(), [](auto& a, auto& b) { return a.until > b.until; }); vram.commit(); for (auto& s : rt) runtime_ptrs.push_back(vram.ptr(s)); for (auto& [n, s] : dense_slot_) dense[n].ptr = vram.ptr(s); for (auto& [n, d] : dense) if (!d.vram) d.ptr = host(d.bytes);
@@ -331,7 +371,7 @@ private:
                 for (int e = 0; e < experts; e++) if (L.tier[e] == ExpertLayer::Pinned) { L.home[e] = p; p += L.blob; } else if (L.tier[e] == ExpertLayer::Plain) { L.home[e] = o2; o2 += L.blob; } }
             clock_ = guests.size(); for (size_t i = 0; i < guests.size(); i++) guests[i].used = guests[i].id >= 0 ? clock_ - i : 0;  // the most used by the profile leave last
             seen.assign(size_t(blocks) * experts, 0); for (size_t i = 0; i < order.size(); i++) { seen[order[i]] = order.size() - i; if (moe[order[i] / experts].tier[order[i] % experts] == ExpertLayer::Pinned) pinned_ids.push_back(order[i]); } clock_ = std::max<uint64_t>(clock_, order.size());
-            port = host(PORT * biggest); port_ptr = reinterpret_cast<uint8_t**>(host(PORT * 8)); cq = std::make_unique<sycl::queue>(q.get_context(), q.get_device(), sycl::property::queue::in_order{}); int n[4] = {}; for (auto& L : moe) for (auto t : L.tier) n[t]++;
+            port = host(PORT * biggest); port_ptr = reinterpret_cast<uint8_t**>(host(2 * PORT * 8)); heat.assign(size_t(blocks) * experts, 0); heat_at.assign(heat.size(), 0); for (size_t i = 0; i < order.size(); i++) heat[order[i]] = 4.0f * float(order.size() - i) / float(order.size()); cq = std::make_unique<sycl::queue>(q.get_context(), q.get_device(), sycl::property::queue::in_order{}); int n[4] = {}; for (auto& L : moe) for (auto t : L.tier) n[t]++;
             std::fprintf(stderr, "[experts] %.1f GiB in all: %d stay in VRAM, %d places there for guests, %d in pinned RAM, %d in ordinary RAM, %d only in the file\n", all_bytes / double(GiB), n[3], int(guests.size()), n[0], n[1], n[2]); return;
         }
         const bool homes = o.homes && hot && cold && hot_bytes + cold_bytes <= o.homes && ram + cold_bytes + hot_bytes + o.extra_ram + o.ram_reserve <= free_ram(); if (homes) ram += hot_bytes;
@@ -377,7 +417,7 @@ private:
         for (int l = 0; l < blocks; l++) { auto& L = moe[l]; const uint64_t g = L.gu_bytes * experts; raw.resize(2 * g + L.dn_bytes * experts);
             read_bulk(*L.from[0], L.src[0], raw.data(), g); read_bulk(*L.from[1], L.src[1], raw.data() + g, g); read_bulk(*L.from[2], L.src[2], raw.data() + 2 * g, L.dn_bytes * experts);
             if (fetching) { if (warm.empty()) hold_pages(); std::vector<int> mine; for (int e = 0; e < experts; e++) if (warm[size_t(l) * experts + e]) mine.push_back(e);  // just read, so that these pages are still in the file cache
-                parallel_for(int(mine.size()), [&](int x) { for (int i = 0; i < 3; i++) { const uint64_t n = i < 2 ? L.gu_bytes : L.dn_bytes; touch(maps.at(L.from[i]) + L.src[i] + uint64_t(mine[x]) * n, n); } }, 4);
+                parallel_for(int(mine.size()), [&](int x) { for (int i = 0; i < 3; i++) { const uint64_t n = i < 2 ? L.gu_bytes : L.dn_bytes; if (!L.from[i]->hold(maps.at(L.from[i]), L.src[i] + uint64_t(mine[x]) * n, n)) unlocked++; } }, 4);
                 std::vector<int> up(experts, -1); int n = 0; for (int e = 0; e < experts; e++) if (in_vram(l, e)) up[e] = n++; busy[k].wait(); double t = secs();
                 parallel_for(experts, [&](int e) { uint8_t *h = L.home[e], *s = up[e] >= 0 ? st.p[k] + size_t(up[e]) * L.blob : nullptr; if (!h && !s) return; build_expert(l, e, h ? h : s, raw.data()); if (h && s) std::memcpy(s, h, L.blob); }); pack_s += secs() - t;
                 for (int e = 0; e < experts; e++) if (up[e] >= 0) busy[k] = q.memcpy(where(l * experts + e), st.p[k] + size_t(up[e]) * L.blob, L.blob); k ^= 1; continue; }

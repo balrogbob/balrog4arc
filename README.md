@@ -1,6 +1,6 @@
 # balrog4arc
 
-balrog4arc is an LLM inference engine written from scratch for the Intel Arc A770M and A770 (16 GB), using SYCL on Level Zero under Windows. It runs one purpose-built module per model quant, and it is experimental. Twelve models run today, among them Qwen4-35B-A3B and Pack-of-Pups, a ternary model derived from it; they are listed in [Models](#models). Each has a start file that launches the server with its tested settings. The design and the open milestones are in [DESIGN.md](DESIGN.md).
+balrog4arc is an LLM inference engine written from scratch for the Intel Arc A770M and A770 (16 GB), using SYCL on Level Zero under Windows. It runs one purpose-built module per model quant, and it is experimental. Fifteen models run in it today, from 9 GB to 84 GB on disk, among them Qwen4-35B-A3B and Qwen3.8 Flash Next; they are listed in [Models](#models). Each has a start file that launches the server with its tested settings. The design and the open milestones are in [DESIGN.md](DESIGN.md).
 
 It comes with a chat page, a live monitor and an OpenAI-compatible API, so coding tools can use it.
 
@@ -32,7 +32,37 @@ Other engines have pieces of this. llama.cpp can write a conversation to a file 
 
 Limits: a crash loses what was only in RAM, and conversations that no longer fit the limits are dropped, oldest first. **The files hold what was said**, so treat `cache/` as private.
 
-## 🎉 New: a looped Bonsai with a drafter that speaks another vocabulary!
+## 🔥 New: 47 GiB of experts on a 16 GB card, at up to 27 tok/s
+
+**Qwen3.8 Flash Next** and its fine-tune **Swift** have experts that take three times the memory of the card. They run because the card and the processor share the work:
+
+- **The CPU computes the experts that are not on the card**, straight from where they lie in RAM. An expert is 2 MB, its result is 10 KB, so almost nothing crosses the bus. The card does everything else at the same time.
+- **A small share still crosses the bus** (12% by default), so that experts in use move onto the card and stay for the next words.
+- **An MTP layer drafts 3 words ahead**, and all four are checked in one pass.
+
+What each step brought, Swift Flash Next, writing 300 tokens through the server at 65,536 tokens of context:
+
+| | Code | Story |
+|---|---|---|
+| Missing experts fetched over the bus | 10.2 tok/s | 8.9 |
+| The same, with drafting | 9.1-10.1 | 7.4 |
+| Missing experts computed by the CPU, with drafting | 17.1-17.7 | 17.0 |
+| And only 8-15% of them sent over the bus | **20-25** | **18-19** |
+
+18,383 tokens into a conversation it writes code at 27 tok/s. The last two rows were measured at a CPU limit of 50 W, the first two at 25 W. Details: [results-flash-next](results-flash-next-a770m.txt).
+
+### The processor matters: VNNI, even where it is said to be missing
+
+The CPU kernels use AVX2, and VNNI where the processor has it, which is up to 30% faster on some formats. **Do not trust feature lists here.** Many say that Intel's 12th generation has no VNNI, probably because AVX-512 VNNI is switched off there. The i7-12700H in this machine runs the AVX-VNNI instructions, with exact results. Windows 10 under Hyper-V even reports them as missing, so the engine tries one instead of asking. `bench_cpu` shows what your processor can do. On processors with fast and slow cores, the work stays on the fast ones.
+
+### Where to put the files
+
+- **The n-gram table** (28.8 GB) is read in tiny pieces, 16 for every word. Put it on the drive that is best at small reads, an NVMe if there is one. The Coder, Flash Next and Swift share the same table: keep one copy and name it in `B4A_NGRAM`. Free RAM is used to hold as much of it as fits.
+- **The experts** are read once, when the model loads. A slow drive only makes the start longer: 47 GiB took 3 minutes at 320 MB/s and 14.5 minutes at 66 MB/s.
+- **Saved conversations** (`--keep-dir`) can be several GB each. A second drive is a good place.
+- This machine holds many models for testing, on several USB drives. With one or two models on an NVMe you will not run into most of this.
+
+## 🎉 A looped Bonsai with a drafter that speaks another vocabulary
 
 **Ternary-Bonsai-2.5-27B-Loop4 now runs with DFlash2 drafting, and writes about 48% faster for it!** This is a dense 27B model with ternary weights that runs four of its layers twice. Its drafter was made for a *different* model, Qwen3.8-27B, and knows only 129,006 tokens where Bonsai knows 248,320. We match the two by the text of each token, shift the layers the drafter listens to past the loop, and it works!
 
@@ -358,6 +388,7 @@ Each model has its own module, built for that file's quant, and its own start fi
 | Qwen3.8 Coder (Flash Next, half of its experts pruned) | `QWEN38_CODER` | ISTA-DASLab / Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF | `Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf` (and -00002-of-00002 beside it: the n-gram table) |
 | Qwen3.8 Flash Next | `QWEN38_FLASH` | ISTA-DASLab / Qwen3.8-Flash-Next-GSQ-RCO-GGUF | `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf` (and -00002-of-00002 beside it: the n-gram table) |
 | Swift Flash Next | `SWIFT_FLASH` | Strata's version, downloaded by Strata | `Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf` (and -00002-of-00002 beside it) |
+|  | `FLASH_MTP` (drafter for both) | made by `tools/pack_flash_mtp.py` | `Qwen3.8-Flash-Next-MTP-IQ4.gguf` |
 | Mistral 5 Nano Concise | `MISTRAL5` | detectivevoke / Mistral-5-Nano-Concise-GGUF | `Mistral-5-Nano-Concise-v2-Q4_K_M-00001-of-00002.gguf` (and -00002-of-00002 beside it); its MTP layer is inside |
 | Inkling-2-Mini | `INKLING` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` |
 |  | `INKLING_DSPARK` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `dspark-Inkling-2-Mini-Q8_0.gguf` |
@@ -386,18 +417,18 @@ Writing speed after a short prompt, greedy, alone and with the drafter. Long con
 | Swift-1.5-27B | DFlash2 of ASCII-Condensed | 15.0 → 33.5 | 15.0 → 33.0 | 58K at 238 tok/s | 20 of 20 |
 | SmolSwarm-9B | none | 48 | 48 | 114K at 732 tok/s | 20 of 20 |
 | SenseNova-Loop-9B (Q4_K_M) | its DFlash drafter, 7 drafts | 28.8 → 65.6 | 28.8 → 59.8 (story) | 120K at 412 tok/s | 20 of 20 |
-| Qwen3.8 Coder (GSQ-RCO IQ1_M) | none | 16-19 | 16-19 (story) | 35K at 170 tok/s | 20 of 20 ([results-coder](results-coder-a770m.txt)) |
-| Qwen3.8 Flash Next (GSQ-RCO IQ3_S) | none | 5.3-8.6 | 6.2-6.8 (story) | 18K at 95 tok/s | 20 of 20 ([results-flash-next](results-flash-next-a770m.txt)) |
-| Swift Flash Next (GSQ-RCO IQ3_S) | none | 8.5-10.2 | 8.9-9.0 (story) | 18K at 123 tok/s | 20 of 20 |
+| Qwen3.8 Coder (GSQ-RCO IQ1_M) | none | 16-19 | 16-19 (story) | 35K at 192 tok/s | 20 of 20 ([results-coder](results-coder-a770m.txt)) |
+| Qwen3.8 Flash Next (GSQ-RCO IQ3_S) | its MTP layer, 3 drafts | 5.3-8.6 → 21-23 | 6.2-6.8 → 19-20 (story) | 18K at 203 tok/s | 20 of 20 ([results-flash-next](results-flash-next-a770m.txt)) |
+| Swift Flash Next (GSQ-RCO IQ3_S) | the MTP layer of Flash Next, 3 drafts | 10.2 → 20-25 | 8.9 → 18-19 (story) | 18K at 199 tok/s | 20 of 20 |
 | Mistral 5 Nano Concise (Q4_K_M) | its own MTP layer, 3 drafts | 7-8 → 15.8-17.4 | 7-8 → 10.1-11.5 | 46K at 397 tok/s | 18 of 20 |
 
 For each model, the start file sets the context so that the whole cache stays in VRAM.
 
-**Mistral 5 Nano** is the largest model here: 53 GB, on a card with 16. It needs about 48 GB of free system RAM, so close other large programs first. The most used experts stay in VRAM, about 1,800 places there take turns, and the rest waits in RAM ([results-mistral](results-mistral-a770m.txt)). The server is ready before all experts are loaded. On a slow disk that matters: from an SSD in a USB enclosure (about 66 MB/s) it was ready after 2.5 minutes, but the rest took another 13.5, and a question asked in that time waits for the experts it needs.
+**Mistral 5 Nano** (53 GB) needs about 48 GB of free system RAM, so close other large programs first. The most used experts stay in VRAM, about 1,800 places there take turns, and the rest waits in RAM: in memory the card can read, in ordinary memory, and as pages of the model file that Windows must keep. Nothing is read from the drive while it writes ([results-mistral](results-mistral-a770m.txt)). The server is ready before all experts are loaded. On a slow drive that matters: at 66 MB/s it was ready after 2.3 minutes, but the rest took another 12.5, and a question asked in that time waits for the experts it needs.
 
 **Qwen3.8 Coder** has 23 GiB of experts, of which about 9 fit on the card. They change places as the text goes: those used most of late move into VRAM after each token, which took a story from 7.8 to 19 tok/s ([results-coder](results-coder-a770m.txt)). It needs about 30 GB of free system RAM. From a slow drive it loads for several minutes; the server gives a model 10 minutes, and `--load-timeout MINUTES` or `load_timeout` in `models.json` changes that.
 
-**Qwen3.8 Flash Next** and its fine-tune **Swift** have 47 GiB of experts, more than the card and the RAM it can read hold together. In every layer the engine reads back which experts the router chose and copies in the missing ones, from RAM or from the model file. Have about 50 GB of RAM free, and expect a long load from a slow drive. The n-gram table is read 16 rows per token: if the drive is slow at small reads, name a copy of it on a faster one in `B4A_NGRAM` (the Coder, Flash Next and Swift share the same table).
+**Qwen3.8 Flash Next** and its fine-tune **Swift** have 47 GiB of experts, more than the card and the RAM it can read hold together. How that works: [47 GiB of experts on a 16 GB card](#-new-47-gib-of-experts-on-a-16-gb-card-at-up-to-27-toks). Have about 50 GB of RAM free: they use nearly all of it. The drafter is the MTP layer of the original checkpoint, which the GGUF files leave out; `tools/pack_flash_mtp.py` makes a 1.5 GB file of it (`FLASH_MTP`).
 
 **Qwen4** brings three things no other model here has: hyper-connections (four streams instead of one, mixed at every layer), sparse attention that picks the best 2,048 blocks of four positions for each token past 4K, and an n-gram memory: a 21 GB table that stays on disk and is read 64 rows at a time as tokens arrive (0.14 ms per token). Against llama.cpp's CPU build, KL is 0.025 to 0.056 and the perplexity matches (3.39 against 3.37 over 4,096 tokens). It falls short of the 60 tok/s DESIGN.md set as the goal: a pass of one token launches many small kernels. Details: [results-qwen4-a770m.txt](results-qwen4-a770m.txt).
 
@@ -532,13 +563,17 @@ The main options from the usage text in [src/balrog.cpp](src/balrog.cpp):
 | `--fill N` | Long-context speed test: start with N blank tokens in the cache. |
 | `--ids`, `--tokenize`, `--trace` | Print token ids, only tokenize, or print each layer's output. |
 | `--batch N` | Tokens per pass when reading a prompt. See [Prompt reading](#prompt-reading). |
+| `--max-temp C` (server) | The card's temperature at which the engine starts to pause between steps (80; 0: never). Also a switch on the monitor page. |
+| `--reserve-system-ram GB` | System RAM to keep free for other programs when a model is loaded (about 5, at least 2). Also on the monitor page, for the next model that loads. Flash Next, Swift and Mistral fill the RAM with experts and get slower with less. |
+| `--load-timeout MIN` (server) | How long a model may take to load (10; 0: no limit). |
 | `--mtp F`, `--draft N` | MTP drafting. See [MTP drafting](#mtp-drafting). |
 | `--save-session F`, `--load-session F` | Save a conversation, or start from a saved one. |
 | `--kl F` | Compare probabilities with a file saved by `llama-perplexity --save-all-logits`. |
 
 ## Test setup
 
-- CPU: Intel i7-12700H, limited to 25 W (4 GHz on one core, 2.7 GHz on all). This is how this machine is normally run; a faster CPU setting was not tested.
+- PC: an Intel NUC 12 with 64 GB of DDR4-3200. The card's bus carries 9 to 11 GB/s, the processor reads RAM at 42 GB/s (`diag_pcie`, `bench_ram`).
+- CPU: Intel i7-12700H, limited to 25 W (4 GHz on one core, 2.7 GHz on all). This is how this machine is normally run. The figures for experts computed on the CPU were measured at 50 W and say so.
 - GPU: Intel Arc A770M, 16 GB. The desktop runs on this card. Its HDMI and DisplayPort outputs are wired to it, and the integrated Iris Xe is disabled.
 - GPU driver: 32.0.101.8626.
 - OS: Windows 10.
@@ -556,6 +591,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - Recovery from a lost GPU device has not been tested with a real failure.
 - The comparison of prompt reading with llama.cpp on this machine is not logged yet.
 - On the command line, MTP drafting is greedy only.
+- With experts computed on the CPU (Flash Next, Swift), the same request with the same seed can give another text: which side computes an expert depends on what came before, and the two round differently. `B4A_SPLIT=0` and `B4A_SWAPS=0` together make it repeatable, and slower. The other models repeat exactly.
 - The server handles one request at a time.
 - Mistral 5 Nano leaves about 8 GB of memory for everything else on a PC with 64 GB. Its speed was measured without a separate run without drafts; the figure for that is the engine's own clock.
 - Only one coding tool, opencode, has been tested with the server.
@@ -566,7 +602,8 @@ All measurements were made on this one machine with these model files. The lodgi
 - [qwen4_fast](https://github.com/chenwainuo/qwen4_fast) (Apache-2.0): the overall plan, one engine per model, and the expert profile format.
 - [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) (MIT): the GGUF and quant layouts, the Qwen3.5/3.6 forward pass and the tokenizer rules. Its CPU and Vulkan builds produced the reference outputs.
 - [llama-cpp-turboquant-SYCL](https://github.com/balrogbob/llama-cpp-turboquant-SYCL) by balrogbob (MIT): the design of the tq4, tq3 and tq2 cache formats. The method is TurboQuant, [arXiv 2504.19874](https://arxiv.org/abs/2504.19874).
-- [Strata](https://github.com/Niko1221/Strata) (MIT): the fp16 scale per 64 values in the int8 cache, the mixed int8/int4 format, keeping part of the cache in system RAM, and how the MTP layer is wired to the main model. The colours and type of the web page are Strata's, and so is the idea of a chat with a monitor beside it.
+- [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) by Iwan Kawrakow (MIT): how the CPU kernels lay out and multiply the IQ formats, adapted here to the card's own layout.
+- [Strata](https://github.com/Niko1221/Strata) (MIT): the fp16 scale per 64 values in the int8 cache, the mixed int8/int4 format, keeping part of the cache in system RAM, and how the MTP layer is wired to the main model. Sharing the missing experts between the bus and the CPU follows it, too. The colours and type of the web page are Strata's, and so is the idea of a chat with a monitor beside it.
 - [DFlash2](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2) by z-lab and Inco AI (Apache-2.0): the drafter's design. The file tested is troed's quant for the ASCII-Condensed model.
 - [Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups) by LoyalAI (Apache-2.0), and its [GGUF](https://huggingface.co/DogukanUrker/Pack-of-Pups-PTQ1_S-GGUF) by DogukanUrker: the PTQ1_S format and its multipliers.
 - [SenseNova-Loop-9B](https://huggingface.co/sensenova/SenseNova-Loop-9B) by SenseTime (Apache-2.0): the modelling code the forward pass follows. [GuideboardLabs' llama.cpp fork](https://github.com/GuideboardLabs/llama.cpp-sensenova-loop) (MIT): the GGUF layout. The closed form of its 20 Sinkhorn steps follows an idea by blueswhen. The files tested, with the drafter, are satellitedown's.

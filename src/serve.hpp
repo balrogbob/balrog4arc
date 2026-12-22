@@ -22,6 +22,7 @@
 #include <thread>
 
 namespace b4a {
+inline void (*tell_ahead)(B4aEngine*, const int*, int) = nullptr;  // a module's b4a_ahead, if it has one
 struct ServeOptions { int draft = 1, batch = 1024, marks = 16; double park_gib = 8, keep_gib = 0, resume = 0; std::string keep_dir, key; const B4aVisionModule* eyes = nullptr; B4aVision* vision = nullptr; int image_tokens = 0; };
 
 class Server {
@@ -40,6 +41,7 @@ class Server {
     static double now() { using c = std::chrono::steady_clock; return std::chrono::duration<double>(c::now().time_since_epoch()).count(); }
     static void say(const char* f, ...) { va_list a; va_start(a, f); vprintf(f, a); va_end(a); fputc('\n', stdout); fflush(stdout); }
     static std::string hex(const std::string& s) { static const char* d = "0123456789abcdef"; std::string r; for (unsigned char c : s) { r += d[c >> 4]; r += d[c & 15]; } return r; }
+    std::atomic<int> pause_ms{0}; void breathe() const { if (const int n = pause_ms) std::this_thread::sleep_for(std::chrono::milliseconds(n)); }  // after every step, so that a hot card can cool ("pace <ms>")
     void must(int r) { if (r) throw std::runtime_error(err); }
     void status() { B4aStatus s{}; M->status(e, &s); say("{\"ev\":\"status\",\"pos\":%d,\"context\":%d,\"resident\":%d,\"experts\":%d,\"experts_in_ram\":%d,\"lodging\":%d,\"vram_gib\":%.3f,\"runtime_gib\":%.3f,\"dense_gib\":%.3f,\"experts_gib\":%.3f,\"free_gib\":%.3f,\"marks\":%zu,\"marks_mib\":%zu,\"parked\":%zu,\"parked_gib\":%.2f,\"expert_uses\":%.0f,\"expert_uses_ram\":%.0f,\"experts_copied\":%.0f,\"experts_cpu\":0}", s.pos, s.context, s.resident, s.experts, s.experts_in_ram, s.lodging, s.vram_gib, s.runtime_gib, s.dense_gib, s.experts_gib, s.free_gib, marks.size(), marks.size() * s.mark_mib, parked.size(), double(std::accumulate(parked.begin(), parked.end(), uint64_t(0), [](uint64_t a, auto& p) { return a + p.bytes; })) / 1073741824.0, s.expert_uses, s.expert_uses_ram, s.experts_copied); }
 
@@ -47,7 +49,7 @@ class Server {
         auto line = [&](std::string& s) { s.clear(); int c; while ((c = getchar()) != EOF && c != '\n') s += char(c); return c != EOF || !s.empty(); };
         for (std::string s; line(s);) {
             std::vector<std::string> w; for (size_t i = 0; i < s.size();) { size_t k = std::min(s.find(' ', i), s.size()); if (k > i) w.push_back(s.substr(i, k - i)); i = k + 1; } if (w.empty()) continue;
-            if (w[0] == "quit") break; if (w[0] == "stop" && w.size() == 2) { stopped = std::atoll(w[1].c_str()); continue; }
+            if (w[0] == "quit") break; if (w[0] == "stop" && w.size() == 2) { stopped = std::atoll(w[1].c_str()); continue; } if (w[0] == "pace" && w.size() == 2) { pause_ms = std::clamp(std::atoi(w[1].c_str()), 0, 5000); continue; }
             Job j; j.kind = w[0]; size_t bytes = 0;
             if (w[0] == "gen" && w.size() == 13) { j.id = std::atoll(w[1].c_str()); j.max = std::atoi(w[2].c_str()); j.temp = std::atof(w[3].c_str()); j.top_k = std::atoi(w[4].c_str()); j.top_p = std::atof(w[5].c_str()); j.min_p = std::atof(w[6].c_str()); j.presence = std::atof(w[7].c_str()); j.frequency = std::atof(w[8].c_str()); j.seed = std::strtoull(w[9].c_str(), nullptr, 10); j.cold = w[10] == "1"; bytes = std::strtoull(w[11].c_str(), nullptr, 10); j.pictures.resize(std::min(256ull, std::strtoull(w[12].c_str(), nullptr, 10))); }
             else if (w[0] == "tok" && w.size() == 3) { j.id = std::atoll(w[1].c_str()); bytes = std::strtoull(w[2].c_str(), nullptr, 10); } else { fprintf(stderr, "bad command\n"); break; }
@@ -86,7 +88,7 @@ class Server {
     // Copies the conversation to system RAM, so that another can have the context and this one can come back without being read again.
     void park() {
         const uint64_t need = M->bytes(e), most = uint64_t(o.park_gib * 1073741824.0); if (need > most) return; uint64_t used = 0; for (auto& p : parked) used += p.bytes; while (!parked.empty() && used + need > most) { used -= parked.front().bytes; parked.erase(parked.begin()); }
-        MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (!GlobalMemoryStatusEx(&ms) || std::min(ms.ullAvailPhys, ms.ullAvailPageFile) < need + (4ull << 30)) { parked.clear(); return; }
+        MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (!GlobalMemoryStatusEx(&ms) || ms.ullAvailPhys < need + (2ull << 30) || ms.ullAvailPageFile < need + (3ull << 30)) { parked.clear(); return; }
         std::shared_ptr<B4aMark> m(M->mark(e, 1, err, sizeof err), M->unmark); if (!m) throw std::runtime_error(err); parked.push_back({have, marks, std::move(m), need});
     }
     // Looks for a conversation in the files that shares more than `least` tokens with t, and brings the best one back to system RAM.
@@ -178,7 +180,8 @@ class Server {
             if (rows.empty()) return false; must(M->feed(e, mixed.data(), n, rows.data(), at.data() + size_t(a) * 3, base[a + n], err, sizeof err)); return true; };
         auto feed = [&](int n, bool whole) { if (!shown.empty() && images(int(have.size()), n)) {} else if (whole) must(M->read(e, t.data() + have.size(), n, err, sizeof err)); else { int nx; must(M->eval(e, t.data() + have.size(), n, &nx, nullptr, err, sizeof err)); } const size_t at = have.size(); have.insert(have.end(), t.begin() + at, t.begin() + at + n); };
         const int big = o.batch; bool stop = gone();
-        auto read_to = [&](int end) { while (big && !stop && end - int(have.size()) >= 32) { feed(std::min(big, (end - int(have.size())) / 32 * 32), true); say("{\"ev\":\"read\",\"id\":%lld,\"pos\":%zu}", j.id, have.size()); stop = gone(); } };
+        auto read_to = [&](int end) { while (big && !stop && end - int(have.size()) >= 32) { feed(std::min(big, (end - int(have.size())) / 32 * 32), true); breathe(); say("{\"ev\":\"read\",\"id\":%lld,\"pos\":%zu}", j.id, have.size()); stop = gone(); } };
+        if (tell_ahead && !stop && P - 1 > int(have.size())) tell_ahead(e, t.data() + have.size(), P - 1 - int(have.size()));
         for (int c : cuts) if (c > int(have.size())) { read_to(c); if (!stop) save_mark(); } read_to(P - 1);
         while (!stop && int(have.size()) < P - 1) { feed(std::min(4, P - 1 - int(have.size())), false); stop = gone(); }
         // The prompt's last token is fed by the first step below, which also yields the first new one.
@@ -190,7 +193,7 @@ class Server {
             else {
                 int g[8]; const float* l = nullptr; must(M->propose(e, next, size, g, &k, &l, err, sizeof err)); for (n = 0; n <= k; n++) { const int x = got[n] = s.pick(l + size_t(n) * vocab, vocab, own); s.seen[x]++; if (n == k || x != g[n + 1] || tok.is_end(x)) { n++; break; } }
                 must(M->accept(e, n, err, sizeof err)); have.push_back(next); for (int i = 0; i + 1 < n; i++) have.push_back(got[i]); k = n - 1; }
-            rounds++; right += k; if (!made) t3 = now(); std::string out; int sent = 0;
+            rounds++; right += k; if (!made) t3 = now(); breathe(); std::string out; int sent = 0;
             for (int i = 0; i < n && go; i++) { if (tok.is_end(got[i])) { why = "stop"; go = false; break; } out += tok.decode_marked(got[i]); sent++; if (++made >= j.max) { why = "length"; go = false; } }
             if (sent) say("{\"ev\":\"text\",\"id\":%lld,\"n\":%d,\"hex\":\"%s\"}", j.id, sent, hex(out).c_str()); next = got[n - 1]; if (go && gone()) { why = "cancel"; go = false; }
         }

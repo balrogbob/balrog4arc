@@ -87,6 +87,10 @@ DATA
       Letter, mark, number and letter case ranges generated from the Unicode Character Database by way of Python's unicodedata.
       Unicode License v3, https://www.unicode.org/license.txt
 
+  tools/pack_flash_mtp.py, src/cpu_experts.hpp
+      The conventions of the MTP tensors (norms stored minus one, the order of joined matrices) are read from Strata's converter for this architecture, and
+      sending a share of the missing experts over the bus while the CPU computes the rest follows Strata's way of doing it. No code was copied. MIT.
+
   src/cpu_kernels.hpp, src/cpu_kernels.inl
       Matrix products on the CPU. The way rows are laid together and multiplied for IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS, IQ4_NL and Q2_0, adapted from
       ik_llama.cpp (iqk_gemm_iquants.cpp, iqk_gemm_kquants.cpp, iqk_gemm_legacy_quants.cpp, iqk_quantize.cpp; commit 91cf0da of 2026-12-21).

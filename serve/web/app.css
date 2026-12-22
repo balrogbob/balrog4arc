@@ -126,3 +126,5 @@ dt { color: var(--st-ink-muted); } dd { margin: 0; overflow-wrap: anywhere; }
   .brand { display: none; }
   .top { padding: 10px var(--st-s-3); gap: var(--st-s-2); }
 }
+
+.check #coolat, .check #spare { width: 4.5rem; flex: none; padding: .15rem .4rem; min-height: 0; }

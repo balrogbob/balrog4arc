@@ -11,6 +11,7 @@ Where the 24,576 experts are, 65,536 tokens of context (Swift / Flash Next)
   only in the file                         581 / 578
 The router's choice is read back in every layer, and what is missing is copied in while the GPU computes the shared expert.
 
+The first version, which fetched every missing expert over the bus, 25 W:
                                                      Swift        Flash Next
 Loading                                              3.2 min      14.5 min      from SSDs in USB enclosures at about 320 and 66 MB/s
 Writing 300 tokens, code / story                     8.5-10.2 / 8.9-9.0     5.3-8.6 / 6.2-6.8     tok/s, through the server
@@ -34,3 +35,31 @@ One driver reset, from a timing test of mine that ran a pass without the cuts af
 What the CPU could do for layers that do not fit on the card (src/bench_ram.cpp, 25 W, two sticks of DDR4-3200): reading RAM 42 GB/s; multiplying a matrix by
 one token 41 GB/s of weights (Q4_K, Q6_K, Q8_0), so RAM is the limit there, not computing; by 8 tokens at once 27-36 GB/s. Bringing the same weights to
 the card: 11 GB/s. Nothing uses this yet.
+
+---- 2026-12-22: the CPU computes the experts that are not in VRAM, and an MTP layer drafts. CPU limit 50 W from here on, unless noted.
+The MTP layer comes from the original checkpoint (31 BF16 tensors), packed by tools/pack_flash_mtp.py: experts in IQ4_XS and IQ4_NL (relative error
+0.078), the rest Q8_0, 1.46 GB. It keeps about 1.9 of 3 guesses for code (190 in 108 rounds) and 1.4 to 1.5 for a story.
+
+Swift, 300 tokens, greedy, server, 65,536 tokens of context               code            story    tok/s
+  fetching, no drafts, 25 W                                             8.5-10.2         8.9-9.0
+  fetching, 1 draft / 3 drafts, 25 W                                    8.5 / 9.1-10.1   7.9 / 7.4
+  the CPU computes all that is missing, 3 drafts, 25 W                  9.6-9.9          7.6
+  40% of it over the bus meanwhile, 25 W                                10.9-11.3        9.3
+  waiting for the work instead of for all threads                       17.1-17.7        17.0
+  threads on the fast cores, engine at normal priority: 40%             17.9-18.3        17.4
+    25% / 15% / 8% / 0% over the bus                          22.3 / 23.5 / 24.6 / 18.4   18.3 / 18.9 / 18.9 / 21.9     (one run each)
+    12%, the default since                                              19.8-22.1        18.4-19.3
+  at a depth of 18,383 tokens, 12%                                      27.2-27.5        17.4-19.3
+Qwen3.8 Flash Next, the same settings, 12%                              21.1-22.9        18.8-19.8
+  at a depth of 18,383 tokens                                           26.6             17.2           reading 203 tok/s, recall 20 of 20
+Drafting without the CPU did not pay: 4 tokens at once want about 370 experts that are not on the card, 780 MB a round.
+A round of 4 tokens took 130 ms at 40%: the CPU 27 ms for about 250 experts, the GPU and the bus 65.
+
+Reading 18,383 tokens: 130 tok/s; 199 with the rows of the n-gram table read ahead of the batch (the table on a drive with 3,000 small reads a second).
+Recall 20 of 20 each time. With nothing moving between card and RAM, 10 of 10 requests with a seed agreed. Otherwise they differ, because the card and the CPU
+round differently and which of them computes an expert depends on what came before. So the API test "sampling repeats with a seed" fails here.
+
+Memory: VirtualLock counts against Windows' limit on committed memory in full (3.2 GB locked took 3.2 GB); a hard minimum for the working set does not, and
+keeps the pages of the model file in RAM as well. With it, all 25,088 experts (MTP layer included) have a place in RAM, and nothing is read from the
+model file while writing. About 5 GB of RAM stay free. The graphics card stayed at or below 70 C.
+Asked to leave 12 GB of RAM free (--reserve-system-ram 12): 11.1 were, 1,536 experts had no place in RAM, code 17.1 tok/s, story 13.3.

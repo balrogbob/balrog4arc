@@ -3,6 +3,7 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <mutex>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -77,6 +78,21 @@ public:
         HANDLE m = CreateFileMappingA(h_, nullptr, PAGE_READONLY, 0, 0, nullptr); if (!m) return nullptr; auto* p = static_cast<const uint8_t*>(MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0)); CloseHandle(m); return p;  // unmapped when the program ends
 #else
         return nullptr;
+#endif
+    }
+    // Reads a stretch of the mapped file in one go and keeps its pages in RAM, to the effect of llama.cpp's --mmap with --mlock. Such pages are ordinary RAM: they count neither
+    // against what the GPU can reach nor against Windows' limit on committed memory. False if Windows would not promise to keep them; then they are only in memory for now.
+    bool hold(const uint8_t* mapped, uint64_t off, uint64_t n) const {
+        thread_local std::vector<uint8_t> b; b.resize(1 << 20); for (uint64_t i = 0; i < n; i += b.size()) read(off + i, b.data(), std::min<uint64_t>(b.size(), n - i));  // mapped pages alone would be read a few at a time
+        const uint8_t* p = mapped + off; volatile uint8_t s = 0; for (uint64_t i = 0; i < n; i += 4096) s = s + p[i]; s = s + p[n - 1];
+#ifdef _WIN32
+        // Not VirtualLock: on Windows 10 that counts against committed memory in full. A hard minimum for the working set does not, and Windows then takes no page
+        // from a program that is below it.
+        static std::mutex one; std::lock_guard g(one); static uint64_t held = 0, sure = 0; held += n; if (held <= sure) return true; struct Counters { DWORD cb, faults; SIZE_T peak, now, a, b, c, d, e, f; } c{}; c.cb = sizeof c;
+        using Info = BOOL(WINAPI*)(HANDLE, Counters*, DWORD); static const auto info = reinterpret_cast<Info>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32GetProcessMemoryInfo"))); if (!info || !info(GetCurrentProcess(), &c, sizeof c)) return false;
+        const SIZE_T want = c.now + (SIZE_T(1) << 30); if (!SetProcessWorkingSetSizeEx(GetCurrentProcess(), want, want + (SIZE_T(16) << 30), QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) return false; sure = held + (uint64_t(1) << 29); return true;
+#else
+        return false;
 #endif
     }
     void read(uint64_t off, void* dst, uint64_t n) const {

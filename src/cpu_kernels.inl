@@ -139,6 +139,78 @@ template <int T> B4A_CPU_FN void q6_k(const uint8_t* w, int K, const Act* x, flo
     for (int t = 0; t < T; t++) _mm256_storeu_ps(y[t], acc[t]);
 }
 
+// ---- Experts as they lie in RAM for the card: 16 rows together, word by word (mixed_format.hpp: m_pack; kernels_wide.hpp: pack_down), or as in the file. So
+// the CPU can compute an expert that is not on the card without another copy of it. CARD: w is a group of 16 rows and r a row in it; else w is row 0 of the
+// matrix and rb the bytes of a row. Inputs have a scale for every 32 columns, the same for all 128.
+struct Rows { const uint8_t* w; size_t rb; int r; };
+template <bool CARD> B4A_CPU_FN __m128i word4(const Rows& m, size_t card, size_t file) {  // one 32-bit word of each of 4 rows. card: where that word of row 0 is
+    if constexpr (CARD) return _mm_loadu_si128(reinterpret_cast<const __m128i*>(m.w + card + m.r * 4)); else { int32_t v[4]; for (int i = 0; i < 4; i++) std::memcpy(v + i, m.w + (m.r + i) * m.rb + file, 4); return _mm_loadu_si128(reinterpret_cast<const __m128i*>(v)); }
+}
+template <bool CARD> B4A_CPU_FN __m256i word8(const Rows& m, size_t card, size_t file) {
+    if constexpr (CARD) return load32(m.w + card + m.r * 4); else { alignas(32) int32_t v[8]; for (int i = 0; i < 8; i++) std::memcpy(v + i, m.w + (m.r + i) * m.rb + file, 4); return load32(reinterpret_cast<const uint8_t*>(v)); }
+}
+template <bool CARD> B4A_CPU_FN uint32_t byte4(const Rows& m, size_t card, size_t file) { uint32_t v = 0; if constexpr (CARD) std::memcpy(&v, m.w + card + m.r, 4); else for (int i = 0; i < 4; i++) v |= uint32_t(m.w[(m.r + i) * m.rb + file]) << (8 * i); return v; }
+template <bool CARD> B4A_CPU_FN __m128i scale8(const Rows& m, size_t card, size_t file) { if constexpr (CARD) return _mm_loadu_si128(reinterpret_cast<const __m128i*>(m.w + card + m.r * 2)); else { uint16_t v[8]; for (int i = 0; i < 8; i++) std::memcpy(v + i, m.w + (m.r + i) * m.rb + file, 2); return _mm_loadu_si128(reinterpret_cast<const __m128i*>(v)); } }
+
+// Rows r .. r + 3 of a gate or up matrix in IQ3_XXS (18), IQ3_S (21) or IQ2_S (22).
+template <int F, bool CARD, int T> B4A_CPU_FN void grid4(Rows m, int K, const Act* x, float* const* y) {
+    constexpr int W = F == 22 ? 2 : 3, HEAD = F == 18 ? 32 : F == 21 ? 224 : 288, UNIT = HEAD + 512 * W, BLOCK = F == 18 ? 98 : F == 21 ? 110 : 82; const float unit = F == 18 ? 0.25f : F == 22 ? 0.125f : 1.0f;
+    __m256 acc[T]; for (int t = 0; t < T; t++) acc[t] = _mm256_setzero_ps(); __m256i pick[4]; for (int r = 0; r < 4; r++) pick[r] = _mm256_set_m128i(_mm_set1_epi16(short(0x0302 + r * 0x0404)), _mm_set1_epi16(short(0x0100 + r * 0x0404)));
+    for (int b = 0; b < K / 256; b++, m.w += CARD ? UNIT : BLOCK) { uint16_t dh[4]; for (int i = 0; i < 4; i++) std::memcpy(dh + i, CARD ? m.w + (m.r + i) * 2 : m.w + (m.r + i) * m.rb, 2); const __m256 d = _mm256_mul_ps(half4(reinterpret_cast<const uint8_t*>(dh)), _mm256_set1_ps(unit)); __m256i sum[T]; for (int t = 0; t < T; t++) sum[t] = _mm256_setzero_si256();
+        for (int j = 0; j < 8; j++) { const size_t at = HEAD + size_t(j) * W * 64; alignas(16) uint32_t i0[4], i1[4]; __m256i v[4], s[4]; __m128i bits; __m256i mul;
+            if constexpr (F == 22) { _mm_store_si128(reinterpret_cast<__m128i*>(i0), word4<CARD>(m, at, 2 + 4 * j)); const uint32_t h = byte4<CARD>(m, 160 + j * 16, 66 + j); bits = word4<CARD>(m, at + 64, 34 + 4 * j);
+                for (int r = 0; r < 4; r++) { const uint32_t q = i0[r], u = h >> (8 * r) & 255; v[r] = _mm256_set_epi64x(int64_t(q4iq::h_iq2s_grid[q >> 24 | ((u << 2) & 768)]), int64_t(q4iq::h_iq2s_grid[(q >> 16 & 255) | ((u << 4) & 768)]), int64_t(q4iq::h_iq2s_grid[(q >> 8 & 255) | ((u << 6) & 768)]), int64_t(q4iq::h_iq2s_grid[(q & 255) | ((u << 8) & 768)])); }
+                __m128i c = _mm_set1_epi32(int(byte4<CARD>(m, 32 + j * 16, 74 + j))); c = _mm_and_si128(_mm_unpacklo_epi8(c, _mm_srli_epi16(c, 4)), _mm_set1_epi8(15)); mul = _mm256_cvtepi8_epi16(_mm_or_si128(_mm_slli_epi16(c, 1), _mm_set1_epi8(1))); }
+            else { _mm_store_si128(reinterpret_cast<__m128i*>(i0), word4<CARD>(m, at, 2 + 8 * j)); _mm_store_si128(reinterpret_cast<__m128i*>(i1), word4<CARD>(m, at + 64, 6 + 8 * j)); uint32_t h = 0; const uint32_t* g = F == 18 ? q4iq::h_iq3xxs_grid : q4iq::h_iq3s_grid; if constexpr (F == 21) h = byte4<CARD>(m, 96 + j * 16, 66 + j);
+                for (int r = 0; r < 4; r++) { const uint32_t p = i0[r], q = i1[r], u = h >> (8 * r); v[r] = _mm256_set_epi32(int(g[q >> 24 | (u << 1 & 256)]), int(g[(q >> 16 & 255) | (u << 2 & 256)]), int(g[(q >> 8 & 255) | (u << 3 & 256)]), int(g[(q & 255) | (u << 4 & 256)]), int(g[p >> 24 | (u << 5 & 256)]), int(g[(p >> 16 & 255) | (u << 6 & 256)]), int(g[(p >> 8 & 255) | (u << 7 & 256)]), int(g[(p & 255) | (u << 8 & 256)])); }
+                __m128i k; if constexpr (F == 18) { __m128i z = word4<CARD>(m, at + 128, 66 + 4 * j);
+                    if constexpr (!CARD) { alignas(16) uint32_t a[4]; _mm_store_si128(reinterpret_cast<__m128i*>(a), z); for (auto& q : a) { uint32_t o = 0; for (int l = 0; l < 4; l++) o |= (((q >> (7 * l)) & 127) | ((q >> (28 + l)) & 1) << 7) << (8 * l); q = o; } z = _mm_load_si128(reinterpret_cast<const __m128i*>(a)); }  // as m_pack spreads them
+                    const __m128i seven = _mm_and_si128(z, _mm_set1_epi8(127)), odd = _mm_setr_epi8(0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0), n = _mm_set1_epi8(15), par = _mm_xor_si128(_mm_shuffle_epi8(odd, _mm_and_si128(seven, n)), _mm_shuffle_epi8(odd, _mm_and_si128(_mm_srli_epi16(seven, 4), n)));  // the eighth sign makes their number even
+                    bits = _mm_or_si128(seven, _mm_slli_epi16(par, 7)); k = _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16(z, 7), _mm_set1_epi8(1)), _mm_set1_epi32(0x10080402)); k = _mm_add_epi32(_mm_madd_epi16(_mm_set1_epi16(1), k), _mm_set1_epi32(1)); }
+                else { bits = word4<CARD>(m, at + 128, 74 + 4 * j); const uint32_t c = byte4<CARD>(m, 32 + j / 2 * 16, 106 + j / 2) >> (4 * (j & 1)); k = _mm_add_epi32(_mm_slli_epi32(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(int(c & 0x0f0f0f0f))), 1), _mm_set1_epi32(1)); }
+                mul = twice(k); }
+            sign_bits(bits, s); __m256i c[4]; if constexpr (F == 22) for (int r = 0; r < 4; r++) c[r] = _mm256_shuffle_epi8(mul, pick[r]);
+            for (int t = 0; t < T; t++) { const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[t].q + b * 256 + j * 32)); __m256i o[4]; for (int r = 0; r < 4; r++) { const __m256i xs = _mm256_sign_epi8(xv, s[r]); if constexpr (F == 22) o[r] = _mm256_madd_epi16(c[r], _mm256_maddubs_epi16(v[r], xs)); else o[r] = dot4(_mm256_setzero_si256(), v[r], xs); }
+                sum[t] = _mm256_add_epi32(sum[t], F == 22 ? rows4(o) : _mm256_mullo_epi32(mul, rows4(o))); }
+            if (j % 4 == 3) for (int t = 0; t < T; t++) { acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_set1_ps(x[t].d[b * 8 + j])), _mm256_cvtepi32_ps(sum[t]), acc[t]); sum[t] = _mm256_setzero_si256(); } } }
+    for (int t = 0; t < T; t++) put4(y[t], acc[t]);
+}
+// 32 columns of 8 rows by one input, codebook IQ4_NL. xe: its values in the order of the codes: for each word, the columns of the low halves of its bytes, then of the high ones.
+template <bool CARD> B4A_CPU_FN void levels(const Rows& m, size_t card, size_t step, size_t file, __m256i* v, __m256i* a) { const __m256i m4 = _mm256_set1_epi8(15), val = nl_values(); for (int k = 0; k < 4; k++) { const __m256i p = word8<CARD>(m, card + k * step, file + 4 * k); v[2 * k] = _mm256_shuffle_epi8(val, _mm256_and_si256(p, m4)); v[2 * k + 1] = _mm256_shuffle_epi8(val, _mm256_and_si256(_mm256_srli_epi16(p, 4), m4)); a[2 * k] = _mm256_abs_epi8(v[2 * k]); a[2 * k + 1] = _mm256_abs_epi8(v[2 * k + 1]); } }
+template <bool CARD> B4A_CPU_FN __m256i order(__m256i x) {  // card: the low half of byte i is column 2 i, the high half column 2 i + 1. file: column i, and i + 16
+    if constexpr (CARD) return _mm256_shuffle_epi8(x, _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15))); else return _mm256_permutevar8x32_epi32(x, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+}
+B4A_CPU_FN __m256i dot32(const __m256i* v, const __m256i* a, __m256i xo) { alignas(32) int32_t c[8]; _mm256_store_si256(reinterpret_cast<__m256i*>(c), xo); __m256i o = _mm256_setzero_si256(); for (int k = 0; k < 8; k++) o = dot4(o, a[k], _mm256_sign_epi8(_mm256_set1_epi32(c[k]), v[k])); return o; }
+// Rows r .. r + 7 of a gate or up matrix in IQ4_XS.
+template <bool CARD, int T> B4A_CPU_FN void xs8(Rows m, int K, const Act* x, float* const* y) {
+    __m256 acc[T]; for (int t = 0; t < T; t++) acc[t] = _mm256_setzero_ps(); constexpr size_t UNIT = 160 + 2048;
+    for (int b = 0; b < K / 256; b++, m.w += CARD ? UNIT : 136) { const __m256 d = _mm256_cvtph_ps(scale8<CARD>(m, 0, 0)); __m256i sum[T]; for (int t = 0; t < T; t++) sum[t] = _mm256_setzero_si256();
+        for (int j = 0; j < 8; j++) { __m256i v[8], a[8]; levels<CARD>(m, 160 + size_t(j) * 256, 64, 8 + 16 * j, v, a); __m128i c; if constexpr (CARD) c = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(m.w + 32 + j * 16 + m.r)); else { int8_t z[8]; for (int i = 0; i < 8; i++) { const uint8_t* p = m.w + (m.r + i) * m.rb; uint16_t h; std::memcpy(&h, p + 2, 2); z[i] = int8_t(((p[4 + j / 2] >> (4 * (j & 1)) & 15) | (h >> (2 * j) & 3) << 4) - 32); } c = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(z)); }
+            const __m256i mul = _mm256_cvtepi8_epi32(c); for (int t = 0; t < T; t++) sum[t] = _mm256_add_epi32(sum[t], _mm256_mullo_epi32(mul, dot32(v, a, order<CARD>(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[t].q + b * 256 + j * 32))))));
+            if (j % 4 == 3) for (int t = 0; t < T; t++) { acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_set1_ps(x[t].d[b * 8 + j])), _mm256_cvtepi32_ps(sum[t]), acc[t]); sum[t] = _mm256_setzero_si256(); } } }
+    for (int t = 0; t < T; t++) _mm256_storeu_ps(y[t], acc[t]);
+}
+// Rows r .. r + 7 of a down matrix, one input each time: every token has an expert's result to itself. IQ4_NL (20) or Q2_0 (42). A scale for every 32 columns.
+template <int F, bool CARD> B4A_CPU_FN void down8(Rows m, int K, const Act& x, float* y) {
+    __m256 acc = _mm256_setzero_ps(); constexpr int COLS = F == 20 ? 32 : 64; const __m256i m2 = _mm256_set1_epi8(3);
+    for (int b = 0; b < K / COLS; b++, m.w += CARD ? 288 : 18) { const __m256 d = _mm256_cvtph_ps(scale8<CARD>(m, 0, 0));
+        if constexpr (F == 20) { __m256i v[8], a[8]; levels<CARD>(m, 32, 64, 2, v, a); acc = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_set1_ps(x.d[b])), _mm256_cvtepi32_ps(dot32(v, a, order<CARD>(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x.q + b * 32))))), acc); }
+        else { __m256i o[2] = {_mm256_setzero_si256(), _mm256_setzero_si256()}; const int8_t* q = x.q + b * 64;
+            if constexpr (CARD) for (int k = 0; k < 4; k++) { const __m256i p = word8<CARD>(m, 32 + k * 64, 0); for (int s = 0; s < 4; s++) { int32_t c; std::memcpy(&c, q + 16 * k + 4 * s, 4); o[k / 2] = dot4(o[k / 2], _mm256_and_si256(_mm256_srl_epi16(p, _mm_cvtsi32_si128(2 * s)), m2), _mm256_set1_epi32(c)); } }
+            else for (int k = 0; k < 4; k++) { const __m256i p = word8<CARD>(m, 0, 2 + 4 * k); for (int s = 0; s < 4; s++) { const int8_t* z = q + 16 * k + s; int32_t c; const int8_t f[4] = {z[0], z[4], z[8], z[12]}; std::memcpy(&c, f, 4); o[k / 2] = dot4(o[k / 2], _mm256_and_si256(_mm256_srl_epi16(p, _mm_cvtsi32_si128(2 * s)), m2), _mm256_set1_epi32(c)); } }
+            for (int h = 0; h < 2; h++) acc = _mm256_fmadd_ps(d, _mm256_sub_ps(_mm256_mul_ps(_mm256_set1_ps(x.d[2 * b + h]), _mm256_cvtepi32_ps(o[h])), _mm256_set1_ps(x.s[2 * b + h])), acc); } }
+    _mm256_storeu_ps(y, acc);
+}
+// N rows (a multiple of 16) from r0 of a gate or up matrix by T inputs. w: the matrix; card: bytes of 16 rows, or 0 for the file's layout with rows of rb bytes.
+template <int T> B4A_CPU_FN bool gate_rows(uint32_t type, const uint8_t* w, size_t card, size_t rb, int K, int r0, int r1, const Act* x, float* const* y) {
+    float* at[T]; const int G = type == 23 ? 8 : 4; for (int r = r0; r < r1; r += G) { for (int t = 0; t < T; t++) at[t] = y[t] + r; const Rows m = card ? Rows{w + size_t(r / 16) * card, 0, r % 16} : Rows{w, rb, r};
+        switch (type * 2 + (card != 0)) { case 36: grid4<18, false, T>(m, K, x, at); break; case 37: grid4<18, true, T>(m, K, x, at); break; case 42: grid4<21, false, T>(m, K, x, at); break; case 43: grid4<21, true, T>(m, K, x, at); break; case 44: grid4<22, false, T>(m, K, x, at); break; case 45: grid4<22, true, T>(m, K, x, at); break; case 46: xs8<false, T>(m, K, x, at); break; case 47: xs8<true, T>(m, K, x, at); break; default: return false; } } return true;
+}
+B4A_CPU_FN bool gate_rows_n(uint32_t type, const uint8_t* w, size_t card, size_t rb, int K, int r0, int r1, const Act* x, int T, float* const* y) { bool ok = true; while (T > 0 && ok) { const int n = T >= 4 ? 4 : T >= 2 ? 2 : 1; ok = n == 4 ? gate_rows<4>(type, w, card, rb, K, r0, r1, x, y) : n == 2 ? gate_rows<2>(type, w, card, rb, K, r0, r1, x, y) : gate_rows<1>(type, w, card, rb, K, r0, r1, x, y); x += n; y += n; T -= n; } return ok; }
+B4A_CPU_FN bool down_rows(uint32_t type, const uint8_t* w, size_t card, size_t rb, int K, int r0, int r1, const Act& x, float* y) {
+    for (int r = r0; r < r1; r += 8) { const Rows m = card ? Rows{w + size_t(r / 16) * card, 0, r % 16} : Rows{w, rb, r}; switch (type * 2 + (card != 0)) { case 40: down8<20, false>(m, K, x, y + r); break; case 41: down8<20, true>(m, K, x, y + r); break; case 84: down8<42, false>(m, K, x, y + r); break; case 85: down8<42, true>(m, K, x, y + r); break; default: return false; } } return true;
+}
+
 // x as int8, `span` columns (32 or 256) to a scale. s: scale times the sum, for each 32 columns.
 B4A_CPU_FN void to_int8(const float* x, int K, int span, int8_t* q, float* d, float* s) {
     for (int b = 0; b < K; b += span) { __m256 m = _mm256_setzero_ps(); const __m256 sign = _mm256_set1_ps(-0.0f); for (int i = 0; i < span; i += 8) m = _mm256_max_ps(m, _mm256_andnot_ps(sign, _mm256_loadu_ps(x + b + i)));

@@ -86,6 +86,9 @@ inline Isa isa() {
 }
 // y[t][r] = rows r0 .. r1 - 1 of the packed matrix by input t, for T inputs. r0 and r1: multiples of rows_together().
 inline bool mul(uint32_t type, const uint8_t* w, int K, int r0, int r1, const Act* x, int T, float* const* y, Isa on = isa()) { const size_t rb = packed_row(type, K); return on == Isa::Vnni ? vnni::mul(type, w, rb, K, r0, r1, x, T, y) : on == Isa::Avx2 && avx2::mul(type, w, rb, K, r0, r1, x, T, y); }
+// Rows r0 .. r1 - 1 (multiples of 16) of an expert's matrices, as they lie in RAM for the card (card: bytes of 16 rows) or as in the file (card = 0). Any scale for 128 columns of x will do.
+inline bool gate_rows(uint32_t type, const uint8_t* w, size_t card, int K, int r0, int r1, const Act* x, int T, float* const* y, Isa on = isa()) { const size_t rb = row_size(type, K); return on == Isa::Vnni ? vnni::gate_rows_n(type, w, card, rb, K, r0, r1, x, T, y) : on == Isa::Avx2 && avx2::gate_rows_n(type, w, card, rb, K, r0, r1, x, T, y); }
+inline bool down_rows(uint32_t type, const uint8_t* w, size_t card, int K, int r0, int r1, const Act& x, float* y, Isa on = isa()) { const size_t rb = row_size(type, K); return on == Isa::Vnni ? vnni::down_rows(type, w, card, rb, K, r0, r1, x, y) : on == Isa::Avx2 && avx2::down_rows(type, w, card, rb, K, r0, r1, x, y); }
 inline void to_int8(const float* x, int K, int span, int8_t* q, float* d, float* s) { avx2::to_int8(x, K, span, q, d, s); }
 inline void silu_mul(const float* g, const float* u, float* o, int n) { avx2::silu_mul(g, u, o, n); }
 inline void add_scaled(const float* x, float a, float* y, int n) { avx2::add_scaled(x, a, y, n); }

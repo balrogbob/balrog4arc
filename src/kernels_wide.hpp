@@ -57,6 +57,7 @@ template <MFmt F, int K, int FF, int U> void gate_up(sycl::queue& q, const uint8
     q.parallel_for(sycl::nd_range<1>(size_t(U) * G * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         es::slm_init<SLM>(); const int me = int(it.get_local_linear_id()), g = int(it.get_group_linear_id()), slot = g / G, part = g % G, side = me / (4 * Q), r = me / Q % 4, p = me % Q, t = slot / U; m_load_table<F>(tab, me, WG);
         es::simd<int, 1> id = es::block_load<int, 1>(ids + slot, a4); es::simd<uint32_t, 2> at = es::block_load<uint32_t, 2>(reinterpret_cast<const uint32_t*>(experts + int(id[0])), a4); const auto* w = reinterpret_cast<const uint8_t*>(uint64_t(uint32_t(at[0])) | uint64_t(uint32_t(at[1])) << 32);
+        if (!w) { if (me < 4 * Q && !p && !(r & 1)) es::block_store<float, 1>(o.d + size_t(slot) * (FF / 32) + part * 2 + r / 2, es::simd<float, 1>(0.0f), a4); return; }  // not in VRAM: the CPU computes it (cpu_experts.hpp)
         const ActM mine{x.q + size_t(t / 8) * K * 8, x.d + size_t(t / 8) * (K / 16), nullptr};
         F16 acc = rows_by_one<F>(tab, w + (side ? up_off : 0) + size_t(part * 4 + r) * (K / 256) * m_unit<F>(), mine, t % 8, p * C, (p + 1) * C);
         es::slm_block_store<float, 16>(TAB + me * 64, acc); es::barrier(); if (me >= 4 * Q || p || (r & 1)) return; es::simd<float, 32> v;
@@ -74,13 +75,13 @@ template <Down D, int K, int FF, int U> void down(sycl::queue& q, const uint8_t*
         es::slm_init<SLM>(); const int me = int(it.get_local_linear_id()), g = int(it.get_group_linear_id()), t = g / R, r = g % R * 2 + me / TEAM, p = me % TEAM, slot = t * U + p / 2;
         if constexpr (TAB > 0) { if (me < TAB / 256) es::slm_block_store<uint32_t, 64>(me * 256, es::block_load<uint32_t, 64>(static_cast<const uint32_t*>(tab) + me * 64, a4)); es::barrier(); }
         es::simd<int, 1> id = es::block_load<int, 1>(ids + slot, a4); es::simd<uint32_t, 2> at = es::block_load<uint32_t, 2>(reinterpret_cast<const uint32_t*>(experts + int(id[0])), a4);
-        const uint8_t* w = reinterpret_cast<const uint8_t*>(uint64_t(uint32_t(at[0])) | uint64_t(uint32_t(at[1])) << 32) + dn_off + size_t(r) * P * PART; const int8_t* xq = x.q + size_t(slot) * FF; const float* xd = x.d + size_t(slot) * (FF / 32); F16 acc = 0.0f;
-        const int first = (p & 1) * (P / 2);
+        const uint8_t* const here = reinterpret_cast<const uint8_t*>(uint64_t(uint32_t(at[0])) | uint64_t(uint32_t(at[1])) << 32); const uint8_t* w = here + dn_off + size_t(r) * P * PART; const int8_t* xq = x.q + size_t(slot) * FF; const float* xd = x.d + size_t(slot) * (FF / 32); F16 acc = 0.0f;
+        const int first = here ? (p & 1) * (P / 2) : 0; if (here) {
 #pragma unroll
         for (int i = 0; i < P / 2; i++) { const int j = first + i; es::simd<uint32_t, 72> u = ld<72>(w + j * PART); F16 f = scales(u), s = 0.0f; constexpr int H = cols<D>() / 32;
 #pragma unroll
             for (int h = 0; h < H; h++) { es::simd<uint32_t, 128> v; unpack_down<D, true>(tab, u, h, v); es::simd<float, 1> d = es::block_load<float, 1>(xd + j * H + h, a4); s += one(v, es::block_load<int8_t, 32>(xq + (j * H + h) * 32, a4)) * float(d[0]); }
-            acc += s * f; }
+            acc += s * f; } }
         es::simd<float, 1> gain = es::block_load<float, 1>(wt + slot, a4); acc *= float(gain[0]); es::slm_block_store<float, 16>(TAB + me * 64, acc); es::barrier(); if (p) return;
         for (int i = 1; i < TEAM; i++) acc += es::slm_block_load<float, 16>(TAB + (me + i) * 64); es::block_store<float, 16>(y + size_t(t) * K + r * 16, acc, a4);
     });
@@ -160,7 +161,7 @@ B4A_ESIMD const uint8_t* expert_at(const uint8_t* const* experts, int e) { es::s
 // out: [group][token][FF]. A thread makes 16 rows for 8 tokens.
 template <MFmt F, int K, int FF, int U> void gate_up_few(sycl::queue& q, int n, const uint8_t* const* experts, const int* who, size_t up_off, ActM x, half* out, const void* tab) {
     constexpr int R = FF / 16; static_assert(R <= kMaxGroup); q.parallel_for(sycl::nd_range<1>(size_t(n) * U * R, R), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        const size_t g = it.get_group_linear_id(); es::simd<int, 1> e = es::block_load<int, 1>(who + g, a4); if (e[0] < 0) return; const int r = int(it.get_local_linear_id()); const uint8_t* w = expert_at(experts, e[0]) + size_t(r) * (K / 256) * m_unit<F>();
+        const size_t g = it.get_group_linear_id(); es::simd<int, 1> e = es::block_load<int, 1>(who + g, a4); if (e[0] < 0) return; const int r = int(it.get_local_linear_id()); const uint8_t* w = expert_at(experts, e[0]); if (!w) return; w += size_t(r) * (K / 256) * m_unit<F>();
         es::simd<float, 128> a = 0.0f, b = 0.0f; m_product<F, 8, 1, false>(tab, w, x.q, x.d, x.s, size_t(K), 0, K / 256, a); a *= es::inv(es::simd<float, 128>(es::exp(es::simd<float, 128>(-a)) + 1.0f)); m_product<F, 8, 1, false>(tab, w + up_off, x.q, x.d, x.s, size_t(K), 0, K / 256, b); b *= a;
 #pragma unroll
         for (int t = 0; t < 8; t++) es::block_store<half, 16>(out + (g * 8 + t) * FF + r * 16, es::simd<half, 16>(es::convert<half>(es::simd<float, 16>(b.template select<16, 1>(t * 16)))), a4); });
@@ -168,7 +169,8 @@ template <MFmt F, int K, int FF, int U> void gate_up_few(sycl::queue& q, int n, 
 // out: [token * U + slot][K], weighted. A thread makes 64 rows for 8 tokens. x: entry = group * 8 + token.
 template <Down D, int K, int FF, int U> void down_few(sycl::queue& q, int n, const uint8_t* const* experts, const int* who, const int* slot, const float* wt, size_t dn_off, ActM x, half* out, const void* tab) {
     constexpr int G = K / 64, P = FF / cols<D>(), H = cols<D>() / 32; q.parallel_for(sycl::nd_range<1>(size_t(n) * U * G, G), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        const size_t g = it.get_group_linear_id(); es::simd<int, 1> e = es::block_load<int, 1>(who + g, a4); if (e[0] < 0) return; const uint8_t* base = expert_at(experts, e[0]) + dn_off; const int r0 = int(it.get_local_linear_id()) * 4; es::simd<int, 8> to = es::block_load<int, 8>(slot + g * 8, a4);
+        const size_t g = it.get_group_linear_id(); es::simd<int, 1> e = es::block_load<int, 1>(who + g, a4); if (e[0] < 0) return; const uint8_t* base = expert_at(experts, e[0]); const int r0 = int(it.get_local_linear_id()) * 4; es::simd<int, 8> to = es::block_load<int, 8>(slot + g * 8, a4);
+        if (!base) { for (int t = 0; t < 8; t++) if (const int s = to[t]; s >= 0) es::block_store<half, 64>(out + size_t(s) * K + r0 * 16, es::simd<half, 64>(half(0)), a4); return; } base += dn_off;  // not in VRAM: the CPU computes it
         const int8_t* xq = x.q + g * FF * 8; const float* xd = x.d + g * (FF / 16);
         for (int r = r0; r < r0 + 4; r++) { const uint8_t* w = base + size_t(r) * P * PART; es::simd<float, 128> acc = 0.0f;
             for (int k = 0; k < P; k++) { es::simd<uint32_t, 72> u = ld<72>(w + k * PART); F16 f = scales(u);
