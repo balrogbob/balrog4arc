@@ -10,8 +10,12 @@
 #include "kernels_ternary.hpp"
 #include "kernels_mixed.hpp"
 
+#ifndef B4A_Q4_WIDTHS  // embedding, low rank, shared expert; the bigger models' config.hpp has their own
+#define B4A_Q4_WIDTHS 2048, 256, 512
+#endif
 namespace b4a::q4 {
-constexpr int E = 2048, S = 4, R = S * E, LOW = 256, LO = LOW + S, FF = 512;             // LO: the low-rank values, then one gate per stream
+constexpr int WIDTHS[3] = {B4A_Q4_WIDTHS}, E = WIDTHS[0], S = 4, R = S * E, LOW = WIDTHS[1], LO = LOW + S, FF = WIDTHS[2];  // LO: the low-rank values, then one gate per stream
+constexpr int LOWP = (LOW + 255) / 256 * 256, FFP = (FF + 255) / 256 * 256;                 // with the zeros that make them a multiple of 256, as the matrices have
 constexpr int ID = 128, IH = 4, TOP = 512, LIST = TOP + 1, ROT = 64, RAW = ID + ROT;     // indexer: head size, heads, blocks kept
 constexpr int RAW_RING = 16, GRAM_RING = 32, GRAM_PAST = 9, GRAM_STEP = 3;               // rows remembered: raw keys, and inputs of the n-gram convolution
 template <class T> inline void put(const sycl::sub_group& sg, T* p, T v) { sg.store(sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(p), v); }
@@ -30,17 +34,17 @@ inline void fold_norm(sycl::queue& q, int n, float* x, const float* y1, const fl
         if (y1) { const float gain = 2.0f * sigmoid(lo[t * LO + LOW + s] * 0.25f); _Pragma("unroll") for (int r = 0; r < 16; r++) { float y = blk1(sg, y1 + t * E + g * 256 + r * 16); if (y2) y += blk1(sg, y2 + t * E + g * 256 + r * 16); v[r] += gain * y; put(sg, xp + r * 16, v[r]); } }
         if (!o.q) return; _Pragma("unroll") for (int r = 0; r < 16; r++) a += v[r] * v[r]; const float f = sycl::rsqrt(sycl::reduce_over_group(it.get_group(), a, sycl::plus<float>()) / E + eps);
         _Pragma("unroll") for (int r = 0; r < 16; r++) { v[r] *= f * blk1(sg, w + at + r * 16); put(sg, xn + t * R + at + r * 16, v[r]); }
-        _Pragma("unroll") for (int h = 0; h < 2; h++) m_quant<R>(sg, ln, v + h * 8, t, s * 16 + g * 2 + h, o);
+        _Pragma("unroll") for (int h = 0; h < 2; h++) m_quant<R>(sg, ln, v + h * 8, t, s * (E / 128) + g * 2 + h, o);
     });
 }
-inline void low_in(sycl::queue& q, int n, const float* lo, int stride, ActM o) { mixed_input<LOW>(q, n, o, [=](const sycl::sub_group& sg, size_t i) { return silu(0.25f * blk1(sg, lo + i / LOW * stride + i % LOW)); }); }
+inline void low_in(sycl::queue& q, int n, const float* lo, int stride, ActM o) { mixed_input<LOWP>(q, n, o, [=](const sycl::sub_group& sg, size_t i) { const size_t c = i % LOWP; return c < LOW ? silu(0.25f * blk1(sg, lo + i / LOWP * stride + c)) : 0.0f; }); }
 // The plain mean of the streams: the state a drafter reads.
 inline void mean(sycl::queue& q, int n, const float* x, float* out) { q.parallel_for(sycl::range<2>(n, E), [=](sycl::id<2> i) { const float* p = x + i[0] * R + i[1]; out[i[0] * E + i[1]] = 0.25f * (p[0] + p[E] + p[2 * E] + p[3 * E]); }); }
 // The block's input: the mean of the gated streams. It can go to several places.
 struct To { ActM m{}; ActK k{}; ActB b{}; float* f = nullptr; };
 inline void mix_out(sycl::queue& q, int n, const float* xn, const float* gate, To o) {
     q.parallel_for(sycl::nd_range<1>(size_t(n) * E / 8, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-        auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), b = int(it.get_group_linear_id() % 16), at = b * 128; const size_t t = it.get_group_linear_id() / 16; float v[8]; _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] = 0;
+        auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), b = int(it.get_group_linear_id() % (E / 128)), at = b * 128; const size_t t = it.get_group_linear_id() / (E / 128); float v[8]; _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] = 0;
         _Pragma("unroll") for (int s = 0; s < S; s++) { const size_t p = t * R + s * E + at; _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] += 0.25f * blk1(sg, xn + p + r * 16) * sigmoid(blk1(sg, gate + p + r * 16)); }
         if (o.f) _Pragma("unroll") for (int r = 0; r < 8; r++) put(sg, o.f + t * E + at + r * 16, v[r]);
         if (o.m.q) m_quant<E>(sg, ln, v, t, b, o.m);
@@ -52,15 +56,15 @@ inline void mix_out(sycl::queue& q, int n, const float* xn, const float* gate, T
 // floats. A work-group of 32 sub-groups takes 128 positions of one token: sub-group 8 s + r makes rows s E + at + 16 r + lane of the up
 // matrix and gates them with xn, and sub-group 0 adds the four streams and writes what mix_out writes.
 inline void mix_up(sycl::queue& q, int n, const float* lo, int stride, const uint8_t* up, const float* xn, To o) {
-    constexpr int UNIT = 256 + 8 * 64 * 8; static_assert(LOW == 256);
+    constexpr int UNIT = 256 + 8 * 64 * 8, UNITS = LOWP / 256; static_assert(LOW % 32 == 0 && LOW <= 512);
     q.submit([&](sycl::handler& cg) { sycl::local_accessor<float, 1> act(LOW, cg), part(S * 8 * 16, cg);
-        cg.parallel_for(sycl::nd_range<1>(size_t(n) * 16 * 512, 512), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-            auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), me = sg.get_group_linear_id(), id = int(it.get_local_linear_id()), b = int(it.get_group_linear_id() % 16), at = b * 128; const size_t t = it.get_group_linear_id() / 16;
+        cg.parallel_for(sycl::nd_range<1>(size_t(n) * (E / 128) * 512, 512), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), me = sg.get_group_linear_id(), id = int(it.get_local_linear_id()), b = int(it.get_group_linear_id() % (E / 128)), at = b * 128; const size_t t = it.get_group_linear_id() / (E / 128);
             if (id < LOW) act[id] = silu(0.25f * lo[t * stride + id]); sycl::group_barrier(it.get_group());
             { const int s = me / 8, r = me % 8;
-                const uint8_t* u = up + size_t((s * E + at) / 16 + r) * UNIT; const auto* sc = reinterpret_cast<const sycl::half*>(u); const auto* pl = reinterpret_cast<const uint32_t*>(u + 256); float g = 0;
-                for (int j = 0; j < 8; j++) { float a = 0;
-                    _Pragma("unroll") for (int k = 0; k < 8; k++) { const uint32_t w = pl[(j * 8 + k) * 16 + ln]; const int c = j * 32 + k * 4;
+                const uint8_t* u = up + size_t((s * E + at) / 16 + r) * UNITS * UNIT; float g = 0;
+                for (int c0 = 0; c0 < LOW; c0 += 32) { float a = 0; const int j = c0 / 32 % 8; const auto* sc = reinterpret_cast<const sycl::half*>(u + c0 / 256 * UNIT); const auto* pl = reinterpret_cast<const uint32_t*>(u + c0 / 256 * UNIT + 256);
+                    _Pragma("unroll") for (int k = 0; k < 8; k++) { const uint32_t w = pl[(j * 8 + k) * 16 + ln]; const int c = c0 + k * 4;
                         a += float(int8_t(w)) * act[c] + float(int8_t(w >> 8)) * act[c + 1] + float(int8_t(w >> 16)) * act[c + 2] + float(int8_t(w >> 24)) * act[c + 3]; }
                     g += float(sc[j * 16 + ln]) * a; }
                 const size_t p = t * R + s * E + at + r * 16 + ln; part[(s * 8 + r) * 16 + ln] = 0.25f * xn[p] * sigmoid(g); }
@@ -80,7 +84,7 @@ inline void mtp_in(sycl::queue& q, int n, const float* emb, const float* h, cons
         const float *e = emb + t * E, *hs = h + t * R + (each ? s * E : 0); const int hn = each ? E : R; float ae = 0, ah = 0;
         for (int i = id; i < E; i += 512) ae += e[i] * e[i]; for (int i = id; i < hn; i += 512) ah += hs[i] * hs[i];
         ae = sycl::reduce_over_group(it.get_group(), ae, sycl::plus<float>()); ah = sycl::reduce_over_group(it.get_group(), ah, sycl::plus<float>());
-        const float fe = sycl::rsqrt(ae / E + eps), fh = sycl::rsqrt(ah / hn + eps); const int c = (b % 16) * 128; float v[8];
+        const float fe = sycl::rsqrt(ae / E + eps), fh = sycl::rsqrt(ah / hn + eps); const int c = (b % 16) * 128; float v[8]; static_assert(E == 2048 || E == 2560);  // 2560: no kernel, the loader refuses an MTP layer
         if (b < 16) { _Pragma("unroll") for (int r = 0; r < 8; r++) { const int i = c + r * 16 + ln; v[r] = e[i] * fe * we[i]; } }
         else { _Pragma("unroll") for (int r = 0; r < 8; r++) { const int i = s * E + c + r * 16 + ln; v[r] = h[t * R + i] * fh * wh[i]; } }
         m_quant<2 * E>(sg, ln, v, row, b, o);
@@ -88,9 +92,9 @@ inline void mtp_in(sycl::queue& q, int n, const float* emb, const float* h, cons
 }
 // SiLU(gate) * up of the shared expert, scaled by its own gate.
 inline void shared_act(sycl::queue& q, int n, const float* g, const float* u, const float* w, const float* x, ActM o) {
-    q.parallel_for(sycl::nd_range<1>(size_t(n) * FF / 8, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-        auto sg = it.get_sub_group(); const size_t id = it.get_group_linear_id(), t = id / (FF / 128); float a = 0, v[8]; for (int i = 0; i < E; i += 128) { const auto wv = blk<float, 8>(sg, w + i), xv = blk<float, 8>(sg, x + t * E + i); _Pragma("unroll") for (int j = 0; j < 8; j++) a += wv[j] * xv[j]; }
-        const float gain = sigmoid(sum_sg(sg, a)); _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] = gain * silu(blk1(sg, g + id * 128 + r * 16)) * blk1(sg, u + id * 128 + r * 16); m_quant<FF>(sg, int(sg.get_local_linear_id()), v, t, int(id % (FF / 128)), o); });
+    q.parallel_for(sycl::nd_range<1>(size_t(n) * FFP / 8, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        auto sg = it.get_sub_group(); const size_t id = it.get_group_linear_id(), t = id / (FFP / 128), at = t * FF + id % (FFP / 128) * 128; const bool real = id % (FFP / 128) < FF / 128; float a = 0, v[8]; for (int i = 0; i < E; i += 128) { const auto wv = blk<float, 8>(sg, w + i), xv = blk<float, 8>(sg, x + t * E + i); _Pragma("unroll") for (int j = 0; j < 8; j++) a += wv[j] * xv[j]; }
+        const float gain = sigmoid(sum_sg(sg, a)); _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] = real ? gain * silu(blk1(sg, g + at + r * 16)) * blk1(sg, u + at + r * 16) : 0.0f; m_quant<FFP>(sg, int(sg.get_local_linear_id()), v, t, int(id % (FFP / 128)), o); });
 }
 
 // ---- Sparse attention
@@ -171,7 +175,7 @@ inline void gram_gate(sycl::queue& q, int n, const Step<ROT>* st, float* x, cons
         auto sg = it.get_sub_group(); const int g = sg.get_group_linear_id(), s = int(it.get_group_linear_id() % S), at = s * E + g * 256; const size_t t = it.get_group_linear_id() / S; float xv[16], v[16]; sycl::float4 a(0.0f);
         _Pragma("unroll") for (int r = 0; r < 16; r++) { const int i = at + r * 16; const float k = blk1(sg, key + t * R + i); xv[r] = blk1(sg, x + t * R + i); v[r] = blk1(sg, value + t * E + g * 256 + r * 16); a += sycl::float4(k * k, xv[r] * xv[r], v[r] * v[r], k * blk1(sg, wk + i) * xv[r] * blk1(sg, wq + i)); }
         const auto wg = it.get_group(); const float kk = sycl::reduce_over_group(wg, a[0], sycl::plus<float>()), xx = sycl::reduce_over_group(wg, a[1], sycl::plus<float>()), vv = sycl::reduce_over_group(wg, a[2], sycl::plus<float>()), kx = sycl::reduce_over_group(wg, a[3], sycl::plus<float>());
-        const float d = kx * sycl::rsqrt(kk / E + eps) * sycl::rsqrt(xx / E + eps) * 0.022097086912079608f, m = sycl::sqrt(sycl::fmax(sycl::fabs(d), 1e-6f)), gate = sigmoid(d < 0 ? -m : d > 0 ? m : 0.0f), f = sycl::rsqrt(gate * gate * vv / E + eps); float* o = rows.at(st[t].pos);
+        const float d = kx * sycl::rsqrt(kk / E + eps) * sycl::rsqrt(xx / E + eps) * (E == 2048 ? 0.022097086912079608f : 0.019764235376052371f), m = sycl::sqrt(sycl::fmax(sycl::fabs(d), 1e-6f)), gate = sigmoid(d < 0 ? -m : d > 0 ? m : 0.0f), f = sycl::rsqrt(gate * gate * vv / E + eps); float* o = rows.at(st[t].pos);
         _Pragma("unroll") for (int r = 0; r < 16; r++) { const float y = gate * v[r]; put(sg, x + t * R + at + r * 16, xv[r] + y); put(sg, o + at + r * 16, y * f * blk1(sg, wc + at + r * 16)); } });
 }
 // Each channel: a convolution over this token and those 3, 6 and 9 before it.

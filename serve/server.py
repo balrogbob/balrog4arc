@@ -138,6 +138,9 @@ journal = Journal()
 
 # ---------------------------------------------------------------- the engine process
 
+def too_slow(args): return f"the model was still loading after {args.load_timeout:g} minutes, so it was stopped. A slow drive or a large model can need more: start the server with --load-timeout MINUTES, or set load_timeout for this model in models.json (0: no limit)"
+
+
 class Engine:
     def __init__(self, args):
         self.args, self.lock, self.name = args, threading.RLock(), args.name or pathlib.Path(args.model).stem
@@ -149,6 +152,7 @@ class Engine:
         self.write_total, self.read_rate = 0, 0.0  # tokens written so far; speed of the latest batch read
         self.started, self.template, self.ink, self.efforts, self.mistral = 0.0, None, False, False, False
         self.resume = 0.0  # load the conversations saved since this time when it starts next
+        self.late = None  # a process that was stopped for loading too long
         self.takes = {"image"} if args.mmproj else set()  # what it understands without the omni model's help
 
     def command(self):
@@ -183,6 +187,16 @@ class Engine:
             journal(self.name, "loading, process", self.proc.pid)
             threading.Thread(target=self.hear, args=(self.proc,), daemon=True).start()
             threading.Thread(target=self.errors, args=(self.proc,), daemon=True).start()
+            if self.args.load_timeout > 0: threading.Thread(target=self.hurry, args=(self.proc,), daemon=True).start()
+
+    def hurry(self, p):
+        """Ends an engine that is still loading after --load-timeout minutes."""
+        try: p.wait(self.args.load_timeout * 60)
+        except subprocess.TimeoutExpired:
+            with self.lock:
+                if self.proc is not p or self.state != "loading": return
+                self.late = p
+            p.kill()
 
     def stop(self, hold=False):
         """Unloads the model. Returns when its memory is free; saving long conversations first can take a while."""
@@ -238,7 +252,7 @@ class Engine:
             elif ev == "status": self.status, self.fitted = m, m["vram_gib"]
             elif ev == "fatal": why = bytes.fromhex(m["hex"]).decode("utf8", "replace"); continue  # the waiting request hears of it below
             if q := self.live.get(m.get("id")): q.put(m)
-        self.ended(p, why)
+        self.ended(p, too_slow(self.args) if self.late is p else why)
 
     def ended(self, p, why):
         code = p.wait()
@@ -356,8 +370,8 @@ class Guest(Engine):
         threading.Thread(target=lambda: [None for _ in p.stdout], daemon=True).start()
         why = ""
         while p.poll() is None and self.state == "loading":
-            if time.time() - self.started > 180:
-                why = "llama-server did not get ready in 3 minutes"
+            if 0 < self.args.load_timeout * 60 < time.time() - self.started:
+                why = too_slow(self.args)
                 p.kill()
                 break
             try:
@@ -805,7 +819,7 @@ class App:
             try: self.auto_restart = json.loads(self.saved.read_text("utf8")).get("auto_restart") is True
             except (OSError, ValueError, AttributeError): self.auto_restart = False
         self.space = workspace.Workspace(args.workspace, pathlib.Path(args.keep_dir or HERE.parent / "cache") / "undo", args.skills) if args.workspace else None
-        self.omni = omni.Omni(args.llama_server, args.omni, args.omni_mmproj, args.omni_device, free=self.sensors.free_gib) if args.omni else None
+        self.omni = omni.Omni(args.llama_server, args.omni, args.omni_mmproj, args.omni_device, free=self.sensors.free_gib, load_minutes=args.load_timeout) if args.omni else None
         threading.Thread(target=self.sample, daemon=True).start()
 
     def pick(self, name):
@@ -1395,7 +1409,7 @@ def read_models(a):
         rows = listed["models"]
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.llama_server, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision", "server")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
-    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "image_tokens": "image_tokens", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes"}
+    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "image_tokens": "image_tokens", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
@@ -1441,6 +1455,7 @@ def main():
     o("--kv", default="int8", help="cache format (default int8)")
     o("--kv-in-vram", type=int, default=0, help="tokens of cache to keep in VRAM (default: all)")
     o("--vram-gib", type=float, default=0, help="cap VRAM use")
+    o("--load-timeout", type=float, default=10, help="minutes a model may take to load before it is stopped (default 10, 0: no limit). A large model on a slow drive can need more")
     o("--checkpoints", type=int, default=16, help="points a conversation can go back to without reading it again, in system RAM (default 16)")
     o("--park-gib", type=float, default=8, help="system RAM for conversations put aside while another runs (default 8)")
     o("--keep-gib", type=float, help="disk space for conversations saved when a model is unloaded or the server closes (default 8, 0: none)")

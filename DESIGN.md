@@ -224,6 +224,9 @@ the loop. Its 129,006 tokens are matched to Bonsai's 248,320 by text. Its weight
 allocation may not exceed 1 GiB here. A round costs about 10 ms to draft and 45 ms to check, against 33 ms for a plain token, so a round has to
 get about 0.7 drafts right to pay. The engine keeps a running average and rests for 24 tokens when it falls below that.
 
+**On the CPU:** src/cpu_kernels.hpp has matrix products for 11 formats, adapted in part from ik_llama.cpp and checked by src/bench_cpu.cpp
+(AVX2, and VNNI where the CPU has it). No model uses them yet; they are meant for running models without a GPU.
+
 **CPU experts, an option to test:** ik_llama.cpp has AVX2 kernels for our expert formats. An expert read from RAM costs the GPU
 90-150 us, and a handoff to the CPU about 50 us. With the profile only 3-16 such reads remain per token, so the gain is
 small for Qwen3.6 at short context. It matters more when a long context pushes thousands of experts out.

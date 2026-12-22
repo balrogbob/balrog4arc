@@ -87,9 +87,14 @@ DATA
       Letter, mark, number and letter case ranges generated from the Unicode Character Database by way of Python's unicodedata.
       Unicode License v3, https://www.unicode.org/license.txt
 
+  src/cpu_kernels.hpp, src/cpu_kernels.inl
+      Matrix products on the CPU. The way rows are laid together and multiplied for IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS, IQ4_NL and Q2_0, adapted from
+      ik_llama.cpp (iqk_gemm_iquants.cpp, iqk_gemm_kquants.cpp, iqk_gemm_legacy_quants.cpp, iqk_quantize.cpp; commit 91cf0da of 2026-12-21).
+      Copyright (C) 2024-2025 Iwan Kawrakow. MIT (LICENSE-ik_llama.txt), https://github.com/ikawrakow/ik_llama.cpp
+      The other formats there (Q4_0, Q8_0, Q4_K, Q5_K, Q6_K) are written for balrog4arc in the same manner.
+
 LOOKED AT, NOTHING USED YET
 
-  ik_llama.cpp, MIT            https://github.com/ikawrakow/ik_llama.cpp   fast CPU expert kernels
   Oceanus (llama.cpp fork)     https://github.com/RaymondHuang210129/llama.cpp-adaptive-kv-streaming
                                KV cache streaming for full attention (license to be checked before any use)
 

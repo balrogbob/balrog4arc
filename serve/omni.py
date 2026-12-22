@@ -54,7 +54,8 @@ def ffmpeg(*a, timeout=120):
 
 
 class Omni:
-    def __init__(self, server, model, mmproj, device="auto", vram_gib=3.0, threads=6, free=lambda: 0):
+    def __init__(self, server, model, mmproj, device="auto", vram_gib=3.0, threads=6, free=lambda: 0, load_minutes=10):
+        self.load_s = load_minutes * 60 or float("inf")
         self.server, self.model, self.mmproj, self.device, self.vram_gib, self.threads, self.free = server, model, mmproj, device, vram_gib, threads, free
         self.proc, self.port, self.where, self.lock = None, 0, "", threading.RLock()
         self.notes, self.tail = collections.OrderedDict(), collections.deque(maxlen=40)  # notes: what was seen and heard, so that a later turn gets the same words
@@ -77,7 +78,7 @@ class Omni:
             except OSError as x: raise OmniError(f"the omni model's server does not start: {x}")
             self.job = tie(self.proc)  # an earlier job has no process left
             threading.Thread(target=self.listen, args=(self.proc,), daemon=True).start()
-            while self.running() and time.time() - t0 < 120:
+            while self.running() and time.time() - t0 < self.load_s:
                 try:
                     urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=2).close()
                     print(f"omni model ready on the {self.where} in {time.time() - t0:.1f} s", file=sys.stderr, flush=True)

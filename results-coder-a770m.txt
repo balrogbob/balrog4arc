@@ -1,0 +1,45 @@
+Qwen3.8 Coder (Qwen3.8 Flash Next with half of its experts pruned; GSQ-RCO IQ1_M, 29.6 GB plus a 28.8 GB n-gram table) on an Arc A770M 16 GB,
+64 GB of RAM, 25 W CPU limit, 2026-12-21. Module qwen3.8-coder: 48 layers of 256 experts (10 used) of 2560 x 640, kernels in src/kernels_wide.hpp.
+No drafter. Experts placed by profiles/qwen3.8-coder.bin (16,651 tokens of source code counted twice, 14,824 of README prose once).
+
+Kernels against CPU arithmetic (bench_wide, 4 format pairs: IQ3_XXS, IQ2_S, IQ3_S, IQ4_XS gate/up with IQ4_NL or Q2_0 down), relative error:
+  one token 1.3e-07 against the CPU on the same int8 values; 2 to 8 tokens grouped 0.0011-0.0023; batches of 64 tokens 0.0025-0.0032; router 2e-07
+  one token, all experts in VRAM: 108-185 us a layer
+
+Where the experts are, 8K context: VRAM 13.88 GiB (runtime 0.73, dense 3.57, experts 9.58), about 7,080 of 12,288 experts in RAM (pinned, about 14 GB).
+At 131,072 tokens of context the cache takes 1.5 GiB more and about 7,160 experts are in RAM.
+
+Experts change places as the text goes (B4A_SWAPS, default 32 a token): each has a score that halves in 64 tokens and starts from the profile, and
+after each token the best ones in RAM are copied over the least used ones of the same size in VRAM. Every expert keeps a copy in RAM for that:
+23.4 GiB pinned, and about 14 GB of the PC's 76 GB of commit were left with everything loaded.
+On recorded answers (300 tokens, 5,200 places), simulated reads from RAM per token, of 480 uses:
+                                                      code      story
+  fixed places, by the profile                         159       378
+  least recently used gives way, no fixed places        30        33
+  the policy above                                  35 + 17   37 + 18   (reads + moves)
+In the engine, one answer of 300 tokens from a cold start: 60 reads and 23 moves a token.
+
+Writing 300 tokens, greedy                              code      prose     tok/s
+  fixed places, no profile, 4K context                   9.3      not run
+  fixed places, by the profile, 8K                   12.3-13.3    7.8
+  moving experts, 8K                                    19.3      not run
+  moving experts, server, 131K, right after loading  18.1-19.1   19.2
+  the same after an hour of tests                    15.5-16.1  15.7-15.9
+  at a depth of 35,040 tokens: fixed / moving        12.5/16.5   7.0/16.9
+
+Bus: this card reads pinned RAM at 11.3 GB/s with its copy engine, at 7-9 GB/s from kernels (src/diag_pcie.cpp). The expert kernels reach about 8.
+
+A pass of 2 to 8 tokens reads each expert once, for all of them (plan, gate_up_few, down_few): 330-600 us a layer with all experts in VRAM, whatever
+the number of tokens; one token takes 119-181 us. A 32-token prompt: 24.5 tok/s, one token at a time 9.8.
+
+Reading, batches of 1024: 1,079 tokens 150 tok/s; 14,824 tokens 184 tok/s; 16,651 tokens of code 194 tok/s (before experts moved);
+9,196 tokens through the server 159 tok/s (after).
+Through the server, 131K context: API tests all pass. Recall of 20 hidden numbers after 35,040 tokens: 20 of 20, 1.7 s a question (4.7 before).
+
+Three driver resets (Display 4101, DEVICE_LOST), all in the first version of the kernels for 2 to 8 tokens, which launched up to 32,000 short threads
+each: a long prompt read 8 tokens at a time, a 23-token request, and bench_wide with every expert in VRAM. Those kernels are gone. The grouped ones
+use up to 3,200 longer threads; bench_wide, the API tests, two recall tests and the runs above went through without a reset.
+
+Loading: 29.6 GB from an SSD in a USB enclosure at about 66 MB/s took 7.5 minutes. With a copy of every expert in RAM there is no
+room left for the file in Windows' cache, so each start reads it from the drive again (without: 20 s). The n-gram table is read into free RAM in the background when the drive is slow
+and 32 GB are free (B4A_GRAM_WARM=0 turns it off); with moving experts they are not, on 64 GB.

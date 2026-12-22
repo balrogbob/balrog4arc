@@ -1,7 +1,7 @@
 @echo off
 rem Mistral 5 Nano Concise (Q4_K_M, 512 experts per layer, 53 GB) with the settings that work best on a 16 GB Arc A770M (results-mistral-a770m.txt):
 rem   the experts that do not fit on the card wait in system RAM: about 48 GB must be free, so close other large programs first.
-rem   Loading goes on in the background after the start. Until it ends (13 minutes from a USB hard drive), answers can take minutes.
+rem   Loading goes on in the background after the start. Until it ends (13 minutes from an SSD in a USB enclosure that gave about 66 MB/s), answers can take minutes.
 rem The model paths come from local-paths.bat. Extra options can follow, for example: start-mistral-5-nano.bat --port 9000 --no-open
 setlocal
 if not exist "%~dp0local-paths.bat" (

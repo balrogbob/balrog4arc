@@ -118,15 +118,21 @@ def qwen4(path, name, kv, T, g, mtp):
     """Qwen4: experts as in Qwen3.5, everything else in any mix of formats. The n-gram table is in the file, or in one of its own.
     mtp: a file whose MTP layer should work with this model too."""
     layers, kinds, gu, dn, problems = g('block_count') - g('nextn_predict_layers', 0), set(), set(), set(), []
-    want = {'hyper_connection.count': 4, 'hyper_connection.low_rank': 256, 'attention.indexer.head_count': 4, 'attention.indexer.key_length': 128, 'attention.indexer.top_k': 2048, 'ple.ngram_size': 3, 'ple.conv_kernel': 4, 'embedding_length': 2048}
+    big = g('embedding_length') == 2560  # Qwen3.8 Flash Next and its Coder: experts of 2560 x 640 (kernels_wide.hpp)
+    want = {'hyper_connection.count': 4, 'hyper_connection.low_rank': 320 if big else 256, 'expert_feed_forward_length': 640 if big else 512, 'expert_shared_feed_forward_length': 640 if big else 512, 'attention.indexer.head_count': 4, 'attention.indexer.key_length': 128, 'attention.indexer.top_k': 2048, 'ple.ngram_size': 3, 'ple.conv_kernel': 4, 'embedding_length': 2560 if big else 2048}
     problems += [f'{k} is {g(k)}, not {v}' for k, v in want.items() if g(k) != v]; gram = g('ple.layers')
+    if big and mtp: problems.append('an MTP layer: no kernels for it at this width')
     if len(gram) != 1: problems.append('more than one layer with n-gram memory')
     extra = {n: v for n, v in read_header(mtp)[1].items() if n.startswith(f'blk.{layers}.')} if mtp else {}
     if mtp and not extra: sys.exit(f'{mtp}: no MTP layer {layers}')
     for n, (t, d) in list(T.items()) + list(extra.items()):
         if n in ('token_embd.weight', 'per_layer_token_embd.weight') or n.startswith('blk.') and int(n.split('.')[1]) >= layers + 1 or n.endswith(('ssm_beta_alpha.weight', 'ple_conv1d.weight')): continue  # the MTP layer blk.<layers> counts: --mtp can draft with it
+        if big and ('_exps.' in n or n.endswith(('_inject.weight', 'ffn_gate_inp.weight', 'ffn_down_shexp.weight')) or len(d) == 1 or 'ssm_alpha' in n or 'ssm_beta' in n or 'ssm_conv1d' in n):  # packed or unpacked when loading
+            if '_exps.' in n: (dn if 'down' in n else gu).add(t) if t in ((20, 42) if 'down' in n else (18, 21, 22, 23)) else problems.append(f'{n}: {FMT.get(t, t)}')
+            if 'down_shexp' in n: kinds.add(8)
+            continue
         if '_exps.' in n: (dn if 'down' in n else gu).add(t) if t in DENSE | IQ else problems.append(f'{n}: {FMT.get(t, t)}')
-        elif len(d) == 2 and d[0] % 256 == 0 and (t in MIXED or t in AS_Q8 or n.endswith('_down_inject.weight')): kinds.add(t if t in MIXED else 8)
+        elif len(d) == 2 and (d[0] % 256 == 0 or big) and (t in MIXED or t in AS_Q8 or n.endswith('_down_inject.weight')): kinds.add(t if t in MIXED and d[0] % 256 == 0 else 8)  # big: narrower ones are padded with zeros, as Q8_0
         elif t != 0: problems.append(f'{n}: {FMT.get(t, t)} {d}')
     if problems: sys.exit('No kernels for:\n  ' + '\n  '.join(problems[:20]))
     dims = dict(LAYERS=layers, EMBD=g('embedding_length'), VOCAB=T['token_embd.weight'][1][1], HEADS=g('attention.head_count'), KV_HEADS=g('attention.head_count_kv'), HEAD_DIM=g('attention.key_length'), ROPE_DIM=g('rope.dimension_count'),
@@ -135,13 +141,15 @@ def qwen4(path, name, kv, T, g, mtp):
     row = lambda k: '{' + ', '.join(f'{v}ull' for v in g(k)) + '}'; lst = lambda c, e, s, names: f'List<' + ', '.join(f'{c}<{e}::{names[t]}>' for t in sorted(s)) + '>;'
     lists = ['    // The n-gram table: how a token and those before it choose its rows.', f'    static constexpr unsigned long long GRAM_MUL[3] = {row("ple.layer_multipliers")},', f'        GRAM_SIZE[{dims["GRAM_HEADS"]}] = {row("ple.head_vocab_sizes")},', f'        GRAM_OFFSET[{dims["GRAM_HEADS"]}] = {row("ple.head_offsets")};',
              '    // Matrix formats, then those of the experts.', '    using Mixed = ' + lst('MFmtC', 'MFmt', kinds, MIXED), '    using Dense = List<>;']
-    for nm, s in (('GateUp', gu), ('Down', dn)): lists += [f'    using {nm}IQ = ' + lst('FmtC', 'Fmt', s & IQ, FMT), f'    using {nm}K = ' + lst('DFmtC', 'DFmt', s & DENSE, FMT)]
-    write(path, name, 'qwen4exp', signature(T), dims, g, lists, window=8)
+    if big: lists += ['    using WideGateUp = ' + lst('MFmtC', 'MFmt', gu, MIXED), '    using WideDown = ' + lst('DownC', 'wide::Down', dn, {20: 'IQ4_NL', 42: 'Q2_0'})]
+    else:
+      for nm, s in (('GateUp', gu), ('Down', dn)): lists += [f'    using {nm}IQ = ' + lst('FmtC', 'Fmt', s & IQ, FMT), f'    using {nm}K = ' + lst('DFmtC', 'DFmt', s & DENSE, FMT)]
+    write(path, name, 'qwen4exp', signature(T), dims, g, lists, window=8, widths=f"{dims['EMBD']}, {g('hyper_connection.low_rank')}, {dims['FF']}" if big else None)
     print(f'{name}: {layers} layers, {len(kinds)} matrix formats, {len(gu)} gate/up and {len(dn)} down expert formats, signature {signature(T)}')
 
 
-def write(path, name, arch, sig, dims, g, lists, window=None, engine=None):
-    out = [f'// Generated by tools/make_module.py from {os.path.basename(path)}. Do not edit.', '#pragma once'] + ([f'#define B4A_WINDOW {window}  // most tokens per pass'] if window else []) + ([f'#define B4A_ENGINE "{engine}"'] if engine else []) + ['#include "../../src/module_lists.hpp"', '', 'namespace b4a {', 'struct Config {',
+def write(path, name, arch, sig, dims, g, lists, window=None, engine=None, widths=None):
+    out = [f'// Generated by tools/make_module.py from {os.path.basename(path)}. Do not edit.', '#pragma once'] + ([f'#define B4A_WINDOW {window}  // most tokens per pass'] if window else []) + ([f'#define B4A_Q4_WIDTHS {widths}'] if widths else []) + ([f'#define B4A_ENGINE "{engine}"'] if engine else []) + ['#include "../../src/module_lists.hpp"', '', 'namespace b4a {', 'struct Config {',
            f'    static constexpr const char *name = "{name}", *arch = "{arch}", *signature = "{sig}";',
            '    static constexpr int ' + ', '.join(f'{k} = {v}' for k, v in dims.items()) + ';',
            f'    static constexpr float ROPE_BASE = {float(g("rope.freq_base", 0))}f, EPS = {g("attention.layer_norm_rms_epsilon"):.9g}f;'] + lists + ['};', '} // namespace b4a', '']

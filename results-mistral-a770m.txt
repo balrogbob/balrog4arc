@@ -4,8 +4,8 @@ Mistral 5 Nano Concise (Q4_K_M, 53 GB in two files) with its own MTP layer, on a
 Where the 14,848 experts are: 1,471 stay in VRAM, 1,797 places in VRAM take guests (the longest unused gives way), 13,377 are in RAM (41.6 GiB: 25.4 pinned,
 6.1 ordinary, 10.1 through Windows' file cache). 73% of the choices were found in VRAM, 0.22 ms for each other one. About 48 GB of RAM must be free at the start.
 
-Loading from an external USB hard drive: ready after 2.5 minutes, the rest of the experts in the background for another 13.5 minutes.
-A question asked in that time waits for the experts it needs: the first answer took 15 minutes when asked at once. An SSD was not tried.
+Loading from an SSD in a USB enclosure (about 66 MB/s through its bridge chip and a hub): ready after 2.5 minutes, the rest of the experts in the background for another 13.5 minutes.
+A question asked in that time waits for the experts it needs: the first answer took 15 minutes when asked at once. A faster drive was not tried.
 
 Against an independent NumPy run (51 tokens): each of the 40 layers agrees, typically to 1 to 10%; the next token is the same.
 The choice of 2,048 positions was checked by itself against a sort (src/test_choose.cpp): 54 of 54 cases, 100 to 65,000 positions.

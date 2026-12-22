@@ -1,6 +1,6 @@
 // Compile-time kernel lists. A module instantiates only what its config.hpp names.
 #pragma once
-#include "mixed_format.hpp"
+#include "kernels_wide.hpp"
 
 namespace b4a {
 template <class... T> struct List {};
@@ -8,6 +8,7 @@ template <DFmt F_, int K_, int N_> struct DenseK { static constexpr DFmt F = F_;
 template <int K_, int N_> struct TernK { static constexpr int K = K_, N = N_; };  // 2-bit ternary matrix
 template <Fmt F_> struct FmtC { static constexpr Fmt F = F_; };
 template <MFmt F_> struct MFmtC { static constexpr MFmt F = F_; };
+template <wide::Down D_> struct DownC { static constexpr wide::Down D = D_; };
 template <DFmt F_> struct DFmtC { static constexpr DFmt F = F_; };
 
 constexpr uint32_t ggml_type(DFmt f) { switch (f) { case DFmt::Q8_0: return 8; case DFmt::Q3_K: return 11; case DFmt::Q4_K: return 12; case DFmt::Q5_K: return 13; case DFmt::Q6_K: return 14; default: return 23; } }
