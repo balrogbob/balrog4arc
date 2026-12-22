@@ -16,6 +16,7 @@
   <nav class="tabs" role="tablist" aria-label="Views">
     <button role="tab" id="tab-chat" aria-controls="chat" aria-selected="true">Chat</button>
     <button role="tab" id="tab-monitor" aria-controls="monitor" aria-selected="false">Monitor</button>
+    <button role="tab" id="tab-options" aria-controls="options" aria-selected="false">Model</button>
   </nav>
   <span class="grow"></span>
   <select class="btn" id="model" aria-label="Model" hidden></select>
@@ -100,6 +101,24 @@
     <section class="card"><h2>Connect a harness</h2><p>Any tool that speaks the OpenAI chat completions API can use this server.</p>
       <dl><dt>Base URL</dt><dd><code id="c-url"></code></dd><dt>Model</dt><dd><code id="c-model"></code></dd><dt>API key</dt><dd>Any text, unless the server was started with one</dd></dl></section>
   </div>
+</main>
+
+<main id="options" role="tabpanel" aria-labelledby="tab-options" hidden>
+  <form class="page narrow" id="o-form" novalidate>
+    <div><h1 id="o-model">–</h1><p class="muted" id="o-sub"></p></div>
+    <p class="error-text" id="o-error" role="alert" hidden></p>
+    <div id="o-groups" class="groups"></div>
+    <section class="card"><h2>Files</h2><dl id="o-files"></dl><p class="muted small">Paths are set in models.json and local-paths.bat, at the computer.</p></section>
+    <div class="actions">
+      <div class="row">
+        <button class="btn primary" id="o-reload" type="submit" disabled>Reload with new configuration</button>
+        <button class="btn" id="o-save" type="button" disabled>Save for the next load</button>
+        <span class="grow"></span>
+        <button class="btn" id="o-reset" type="button" disabled>Use suggested settings</button>
+      </div>
+      <p class="muted small" id="o-note" role="status"></p>
+    </div>
+  </form>
 </main>
 </body>
 </html>

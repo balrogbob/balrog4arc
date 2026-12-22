@@ -1,0 +1,127 @@
+KV cache formats, Qwen3.6-35B-A3B, Arc A770M, 2026-12-22.
+
+A. KL against llama.cpp (CPU, fp16 cache), three texts of 4,096 tokens
+int8      mean KL 0.009194, worst 0.93244 | same top token 95.82%
+int8/int4 mean KL 0.015077, worst 0.89745 | same top token 94.74%
+int4      mean KL 0.022480, worst 1.05461 | same top token 93.65%
+tq4       mean KL 0.014302, worst 0.89590 | same top token 95.13%
+tq4/tq3   mean KL 0.022220, worst 1.36951 | same top token 93.49%
+tq3       mean KL 0.029702, worst 1.19393 | same top token 92.10%
+tq4/tq2   mean KL 0.046859, worst 1.47726 | same top token 90.83%
+tq3/tq2   mean KL 0.053679, worst 1.26920 | same top token 90.10%
+tq2       mean KL 0.076508, worst 2.04509 | same top token 88.37%
+
+B. Speed with 261,000 blank rows cached, fixed experts, 96 tokens. before: one head per thread (B4A_TEAM=0). after: heads share each row
+int8      before 29.4 tok/s (33.98 ms each)
+int8      after  32.1 tok/s (31.16 ms each)
+int4      before 31.5 tok/s (31.78 ms each)
+int4      after  36.6 tok/s (27.29 ms each)
+tq4       before 21.1 tok/s (47.37 ms each)
+tq4       after  36.7 tok/s (27.22 ms each)
+tq3       after  39.4 tok/s (25.39 ms each)
+tq4/tq2   after  39.0 tok/s (25.62 ms each)
+tq2       after  43.5 tok/s (22.97 ms each)
+
+The same for other head layouts
+sensenova 100000 rows, int8, before 20.7 tok/s (48.35 ms each)
+sensenova 100000 rows, int8, after  20.7 tok/s (48.31 ms each)
+sensenova 100000 rows, tq4, before 17.9 tok/s (55.73 ms each)
+sensenova 100000 rows, tq4, after  20.8 tok/s (48.04 ms each)
+loop4     130000 rows, int8, 7 drafts, before 26.9 tok/s (37.23 ms each)
+loop4     130000 rows, int8, 7 drafts, after  51.3 tok/s (19.51 ms each)
+loop4     real text of 29,566 tokens, int8, 7 drafts, before 27.8 tok/s (35.93 ms each, same text)
+loop4     real text of 29,566 tokens, int8, 7 drafts, after  39.3 tok/s (25.47 ms each, same text)
+
+C. Recall of 48 facts after 247,122 tokens in a window of 262,144
+tq4/tq2   recall 48 of 48 (100%) ++++++++++++++++++++++++++++++++++++++++++++++++
+tq2       recall 48 of 48 (100%) ++++++++++++++++++++++++++++++++++++++++++++++++
+
+D. Attention alone, 131,072 rows of which 114,685 in use, one layer (bench_kv)
+16/2 int8 int8 1 tokens alike  | one head a thread  0.934 ms | shared  0.680 | 1.37 x | difference 0.0002
+16/2 int4 int4 1 tokens alike  | one head a thread  0.888 ms | shared  0.616 | 1.44 x | difference 0.0002
+16/2 tq4  tq4  1 tokens alike  | one head a thread  1.559 ms | shared  0.671 | 2.32 x | difference 0.00023
+16/2 int8 int8 4 tokens alike  | one head a thread  3.068 ms | shared  1.313 | 2.34 x | difference 0.0002
+16/2 int4 int4 4 tokens alike  | one head a thread  3.064 ms | shared  1.318 | 2.32 x | difference 0.0002
+16/2 tq4  tq4  4 tokens alike  | one head a thread  5.134 ms | shared  1.841 | 2.79 x | difference 0.00023
+16/2 int8 int8 1 tokens peaked | one head a thread  0.760 ms | shared  0.467 | 1.63 x | difference 0.00023
+16/2 int4 int4 1 tokens peaked | one head a thread  0.791 ms | shared  0.376 | 2.10 x | difference 0.00017
+16/2 tq4  tq4  1 tokens peaked | one head a thread  1.344 ms | shared  0.459 | 2.93 x | difference 0.00016
+16/2 int8 int8 4 tokens peaked | one head a thread  2.086 ms | shared  0.813 | 2.57 x | difference 0.00023
+16/2 int4 int4 4 tokens peaked | one head a thread  2.409 ms | shared  0.767 | 3.14 x | difference 0.00017
+16/2 tq4  tq4  4 tokens peaked | one head a thread  4.437 ms | shared  1.186 | 3.74 x | difference 0.00017
+24/2 int8 int8 1 tokens alike  | one head a thread  1.523 ms | shared  0.908 | 1.68 x | difference 0.0002
+24/2 int4 int4 1 tokens alike  | one head a thread  1.440 ms | shared  0.822 | 1.75 x | difference 0.0002
+24/2 tq4  tq4  1 tokens alike  | one head a thread  2.264 ms | shared  1.065 | 2.13 x | difference 0.00023
+24/2 int8 int8 4 tokens alike  | one head a thread  4.715 ms | shared  1.852 | 2.55 x | difference 0.0002
+24/2 int4 int4 4 tokens alike  | one head a thread  4.684 ms | shared  1.847 | 2.54 x | difference 0.0002
+24/2 tq4  tq4  4 tokens alike  | one head a thread  7.929 ms | shared  2.650 | 2.99 x | difference 0.00023
+24/2 int8 int8 1 tokens peaked | one head a thread  1.089 ms | shared  0.521 | 2.09 x | difference 0.00022
+24/2 int4 int4 1 tokens peaked | one head a thread  1.131 ms | shared  0.442 | 2.56 x | difference 0.00017
+24/2 tq4  tq4  1 tokens peaked | one head a thread  1.865 ms | shared  0.616 | 3.03 x | difference 0.00017
+24/2 int8 int8 4 tokens peaked | one head a thread  3.055 ms | shared  1.064 | 2.87 x | difference 0.00023
+24/2 int4 int4 4 tokens peaked | one head a thread  3.710 ms | shared  0.993 | 3.74 x | difference 0.00017
+24/2 tq4  tq4  4 tokens peaked | one head a thread  6.537 ms | shared  1.634 | 4.00 x | difference 0.00017
+24/4 int8 int8 1 tokens alike  | one head a thread  1.596 ms | shared  1.185 | 1.35 x | difference 0.0002
+24/4 int4 int4 1 tokens alike  | one head a thread  1.520 ms | shared  1.025 | 1.48 x | difference 0.0002
+24/4 tq4  tq4  1 tokens alike  | one head a thread  2.295 ms | shared  1.070 | 2.15 x | difference 0.00023
+24/4 int8 int8 4 tokens alike  | one head a thread  4.671 ms | shared  2.078 | 2.25 x | difference 0.0002
+24/4 int4 int4 4 tokens alike  | one head a thread  4.963 ms | shared  1.936 | 2.56 x | difference 0.0002
+24/4 tq4  tq4  4 tokens alike  | one head a thread  7.966 ms | shared  2.645 | 3.01 x | difference 0.00023
+24/4 int8 int8 1 tokens peaked | one head a thread  1.225 ms | shared  0.739 | 1.66 x | difference 0.00023
+24/4 int4 int4 1 tokens peaked | one head a thread  1.181 ms | shared  0.538 | 2.19 x | difference 0.00016
+24/4 tq4  tq4  1 tokens peaked | one head a thread  1.930 ms | shared  0.605 | 3.19 x | difference 0.00017
+24/4 int8 int8 4 tokens peaked | one head a thread  3.259 ms | shared  1.233 | 2.64 x | difference 0.00023
+24/4 int4 int4 4 tokens peaked | one head a thread  3.740 ms | shared  0.983 | 3.80 x | difference 0.00016
+24/4 tq4  tq4  4 tokens peaked | one head a thread  6.940 ms | shared  1.630 | 4.26 x | difference 0.00017
+16/4 int8 int8 1 tokens alike  | one head a thread  1.109 ms | shared  1.234 | 0.90 x | difference 0.0002
+16/4 int4 int4 1 tokens alike  | one head a thread  0.978 ms | shared  1.005 | 0.97 x | difference 0.0002
+16/4 tq4  tq4  1 tokens alike  | one head a thread  1.660 ms | shared  1.047 | 1.59 x | difference 0.00023
+16/4 int8 int8 4 tokens alike  | one head a thread  3.171 ms | shared  1.543 | 2.05 x | difference 0.0002
+16/4 int4 int4 4 tokens alike  | one head a thread  3.357 ms | shared  1.397 | 2.40 x | difference 0.0002
+16/4 tq4  tq4  4 tokens alike  | one head a thread  5.398 ms | shared  1.840 | 2.93 x | difference 0.00023
+16/4 int8 int8 1 tokens peaked | one head a thread  0.882 ms | shared  0.700 | 1.26 x | difference 0.00022
+16/4 int4 int4 1 tokens peaked | one head a thread  0.839 ms | shared  0.512 | 1.64 x | difference 0.00016
+16/4 tq4  tq4  1 tokens peaked | one head a thread  1.432 ms | shared  0.586 | 2.44 x | difference 0.00016
+16/4 int8 int8 4 tokens peaked | one head a thread  2.231 ms | shared  0.990 | 2.25 x | difference 0.00023
+16/4 int4 int4 4 tokens peaked | one head a thread  2.583 ms | shared  0.811 | 3.18 x | difference 0.00017
+16/4 tq4  tq4  4 tokens peaked | one head a thread  4.563 ms | shared  1.198 | 3.81 x | difference 0.00017
+16/2 int8 int4 2 tokens alike  | one head a thread  1.625 ms | shared  0.975 | 1.67 x | difference 0.0002
+16/2 tq3  tq3  2 tokens alike  | one head a thread  2.435 ms | shared  0.928 | 2.62 x | difference 0.00024
+16/2 tq2  tq2  2 tokens alike  | one head a thread  1.782 ms | shared  0.731 | 2.44 x | difference 0.00027
+16/2 tq4  tq2  2 tokens alike  | one head a thread  2.220 ms | shared  0.925 | 2.40 x | difference 0.00027
+16/2 tq3  tq2  2 tokens alike  | one head a thread  1.988 ms | shared  0.870 | 2.29 x | difference 0.00027
+16/2 tq4  tq3  2 tokens alike  | one head a thread  2.515 ms | shared  0.997 | 2.52 x | difference 0.00024
+16/2 tq3  tq3  1 tokens alike  | one head a thread  1.354 ms | shared  0.630 | 2.15 x | difference 0.00024
+16/2 tq2  tq2  1 tokens alike  | one head a thread  0.984 ms | shared  0.611 | 1.61 x | difference 0.00027
+24/4 tq4  tq4  8 tokens alike  | one head a thread 14.799 ms | shared  5.004 | 2.96 x | difference 0.00023
+16/2 int8 int4 2 tokens peaked | one head a thread  1.244 ms | shared  0.583 | 2.13 x | difference 0.00017
+16/2 tq3  tq3  2 tokens peaked | one head a thread  2.127 ms | shared  0.754 | 2.82 x | difference 0.00027
+16/2 tq2  tq2  2 tokens peaked | one head a thread  1.419 ms | shared  0.471 | 3.01 x | difference 0.00017
+16/2 tq4  tq2  2 tokens peaked | one head a thread  1.966 ms | shared  0.620 | 3.17 x | difference 0.00017
+16/2 tq3  tq2  2 tokens peaked | one head a thread  1.803 ms | shared  0.686 | 2.63 x | difference 0.00017
+16/2 tq4  tq3  2 tokens peaked | one head a thread  2.115 ms | shared  0.663 | 3.19 x | difference 0.00026
+16/2 tq3  tq3  1 tokens peaked | one head a thread  1.244 ms | shared  0.478 | 2.60 x | difference 0.00027
+16/2 tq2  tq2  1 tokens peaked | one head a thread  0.839 ms | shared  0.308 | 2.73 x | difference 0.00017
+24/4 tq4  tq4  8 tokens peaked | one head a thread 12.247 ms | shared  2.965 | 4.13 x | difference 0.00017
+faint tail, 0.05: 16/2 int8 int8 1 tokens alike  | one head a thread  0.979 ms | shared  0.661 | 1.48 x | difference 0.00022
+faint tail, 0.08: 16/2 int8 int8 1 tokens alike  | one head a thread  0.966 ms | shared  0.695 | 1.39 x | difference 0.00023
+faint tail, 0.10: 16/2 int8 int8 1 tokens alike  | one head a thread  0.951 ms | shared  0.681 | 1.40 x | difference 0.00022
+faint tail, 0.12: 16/2 int8 int8 1 tokens alike  | one head a thread  0.933 ms | shared  0.673 | 1.39 x | difference 0.00022
+faint tail, 0.15: 16/2 int8 int8 1 tokens alike  | one head a thread  0.931 ms | shared  0.412 | 2.26 x | difference 0.00022
+faint tail, 0.20: 16/2 int8 int8 1 tokens alike  | one head a thread  0.944 ms | shared  0.409 | 2.31 x | difference 0.00022
+all the same
+
+E. Prompt batches, 29,566 tokens
+QWEN36-1024 batches of 1024 at 1070.77 tok/s
+QWEN36-2048 batches of 2048 at 1256.76 tok/s
+QWEN36-4096 batches of 4096 at 1192.45 tok/s
+QWEN36-6144 batches of 6144 at 1166.70 tok/s
+QWEN36-8192 batches of 8192 at 1146.76 tok/s
+LOOP4-1024 batches of 1024 at 390.94 tok/s
+LOOP4-2048 batches of 2048 at 391.10 tok/s
+LOOP4-4096 batches of 4096 at 391.06 tok/s
+LOOP4-8192 batches of 8192 at 390.83 tok/s
+Models with many experts in system RAM, through the server, different texts of 10,948 and 11,875 tokens, n-gram table loaded:
+Qwen3.8 Coder      1024: 307.4, 310.2 tok/s   4096: 428.4, 441.9   8192: refused (one allocation of 1.67 GiB)
+Swift Flash Next   2048: 185.5, 207.5 tok/s   3072: 209.1, 226.1   4096: refused (one allocation of 1.01 GiB)
+Coder with 4096: recall 20 of 20 at 18,383 tokens, writing 16.0-16.2 tok/s there. Read while the table was still loading, Coder gave only 94-96 tok/s at either size.

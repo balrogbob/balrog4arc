@@ -11,12 +11,14 @@ theme(store.get("theme", matchMedia("(prefers-color-scheme: dark)").matches ? "d
 $("theme").onclick = () => { const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; theme(t); store.set("theme", t); };
 
 function tab(name) {
-  for (const t of ["chat", "monitor"]) { $(t).hidden = t !== name; $("tab-" + t).setAttribute("aria-selected", t === name); }
-  history.replaceState(null, "", name === "monitor" ? "/monitor" : "/");
+  for (const t of ["chat", "monitor", "options"]) { $(t).hidden = t !== name; $("tab-" + t).setAttribute("aria-selected", t === name); }
+  history.replaceState(null, "", { chat: "/", monitor: "/monitor", options: "/model" }[name]);
+  if (name === "options") options(true);
   if (name === "monitor" && state) monitor(); else if (name === "chat") $("input").focus();
 }
 $("tab-chat").onclick = () => tab("chat");
 $("tab-monitor").onclick = () => tab("monitor");
+$("tab-options").onclick = () => tab("options");
 
 const headers = () => ({ "Content-Type": "application/json", ...(settings.key ? { Authorization: "Bearer " + settings.key } : {}) });
 async function api(path, body, signal) {
@@ -322,6 +324,57 @@ function models() {
 }
 $("model").onchange = () => { store.set("model", $("model").value); $("model").blur(); poll(); };
 
+// Model tab: every setting of the chosen model. The server says which there are; this only draws them. What is typed stays until it is saved, or another model is chosen.
+let opt = null, optKey = "", optAsk = 0;
+const optValue = f => { const b = $("o-" + f.key); return f.kind === "switch" ? b.checked : f.kind === "choice" ? f.choices.find(c => String(c[0]) === b.value)?.[0] ?? null : b.value.trim() === "" ? null : b.valueAsNumber; };
+const same = (f, a, b) => (a ?? null) === (b ?? null);
+const optEdits = () => Object.fromEntries((opt?.fields || []).filter(f => !same(f, optValue(f), opt.values[f.key])).map(f => [f.key, optValue(f)]));
+const optShow = f => f.suggested === null ? f.empty || "none" : f.kind === "switch" ? (f.suggested ? "on" : "off") : f.kind === "choice" ? f.choices.find(c => c[0] === f.suggested)?.[1] ?? f.suggested : num(f.suggested) === "–" ? f.suggested : f.suggested.toLocaleString("en-US");
+async function options(fresh) {  // asks again when the tab opens, another model is chosen, or the model's state changes
+  if (!state) return; const id = wanted(), key = id + " " + (state.models.find(m => m.id === id)?.state || ""); if (!fresh && key === optKey) return optNotes();
+  const keep = opt?.model === id ? optEdits() : {}, ask = ++optAsk; optKey = key;
+  try { const o = await api("/api/model?model=" + encodeURIComponent(id)); if (ask !== optAsk) return; optDraw(o, keep); } catch (e) { optKey = ""; notice(e.message); }
+}
+function optDraw(o, keep) {
+  const focus = document.activeElement?.id; opt = o; $("o-model").textContent = o.model;
+  $("o-groups").replaceChildren(...[...new Set(o.fields.map(f => f.group))].map(g => {
+    const card = el("section", "card"); card.append(el("h2", "", g));
+    for (const f of o.fields.filter(x => x.group === g)) {
+      const row = el("div", "option"), label = el("label", "", f.label), v = f.key in keep ? keep[f.key] : o.values[f.key]; let b; label.htmlFor = "o-" + f.key;
+      if (f.kind === "choice") { b = el("select", "btn"); for (const [k, t] of f.choices) { const c = el("option", "", t); c.value = k; b.append(c); } b.value = String(v); }
+      else { b = el("input"); b.type = f.kind === "switch" ? "checkbox" : "number"; if (f.kind === "switch") b.checked = v; else { b.min = f.min; b.max = f.max; b.step = f.step; b.placeholder = f.empty || ""; b.value = v ?? ""; } }
+      b.id = "o-" + f.key; b.setAttribute("aria-describedby", "n-" + f.key); b.oninput = optNotes; const n = el("p", "muted small"); n.id = "n-" + f.key; row.append(label, b, n); card.append(row);
+    } return card;
+  }));
+  $("o-files").replaceChildren(...o.files.flatMap(([n, p]) => { const d = el("dd"); d.append(el("code", "", p)); return [el("dt", "", n), d]; }));
+  if (focus?.startsWith("o-")) $(focus)?.focus({ preventScroll: true }); optNotes();
+}
+function optBad(f) { const b = $("o-" + f.key), v = optValue(f); if (f.kind !== "number") return ""; if (b.validity.badInput) return "This is not a number."; if (v === null) return ""; return v < f.min || v > f.max || (f.whole && v % 1) ? "Give a " + (f.whole ? "whole " : "") + "number from " + num(f.min) + " to " + num(f.max) + "." : ""; }
+function optNotes() {
+  if (!opt || !state) return; const s = state, live = s.model === opt.model && s.state === "ready", mine = s.models.find(m => m.id === opt.model)?.state; let bad = false, off = false;
+  for (const f of opt.fields) {
+    const n = $("n-" + f.key), v = optValue(f), wrong = optBad(f), other = !same(f, v ?? f.suggested, f.suggested); bad ||= !!wrong; off ||= other; const say = [];
+    if (wrong) say.push(wrong); else {
+      if (f.key === "context") {
+        const c = v ?? f.suggested; if (opt.trained_context && c > opt.trained_context) say.push("The model was trained for " + num(opt.trained_context) + " tokens. Beyond that its positions are stretched, and it recalls the text less reliably.");
+        if (c > f.suggested) say.push(opt.spills ? "Longer than suggested: more of the model or of the cache may go to system RAM, and it gets slower." : "This model keeps its whole cache in video memory. If the context does not fit there, the model does not load."); }
+      if (f.help) say.push(f.help); if (other) say.push("Suggested: " + optShow(f) + "."); }
+    n.textContent = say.join(" "); n.classList.toggle("error-text", !!wrong); $("o-" + f.key).setAttribute("aria-invalid", !!wrong); }
+  const n = Object.keys(optEdits()).length, on = ["ready", "loading"].includes(mine), busy = mine === "unloading";
+  const st = s.status, split = live && typeof st.resident === "number" && st.resident < st.context;
+  $("o-sub").textContent = live ? "Loaded with " + num(s.context) + " tokens of context, " + (split ? num(st.resident) + " of them in video memory and " + num(st.context - st.resident) + " in system RAM, which is slower." : "all in video memory.") : { ready: "Loaded.", loading: "Loading…", unloading: "Unloading…", failed: "Stopped by an error.", stopped: "Not loaded." }[mine] || "";
+  $("o-error").hidden = mine !== "failed" || !opt.error; $("o-error").textContent = opt.error;
+  $("o-reload").textContent = on || busy ? "Reload with new configuration" : "Load with this configuration"; $("o-reload").disabled = bad || busy || (on && !n && !opt.pending); $("o-save").disabled = bad || !n; $("o-reset").disabled = !off;
+  $("o-note").textContent = bad ? "Correct the marked setting first." : n ? n + (n > 1 ? " changes" : " change") + " not saved yet." + (on ? " Reloading waits for the reply at work." : "") : opt.pending ? "Saved, but the model still runs with the earlier settings. Reload it to use these." : opt.changed.length ? "These are your own settings. They are kept when the server restarts." : "These are the suggested settings.";
+}
+async function optSave(reload) {
+  const edits = optEdits(); for (const id of ["o-reload", "o-save", "o-reset"]) $(id).disabled = true;
+  try { const o = await api("/api/model", { model: opt.model, options: edits, reload }); optDraw(o, {}); poll(); } catch (e) { notice(e.message); optNotes(); }
+}
+$("o-form").onsubmit = e => { e.preventDefault(); if (!$("o-reload").disabled) optSave(true); };
+$("o-save").onclick = () => optSave(false);
+$("o-reset").onclick = () => { for (const f of opt.fields) { const b = $("o-" + f.key); if (f.kind === "switch") b.checked = f.suggested; else b.value = f.suggested ?? ""; } optNotes(); };
+
 let pollTimer = 0, polling = false;
 async function poll() {
   if (polling) return; polling = true; clearTimeout(pollTimer);
@@ -331,10 +384,10 @@ async function poll() {
     const now = s.samples[s.samples.length - 1], r = s.requests.find(q => q.state === "writing" || q.state === "reading"); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models();
     $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) : "Writing, " + one(now.write)) + " tok/s" : "Ready";
     $("revive").checked = s.auto_restart; $("revive").disabled = false; $("spare").disabled = false; if (document.activeElement !== $("spare")) $("spare").value = s.reserve_ram ?? ""; $("cool").checked = s.max_temp > 0; $("cool").disabled = $("coolat").disabled = false; if (s.max_temp > 0 && document.activeElement !== $("coolat")) $("coolat").value = s.max_temp; { const w = s.samples.at(-1)?.pause_ms; $("cooling").textContent = w ? ` It is cooling now: ${w} ms after every step.` : ""; } $("again").disabled = $("off").disabled = s.leaving || s.state === "loading" || s.state === "unloading";
-    showNotice(); if (chat) meter(); if (!$("monitor").hidden) monitor();
+    showNotice(); if (chat) meter(); if (!$("monitor").hidden) monitor(); if (!$("options").hidden) options();
   } catch (e) { $("pill").dataset.state = "failed"; $("pill-text").textContent = "No connection"; notice(e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message); }
   polling = false; pollTimer = setTimeout(poll, document.hidden ? 5000 : 1000);
 }
 addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 addEventListener("resize", () => { if (state && !$("monitor").hidden) CHARTS.forEach(plot); });
-fresh(); if (location.pathname === "/monitor") tab("monitor"); poll(); tools(); $("s-key").addEventListener("change", tools);
+fresh(); if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/model") tab("options"); poll(); tools(); $("s-key").addEventListener("change", tools);

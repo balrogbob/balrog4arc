@@ -1,6 +1,6 @@
 // Runs a Qwen3.5-style hybrid model: with experts, or dense, with ternary or ordinary weights. Also Qwen4 (HYPER), whose own parts are in kernels_qwen4.hpp. 1 to WINDOW tokens per pass, optionally drafting with its MTP layer. Long prompts go through bulk(). C is the module's generated Config.
 #pragma once
-#include "kernels_batch.hpp"
+#include "kernels_team.hpp"
 #include "kernels_ternary.hpp"
 #include "kernels_mixed.hpp"
 #include "kernels_qwen4.hpp"
@@ -35,7 +35,7 @@ inline void embed_row(const DenseTensor& t, int id, float* out) {
 // The cache formats we build kernels for, largest first.
 struct KvPair { const char* name; KvQ k, v; };
 inline constexpr KvPair kKvPairs[] = {{"int8", KvQ::Int8, KvQ::Int8}, {"int8/int4", KvQ::Int8, KvQ::Int4}, {"int4", KvQ::Int4, KvQ::Int4}, {"tq4", KvQ::TQ4, KvQ::TQ4},
-                                      {"tq4/tq3", KvQ::TQ4, KvQ::TQ3}, {"tq3", KvQ::TQ3, KvQ::TQ3}, {"tq3/tq2", KvQ::TQ3, KvQ::TQ2}, {"tq2", KvQ::TQ2, KvQ::TQ2}};
+                                      {"tq4/tq3", KvQ::TQ4, KvQ::TQ3}, {"tq3", KvQ::TQ3, KvQ::TQ3}, {"tq4/tq2", KvQ::TQ4, KvQ::TQ2}, {"tq3/tq2", KvQ::TQ3, KvQ::TQ2}, {"tq2", KvQ::TQ2, KvQ::TQ2}};
 inline const KvPair& find_kv(const std::string& n) { for (auto& p : kKvPairs) if (n == p.name) return p; std::string all; for (auto& p : kKvPairs) all += std::string(all.empty() ? "" : ", ") + p.name; throw std::runtime_error("unknown KV cache format " + n + "; choose from " + all); }
 
 template <class C> class Engine {
@@ -90,6 +90,7 @@ template <class C> class Engine {
     enum Kind { Body, Head, MtpMain, MtpChain, MtpHead, KINDS };  // MtpMain reads the model's hidden states, MtpChain the layer's own
 
     sycl::queue q; std::unique_ptr<Flash> fl; std::vector<int> taps;  // a DFlash2 drafter, and the layers whose input it reads
+    float* ROOM = nullptr; size_t ROOM_N = 0;  // for attention over a long cache while writing: the memory of `b`, which is only in use while a prompt is read. B4A_TEAM=0: do without
     int ctx, resident; Model m; int pos = 0, rope_pos = 0, bucket = 0; double rope_scale = 1, rope_mix[C::ROPE_DIM / 2], rope_gain = 1; std::vector<int> part_of; std::string kv_text; std::vector<KvHalf> kcs, vcs; int8_t* QI; b4a::wide::Mid MID{}; b4a::wide::Few FEW{}; std::unique_ptr<Graph> graphs[KINDS][W + 1]; double record_s = 0;
     int accepted = 0, flip = 0, slot = 0, last_next = 0;                  // what the next pass must know about the last one
     struct { int n = 0, pos = 0, rope = 0, t[W] = {}; } prev;            // the last pass's real tokens: the MTP layer has not seen them yet
@@ -199,7 +200,7 @@ template <class C> class Engine {
         } else {
             mat<T>(blk_(l, "attn_q.weight"), TA, QG); mat<T>(blk_(l, "attn_k.weight"), TA, KI); mat<T>(blk_(l, "attn_v.weight"), TA, VI);
             with_kv(l, [&]<KvQ K, KvQ V> { attn_prepare<C::HEAD_DIM, C::HEADS, C::KV_HEADS, C::ROPE_DIM, K, V, T>(q, QG, KI, VI, w("attn_q_norm.weight"), w("attn_k_norm.weight"), C::EPS, st, QI, QS, kcs[l], vcs[l]);
-                attn_score<C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, T>(q, QI, QS, kcs[l], vcs[l], st, parts, runs, PM, PS, PV); attn_out<C::HEAD_DIM, C::HEADS, V, T, float*>(q, QG, st, parts, runs, PM, PS, PV, GO); });
+                attend<C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, T>(q, QG, QI, QS, kcs[l], vcs[l], st, bucket, parts, runs, PM, PS, PV, GO, ROOM, ROOM_N); });
         }
         plain(q, T, GO, sign<AD>(), TO); mat<T>(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), TO, Y1);
         enter(l, true, T, 0, x, Y1, S2, CF, TA, nullptr, nullptr); mat<T>(blk_(l, "ffn_gate.weight"), TA, G5); mat<T>(blk_(l, "ffn_up.weight"), TA, U5); swiglu(q, T, G5, U5, sign<C::FF>(), TD); mat<T>(blk_(l, "ffn_down.weight"), TD, Y1);
@@ -215,7 +216,7 @@ template <class C> class Engine {
         part("rates", 0, [&](int l) { tern_rates<E, T>(q, w(l, "ssm_alpha.weight"), w(l, "ssm_beta.weight"), C::V_HEADS, NF, AL, BE); }); part("conv", 0, [&](int l) { gdn_conv<C::STATE, C::K_HEADS, C::V_HEADS, T>(q, QK, hist(l), w(l, "ssm_conv1d.weight"), proj(l), C::EPS, win); });
         part("state", 0, [&](int l) { gdn_state<C::STATE, C::K_HEADS, C::V_HEADS, T>(q, proj(l), AL, w(l, "ssm_dt.bias"), w(l, "ssm_a"), BE, alpha_beta(l), state(l), O, win); }); part("recurrent out", 0, [&](int l) { tern_gdn_out<C::STATE, C::K_HEADS, C::V_HEADS, TERN>(q, O, Z, w(l, "ssm_norm.weight"), C::EPS, GO, T); });
         part("q", 1, matrix("attn_q.weight", TA, QG)); part("k, v", 1, [&](int l) { mat<T>(blk_(l, "attn_k.weight"), TA, KI); mat<T>(blk_(l, "attn_v.weight"), TA, VI); }); part("attention out", 1, matrix("attn_output.weight", TO, Y2));
-        part("attention", 1, [&](int l) { with_kv(l, [&]<KvQ K, KvQ V> { attn_prepare<C::HEAD_DIM, C::HEADS, C::KV_HEADS, C::ROPE_DIM, K, V, T>(q, QG, KI, VI, w(l, "attn_q_norm.weight"), w(l, "attn_k_norm.weight"), C::EPS, st, QI, QS, kcs[l], vcs[l]); attn_score<C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, T>(q, QI, QS, kcs[l], vcs[l], st, parts, runs, PM, PS, PV); attn_out<C::HEAD_DIM, C::HEADS, V, T, float*>(q, QG, st, parts, runs, PM, PS, PV, GO); }); });
+        part("attention", 1, [&](int l) { with_kv(l, [&]<KvQ K, KvQ V> { attn_prepare<C::HEAD_DIM, C::HEADS, C::KV_HEADS, C::ROPE_DIM, K, V, T>(q, QG, KI, VI, w(l, "attn_q_norm.weight"), w(l, "attn_k_norm.weight"), C::EPS, st, QI, QS, kcs[l], vcs[l]); attend<C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, T>(q, QG, QI, QS, kcs[l], vcs[l], st, bucket, parts, runs, PM, PS, PV, GO, ROOM, ROOM_N); }); });
         o << " together " << all << " ms"; return o.str();
     }
     // For prompts: n tokens, in slices that go through the whole layer one after the other.
@@ -385,7 +386,7 @@ template <class C> class Engine {
             dense<T>(blk_(l, "attn_q.weight"), A, QG); dense<T>(blk_(l, "attn_k.weight"), A, KI); dense<T>(blk_(l, "attn_v.weight"), A, VI);
             auto run = [&]<KvQ K, KvQ V> {
                 attn_prepare<C::HEAD_DIM, C::HEADS, C::KV_HEADS, C::ROPE_DIM, K, V, T>(q, QG, KI, VI, f32(blk_(l, "attn_q_norm.weight")), f32(blk_(l, "attn_k_norm.weight")), C::EPS, st, QI, QS, kcs[l], vcs[l]);
-                attn_score<C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, T>(q, QI, QS, kcs[l], vcs[l], st, parts, runs, PM, PS, PV); attn_out<C::HEAD_DIM, C::HEADS, V, T>(q, QG, st, parts, runs, PM, PS, PV, AO); };
+                attend<C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, T>(q, QG, QI, QS, kcs[l], vcs[l], st, bucket, parts, runs, PM, PS, PV, AO, ROOM, ROOM_N); };
             [&]<size_t... I>(std::index_sequence<I...>) { (void)((kKvPairs[I].k == kcs[l].fmt && kKvPairs[I].v == vcs[l].fmt && (run.template operator()<kKvPairs[I].k, kKvPairs[I].v>(), true)) || ...); }(std::make_index_sequence<std::size(kKvPairs)>{});
             dense<T>(blk_(l, "attn_output.weight"), AO, Y1);
         }
@@ -676,7 +677,7 @@ public:
         set_rope(scale); kcs.resize(m.blocks); vcs.resize(m.blocks); part_of.resize(m.blocks); int part = 0; const size_t in_ram = size_t(ctx - resident);
         for (int l = 0; l < m.blocks; l++) { part_of[l] = part; if (recurrent(l)) { part++; continue; } for (int i = 0; i < 2; i++) { KvHalf& k = i ? vcs[l] : kcs[l]; k.fmt = i ? kv.v : kv.k; k.split = resident; const size_t w = size_t(C::KV_HEADS) * kv_bytes(k.fmt);
             k.d[0] = reinterpret_cast<int8_t*>(m.runtime_ptrs[part++]); k.s[0] = reinterpret_cast<half*>(m.runtime_ptrs[part_of[l] + 2]) + (i ? size_t(resident) * C::KV_HEADS * kv_scales(kv.k) : 0); k.d[1] = in_ram ? m.pin<int8_t>(in_ram * row_bytes(k.fmt)) : nullptr; k.s[1] = in_ram ? reinterpret_cast<half*>(k.d[1] + in_ram * w) : nullptr; } part++; }
-        const size_t parts_n = m.runtime_ptrs.size() - (fl ? Flash::PARTS : 0) - loop_parts(ctx, resident, kv).size(); scratch = m.runtime_ptrs[parts_n - (batch ? 2 : 1)]; if (batch) { check_device(q.get_device()); const size_t n = size_t(batch), U = C::EXPERTS_USED; b.layout(m.runtime_ptrs[parts_n - 1], batch); host_px = m.pin<float>((n + 1) * E); host_st = m.pin<Step<C::ROPE_DIM>>(n); if constexpr (MOE) host_ids = m.pin<int>(n * U); if constexpr (MOE) host_ent = m.pin<uint32_t>(n * U + PAD); if constexpr (MOE) host_job = m.pin<Job>(n * U / (WIDE ? 16 : 32) + C::EXPERTS + 1); }
+        const size_t parts_n = m.runtime_ptrs.size() - (fl ? Flash::PARTS : 0) - loop_parts(ctx, resident, kv).size(); scratch = m.runtime_ptrs[parts_n - (batch ? 2 : 1)]; if (batch) { check_device(q.get_device()); const size_t n = size_t(batch), U = C::EXPERTS_USED; ROOM_N = b.layout(m.runtime_ptrs[parts_n - 1], batch) / 4; ROOM = reinterpret_cast<float*>(m.runtime_ptrs[parts_n - 1]); if (const char* s = std::getenv("B4A_TEAM"); s && *s == '0') ROOM_N = 0; host_px = m.pin<float>((n + 1) * E); host_st = m.pin<Step<C::ROPE_DIM>>(n); if constexpr (MOE) host_ids = m.pin<int>(n * U); if constexpr (MOE) host_ent = m.pin<uint32_t>(n * U + PAD); if constexpr (MOE) host_job = m.pin<Job>(n * U / (WIDE ? 16 : 32) + C::EXPERTS + 1); }
         if constexpr (HYPER) { grams = std::make_unique<Ngram<C>>(path); const int first = int(parts_n) - (batch ? 2 : 1) - attn_layers(m.blocks) - 1; keys.resize(m.blocks); raws.resize(m.blocks); int i = first; for (int l = 0; l < m.blocks; l++) if (!recurrent(l)) { uint8_t* p = m.runtime_ptrs[i++]; raws[l] = {reinterpret_cast<float*>(p), 0, q4::RAW_RING - 1}; keys[l] = reinterpret_cast<half*>(p + RAW_BYTES); }
             gram_ring = {reinterpret_cast<float*>(m.runtime_ptrs[i]), 0, q4::GRAM_RING - 1}; SC = gram_ring.p + GRAM_BYTES / 4; BITS = reinterpret_cast<uint32_t*>(SC + size_t(sub(ctx)) * (ctx / 4 + 16)); host_gram = m.pin<float>(size_t(RING) * W * E); if (batch) host_pg = m.pin<float>(size_t(batch) * E);
             XN = take<float>(W * q4::R); GT = take<float>(W * q4::R); LO = take<float>(W * q4::LO); GR = take<float>(W * E); RK = take<float>(W * q4::ID); KQ = take<float>(W * q4::IH * q4::ID * 2); PICK = take<int>(W * q4::LIST); PICKS = take<int>(W); HX = act_t(q4::R); HL = act_t(q4::LOWP); if (m.side) { HE = act_t(q4::S * 2 * E); MH = take<float>(q4::R); } TA = act_t(E); TO = act_t(AD); TD = act_t(FFP); GO = take<float>(W * AD); if constexpr (WIDE) MID = {take<int8_t>(size_t(W) * C::EXPERTS_USED * C::FF), take<float>(size_t(W) * C::EXPERTS_USED * C::FF / 32)}; if constexpr (WIDE) { const size_t n = size_t(W) * C::EXPERTS_USED; FEW = {take<int>(n), take<int>(n * 8), take<half>(n * 8 * C::FF), {}, take<half>(n * E)}; FEW.hq = {take<int8_t>(n * 8 * C::FF), take<float>(n * 8 * C::FF / 128), take<float>(n * 8 * C::FF / 16)}; } }

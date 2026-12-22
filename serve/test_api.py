@@ -94,5 +94,12 @@ t = time.time(); stream({"messages": [U("Write a very long story about a lightho
 big = [U("Summarise:\n" + doc * 2)]; t = time.time(); stream({"messages": big, "return_progress": True}, cut=2); r = chat([U("Say hi.")]); check("hanging up while reading works too", r[0] == 200 and time.time() - t < 20, f"{time.time() - t:.1f} s")
 got = {}; ts = [threading.Thread(target=lambda i=i: got.update({i: text(chat([U(f"What is {i} + {i}? Number only.")]))})) for i in range(5, 10)]; [x.start() for x in ts]; [x.join() for x in ts]
 check("five requests at once", all(str(2 * i) in got[i] for i in range(5, 10)), str(got))
+m = call("/api/model")[1]; there = m["values"]["context"]; bad = [call("/api/model", {"options": o})[0] for o in ({"context": 1}, {"file": "x"}, {"context": 4096, "temp": "hot"})]
+check("a model's settings: wrong ones are refused whole", bad == [400] * 3 and call("/api/model")[1]["values"] == m["values"], f"context {there}, {len(m['fields'])} settings")
+if not m["changed"]:
+    no = [(f["key"], v) for f in m["fields"] if f["kind"] == "choice" for v, _ in f["choices"] if call("/api/model", {"options": {f["key"]: v}})[0] != 200]; r = call("/api/model", {"options": {f["key"]: None for f in m["fields"] if f["kind"] == "choice"}})[1]
+    check("every choice the page offers is accepted", not no and not r["changed"], str(no or ""))
+    r = call("/api/model", {"options": {"context": 8192}})[1]; r2 = call("/api/model", {"options": {"context": None}})[1]
+    check("settings wait for a reload", r["pending"] and r["values"]["context"] == 8192 and call("/api/state")[1]["context"] == there and not r2["pending"] and not r2["changed"])
 st = call("/api/state?since=0")[1]; check("monitor data", st["state"] == "ready" and len(st["requests"]) > 10 and st["samples"] and st["status"]["pos"] > 0, f"{st['samples'][-1]}")
 print("all checks pass" if not failed else f"{failed} checks FAILED"); sys.exit(bool(failed))

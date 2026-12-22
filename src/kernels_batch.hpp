@@ -275,17 +275,20 @@ template <KvQ F, int N> B4A_ESIMD es::simd<uint32_t, N> values4v(es::simd<uint32
     constexpr uint32_t one = 0x01010101u; es::simd<uint32_t, N> a = (lo >> (2 * i)) & one, b = (lo >> (2 * i + 1)) & one;
     if constexpr (F == KvQ::Int4) { es::simd<uint32_t, N> u = a + 2 * b + 4 * ((hi >> (2 * i)) & (3 * one)); return ((u | (128 * one)) - 8 * one) ^ (128 * one); }
     else { es::simd<uint32_t, N> m, s;
-        if constexpr (F == KvQ::TQ2) { m = 3 * one + 7 * a; s = b; }
-        else if constexpr (F == KvQ::TQ3) { m = 11 * one + 23 * a + 50 * b + 14 * (a & b); s = (((hi >> (4 * i)) & 15) * 0x00204081u) & one; }
-        else { es::simd<uint32_t, N> d = (hi >> (2 * i)) & one; s = (hi >> (2 * i + 1)) & one; m = 6 * one + 12 * a + 25 * b + (a & b) + 52 * d + 5 * (a & d) + 14 * (b & d) + 12 * (a & b & d); }
-        return (m ^ (s * 255)) + s; }
+        if constexpr (F == KvQ::TQ2) { m = (3 * one) ^ (a | (a << 3)); s = b; }  // 3, 10
+        else if constexpr (F == KvQ::TQ3) { es::simd<uint32_t, N> x = (hi >> (4 * i)) & 15; x |= x << 7; x |= x << 14; s = x & one; a = (a << 8) - a; b = (b << 8) - b; m = (11 * one) ^ (a & (41 * one)) ^ (b & (54 * one)) ^ (a & b & (118 * one)); }  // 11, 34, 61, 98
+        else {  // 6, 18, 31, 44, 58, 75, 97, 127 without a multiplication, which is slow on this card: each bit of a level is an XOR of a, b, d and their products
+            auto wide = [](es::simd<uint32_t, N> x) SYCL_ESIMD_KERNEL { return es::simd<uint32_t, N>((x << 8) - x); }; es::simd<uint32_t, N> d = wide((hi >> (2 * i)) & one); s = (hi >> (2 * i + 1)) & one; a = wide(a); b = wide(b);
+            constexpr es::bfn_t mix = es::bfn_t::x ^ (es::bfn_t::y & es::bfn_t::z); auto add = [&](es::simd<uint32_t, N> v, uint32_t c) SYCL_ESIMD_KERNEL { m = es::bfn<mix>(m, v, es::simd<uint32_t, N>(c)); }; es::simd<uint32_t, N> ab = a & b;
+            m = 6 * one; add(a, 20 * one); add(b, 25 * one); add(ab, 39 * one); add(d, 60 * one); add(a & d, 101 * one); add(b & d, 66 * one); add(ab & d, 72 * one); return es::simd<uint32_t, N>((m ^ es::simd<uint32_t, N>((s << 8) - s)) + s); }
+        return (m ^ ((s << 8) - s)) + s; }
 }
 
 // One work-group takes one head and 64 tokens through the whole history, 128 positions per round. The group first
 // copies the round's keys, and later its values, to local memory as signed bytes, so the cache is read once for all 64 tokens.
 // Every 16 tokens have a team of 16 threads. Each thread first scores 8 positions and turns the scores into weights in local
 // memory, then sums 16 of the 256 value channels over all positions.
-// Softmax runs against the largest score so far. Weights below 1e-7 of it count as zero, and rows with only such weights are skipped.
+// Softmax runs against the largest score so far. Weights below 1e-7 of it (1e-9 when more than 8,192 rows are read) count as zero, and rows with only such weights are skipped.
 // R: fp16 or bf16, for the weights and the values they multiply.
 // One cached row as 64 words of signed bytes: in the word order of the queries (QUERY), or plain.
 template <KvQ F, bool QUERY> B4A_ESIMD es::simd<uint32_t, 64> cached_row(const uint8_t* p) {
@@ -301,6 +304,8 @@ template <KvQ F, bool QUERY> B4A_ESIMD es::simd<uint32_t, 64> cached_row(const u
         return w; }
 }
 template <class R, int D, int H, int KVH, KvQ KF, KvQ VF> void attn_batch(sycl::queue& q, const uint32_t* qi, const float* qs, KvHalf kc, KvHalf vc, int p0, int n, float* out, const uint32_t* bits = nullptr) {  // bits: which blocks of 4 positions each token may see, [128 positions][token]
+    // In a long cache weights count down to 1e-9 of the largest, as in kernels_team.hpp. The gain keeps them exact in fp16, and cancels out in the division by the sum.
+    const bool fine = p0 + n > 8192; const float cut = fine ? -20.7f : -16.1f, gain = fine ? 32768.0f : 1.0f;
     static_assert(D == 256); const int NB = n / 16, NG = (NB + 3) / 4;
     launch_esimd<64, 4 * 6400 + 32768>(q, size_t(NG) * H, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         constexpr int TEAM = 6400, ROWS = 4 * TEAM; es::slm_init<ROWS + 32768>(); constexpr int G = kv_scales(KF), ST = 8 / G, VG = kv_scales(VF); constexpr float none = -std::numeric_limits<float>::infinity();
@@ -351,7 +356,7 @@ template <class R, int D, int H, int KVH, KvQ KF, KvQ VF> void attn_batch(sycl::
             es::simd<float, 16> keep = es::exp(M - top); keep.merge(0.0f, M == none); M = top; es::simd<float, 16> mine = 0.0f; int any = 0;
             if (work) { es::simd<R, 128> w;  // [group of 8 tokens][position pair][token][2]
 #pragma unroll
-                for (int k = 0; k < 8; k++) { es::simd<float, 16> x = es::simd<float, 16>(s.template select<16, 1>(k * 16)) - top; es::simd_mask<16> off = x < -16.1f; x = es::exp(es::max(x, -20.0f)); x.merge(0.0f, off); mine += x; es::simd<R, 16> y = es::convert<R>(x);
+                for (int k = 0; k < 8; k++) { es::simd<float, 16> x = es::simd<float, 16>(s.template select<16, 1>(k * 16)) - top; es::simd_mask<16> off = x < cut; x = es::exp(es::max(x, -24.0f)) * gain; x.merge(0.0f, off); mine += x; es::simd<R, 16> y = es::convert<R>(x);
 #pragma unroll
                     for (int t = 0; t < 2; t++) w.template select<8, 2>(t * 64 + k / 2 * 16 + k % 2) = y.template select<8, 1>(t * 8); }
                 any = es::hmax<float>(mine) > 0.0f;

@@ -144,6 +144,7 @@ Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat
 
 - **Chat:** thinking shown apart, code blocks, text files and images as attachments. Chats stay in the browser.
 - **Monitor:** reading and writing speed, GPU temperature and power, CPU use (the whole system and the engine), video memory, experts in VRAM (and how many lodge in unused cache, so you can see how far it drops as the context fills), the expert cache since loading (runs from VRAM and from RAM, experts copied in), drafts accepted, prompt cache hits, and every request with its input and output.
+- **Model:** every setting of the chosen model, such as context length, cache format, drafting and memory. **Reload with new configuration** loads it again with them, after the reply at work. See [Change a model's settings](#change-a-models-settings).
 - **API:** `/v1/chat/completions` with streaming and tool calls, `/v1/completions` and `/v1/models`. Use `http://127.0.0.1:8484/v1` as the base URL. An example for opencode is in [tests/coding-task/opencode.example.json](tests/coding-task/opencode.example.json).
 - **Quick answers:** add `:no-think` to the model name to skip thinking. This suits a tool's small jobs, such as titles.
 
@@ -159,6 +160,17 @@ Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat
 | `--port N`, `--host H`, `--api-key K` | Where to listen. Only this computer can connect, unless you set a host and a key. |
 
 **Why going back needs care:** 30 of Qwen3.6's 40 layers keep a running state that cannot be rewound. The server saves that state at the start of messages, about 80 MB each time, and goes back to the nearest one. In the coding session below, 97% of all prompt tokens were already in place.
+
+### Change a model's settings
+
+The start files and [models.json](models.json) hold the settings that tested best. The **Model** tab changes them for one model, without touching those files:
+
+- **Longer context than suggested:** the cache takes video memory from the model's experts first, and what still does not fit goes to system RAM. The tab says afterwards how many tokens ended up where.
+- **What it costs:** little while the text is short, more as it grows. Qwen3.6 with 1,048,576 tokens of context still wrote a short reply at 93 tok/s, against 101 with the suggested 131,072. Bonsai Loop4, held to 4,096 tokens of cache in video memory, wrote code at 28 tok/s and prose at 13 after 18,368 tokens, and still found 20 of 20 hidden numbers.
+- **Limits:** Mistral and Inkling keep the whole cache in video memory, so a context that does not fit there is refused. So is one that would put more into system RAM than the graphics driver bears, about 26 GiB on a 64 GB computer. Beyond the length a model was trained for, positions are stretched and recall suffers.
+- **Conversations:** those saved with another context length, cache format or drafter are read again.
+- **Back to the start:** "Use suggested settings". Your own are kept in `cache/model-options.json`. File paths can be seen but not changed there, because the page can be open to a network.
+- **As API calls:** `GET /api/model?model=NAME`, and `POST /api/model` with `{"model": NAME, "options": {"context": 262144}, "reload": true}`. A value of `null` goes back to the suggested one.
 
 **Restart and Shut down** are on the monitor page. Both wait for the reply at work, then save the conversations:
 
@@ -278,31 +290,33 @@ At 262K, no lodgers remain, so the lodging run has no gain there. The file shows
 
 ## TurboQuant and the other cache formats
 
-The KV cache precision is set with `--kv keys/values`. Eight formats are available: `int8` (default), `int8/int4`, `int4`, `tq4`, `tq4/tq3`, `tq3`, `tq3/tq2` and `tq2`.
+The KV cache precision is set with `--kv keys/values`, or in the Model tab. Nine formats are available: `int8` (default), `int8/int4`, `int4`, `tq4`, `tq4/tq3`, `tq3`, `tq4/tq2`, `tq3/tq2` and `tq2`.
 
 The TurboQuant formats (tq4, tq3, tq2) use the design of the [llama-cpp-turboquant-SYCL](https://github.com/balrogbob/llama-cpp-turboquant-SYCL) fork by balrogbob, which follows [TurboQuant (arXiv 2504.19874)](https://arxiv.org/abs/2504.19874). See [third_party/NOTICE.txt](third_party/NOTICE.txt).
 
-Sizes, KL and recall are from [DESIGN.md](DESIGN.md). KL is measured against llama.cpp's fp16 cache over 1,023 positions. Recall is 4.8K tokens spread over 262K positions. Speeds are where a measurement exists, at 262K cached: int8 and tq4 from section A of [results-placement-a770m.txt](results-placement-a770m.txt) (fixed placement), tq2 from section C of the same file.
+KL is measured against llama.cpp's fp16 cache over 6,141 positions. Speed is with 261,000 cached tokens, all of them read, the slowest case. Recall is 48 facts asked for after a text of 247,122 tokens, which really fills the window. All with Qwen3.6, from [results-kv-a770m.txt](results-kv-a770m.txt).
 
-| Format | GiB at 262K | Mean KL | Same top token | Recall (of 24) | Speed at 262K |
+| Format | GiB at 262K | Mean KL | Same top token | Speed at 261K | Recall (of 48) |
 |---|---|---|---|---|---|
-| int8 (default) | 2.6 | 0.0082 | 95.6% | 24 | 27.9 tok/s |
-| int8/int4 | 2.0 | 0.0174 | 94.5% | not run | not measured |
-| int4 | 1.3 | 0.0273 | 91.3% | not run | not measured |
-| tq4 | 1.3 | 0.0158 | 92.6% | 21 | 20.6 tok/s |
-| tq4/tq3 | 1.1 | 0.0256 | 90.5% | not run | not measured |
-| tq3 | 1.0 | 0.0340 | 90.7% | not run | not measured |
-| tq3/tq2 | 0.8 | 0.0689 | 86.3% | 14 | not measured |
-| tq2 | 0.7 | 0.0907 | 86.1% | 6 | 28.4 tok/s |
+| int8 (default) | 2.6 | 0.0092 | 95.8% | 32.1 tok/s | not run |
+| int8/int4 | 2.0 | 0.0151 | 94.7% | not measured | not run |
+| int4 | 1.3 | 0.0225 | 93.7% | 36.6 tok/s | not run |
+| **tq4** | 1.3 | 0.0143 | 95.1% | 36.7 tok/s | not run |
+| tq4/tq3 | 1.1 | 0.0222 | 93.5% | not measured | not run |
+| tq3 | 1.0 | 0.0297 | 92.1% | 39.4 tok/s | not run |
+| tq4/tq2 | 1.0 | 0.0469 | 90.8% | 39.0 tok/s | 48 |
+| tq3/tq2 | 0.8 | 0.0537 | 90.1% | not measured | not run |
+| tq2 | 0.7 | 0.0765 | 88.4% | 43.5 tok/s | 48 |
+
+- **tq4 is the one to pick when memory is tight.** It is as small and as fast as int4, and more exact. It used to be the slowest format (21.1 tok/s in the same test), because each attention head unpacked the same rows again. Now all heads that share a row unpack it once, which made int8 (29.4 before) and int4 (31.5) faster too.
 
 The weak side of the lower-bit formats:
 
-- **tq2 recalled 6 of 24 at native context** (262K positions, spread test). With 35,544 tokens really filled, tq2 recalled 24 of 24, the same as int8. The spread test leaves gaps between positions, so the two tests are not the same.
+- **tq2 is the least exact.** It recalled everything in a full window, but only 6 of 24 facts in an older test that spreads 4.8K tokens over 262K positions with gaps between them (int8: 24, tq4: 21, tq3/tq2: 14).
 - **No loops in the tests.** int8, tq4, tq3/tq2 and tq2 each wrote four greedy answers of 3,000 tokens without a loop at the end ([results-loops-a770m.txt](results-loops-a770m.txt)).
-- **tq4 is slower than int8 at long context.** At 262K it took 48.6 ms per token against 35.9 ms for int8 (fixed placement). Its levels take more work to decode.
 - **At 1M cached tokens the smaller formats win.** With the whole cache in VRAM, int8 gave 7.5 tok/s, int8/int4 9.0 and tq2 9.9 ([results-placement-a770m.txt](results-placement-a770m.txt), section C). A smaller cache leaves more room for experts: int8 pushed 9,349 of 10,240 into system RAM, tq2 only 3,012.
 
-int8 is the default. It has the lowest mean KL of the eight formats (0.0082) and recalled 24 of 24 at native context. It is also the largest, at 2.6 GiB at 262K.
+int8 is the default. It has the lowest mean KL of the nine formats (0.0092) and recalled 24 of 24 in the spread test at native context. It is also the largest, at 2.6 GiB at 262K.
 
 ## MTP drafting
 
@@ -514,9 +528,10 @@ How the batch size matters, on a 3,407-token prompt:
 | 1024 | 1,315 tok/s | 414 tok/s |
 | 2048 | 1,580 tok/s | 445 tok/s |
 
-- Set the batch with `--batch N`, a multiple of 32 up to 2,048. The default is 1,024. `--batch 0` reads 4 tokens per pass.
+- Set the batch with `--batch N`, a multiple of 32 up to 8,192. The default is 1,024. `--batch 0` reads 4 tokens per pass.
 - 2,048 is faster but takes about 0.1 GiB more VRAM than 1,024, which moves roughly 100 more experts to system RAM.
-- All eight cache formats work with batches. Their scores against llama.cpp are close to those of the 4-token path. Results are not bit-identical, so a near-tie can pick another word.
+- **More than 2,048 helps only models with many experts in system RAM**, since each batch fetches an expert once. Qwen3.8 Coder went from 307-310 to 428-442 tok/s with 4,096 instead of 1,024, and Swift Flash Next from 186-208 to 209-226 with 3,072 instead of 2,048 (texts of about 11,000 tokens, after the n-gram table was loaded). Their start files use these sizes. On a 29,566-token prompt Qwen3.6 read 1,071 tok/s with batches of 1,024, 1,257 with 2,048, 1,192 with 4,096 and 1,147 with 8,192: each step takes VRAM from the experts. Bonsai Loop4 read 391 tok/s at every size. A size whose memory does not fit in one allocation is refused: 8,192 for Coder, 4,096 for Swift Flash Next. For Qwen3.6, Loop4 and Coder the top scores after the prompt were the same at every size tried.
+- All nine cache formats work with batches. Their scores against llama.cpp are close to those of the 4-token path. Results are not bit-identical, so a near-tie can pick another word.
 - At long context, attention takes most of the time.
 
 ## Build and run

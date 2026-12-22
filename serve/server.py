@@ -6,12 +6,12 @@ Needs Python 3.10+ and jinja2, and Pillow to read images. Nothing here talks to 
 """
 import argparse, base64, codecs, collections, contextlib, ctypes, datetime, email.parser, email.policy, hmac, http.client, json, os, pathlib, queue, random, re, select, signal, socket, subprocess, sys, threading, time, types, uuid, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import omni, pictures, workspace
+import omni, options, pictures, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -64,7 +64,7 @@ class Cpu:
         return out
 
 
-shared = {"reserve_ram": None}  # set on the monitor page, read when an engine starts
+shared = {"reserve_ram": None, "store": None}  # set on the monitor page, read when an engine starts
 
 
 class Sensors:
@@ -146,7 +146,9 @@ def too_slow(args): return f"the model was still loading after {args.load_timeou
 
 class Engine:
     def __init__(self, args):
-        self.args, self.lock, self.name = args, threading.RLock(), args.name or pathlib.Path(args.model).stem
+        self.lock, self.name = threading.RLock(), args.name or pathlib.Path(args.model).stem
+        self.options = options.Options(args, shared["store"], self.name)  # as set on the Model tab. args: what the engine was started with, or will be
+        self.args = self.options.args()
         self.proc, self.state, self.error = None, "stopped", ""  # stopped, loading, ready, unloading, failed
         self.broke = False  # it failed in the middle of its work or with a driver restart, not because it could not be loaded
         self.fitted, self.held, self.used = 0.0, False, 0.0  # held: unloaded by hand, so requests do not bring it back. fitted: the VRAM use that last worked
@@ -157,7 +159,7 @@ class Engine:
         self.resume = 0.0  # load the conversations saved since this time when it starts next
         self.late = None  # a process that was stopped for loading too long
         self.paced = 0  # the pause it was told to make after every step, in ms
-        self.takes = {"image"} if args.mmproj else set()  # what it understands without the omni model's help
+        self.takes = {"image"} if self.args.mmproj else set()  # what it understands without the omni model's help
 
     def command(self):
         a = self.args
@@ -173,9 +175,19 @@ class Engine:
         if a.keep_gib and self.resume: c += ["--resume", f"{self.resume:.3f}"]
         return c
 
+    def settle(self):
+        """Takes over what was set on the Model tab, unless the engine is running: then it waits for the next start."""
+        with self.lock:
+            if self.state in ("loading", "ready", "unloading"): return
+            new = self.options.args()
+            if new == self.args: return
+            self.args, self.fitted = new, 0.0  # with other settings, another use of VRAM is right
+            if not new.guest: self.takes = {"image"} if new.mmproj else set()
+
     def start(self):
         with self.lock:
             if self.state in ("loading", "ready", "unloading"): return
+            self.settle()
             env = dict(os.environ, ZES_ENABLE_SYSMAN="1", UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS="1")
             base = pathlib.Path(os.environ.get("ONEAPI_ROOT", r"C:\Program Files (x86)\Intel\oneAPI"))
             libs = [base / p for p in ("compiler/2025.3/bin", "2025.3/bin", "umf/latest/bin", "tcm/latest/bin", "tbb/latest/bin")]
@@ -814,6 +826,7 @@ class MistralParser:
 
 class App:
     def __init__(self, args, models):
+        shared["store"] = options.Store(pathlib.Path(args.keep_dir) / "model-options.json")
         self.args, self.engines, self.records, self.sensors = args, [Guest(m) if m.guest else Engine(m) for m in models], collections.deque(maxlen=100), Sensors()
         self.leaving = None  # "restart" or "shutdown", once asked for
         self.cpu = Cpu()
@@ -938,6 +951,22 @@ class App:
                     while e.state == "loading": time.sleep(0.2)
             except ApiError as x: print(x.message, file=sys.stderr, flush=True)
         if e.state != "ready": raise e.down()
+        threading.Thread(target=work, daemon=True).start()
+
+    def reload_engine(self, e):
+        """Loads a model with the settings it has now: at once, or after the reply at work if it is loaded already."""
+        def work():
+            try:
+                with self.line():
+                    if e.state == "ready":
+                        journal(e.name, "reload asked for")
+                        since = time.time()
+                        e.stop()
+                        if e.state == "failed": return
+                        e.resume = since
+            except ApiError as x: return print(x.message, file=sys.stderr, flush=True)
+            self.load(e)
+        self.check_leaving()
         threading.Thread(target=work, daemon=True).start()
 
     def exit(self, how):
@@ -1186,7 +1215,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def get(self, path):
         app, e = self.app, self.app.engine
-        if path == "/monitor": path = "/"
+        if path in ("/monitor", "/model"): path = "/"
         if path in WEB:
             name, kind = WEB[path]
             policy = "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
@@ -1197,6 +1226,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "meta": {"n_ctx": o.args.context, "n_ctx_train": o.info.get("trained_context")}}
             return self.reply(200, {"object": "list", "data": [row(o, name) for o in app.engines for name in (o.name, o.name + QUIET)]})
         if path == "/api/tools": return self.reply(200, self.app.space.about() if self.app.space else {"folder": None, "tools": [], "system": ""})
+        if path == "/api/model": return self.reply(200, self.about(app.pick(next(iter(parse_qs(urlsplit(self.path).query).get("model", [])), ""))))
         if path == "/api/state":
             m = re.search(r"(?:^|&)since=([0-9.]{1,20})(?:&|$)", urlsplit(self.path).query)
             since = float(m[1]) if m and m[1].count(".") < 2 and m[1] != "." else 0
@@ -1207,6 +1237,13 @@ class Handler(BaseHTTPRequestHandler):
             for r in list(app.records):
                 if r["id"] == path.rsplit("/", 1)[1]: return self.reply(200, r)
         raise ApiError(404, "not found")
+
+    @staticmethod
+    def about(e):
+        """A model's settings for the Model tab. pending: it runs, but with others than those."""
+        o = e.options
+        return {"model": e.name, "state": e.state, "error": e.error, "trained_context": o.facts()["trained"], "spills": o.facts()["spills"], "files": o.files(), "fields": o.fields(), "values": o.values(), "changed": sorted(o.changes),
+                "pending": e.state in ("loading", "ready") and o.args() != e.args}
 
     def body(self):
         if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
@@ -1294,6 +1331,16 @@ class Handler(BaseHTTPRequestHandler):
         e = self.app.pick(b.get("model"))
         if path in ("/v1/chat/completions", "/chat/completions"): return self.complete(path, b, True)
         if path in ("/v1/completions", "/completions"): return self.complete(path, b, False)
+        if path == "/api/model":
+            new = b.get("options", {})
+            if not isinstance(new, dict): raise ApiError(400, "options must be an object")
+            try: e.options.set(new)
+            except ValueError as x: raise ApiError(400, str(x))
+            except OSError as x: raise ApiError(500, f"the settings could not be saved: {x}")
+            if new: journal(e.name, "settings:", json.dumps(e.options.changes))
+            e.settle()
+            if b.get("reload") is True: self.app.reload_engine(e)
+            return self.reply(200, self.about(e))
         if path == "/api/engine/start": self.app.load(e)
         elif path == "/api/engine/restart": self.app.restart_engine(e)
         elif path == "/api/engine/stop": e.stop(hold=True)

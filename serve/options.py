@@ -1,0 +1,147 @@
+"""The settings of a model that can be changed on the page's Model tab: what there is, which values are allowed, and the file that keeps the changes.
+The model list (models.json) or the command line holds the suggested values and is never written. Paths can only be seen: whoever may use the page over
+the network must not be able to choose which files are opened or which program is started."""
+import argparse, json, os, pathlib, struct, threading
+
+KV = {"int8": "int8 (most exact)", "int8/int4": "int8/int4", "int4": "int4 (half the size)", "tq4": "tq4 (TurboQuant, half the size)", "tq4/tq3": "tq4/tq3", "tq3": "tq3", "tq4/tq2": "tq4/tq2", "tq3/tq2": "tq3/tq2", "tq2": "tq2 (smallest, least exact)"}
+FIXED = ("nemochonk", "inkling")  # these engines keep the whole cache in VRAM, as int8
+
+
+def head(path):
+    """What a GGUF file says about itself, without its long lists. {} if it cannot be read."""
+    size = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+    try:
+        with open(path, "rb", buffering=1 << 20) as f:
+            def get(c): return struct.unpack("<" + c, f.read(struct.calcsize("<" + c)))[0]
+            def text(): return f.read(get("Q")).decode("utf8", "replace")
+            def value(t):
+                if t == 8: return text()
+                if t != 9: return get(size[t])
+                kind, n = get("I"), get("Q")
+                if kind in (8, 9):
+                    for _ in range(n): value(kind)
+                else: f.seek(n * struct.calcsize(size[kind]), 1)
+                return None
+            if f.read(4) != b"GGUF": return {}
+            get("I"), get("Q")
+            out = {}
+            for _ in range(get("Q")):
+                k = text()
+                if (v := value(get("I"))) is not None: out[k] = v
+            return out
+    except (OSError, struct.error, KeyError, MemoryError, OverflowError): return {}
+
+
+class Options:
+    """One model's. base: the suggested settings, as main() read them. changes: what was set on the page, by the names below."""
+
+    def __init__(self, base, store, name):
+        self.base, self.store, self.name, self.about = base, store, name, None
+        self.changes = {}
+        for k, v in store.get(name).items():
+            try: self.changes[k] = self.check(k, v)
+            except ValueError: pass  # from another version, or edited by hand
+
+    def facts(self):
+        """Read once, when someone looks: the files can be on a slow drive."""
+        if self.about is None:
+            h, d = head(self.base.model), head(self.base.mtp) if self.base.mtp else {}
+            arch = str(h.get("general.architecture", ""))
+            self.about = {"arch": arch, "trained": h.get(arch + ".context_length"), "spills": not self.base.guest and not any(x in arch.lower() for x in FIXED), "steps": arch == "qwen4exp" or "dflash" in str(d.get("general.architecture", "")) or self.base.draft == 7}
+        return self.about
+
+    def fields(self):
+        """In the order of the page. kind: number, choice or switch. empty: what no value means."""
+        b, f, out = self.base, self.facts(), []
+        def add(key, group, label, kind, help="", **more): out.append({"key": key, "group": group, "label": label, "kind": kind, "help": help, "suggested": self.suggested(key), **more})
+        own = not b.guest
+        add("context", "Context", "Context length, in tokens", "number", min=256, max=1048576, step=1, whole=True)
+        if own and f["spills"]:
+            add("kv", "Context", "Cache format", "choice", "Smaller formats fit more context into video memory and are less exact.", choices=[[k, v] for k, v in KV.items()])
+            add("kv_in_vram", "Context", "Tokens of cache in video memory", "number", "The rest goes to system RAM, which is slower to read.", min=256, max=1048576, step=1, whole=True, empty="As many as fit")
+        if own: add("batch", "Speed", "Tokens per step when reading", "choice", "2048 is best for most models. More only helps those with many experts in system RAM, and takes video memory from the rest.", choices=[[n, str(n)] for n in sorted({128, 256, 512, 1024, 2048, 3072, 4096, b.batch})])
+        if b.mtp and own:
+            add("use_drafter", "Speed", "Draft tokens ahead", "switch", "Guesses the next tokens and checks them together.")
+            add("draft", "Speed", "Tokens per draft", "choice", choices=[[n, str(n)] for n in sorted({*((1, 3, 7) if f["steps"] else (1, 2, 3)), b.draft})])
+        if b.loop: add("use_loop", "Abilities", "Loop adapter", "switch", "Runs the core layers again. Slower, and meant to answer better."); add("loop_passes", "Abilities", "Passes with the Loop adapter", "choice", choices=[[2, "2"], [3, "3"]])
+        if b.mmproj and own:
+            add("use_vision", "Abilities", "See images", "switch", "Off: the encoder's video memory goes to the model.")
+            add("image_tokens", "Abilities", "Most tokens for one image", "number", "1,024 is about one megapixel.", min=16, max=4096, step=1, whole=True)
+        add("think", "Abilities", "Think, unless a request says otherwise", "switch", "The chat page has its own switch for this.")
+        add("temp", "Abilities", "Temperature, unless a request sets it", "number", min=0, max=5, step="any", empty="The model's own")
+        if own:
+            add("vram_gib", "Memory", "Most video memory to use, in GiB", "number", min=1, max=1024, step="any", empty="All that is free")
+            add("reserve_system_ram", "Memory", "System RAM to keep free, in GB", "number", "For this model only.", min=2, max=1024, step="any", empty="As on the monitor page")
+            add("park_gib", "Memory", "System RAM for other conversations, in GiB", "number", "They wait there while another one runs.", min=0, max=1024, step="any")
+            add("checkpoints", "Memory", "Points a conversation can go back to", "number", "Each takes some system RAM.", min=0, max=256, step=1, whole=True)
+        add("load_timeout", "Memory", "Stop loading after, in minutes", "number", "0: no limit.", min=0, max=1440, step="any")
+        return out
+
+    SWITCH = {"use_drafter": "mtp", "use_loop": "loop", "use_vision": "mmproj"}  # turned off, the file is left out
+
+    def suggested(self, key):
+        if key in self.SWITCH: return bool(getattr(self.base, self.SWITCH[key]))
+        if key == "think": return not self.base.no_think
+        v = getattr(self.base, key)
+        return None if key in ("kv_in_vram", "vram_gib") and not v else v
+
+    LIMITS = {"context": (256, 1 << 20, True), "kv_in_vram": (256, 1 << 20, True), "image_tokens": (16, 4096, True), "checkpoints": (0, 256, True), "temp": (0, 5, False), "vram_gib": (1, 1024, False), "reserve_system_ram": (2, 1024, False), "park_gib": (0, 1024, False), "load_timeout": (0, 1440, False)}
+    LISTS = {"kv": tuple(KV), "batch": tuple(range(32, 8193, 32)), "draft": (1, 2, 3, 7), "loop_passes": (2, 3)}
+
+    def check(self, key, v):
+        """The value to keep, or a ValueError that says what is wrong with it."""
+        if key in self.SWITCH or key == "think":
+            if not isinstance(v, bool): raise ValueError(f"{key} must be true or false")
+        elif key in self.LISTS:
+            if isinstance(v, bool) or v not in self.LISTS[key]: raise ValueError(f"{key} cannot be {v}")
+        elif key in self.LIMITS:
+            lo, hi, whole = self.LIMITS[key]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi or (whole and v != int(v)): raise ValueError(f"{key} must be a {'whole ' if whole else ''}number from {lo} to {hi}")
+            if whole: v = int(v)
+        else: raise ValueError(f"there is no setting named {key}")
+        return v
+
+    def set(self, new):
+        """new: settings to change; None goes back to the suggested value. All or none of them."""
+        there, now = {f["key"] for f in self.fields()}, dict(self.changes)
+        for k, v in new.items():
+            if k not in there: raise ValueError(f"this model has no setting named {k}")
+            now.pop(k, None)
+            if v is not None and (v := self.check(k, v)) != self.suggested(k): now[k] = v
+        self.store.put(self.name, now)
+        self.changes = now
+
+    def values(self): return {f["key"]: self.changes.get(f["key"], f["suggested"]) for f in self.fields()}
+
+    def args(self):
+        a = argparse.Namespace(**vars(self.base))
+        for k, v in self.changes.items():
+            if k in self.SWITCH: v or setattr(a, self.SWITCH[k], None)
+            elif k == "think": a.no_think = not v
+            else: setattr(a, k, v)
+        return a
+
+    def files(self):
+        b = self.base
+        return [[n, str(p)] for n, p in (("Model", b.model), ("Drafter", b.mtp), ("Loop adapter", b.loop), ("Vision encoder", b.mmproj), ("Chat template", b.template), ("Runs in", b.guest)) if p]
+
+
+class Store:
+    """The changes of all models, in one small file beside the saved conversations."""
+
+    def __init__(self, path):
+        self.path, self.lock = pathlib.Path(path), threading.Lock()
+        try: self.all = json.loads(self.path.read_text("utf8"))
+        except (OSError, ValueError): self.all = {}
+        if not isinstance(self.all, dict): self.all = {}
+
+    def get(self, name): return v if isinstance(v := self.all.get(name), dict) else {}
+
+    def put(self, name, changes):
+        with self.lock:
+            new = {k: v for k, v in self.all.items() if k != name} | ({name: changes} if changes else {})
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            part = self.path.with_suffix(".part")
+            part.write_text(json.dumps(new, indent=1), "utf8")
+            os.replace(part, self.path)
+            self.all = new

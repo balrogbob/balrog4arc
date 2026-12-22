@@ -11,5 +11,5 @@ if not exist "%~dp0local-paths.bat" (
   exit /b 1
 )
 call "%~dp0local-paths.bat"
-python "%~dp0serve\server.py" "%QWEN38_CODER%" -c 131072 --kv int8 --batch 1024 --open %*
+python "%~dp0serve\server.py" "%QWEN38_CODER%" -c 131072 --kv int8 --batch 4096 --open %*
 if errorlevel 1 pause

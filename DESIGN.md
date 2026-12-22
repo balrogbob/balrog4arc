@@ -116,7 +116,7 @@ run.bat balrog "path\to\model.gguf" --chat -p "Hello"
 
 ## Reading prompts (`kernels_batch.hpp`, `Engine::bulk`)
 
-Batches of up to 2,048 tokens; speeds are in `results-prefill-a770m.txt` and the README. The last 1 to 32 tokens go through the 4-token
+Batches of up to 8,192 tokens, though more than 2,048 only helps models with many experts in system RAM; speeds are in `results-prefill-a770m.txt` and the README. The last 1 to 32 tokens go through the 4-token
 path, which also gives the prediction. Mean KL is 0.0090 over 510 positions and 0.0083 over 1,023, against 0.0088 and 0.0084 before.
 
 What made it fast, in the order it was found:
@@ -141,24 +141,33 @@ Full attention layers are the only ones whose memory grows. Qwen3.6 has 10 of th
 
 ### Cache formats (`--kv keys/values`)
 
-KL is against llama.cpp's fp16 cache over 1,023 positions; our own fp16 cache scored 0.0080. Sizes are for Qwen3.6.
+KL is against llama.cpp's fp16 cache over 6,141 positions (three texts of 4,096 tokens). Sizes are for Qwen3.6. Speed is with blank rows and fixed experts, the slowest case. "Recall, spread" is an older test:
+24 facts in 4.8K tokens, spread with gaps over 262K positions. "Recall, full" is 48 facts in 247,122 tokens that really fill the window.
 
-| Format | GiB at 262K | Mean KL | Same top token | Recall, 4.8K tokens spread over 262K positions |
-|---|---|---|---|---|
-| int8 (default) | 2.6 | 0.0082 | 95.6% | 24 of 24 |
-| int8/int4 | 2.0 | 0.0174 | 94.5% | not run |
-| int4 | 1.3 | 0.0273 | 91.3% | not run |
-| tq4 | 1.3 | 0.0158 | 92.6% | 21 of 24 |
-| tq4/tq3 | 1.1 | 0.0256 | 90.5% | not run |
-| tq3 | 1.0 | 0.0340 | 90.7% | not run |
-| tq3/tq2 | 0.8 | 0.0689 | 86.3% | 14 of 24 |
-| tq2 | 0.7 | 0.0907 | 86.1% | **6 of 24** |
+| Format | GiB at 262K | Mean KL | Same top token | ms per token at 261K | Recall, spread | Recall, full |
+|---|---|---|---|---|---|---|
+| int8 (default) | 2.6 | 0.0092 | 95.8% | 31.2 | 24 of 24 | not run |
+| int8/int4 | 2.0 | 0.0151 | 94.7% | not run | not run | not run |
+| int4 | 1.3 | 0.0225 | 93.7% | 27.3 | not run | not run |
+| tq4 | 1.3 | 0.0143 | 95.1% | 27.2 | 21 of 24 | not run |
+| tq4/tq3 | 1.1 | 0.0222 | 93.5% | not run | not run | not run |
+| tq3 | 1.0 | 0.0297 | 92.1% | 25.4 | not run | not run |
+| tq4/tq2 | 1.0 | 0.0469 | 90.8% | 25.6 | not run | 48 of 48 |
+| tq3/tq2 | 0.8 | 0.0537 | 90.1% | not run | 14 of 24 | not run |
+| tq2 | 0.7 | 0.0765 | 88.4% | 23.0 | 6 of 24 | 48 of 48 |
 
-- The llama-cpp-turboquant fork's turbo2 scored KL 0.070 on the same text; it keeps the values of 4 layers in q8_0.
+- **tq4 costs the same memory as int4, is as fast, and is more exact.** tq3 and tq4/tq2 are the same size too, and tq3 is the better of those: coarse values
+  hurt more than coarse keys.
+- The llama-cpp-turboquant fork's turbo2 scored KL 0.070 on an earlier text of 1,023 positions, where our tq2 scored 0.091; it keeps the values of 4 layers in q8_0.
 - **No loops:** int8, tq4, tq3/tq2 and tq2 each wrote four greedy answers of 3,000 tokens without one.
 - **Really filled with 35,544 tokens,** int8 and tq2 both recalled 24 of 24. The spread test leaves gaps between positions, so it is
-  not the same as a full window. The filled test at 245,031 tokens goes to `results-recall-a770m.txt`.
-- tq4 is slower than int8 at long context (49 ms against 36 ms per token at 262K): its levels take more work to decode.
+  not the same as a full window. See the last column for that.
+- **One read for all heads (`kernels_team.hpp`).** 4 to 12 query heads share one key head. The first kernel gave each head its own thread, so every cached row was
+  read and unpacked that often for each token, and tq4 took 47 ms per token at 261K. Now 8 queries (heads, times the tokens of a draft) go through the cache
+  together: one XMX instruction multiplies 8 rows by 8 queries. A second step lists the rows that count, a third reads only their values. In attention alone that is 1.3 to 5
+  times faster at 131K rows (`bench_kv`), most with drafts and rotated formats. In a short cache the older kernel wins, so it stays; `team_from` holds the measured limits. The scores live in
+  the memory for reading prompts, which is idle while writing, so this costs no VRAM. `B4A_TEAM=0` turns it off.
+- **Which rows count:** those with at least 1e-9 of the largest weight. 1e-7 was too coarse: 100,000 rows just under it are 1% of the sum.
 - Classic block formats (q8_0, q6_K, q4_K, iq4_xs) are left out by judgement, not measurement: int8 covers q8_0, and
   the k- and i-quants need a costly search for each new row.
 
@@ -172,6 +181,8 @@ scaling and 1 of 24 without. Angles are computed in double precision. Qwen4 is t
 **Cache wins.** In every sweep, more cache in VRAM was faster, even when it pushed thousands of experts out: every cached row is read
 for every token, while the coldest experts are rarely used. So the engine keeps the whole cache in VRAM, and only what cannot fit
 goes to system RAM. `--kv-in-vram` overrides this.
+Cache in system RAM is memory the GPU reads directly, and shares its limit with the experts there: 13/32 of the RAM (`most_shared` in
+loader.hpp), because 32 GiB of 64 reset the driver. A longer context is refused before anything is allocated.
 
 **Unused cache is lent to experts.** The cache keeps its final address from the start. The hottest experts that missed a permanent place
 lodge in its empty rows and leave when the context reaches them, which takes one pointer write because each keeps a copy in RAM.

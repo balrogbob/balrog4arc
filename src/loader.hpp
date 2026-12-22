@@ -53,6 +53,18 @@ inline uint64_t ram_now() {
     return uint64_t(sysconf(_SC_AVPHYS_PAGES)) * uint64_t(sysconf(_SC_PAGESIZE));
 #endif
 }
+// How much RAM the GPU may be given to read directly, all together: 26 GiB of 64. Once a kernel follows pointers, the driver keeps all of it at hand; with 30 GiB that
+// worked, with 32 the driver was reset (diag_host).
+inline uint64_t most_shared() {
+#ifdef _WIN32
+    MEMORYSTATUSEX m{}; m.dwLength = sizeof m; GlobalMemoryStatusEx(&m); return m.ullTotalPhys / 32 * 13;
+#else
+    return uint64_t(sysconf(_SC_PHYS_PAGES)) * uint64_t(sysconf(_SC_PAGESIZE)) / 32 * 13;
+#endif
+}
+inline void check_shared(uint64_t experts, uint64_t cache) {  // cache: the part of the KV cache that is in RAM
+    if (cache && experts + cache > most_shared()) throw BudgetError("a context this long puts " + fmt_gib(cache) + " of cache into system RAM, and the graphics card can safely use only " + fmt_gib(most_shared() - std::min(most_shared(), experts)) + " of it for that. Use a shorter context or a smaller cache format");
+}
 // --reserve-system-ram: GB that stay free for other programs when a model is loaded. The plans below leave about 5; what is asked for beyond that is taken off
 // here, so that every one of them sees less.
 inline int64_t ram_reserve_shift() { static const int64_t v = [] { const char* s = std::getenv("B4A_RESERVE_RAM"); if (!s || !*s) return int64_t(0); return int64_t((std::clamp(std::atof(s), 2.0, 1024.0) - 5) * double(GiB)); }(); return v; }
@@ -345,6 +357,7 @@ private:
             dense[n] = std::move(d);
         }
         std::vector<std::pair<int, Slot>> hot_slots; std::vector<uint64_t> cold_count(blocks, 0); uint64_t all_bytes = 0; for (auto& L : moe) all_bytes += L.blob * experts, biggest = std::max(biggest, L.blob); fetching = o.homes && all_bytes > o.homes; /* a smaller model (the Coder) is no faster with the CPU: its experts move after each token instead */ int spare = 0; std::vector<Slot> spares; if (fetching) for (; spare < 96; spare++) if (auto s = vram.try_plan(biggest)) spares.push_back(*s); else break;  // places any expert fits in
+        const uint64_t room = o.extra_ram ? most_shared() - std::min(most_shared(), o.extra_ram + ram) : o.homes, homes_max = std::min(o.homes, room); if (fetching && o.extra_ram) check_shared(8 * GiB, o.extra_ram);  // cache in RAM takes the place of experts the GPU can read there
         const auto order = hot_order(rank_file = o.profile); std::vector<uint64_t> top; for (auto& r : o.rooms) top.push_back(r.bytes);
         struct Plan { int id, room; uint64_t at; int until; }; std::vector<Plan> plans;
         for (int id : order) { auto& L = moe[id / experts]; auto s = vram.try_plan(L.blob);
@@ -354,14 +367,14 @@ private:
         std::stable_sort(plans.begin(), plans.end(), [](auto& a, auto& b) { return a.until > b.until; });
         if (fetching) {
             for (auto& L : moe) L.tier.assign(experts, ExpertLayer::File), L.home.assign(experts, nullptr);
-            uint64_t kept = 0, own = 0; const uint64_t extra = PORT * biggest + 1 * GiB, taken = vram.planned() + o.homes + extra + o.extra_ram + ram + 4 * GiB, commit = free_commit(), fr = free_ram(), most = std::min(commit > taken ? commit - taken : 0, fr > o.homes + extra + o.extra_ram + ram + o.ram_reserve ? fr - (o.homes + extra + o.extra_ram + ram + o.ram_reserve) : 0);
-            if (fr < extra + o.extra_ram + ram + o.ram_reserve + 8 * GiB || commit < taken - o.homes) throw BudgetError("too little system RAM is free: " + fmt_gib(fr));
+            uint64_t kept = 0, own = 0; const uint64_t extra = PORT * biggest + 1 * GiB, taken = vram.planned() + homes_max + extra + o.extra_ram + ram + 4 * GiB, commit = free_commit(), fr = free_ram(), most = std::min(commit > taken ? commit - taken : 0, fr > homes_max + extra + o.extra_ram + ram + o.ram_reserve ? fr - (homes_max + extra + o.extra_ram + ram + o.ram_reserve) : 0);
+            if (fr < extra + o.extra_ram + ram + o.ram_reserve + 8 * GiB || commit < taken - homes_max) throw BudgetError("too little system RAM is free: " + fmt_gib(fr));
             // Those that stay in VRAM for good need no copy in RAM: as many as it takes for all others to have one, so that nothing is read from the drive again
             // and again. Fewer leaves more places to guests, and fetches less from RAM. B4A_FIXED: percent of the places.
-            const char* fs = std::getenv("B4A_FIXED"); const uint64_t used_ram = std::min<uint64_t>(o.homes, fr) + most + extra + o.extra_ram + ram + 5 * GiB + 768 * MiB, pages = fr > used_ram ? fr - used_ram : 0, covered = std::min<uint64_t>(o.homes, fr) + most + pages; size_t fixed = 0; uint64_t fixed_bytes = 0;
+            const char* fs = std::getenv("B4A_FIXED"); const uint64_t used_ram = std::min<uint64_t>(homes_max, fr) + most + extra + o.extra_ram + ram + 5 * GiB + 768 * MiB, pages = fr > used_ram ? fr - used_ram : 0, covered = std::min<uint64_t>(homes_max, fr) + most + pages; size_t fixed = 0; uint64_t fixed_bytes = 0;
             if (fs) fixed = hot_slots.size() * size_t(std::clamp(std::atoi(fs), 0, 90)) / 100; else while (fixed < hot_slots.size() * 7 / 10 && all_bytes > covered + fixed_bytes) fixed_bytes += moe[hot_slots[fixed++].first / experts].blob;
             size_t mtp = 0; while (mtp < hot_slots.size() && hot_slots[mtp].first >= layers * experts) mtp++; if (mtp < size_t(blocks - layers) * experts) throw BudgetError("too little VRAM for the experts of the MTP layer"); fixed = std::max(fixed, mtp);  // they come first, and run without a look at what is there
-            std::vector<uint8_t> is_fixed(size_t(blocks) * experts); for (size_t i = 0; i < fixed; i++) is_fixed[hot_slots[i].first] = 1; const uint64_t pinned = std::min(o.homes, fr - (extra + o.extra_ram + ram + o.ram_reserve));
+            std::vector<uint8_t> is_fixed(size_t(blocks) * experts); for (size_t i = 0; i < fixed; i++) is_fixed[hot_slots[i].first] = 1; const uint64_t pinned = std::min(homes_max, fr - (extra + o.extra_ram + ram + o.ram_reserve));
             for (int id : order) { auto& L = moe[id / experts]; auto& t = L.tier[id % experts]; if (is_fixed[id]) t = ExpertLayer::Fixed; else if (kept + L.blob <= pinned) { t = ExpertLayer::Pinned; kept += L.blob; } else if (own + L.blob <= most) { t = ExpertLayer::Plain; own += L.blob; } }
             ram += kept + own; std::stable_sort(plans.begin(), plans.end(), [](auto& a, auto& b) { return a.until > b.until; }); vram.commit(); for (auto& s : rt) runtime_ptrs.push_back(vram.ptr(s)); for (auto& [n, s] : dense_slot_) dense[n].ptr = vram.ptr(s); for (auto& [n, d] : dense) if (!d.vram) d.ptr = host(d.bytes);
             guest_of.assign(size_t(blocks) * experts, -1); auto guest = [&](int id, uint8_t* at, uint64_t size, int until) { if (id >= 0) guest_of[id] = int(guests.size()); guests.push_back({id, 0, at, size, until}); };
@@ -374,8 +387,8 @@ private:
             port = host(PORT * biggest); port_ptr = reinterpret_cast<uint8_t**>(host(2 * PORT * 8)); heat.assign(size_t(blocks) * experts, 0); heat_at.assign(heat.size(), 0); for (size_t i = 0; i < order.size(); i++) heat[order[i]] = 4.0f * float(order.size() - i) / float(order.size()); cq = std::make_unique<sycl::queue>(q.get_context(), q.get_device(), sycl::property::queue::in_order{}); int n[4] = {}; for (auto& L : moe) for (auto t : L.tier) n[t]++;
             std::fprintf(stderr, "[experts] %.1f GiB in all: %d stay in VRAM, %d places there for guests, %d in pinned RAM, %d in ordinary RAM, %d only in the file\n", all_bytes / double(GiB), n[3], int(guests.size()), n[0], n[1], n[2]); return;
         }
-        const bool homes = o.homes && hot && cold && hot_bytes + cold_bytes <= o.homes && ram + cold_bytes + hot_bytes + o.extra_ram + o.ram_reserve <= free_ram(); if (homes) ram += hot_bytes;
-        ram += cold_bytes + o.extra_ram; if (uint64_t fr = free_ram(); ram + o.ram_reserve > fr) throw BudgetError("needs " + fmt_gib(ram) + " of system RAM, but only " + fmt_gib(fr) + " is free and " + fmt_gib(o.ram_reserve) + " is reserved");
+        const bool homes = o.homes && hot && cold && hot_bytes + cold_bytes <= homes_max && ram + cold_bytes + hot_bytes + o.extra_ram + o.ram_reserve <= free_ram(); if (homes) ram += hot_bytes;
+        check_shared(ram + cold_bytes, o.extra_ram); ram += cold_bytes + o.extra_ram; if (uint64_t fr = free_ram(); ram + o.ram_reserve > fr) throw BudgetError("needs " + fmt_gib(ram) + " of system RAM, but only " + fmt_gib(fr) + " is free and " + fmt_gib(o.ram_reserve) + " is reserved");
 
         vram.commit();  // from here on nothing else is allocated in VRAM except the small pointer table
         for (auto& s : rt) runtime_ptrs.push_back(vram.ptr(s));
