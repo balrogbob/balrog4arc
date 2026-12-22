@@ -356,6 +356,8 @@ Each model has its own module, built for that file's quant, and its own start fi
 | SenseNova-Loop-9B | `SENSENOVA` | satellitedown / SenseNova-Loop-9B-abliterated-GGUF | `SenseNova-Loop-9B-abliterated-Q4_K_M.gguf` |
 |  | `SENSENOVA_DFLASH` | satellitedown / SenseNova-Loop-9B-abliterated-GGUF | `SenseNova-Loop-9B-abliterated-drafter-2-Q4_K_M.gguf` |
 | Qwen3.8 Coder (Flash Next, half of its experts pruned) | `QWEN38_CODER` | ISTA-DASLab / Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF | `Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf` (and -00002-of-00002 beside it: the n-gram table) |
+| Qwen3.8 Flash Next | `QWEN38_FLASH` | ISTA-DASLab / Qwen3.8-Flash-Next-GSQ-RCO-GGUF | `Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf` (and -00002-of-00002 beside it: the n-gram table) |
+| Swift Flash Next | `SWIFT_FLASH` | Strata's version, downloaded by Strata | `Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf` (and -00002-of-00002 beside it) |
 | Mistral 5 Nano Concise | `MISTRAL5` | detectivevoke / Mistral-5-Nano-Concise-GGUF | `Mistral-5-Nano-Concise-v2-Q4_K_M-00001-of-00002.gguf` (and -00002-of-00002 beside it); its MTP layer is inside |
 | Inkling-2-Mini | `INKLING` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` |
 |  | `INKLING_DSPARK` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `dspark-Inkling-2-Mini-Q8_0.gguf` |
@@ -385,6 +387,8 @@ Writing speed after a short prompt, greedy, alone and with the drafter. Long con
 | SmolSwarm-9B | none | 48 | 48 | 114K at 732 tok/s | 20 of 20 |
 | SenseNova-Loop-9B (Q4_K_M) | its DFlash drafter, 7 drafts | 28.8 → 65.6 | 28.8 → 59.8 (story) | 120K at 412 tok/s | 20 of 20 |
 | Qwen3.8 Coder (GSQ-RCO IQ1_M) | none | 16-19 | 16-19 (story) | 35K at 170 tok/s | 20 of 20 ([results-coder](results-coder-a770m.txt)) |
+| Qwen3.8 Flash Next (GSQ-RCO IQ3_S) | none | 5.3-8.6 | 6.2-6.8 (story) | 18K at 95 tok/s | 20 of 20 ([results-flash-next](results-flash-next-a770m.txt)) |
+| Swift Flash Next (GSQ-RCO IQ3_S) | none | 8.5-10.2 | 8.9-9.0 (story) | 18K at 123 tok/s | 20 of 20 |
 | Mistral 5 Nano Concise (Q4_K_M) | its own MTP layer, 3 drafts | 7-8 → 15.8-17.4 | 7-8 → 10.1-11.5 | 46K at 397 tok/s | 18 of 20 |
 
 For each model, the start file sets the context so that the whole cache stays in VRAM.
@@ -392,6 +396,8 @@ For each model, the start file sets the context so that the whole cache stays in
 **Mistral 5 Nano** is the largest model here: 53 GB, on a card with 16. It needs about 48 GB of free system RAM, so close other large programs first. The most used experts stay in VRAM, about 1,800 places there take turns, and the rest waits in RAM ([results-mistral](results-mistral-a770m.txt)). The server is ready before all experts are loaded. On a slow disk that matters: from an SSD in a USB enclosure (about 66 MB/s) it was ready after 2.5 minutes, but the rest took another 13.5, and a question asked in that time waits for the experts it needs.
 
 **Qwen3.8 Coder** has 23 GiB of experts, of which about 9 fit on the card. They change places as the text goes: those used most of late move into VRAM after each token, which took a story from 7.8 to 19 tok/s ([results-coder](results-coder-a770m.txt)). It needs about 30 GB of free system RAM. From a slow drive it loads for several minutes; the server gives a model 10 minutes, and `--load-timeout MINUTES` or `load_timeout` in `models.json` changes that.
+
+**Qwen3.8 Flash Next** and its fine-tune **Swift** have 47 GiB of experts, more than the card and the RAM it can read hold together. In every layer the engine reads back which experts the router chose and copies in the missing ones, from RAM or from the model file. Have about 50 GB of RAM free, and expect a long load from a slow drive. The n-gram table is read 16 rows per token: if the drive is slow at small reads, name a copy of it on a faster one in `B4A_NGRAM` (the Coder, Flash Next and Swift share the same table).
 
 **Qwen4** brings three things no other model here has: hyper-connections (four streams instead of one, mixed at every layer), sparse attention that picks the best 2,048 blocks of four positions for each token past 4K, and an n-gram memory: a 21 GB table that stays on disk and is read 64 rows at a time as tokens arrive (0.14 ms per token). Against llama.cpp's CPU build, KL is 0.025 to 0.056 and the perplexity matches (3.39 against 3.37 over 4,096 tokens). It falls short of the 60 tok/s DESIGN.md set as the goal: a pass of one token launches many small kernels. Details: [results-qwen4-a770m.txt](results-qwen4-a770m.txt).
 

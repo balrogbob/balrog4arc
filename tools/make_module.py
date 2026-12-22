@@ -115,6 +115,11 @@ def nemochonk(path, name, kv, T, g):
 
 
 def qwen4(path, name, kv, T, g, mtp):
+    first = T  # the signature is that of the first part
+    if '-00001-of-' in path:
+        for i in range(2, kv.get('split.count', 1) + 1):
+            other = path.replace('-00001-of-', f'-{i:05d}-of-')
+            if os.path.exists(other): T = {**T, **read_header(other)[1]}
     """Qwen4: experts as in Qwen3.5, everything else in any mix of formats. The n-gram table is in the file, or in one of its own.
     mtp: a file whose MTP layer should work with this model too."""
     layers, kinds, gu, dn, problems = g('block_count') - g('nextn_predict_layers', 0), set(), set(), set(), []
@@ -144,8 +149,8 @@ def qwen4(path, name, kv, T, g, mtp):
     if big: lists += ['    using WideGateUp = ' + lst('MFmtC', 'MFmt', gu, MIXED), '    using WideDown = ' + lst('DownC', 'wide::Down', dn, {20: 'IQ4_NL', 42: 'Q2_0'})]
     else:
       for nm, s in (('GateUp', gu), ('Down', dn)): lists += [f'    using {nm}IQ = ' + lst('FmtC', 'Fmt', s & IQ, FMT), f'    using {nm}K = ' + lst('DFmtC', 'DFmt', s & DENSE, FMT)]
-    write(path, name, 'qwen4exp', signature(T), dims, g, lists, window=8, widths=f"{dims['EMBD']}, {g('hyper_connection.low_rank')}, {dims['FF']}" if big else None)
-    print(f'{name}: {layers} layers, {len(kinds)} matrix formats, {len(gu)} gate/up and {len(dn)} down expert formats, signature {signature(T)}')
+    write(path, name, 'qwen4exp', signature(first), dims, g, lists, window=8, widths=f"{dims['EMBD']}, {g('hyper_connection.low_rank')}, {dims['FF']}" if big else None)
+    print(f'{name}: {layers} layers, {len(kinds)} matrix formats, {len(gu)} gate/up and {len(dn)} down expert formats, signature {signature(first)}')
 
 
 def write(path, name, arch, sig, dims, g, lists, window=None, engine=None, widths=None):

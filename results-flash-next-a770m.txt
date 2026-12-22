@@ -1,0 +1,36 @@
+Swift Flash Next and Qwen3.8 Flash Next (GSQ-RCO IQ3_S) on an Arc A770M 16 GB, 64 GB of RAM, 25 W CPU limit, 2026-12-21
+Both are the full-size sibling of the Coder: 48 layers of 512 experts, 10 used per token, 46.9 GiB of experts. Swift is a fine-tune. The same tensors and
+shapes, so one engine (modules swift-flash-next and qwen3.8-flash-next). The Coder's n-gram table is the same, too, and Swift's: 28.8 GB, all rows compared alike.
+
+Where the 24,576 experts are, 65,536 tokens of context (Swift / Flash Next)
+  in VRAM for good                       1,986 / 1,699     as many as it takes for all others to have a place in RAM
+  places in VRAM for guests              3,229 / 3,413     the one used longest ago gives way
+  in pinned RAM                         13,302 / 13,305    25 GiB; more resets the driver on this PC
+  in ordinary RAM                        4,275 / 4,313     as much as Windows' limit on committed memory allows
+  only in the file, held as its pages    4,432 / 4,681     these do not count against that limit
+  only in the file                         581 / 578
+The router's choice is read back in every layer, and what is missing is copied in while the GPU computes the shared expert.
+
+                                                     Swift        Flash Next
+Loading                                              3.2 min      14.5 min      from SSDs in USB enclosures at about 320 and 66 MB/s
+Writing 300 tokens, code / story                     8.5-10.2 / 8.9-9.0     5.3-8.6 / 6.2-6.8     tok/s, through the server
+  18,383 tokens into a conversation, code / prose    8.2 / 9.8    5.4 / 7.6
+Reading 18,383 tokens                                123 tok/s    95
+Recall of 20 hidden numbers after 18,383 tokens      20 of 20     20 of 20
+API tests                                            all pass     all pass
+
+How the time of a token went (Swift, 8K context, code, 600 tokens)
+  recorded in 97 pieces                              117-175 ms   launching a recording takes longer each time (7 ms a pass at first, 17-19 after 300 passes)
+  without recordings                                 81-114 ms    launching 18, waiting for the GPU 39, fetching 22-46
+  nothing to fetch, 97 pieces / in one piece         59 / 35 ms
+Simulated on a recorded answer: experts to fetch a token with 5,000 places, 0 / 25 / 50% of them fixed: 60 / 94 / 114.
+
+A fault that was found on the way: with the new experts written into VRAM by the copy engine, 4 of 14 identical requests with a seed gave another answer.
+The compute units still read some of the old data from their cache. With a kernel doing the copy, 15 of 15 agreed, at the same speed. It first showed
+as a failed API test on Flash Next ("sampling repeats with a seed"); with the copy kernel 16 of 16 agreed there, too, and all API tests pass.
+
+One driver reset, from a timing test of mine that ran a pass without the cuts after its experts had left VRAM.
+
+What the CPU could do for layers that do not fit on the card (src/bench_ram.cpp, 25 W, two sticks of DDR4-3200): reading RAM 42 GB/s; multiplying a matrix by
+one token 41 GB/s of weights (Q4_K, Q6_K, Q8_0), so RAM is the limit there, not computing; by 8 tokens at once 27-36 GB/s. Bringing the same weights to
+the card: 11 GB/s. Nothing uses this yet.

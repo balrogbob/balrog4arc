@@ -71,6 +71,14 @@ public:
     bool has(const std::string& n) const { return tensors.count(n) != 0; }
     int64_t arch_int(const std::string& key, int64_t dflt) const { auto it = ints.find(strs.at("general.architecture") + "." + key); return it == ints.end() ? dflt : it->second; }
 
+    // The whole file as memory, or null. Pages are read when touched, a few at a time: on a slow drive, touch them in order beforehand.
+    const uint8_t* map() const {
+#ifdef _WIN32
+        HANDLE m = CreateFileMappingA(h_, nullptr, PAGE_READONLY, 0, 0, nullptr); if (!m) return nullptr; auto* p = static_cast<const uint8_t*>(MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0)); CloseHandle(m); return p;  // unmapped when the program ends
+#else
+        return nullptr;
+#endif
+    }
     void read(uint64_t off, void* dst, uint64_t n) const {
         auto* p = static_cast<char*>(dst);
         if (off > file_size || n > file_size - off) fail("read past end of file");

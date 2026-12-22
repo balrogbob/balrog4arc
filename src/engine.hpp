@@ -11,6 +11,7 @@
 #include "loop_q4.hpp"
 #include "loader.hpp"
 #include "module_lists.hpp"
+#include <immintrin.h>
 #include <sycl/ext/oneapi/experimental/graph.hpp>
 #include <sstream>
 
@@ -47,7 +48,7 @@ template <class C> class Engine {
     static constexpr uint64_t SCRATCH = (WIDE ? 112 : HYPER ? 80 : MOE ? 64 : 192) * MiB, REC = (uint64_t(STATE_F) + uint64_t(3 + W) * QKV + uint64_t(2 * W) * QKV + AB) * 4;  // recurrent layer: state, convolution inputs, projections, alpha and beta
     static_assert(WIDE ? VD == 6144 && AD == 6144 && E == 2560 && C::FF == 640 : MOE ? VD == 4096 && AD == 4096 && E == 2048 && C::FF == 512 : TERN ? VD == 6144 && AD == 6144 && E == 5120 && C::FF == 17408 : VD == AD && E % 1024 == 0 && AD % 256 == 0 && C::FF % 256 == 0, "no kernels for these widths");
     // Memory for reading prompts. Most of it holds one value set per token of the batch; the first part of each layer runs in slices of SLICE tokens.
-    static constexpr int SLICE = 512, PAD = (WIDE ? 15 : 7) * C::EXPERTS; static constexpr size_t STAGE = 32 * MiB;
+    static constexpr int SLICE = 512, PAD = (WIDE ? 15 : 7) * C::EXPERTS; static constexpr size_t STAGE = (WIDE && C::EXPERTS > 256 ? 80 : 32) * MiB;
     struct Bulk {
         float *GO; ActD TA, TO, TD;  // dense models, and Qwen4
         float* PS = nullptr; streams::Mix* CF = nullptr;  // TWIN: both streams, and how the last half's output joins them
@@ -206,7 +207,7 @@ template <class C> class Engine {
     // With B4A_PROF set: each kind of kernel on its own, for all layers, recorded and launched the way a real pass is. Spoils the conversation.
     template <int T> std::string time_parts() {
         int parts, runs; shape(bucket, parts, runs); std::ostringstream o; o.precision(2); o << std::fixed << "\n    pass of " << T << ":"; double all = 0; const Win* win = WIN; const auto* st = win->s;
-        auto part = [&](const char* name, int kind, auto f) { auto g = record([&] { for (int l = 0; l < C::LAYERS; l++) if (kind == 2 || recurrent(l) == (kind == 0)) f(l); }); auto run = [&](int n) { const double t = Model::secs(); for (int i = 0; i < n; i++) q.ext_oneapi_graph(*g); q.wait_and_throw(); return (Model::secs() - t) * 1e3 / n; }; run(2); const double ms = run(10); all += ms; o << " " << name << " " << ms << ","; };
+        auto part = [&](const char* name, int kind, auto f) { auto g = record([&] { for (int l = 0; l < C::LAYERS; l++) if (kind == 2 || recurrent(l) == (kind == 0)) f(l); }); auto run = [&](int n) { const double t = Model::secs(); for (int i = 0; i < n; i++) ex::execute_graph(q, *g); q.wait_and_throw(); return (Model::secs() - t) * 1e3 / n; }; run(2); const double ms = run(10); all += ms; o << " " << name << " " << ms << ","; };
         auto w = [&](int l, const char* n) { return f32(blk_(l, n)); }; auto matrix = [&](const char* n, ActD x, float* y) { return [=, this](int l) { mat<T>(blk_(l, n), x, y); }; };
         part("norm", 2, [&](int l) { norm(q, T, X, Y2, w(l, "attn_norm.weight"), sign<E>(), C::EPS, TA, NF); }); part("norm 2", 2, [&](int l) { norm(q, T, X, Y2, w(l, "post_attention_norm.weight"), sign<E>(), C::EPS, TA, nullptr); });
         part("silu", 2, [&](int) { swiglu(q, T, G5, U5, sign<C::FF>(), TD); }); part("out transform", 2, [&](int) { plain(q, T, GO, sign<AD>(), TO); });
@@ -273,9 +274,31 @@ template <class C> class Engine {
                 attn_out<C::HEAD_DIM, C::HEADS, V, T, float*>(q, QG, st, parts, runs, PM, PS, PV, GO, some ? PICKS : nullptr); });
         }
         plain(q, T, GO, nullptr, TO); mat<T>(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), TO, Y1); if (lora) loop->lora(0, loop_pass, l, NF, Y1, T, FLAG); mix<T>(blk_(l, "hc_ffn"), *this, T, X, Y1, nullptr, LO, {TA, plain_k(l), {}, NF});
-        const float* router = w("ffn_gate_inp.weight"); if constexpr (WIDE) b4a::wide::route_mv<E, T>(q, router, C::EXPERTS, NF, LG); else if constexpr (T == 1) float_mv<float, E, 16>(q, router, C::EXPERTS, NF, LG); else float_mv_n<E, 16, T>(q, router, C::EXPERTS, NF, LG); route<C::EXPERTS, C::EXPERTS_USED, T>(q, LG, IDS, WT, USES + l * C::EXPERTS); experts<T>(l);
-        mats<T, 2>({blk_(l, "ffn_gate_shexp.weight"), blk_(l, "ffn_up_shexp.weight")}, TA, {G5, U5}); q4::shared_act(q, T, G5, U5, w("ffn_gate_inp_shexp.weight"), NF, TD); mat<T>(blk_(l, "ffn_down_shexp.weight"), TD, Y2); if (lora) loop->lora(1, loop_pass, l, NF, Y2, T, FLAG);
+        const float* router = w("ffn_gate_inp.weight"); if constexpr (WIDE) b4a::wide::route_mv<E, T>(q, router, C::EXPERTS, NF, LG); else if constexpr (T == 1) float_mv<float, E, 16>(q, router, C::EXPERTS, NF, LG); else float_mv_n<E, 16, T>(q, router, C::EXPERTS, NF, LG); route<C::EXPERTS, C::EXPERTS_USED, T>(q, LG, IDS, WT, USES + l * C::EXPERTS); if (cut) { cut(l, T, false); if (experts_now == l) experts<T>(l); } else experts<T>(l);
+        mats<T, 2>({blk_(l, "ffn_gate_shexp.weight"), blk_(l, "ffn_up_shexp.weight")}, TA, {G5, U5}); q4::shared_act(q, T, G5, U5, w("ffn_gate_inp_shexp.weight"), NF, TD); mat<T>(blk_(l, "ffn_down_shexp.weight"), TD, Y2); if (lora) loop->lora(1, loop_pass, l, NF, Y2, T, FLAG); if (cut) { cut(l, T, true); if (experts_now != l) experts<T>(l); }
     }
+    // cut(layer, tokens, whether its experts run next): when experts are fetched, a recording is cut after the router's choice and again before the experts.
+    // What lies between, the shared expert, keeps the GPU busy while the CPU brings in what is missing.
+    std::function<void(int, int, bool)> cut; struct Cut { std::unique_ptr<Graph> graph; int layer = -1; bool gate = false; }; std::vector<Cut> cuts[W + 1]; int* host_chosen = nullptr; int experts_now = -1;  // the layer whose experts were recorded right after the only cut (B4A_CUTS=1)
+    void record_cuts(int T) {
+        const double a = Model::secs(); q.wait_and_throw(); int parts, runs; shape(bucket, parts, runs); std::unique_ptr<ex::command_graph<ex::graph_state::modifiable>> g; auto begin = [&] { g = std::make_unique<ex::command_graph<ex::graph_state::modifiable>>(q.get_context(), q.get_device()); g->begin_recording(q); }; auto end = [&](int layer, bool gate) { g->end_recording(q); cuts[T].push_back({std::make_unique<Graph>(g->finalize()), layer, gate}); g.reset(); };
+        static const bool once = [] { const char* s = std::getenv("B4A_CUTS"); return s && *s == '1'; }();
+        cut = [&](int l, int n, bool gate) { if (once) { if (gate) return; q.memcpy(host_chosen, IDS, size_t(n) * C::EXPERTS_USED * 4); end(l, true); begin(); experts_now = l; return; } if (!gate) q.memcpy(host_chosen, IDS, size_t(n) * C::EXPERTS_USED * 4); end(gate ? -1 : l, gate); begin(); }; begin(); try { kernels(Body, T, parts, runs); } catch (...) { if (g) g->end_recording(q); cut = nullptr; cuts[T].clear(); throw; } end(-1, false); cut = nullptr; experts_now = -1; record_s += Model::secs() - a;
+    }
+    static bool eager() { static const bool e = [] { const char* s = std::getenv("B4A_EAGER"); return !s || *s != '0'; }(); return e; }
+    void play_cuts(int T) { if (!eager() && cuts[T].empty()) record_cuts(T); int l = -1; double t = Model::secs(); static const int every = [] { const char* s = std::getenv("B4A_STATS"); return s ? std::atoi(s) : 0; }();
+        if (every && cut_n % every == 0) { static double w = 0, la = 0, br = 0, at = 0, rd = 0, pk = 0; static uint64_t f = 0, p = 0, fi = 0; static int n = 0; const double now = Model::secs(), d = 1e3 / every; if (cut_n) std::fprintf(stderr, "[passes %d] %.1f ms each: launch %.1f, wait %.1f, bring %.1f | fetched %.1f, from ordinary RAM %.1f, from the file %.1f (read %.1f ms, pack %.1f) | free VRAM %.2f GiB, RAM %.1f, commit %.1f\n", int(cut_n), (now - at) * d, (cut_launch - la) * d, (cut_wait - w) * d, (cut_bring - br) * d, double(m.fetched - f) / every, double(m.from_plain - p) / every, double(m.from_file - fi) / every, (m.lift_read - rd) * 1e3 / std::max(1, m.lift_n - n), (m.lift_pack - pk) * 1e3 / std::max(1, m.lift_n - n), gib(free_vram(q)), gib(free_ram()), gib(Model::free_commit()));
+            w = cut_wait; la = cut_launch; br = cut_bring; at = now; f = m.fetched; p = m.from_plain; fi = m.from_file; rd = m.lift_read; pk = m.lift_pack; n = m.lift_n; }
+        auto part = [&](double& to) { const double n = Model::secs(); to += n - t; t = n; }; cut_n++;
+        // The choice is watched for in memory: launching without events matters, because with them a recording takes longer to launch every time (7 ms a pass at first, 17 after 300). B4A_POLL=0: waits for the queue.
+        static const bool poll = [] { const char* s = std::getenv("B4A_POLL"); return !s || *s != '0'; }(); const int ids = T * C::EXPERTS_USED; volatile int* seen = host_chosen; std::fill(host_chosen, host_chosen + ids, -7);
+        auto arrive = [&] { if (poll) { const double end = Model::secs() + 0.5; int i = 0; while (i < ids) { if (seen[i] != -7) { i++; continue; } _mm_pause(); if (Model::secs() > end) break; } if (i == ids) return; } q.wait_and_throw(); };
+        // Without recordings, by default: a recording takes longer to launch each time (0.08 ms at first, 0.2 after 300), and here a pass would have 97. B4A_EAGER=0: recordings.
+        if (eager()) { int parts, runs; shape(bucket, parts, runs); int now[W * C::EXPERTS_USED];
+            cut = [&](int l, int, bool gate) { if (!gate) { q.memcpy(host_chosen, IDS, size_t(ids) * 4); q.ext_oneapi_prod(); part(cut_launch); return; } q.ext_oneapi_prod(); part(cut_launch); arrive(); part(cut_wait); std::copy(host_chosen, host_chosen + ids, now); std::fill(host_chosen, host_chosen + ids, -7); m.invite(l, now, ids); part(cut_bring); };
+            try { kernels(Body, T, parts, runs); } catch (...) { cut = nullptr; throw; } cut = nullptr; q.ext_oneapi_prod(); part(cut_launch); return; }
+        for (auto& x : cuts[T]) { ex::execute_graph(q, *x.graph); part(cut_launch); if (x.layer >= 0) l = x.layer; if (x.gate) { arrive(); part(cut_wait); int now[W * C::EXPERTS_USED]; std::copy(host_chosen, host_chosen + ids, now); std::fill(host_chosen, host_chosen + ids, -7); m.invite(l, now, ids); part(cut_bring); } } }
+    double cut_launch = 0, cut_wait = 0, cut_bring = 0; uint64_t cut_n = 0;
     void layer_hb(int l, int n, bool keys_only) {
         auto w = [&](const char* s) { return f32(blk_(l, s)); }; const bool rec = recurrent(l), pre = std::exchange(pre_folded, false), lora = loop && loop->has(loop_pass, l);
         for (int s = 0; s < n; s += SLICE) { const int k = std::min(SLICE, n - s), p0 = pos + s; float *px = b.PX + size_t(s) * q4::R, *y = b.Y1 + size_t(s) * E, *y2 = b.Y2 + size_t(s) * E, *lo = b.LO + size_t(s) * q4::LO; const auto* st = b.ST + s;
@@ -316,8 +339,11 @@ template <class C> class Engine {
         for (int l = LC1; l < C::LAYERS; l++) { if (l == LC1) pre_folded = true; layer_hb(l, n, l == C::LAYERS - 1 && !recurrent(l) && !m.side); }
     }
     template <int T> std::string time_hyper() {
+        if constexpr (WIDE) if (m.fetching) {  // the same pass again and again: nothing to fetch. (In one piece it took 35 ms instead of 59; never run it so, a missing expert resets the driver)
+            for (int i = 0; i < 3; i++) launch(Body, T); q.wait_and_throw(); const double w0 = cut_wait, l0 = cut_launch, b0 = cut_bring, a = Model::secs(); for (int i = 0; i < 10; i++) launch(Body, T); q.wait_and_throw(); const double whole = Model::secs() - a; std::ostringstream o; o.precision(2); o << std::fixed << "\n    pass of " << T << ", all in VRAM: " << whole * 100 << " ms: launching " << (cut_launch - l0) * 100 << ", waiting " << (cut_wait - w0) * 100 << ", looking up " << (cut_bring - b0) * 100;
+            return o.str(); }
         int parts, runs; shape(bucket, parts, runs); std::ostringstream o; o.precision(2); o << std::fixed << "\n    pass of " << T << ":"; double all = 0; const Win* win = WIN; const auto* st = win->s; const bool some = bucket > DENSE_CTX; const int blocks = (bucket + 3) / 4;
-        auto part = [&](const char* name, int kind, auto f) { auto g = record([&] { for (int l = 0; l < C::LAYERS; l++) if (kind == 2 || recurrent(l) == (kind == 0)) f(l); }); auto run = [&](int n) { const double t = Model::secs(); for (int i = 0; i < n; i++) q.ext_oneapi_graph(*g); q.wait_and_throw(); return (Model::secs() - t) * 1e3 / n; }; run(2); const double ms = run(10); all += ms; o << " " << name << " " << ms << ","; };
+        auto part = [&](const char* name, int kind, auto f) { auto g = record([&] { for (int l = 0; l < C::LAYERS; l++) if (kind == 2 || recurrent(l) == (kind == 0)) f(l); }); auto run = [&](int n) { const double t = Model::secs(); for (int i = 0; i < n; i++) ex::execute_graph(q, *g); q.wait_and_throw(); return (Model::secs() - t) * 1e3 / n; }; run(2); const double ms = run(10); all += ms; o << " " << name << " " << ms << ","; };
         auto w = [&](int l, const char* n) { return f32(blk_(l, n)); }; auto matrix = [&](const char* n, ActD x, float* y) { return [=, this](int l) { mat<T>(blk_(l, n), x, y); }; };
         part("2x fold", 2, [&](int l) { for (const char* n : {"hc_attn_norm.weight", "hc_ffn_norm.weight"}) q4::fold_norm(q, T, X, Y1, Y2, LO, w(l, n), C::EPS, HX, XN); }); part("2x down", 2, [&](int l) { for (const char* n : {"hc_attn_down_inject.weight", "hc_ffn_down_inject.weight"}) mat<T>(blk_(l, n), HX, LO); });
         part("2x silu", 2, [&](int) { for (int i = 0; i < 2; i++) q4::low_in(q, T, LO, q4::LO, HL); }); part("2x up", 2, [&](int l) { for (const char* n : {"hc_attn_up.weight", "hc_ffn_up.weight"}) mat<T>(blk_(l, n), HL, GT); }); part("2x mix", 2, [&](int) { for (int i = 0; i < 2; i++) q4::mix_out(q, T, XN, GT, {TA, WIDE ? ActK{} : A, {}, NF}); });
@@ -424,20 +450,25 @@ template <class C> class Engine {
             [&](auto k) { using D = decltype(k); if constexpr (D::N < C::VOCAB && (D::K == 512 || D::K == 2048 || D::K == 4096)) dense_batch<D::F, D::K>(q, d.ptr, D::N, x, T, y, pairs); });
         if (!ok) throw std::runtime_error(n + ": no prompt kernel for it");
     }
+    uint8_t* bulk_port = nullptr;
     // The same for wide experts. Entries come in jobs of 16.
     void experts_w(int l, int n) { if constexpr (WIDE) {
         constexpr int U = C::EXPERTS_USED; auto& L = m.moe[l]; q.memcpy(host_ids, b.IDS, size_t(n) * U * 4).wait_and_throw(); lap("5 route"); auto* jobs = reinterpret_cast<b4a::wide::Job*>(host_job); static_assert(sizeof(b4a::wide::Job) == sizeof(Job));
         std::vector<int> count(C::EXPERTS), start(C::EXPERTS), order; for (int i = 0; i < n * U; i++) count[host_ids[i]]++;
         std::vector<const uint8_t*> at(L.ptr.begin(), L.ptr.end()); std::vector<uint8_t> local(L.vram); for (size_t i = 0; i < m.lodging; i++) if (m.lodgers[i].id / C::EXPERTS == l) { at[m.lodgers[i].id % C::EXPERTS] = m.lodgers[i].at; local[m.lodgers[i].id % C::EXPERTS] = 1; }
+        if (m.fetching) for (int e = 0; e < C::EXPERTS; e++) { at[e] = m.where(l * C::EXPERTS + e); local[e] = at[e] != nullptr; }
         for (int remote = 0; remote < 2; remote++) for (int e = 0; e < C::EXPERTS; e++) if (count[e] && local[e] != remote) order.push_back(e);
         int total = 0; for (int e : order) { start[e] = total; total += (count[e] + 15) & ~15; } { auto next = start; for (int i = 0; i < n * U; i++) host_ent[next[host_ids[i]]++] = uint32_t(i); for (int e : order) for (; next[e] & 15; next[e]++) { host_ent[next[e]] = host_ent[next[e] - 1]; count[e]++; } }
-        q.memcpy(b.ENT, host_ent, size_t(total) * 4); b4a::wide::collect<E, U>(q, b.ENT, total, b.WA, b.WE); const int cap = int(STAGE / L.blob); int nj = 0;
-        for (size_t i = 0; i < order.size();) { const int j0 = nj, e0 = start[order[i]]; int staged = 0, e1 = e0;
-            for (; i < order.size(); i++) { const int e = order[i]; const uint8_t* p = at[e]; if (!local[e]) { if (staged == cap) break; uint8_t* s = b.STG + size_t(staged++) * L.blob; q.memcpy(s, p, L.blob); p = s; copied_n++; } for (int k = 0; k < count[e]; k += 16) jobs[nj++] = {p, start[e] + k, 0}; e1 = start[e] + count[e]; }
+        q.memcpy(b.ENT, host_ent, size_t(total) * 4); b4a::wide::collect<E, U>(q, b.ENT, total, b.WA, b.WE); const int cap = int(STAGE / L.blob / (m.fetching ? 2 : 1)); int nj = 0, half_n = 0; sycl::event used[2];
+        // Fetched experts come in two halves of the staging area: one is filled, by threads and the copy engine, while the GPU works on the other.
+        for (size_t i = 0; i < order.size();) { const int j0 = nj, e0 = start[order[i]]; int staged = 0, e1 = e0; const int side = half_n % 2; std::vector<std::pair<int, uint8_t*>> bring;
+            for (; i < order.size(); i++) { const int e = order[i]; const uint8_t* p = at[e]; if (!local[e]) { if (staged == cap) break; uint8_t* s = b.STG + size_t(m.fetching ? side * cap + staged : staged) * L.blob; staged++; if (m.fetching) bring.push_back({e, s}); else q.memcpy(s, p, L.blob); p = s; copied_n++; } for (int k = 0; k < count[e]; k += 16) jobs[nj++] = {p, start[e] + k, 0}; e1 = start[e] + count[e]; }
+            if (!bring.empty()) { used[side].wait_and_throw(); if (!bulk_port) bulk_port = m.template pin<uint8_t>(STAGE); std::vector<int> slow; std::vector<sycl::event> come; const int P = int(bring.size()); for (int x = 0; x < P; x++) if (L.tier[bring[x].first] == ExpertLayer::Pinned) come.push_back(m.bring_in(bring[x].second, L.home[bring[x].first], L.blob)); else slow.push_back(x);
+                auto from = [&](int x) { return bulk_port + size_t(side * cap + x) * L.blob; }; parallel_for(int(slow.size()), [&](int x) { m.lift(l * C::EXPERTS + bring[slow[x]].first, from(slow[x])); }, 8); for (int x : slow) come.push_back(m.bring_in(bring[x].second, from(x), L.blob)); q.ext_oneapi_submit_barrier(come); half_n++; }
             auto* J = reinterpret_cast<b4a::wide::Job*>(b.JOB) + j0; const int k = nj - j0; q.memcpy(J, jobs + j0, size_t(k) * sizeof(Job)); lap("6 copy experts");
             const bool x = pick(typename C::WideGateUp{}, [&](auto f) { return uint32_t(MTr<decltype(f)::F>::type) == L.gu_type; }, [&](auto f) { b4a::wide::gate_up_batch<decltype(f)::F, E, C::FF>(q, J, k, L.up_off, b.WE, b.HF, grids.at(L.gu_type)); }); lap("7 gate/up"); b4a::wide::quant_batch<C::FF>(q, b.HF, e0, e1, b.WH);
             const bool y = pick(typename C::WideDown{}, [&](auto f) { return uint32_t(decltype(f)::D) == L.dn_type; }, [&](auto f) { b4a::wide::down_batch<decltype(f)::D, E, C::FF>(q, J, k, b.ENT, b.WT, L.dn_off, b.WH, b.YE, pairs); });
-            if (!x || !y) throw std::runtime_error("layer " + std::to_string(l) + ": no prompt kernel for its experts"); lap("8 down"); }
+            if (!x || !y) throw std::runtime_error("layer " + std::to_string(l) + ": no prompt kernel for its experts"); if (!bring.empty()) used[side] = q.ext_oneapi_submit_barrier(); lap("8 down"); }
         b4a::wide::sum_batch<E, U>(q, b.YE, n, b.Y1); lap("9 the rest"); } }
     // Groups the batch's choices by expert, so each expert's weights are read once. Those in system RAM are first copied to a staging area, some at a time.
     void experts_b(int l, int n) {
@@ -503,7 +534,7 @@ template <class C> class Engine {
     static void shape(int cap, int& parts, int& runs) { parts = std::min(256, cap / 16); runs = (cap + 16 * parts - 1) / (16 * parts); }
     void prepare(int rows) {  // rows: how many cache rows the coming pass may touch
         if (rows <= bucket) return; int b = 256; while (b < rows && b < 4096) b *= 4; if (b < rows) b = (rows + 4095) / 4096 * 4096; bucket = std::min(b, ctx);
-        q.wait_and_throw(); for (auto& k : graphs) for (auto& g : k) g.reset(); for (auto& k : pieces) for (auto& g : k) g.reset();
+        q.wait_and_throw(); for (auto& k : graphs) for (auto& g : k) g.reset(); for (auto& k : pieces) for (auto& g : k) g.reset(); for (auto& c : cuts) c.clear();
     }
     // Qwen4's body is ~1,000 kernels: submitting one graph of them costs the CPU ~2 ms, and the GPU waits for it. In pieces, the GPU
     // starts on the first while the CPU submits the rest. B4A_PIECES sets how many (default 1: 2 to 8 pieces measured slower; 4 with wide
@@ -511,14 +542,15 @@ template <class C> class Engine {
     int piece_lo = 0, piece_hi = C::LAYERS; static constexpr int MAX_PIECES = 8; std::unique_ptr<Graph> pieces[W + 1][MAX_PIECES];
     static int piece_count() { static const int n = [] { const char* s = std::getenv("B4A_PIECES"); const int v = s ? std::atoi(s) : WIDE ? 4 : 1; return v < 1 ? 1 : v > MAX_PIECES ? MAX_PIECES : v; }(); return n; }
     void launch(Kind k, int T) {
+        if constexpr (WIDE) if (k == Body && m.fetching) { play_cuts(T); return; }
         if constexpr (HYPER) if (k == Body && piece_count() > 1 && !loop) {
             const int n = piece_count(); const double s = Model::secs();
             for (int i = 0; i < n; i++) { auto& g = pieces[T][i]; if (!g) { const double t0 = Model::secs(); q.wait_and_throw(); int parts, runs; shape(bucket, parts, runs); piece_lo = C::LAYERS * i / n; piece_hi = C::LAYERS * (i + 1) / n;
                     try { g = record([&] { kernels(k, T, parts, runs); }); } catch (...) { piece_lo = 0; piece_hi = C::LAYERS; throw; } piece_lo = 0; piece_hi = C::LAYERS; record_s += Model::secs() - t0; }
-                q.ext_oneapi_graph(*g); }
+                ex::execute_graph(q, *g); }
             if (prof) { launch_s[k] += Model::secs() - s; launches[k]++; } return; }
         auto& g = graphs[k][T]; if (!g) { const double t = Model::secs(); q.wait_and_throw(); int parts, runs; shape(bucket, parts, runs); g = record([&] { kernels(k, T, parts, runs); }); record_s += Model::secs() - t; }
-        if (!prof) { q.ext_oneapi_graph(*g); return; } const double s = Model::secs(); q.ext_oneapi_graph(*g); launch_s[k] += Model::secs() - s; launches[k]++;
+        if (!prof) { ex::execute_graph(q, *g); return; } const double s = Model::secs(); ex::execute_graph(q, *g); launch_s[k] += Model::secs() - s; launches[k]++;
     }
     double launch_s[KINDS] = {}; int launches[KINDS] = {};
     int next_slot() { if (++slot == RING) { q.wait_and_throw(); slot = 0; } return slot; }  // host buffers are reused only when the GPU is done with them
@@ -536,7 +568,7 @@ template <class C> class Engine {
     }
     // Starts a pass over n tokens at the end of the context. settle() then says how many of them were real.
     void pass(const int* t, int n) {
-        if (pos + n > ctx) throw std::runtime_error("the context is full (" + std::to_string(ctx) + " tokens)"); prepare(pos + n); m.make_room(pos + n); flush(); if constexpr (WIDE) { q.wait_and_throw(); move_experts(); } catch_up(t[0]);  // wide experts: a pass of 8 can take 0.8 s, and a long queue of them ended in a driver reset (2026-12-21)
+        if (pos + n > ctx) throw std::runtime_error("the context is full (" + std::to_string(ctx) + " tokens)"); prepare(pos + n); m.make_room(pos + n); flush(); if constexpr (WIDE) { q.wait_and_throw(); if (m.fetching) m.cq->wait_and_throw(); move_experts(); } catch_up(t[0]);  // wide experts: a pass of 8 can take 0.8 s, and a long queue of them ended in a driver reset (2026-12-21)
        
         upload(t, n, pos, rope_pos, host_x, host_win, HYPER ? EMB : X, WIN, where); if constexpr (HYPER) { float* h = host_gram + size_t(slot) * W * E; look_up(t, n, h); q.memcpy(GR, h, size_t(n) * E * 4); if (loop) set_flags(t, n, pos, host_flag + size_t(slot) * std::max(batch, W)); } launch(Body, n); prev.pos = pos; prev.rope = rope_pos; std::copy(t, t + n, prev.t);
     }
@@ -551,7 +583,7 @@ template <class C> class Engine {
     // B4A_SWAPS sets the most moves after a token (default 32, 0: experts stay where the profile put them).
     static int swaps_most() { static const int n = [] { const char* s = std::getenv("B4A_SWAPS"); return s ? std::clamp(std::atoi(s), 0, 512) : 32; }(); return n; }
     std::vector<double> heat; std::vector<uint32_t> heat_was; uint32_t* host_uses = nullptr; uint8_t** host_table = nullptr; int fed = 0; uint64_t moved = 0, missed = 0, moves_n = 0; double move_s = 0; std::string heat_file;
-    bool swapping() const { return WIDE && swaps_most() > 0 && m.hot && m.cold && !m.moe[0].home.empty(); }
+    bool swapping() const { return WIDE && !m.fetching && swaps_most() > 0 && m.hot && m.cold && !m.moe[0].home.empty(); }
     void warm_start() {  // scores from the profile, as if it had been the last few dozen tokens
         const size_t N = size_t(C::LAYERS) * C::EXPERTS; heat.assign(N, 0.0); heat_was.assign(N, 0); host_uses = m.pin<uint32_t>(N); host_table = m.pin<uint8_t*>(N); std::vector<uint32_t> c(N); double sum = 0;
         if (std::unique_ptr<FILE, int (*)(FILE*)> f(heat_file.empty() ? nullptr : fopen(heat_file.c_str(), "rb"), [](FILE* x) { return x ? fclose(x) : 0; }); f && !fseek(f.get(), 4, SEEK_SET) && fread(c.data(), 4, N, f.get()) == N) for (auto x : c) sum += x;
@@ -650,7 +682,7 @@ public:
         if (fl && E != 2048 && E != 5120 && !TWIN) throw std::runtime_error("the DFlash2 drafter does not fit this model");
         if (fl) { fl->load(&m.runtime_ptrs[m.runtime_ptrs.size() - Flash::PARTS], batch, m.file.str_arrays.at("tokenizer.ggml.tokens"), [&](int id, float* o) { embed(id, o); });
             for (int l : fl->layers()) taps.push_back(std::getenv("B4A_TAPS_PLAIN") ? l : l < 32 || C::LAYERS < 64 ? l : l + C::LAYERS - 64); }  // Loop4 has 4 more layers than the model the drafter was made for, between its layers 20 and 34
-        start_loop(kv); reset(); prepare(1); if constexpr (HYPER) grams->warm(); if constexpr (WIDE) { heat_file = o.profile; if (swapping()) warm_start(); }
+        start_loop(kv); reset(); prepare(1); if constexpr (HYPER) grams->warm(); if constexpr (WIDE) if (m.fetching) host_chosen = m.template pin<int>(W * C::EXPERTS_USED); if constexpr (WIDE) { heat_file = o.profile; if (swapping()) warm_start(); }
     }
     ~Engine() { try { q.wait(); } catch (...) {} if (sub_head) sycl::free(sub_head, q); if (sub_map) sycl::free(sub_map, q); }
     void reset() { q.wait_and_throw(); pos = rope_pos = accepted = flip = prev.n = 0; earning = 2; resting = 0; if (fl) fl->clear(); auto clear = [&](int l) { if (recurrent(l)) q.memset(state(l), 0, REC); }; for (int l = 0; l < C::LAYERS; l++) clear(l); loop_layers(clear); think_end = INT64_MAX; if constexpr (HYPER) { past[0] = past[1] = -1; hyper_state(0, false, [&](void* p, size_t n) { q.memset(p, 0, n); }); } m.settle(); q.wait_and_throw(); }
@@ -760,7 +792,7 @@ public:
     }
     std::string stats() {
         double all, cold; expert_use(all, cold);
-        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (" << resident << " in VRAM, KV " << kv_text << (rope_scale > 1 ? ", positions scaled " + std::to_string(rope_scale).substr(0, 4) + "x" : "") << ") | VRAM " << gib(m.vram.planned()) << " GiB (runtime " << gib(m.runtime_bytes) << ", dense " << gib(m.dense_bytes); if constexpr (MOE) s << ", experts " << gib(m.hot_bytes); s << "), free " << gib(free_vram(q)) << " GiB | "; if constexpr (MOE) s << m.cold - int(m.lodging) << " of " << m.hot + m.cold << " experts in RAM (" << m.lodging << " more lodge in unused cache), used " << (moves_n ? double(missed) / moves_n : all ? cold / all * C::LAYERS * C::EXPERTS_USED : 0) << " times per token"; if (moves_n) s << " when writing, " << double(moved) / moves_n << " moved in per token, " << move_s * 1e3 / moves_n << " ms choosing"; if constexpr (MOE) s << " | "; s << "recording " << record_s << " s";
+        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (" << resident << " in VRAM, KV " << kv_text << (rope_scale > 1 ? ", positions scaled " + std::to_string(rope_scale).substr(0, 4) + "x" : "") << ") | VRAM " << gib(m.vram.planned()) << " GiB (runtime " << gib(m.runtime_bytes) << ", dense " << gib(m.dense_bytes); if constexpr (MOE) s << ", experts " << gib(m.hot_bytes); s << "), free " << gib(free_vram(q)) << " GiB | "; if constexpr (MOE) s << m.cold - int(m.lodging) << " of " << m.hot + m.cold << " experts in RAM (" << m.lodging << " more lodge in unused cache), used " << (moves_n ? double(missed) / moves_n : all ? cold / all * C::LAYERS * C::EXPERTS_USED : 0) << " times per token"; if (m.asked) s << ", " << 100 - 100.0 * m.fetched / m.asked << "% of choices found in VRAM, " << m.fetch_s * 1e3 / std::max<uint64_t>(m.fetched, 1) << " ms for each other (" << m.from_plain << " from ordinary RAM, " << m.from_file << " from the file, of " << m.fetched << "; from the file: reading " << m.lift_read * 1e3 / std::max(1, int(m.lift_n)) << " ms, packing " << m.lift_pack * 1e3 / std::max(1, int(m.lift_n)) << " ms)"; if (cut_n) s << "; a pass: launching " << cut_launch * 1e3 / cut_n << " ms, waiting for the routers " << cut_wait * 1e3 / cut_n << ", fetching " << cut_bring * 1e3 / cut_n; if (moves_n) s << " when writing, " << double(moved) / moves_n << " moved in per token, " << move_s * 1e3 / moves_n << " ms choosing"; if constexpr (MOE) s << " | "; s << "recording " << record_s << " s";
         if (bulk_n) { s << " | " << bulk_n << " prompt tokens in batches of " << batch << " at " << double(bulk_n) / bulk_s << " tok/s"; for (auto& [k, t] : laps) s << "\n    " << k << ": " << t * 1e6 / double(bulk_n) << " us per token"; }
         if constexpr (HYPER) if (prof) { q.wait_and_throw(); for (int k = 0; k < 2; k++) if (launches[k]) s << "\n    launching a " << (k ? "head" : "body") << " takes the CPU " << launch_s[k] * 1e3 / launches[k] << " ms"; s << time_hyper<1>(); if constexpr (!WIDE) s << time_hyper<4>() << time_hyper<8>(); }  // wide: passes of 4 and 8 reset the driver
         if constexpr (!MOE) if (prof) { q.wait_and_throw(); s << time_parts<1>() << time_parts<2>() << time_parts<4>() << time_parts<8>(); }
