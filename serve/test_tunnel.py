@@ -48,7 +48,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         p = start(d, *args, env=env); out = p.communicate(timeout=60)[0]; check(name, p.returncode != 0 and want in out, "" if want in out else out[-200:])
     p = start(d, "--workspace", str(d), env={"BALROG_API_KEY": KEY})
     try:
-        t = until(ready); check("the address is found", bool(t) and t["host"].startswith("stand-in-") and not t["streams"], str(t)); H = t["host"]
+        t = until(ready); check("the address is found", bool(t) and t["host"].startswith("stand-in-") and not t["own"], str(t)); H = t["host"]
         args, env = json.loads((d / "seen.json").read_text()); check("cloudflared gets the address and no secrets", args[-1] == f"http://127.0.0.1:{PORT}" and not env, f"{args} {env}")
         check("through the tunnel with the key", call("/api/state", H)[0] == 200); check("without the key", call("/api/state", H, key=None)[0] == 401)
         check("the page itself loads", call("/", H, key=None)[0] == 200)
@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     p = start(d, "--tunnel-host", "Chat.Example.com", env={"BALROG_API_KEY": KEY, "CLOUDFLARE_TUNNEL_TOKEN": "tok"})
     try:
         t = until(ready); args, env = json.loads((d / "seen.json").read_text())
-        check("a named tunnel", bool(t) and t["host"] == "chat.example.com" and t["streams"] and args[-1] == "run" and env == ["TUNNEL_TOKEN"], f"{args} {env}"); check("its name is accepted", call("/api/state", "chat.example.com")[0] == 200)
+        check("a named tunnel", bool(t) and t["host"] == "chat.example.com" and t["own"] and args[-1] == "run" and env == ["TUNNEL_TOKEN"], f"{args} {env}"); check("its name is accepted", call("/api/state", "chat.example.com")[0] == 200)
         call("/api/restart", body={}); time.sleep(2); t = until(ready, 60); check("it outlasts a restart", bool(t) and t["host"] == "chat.example.com"); call("/api/shutdown", body={}); check("and shuts down", p.wait(40) is not None)
     finally:
         if p.poll() is None: p.kill()

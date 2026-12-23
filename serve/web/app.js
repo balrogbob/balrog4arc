@@ -268,7 +268,7 @@ function plot(c) {
 const bar = (id, part) => { $(id).firstElementChild.style.width = Math.max(0, Math.min(1, part || 0)) * 100 + "%"; };
 function showTunnel(t) {
   for (const id of ["c-out-t", "c-out-d"]) $(id).hidden = !t; if (!t) return;
-  $("c-out").textContent = t.host ? "https://" + t.host + "/v1" : ""; $("c-out-note").textContent = t.state === "ready" ? (t.streams ? "" : "New address at each start. Replies arrive whole.") : t.state === "failed" ? "The tunnel did not start." : "Connecting…";
+  $("c-out").textContent = t.host ? "https://" + t.host + "/v1" : ""; $("c-out-note").textContent = t.state === "ready" ? (t.own ? "" : "New address at each start.") : t.state === "failed" ? "The tunnel did not start." : "Connecting…";
 }
 
 function monitor() {

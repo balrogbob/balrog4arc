@@ -1,7 +1,7 @@
 """Makes the server reachable from the internet through a Cloudflare tunnel, by running Cloudflare's program cloudflared.
 
-Two kinds: a quick tunnel needs no account and gets a new random address at each start; Cloudflare does not stream replies through it.
-A named tunnel, made in Cloudflare's dashboard, keeps its address and streams. Its token comes from the environment, never from the command line."""
+Two kinds: a quick tunnel needs no account and gets a new random address at each start; Cloudflare offers it for tests, without a promise that it stays up.
+A named tunnel, made in Cloudflare's dashboard, keeps its address. Its token comes from the environment, never from the command line."""
 import collections, json, os, pathlib, re, shutil, subprocess, sys, threading, time
 from omni import HIDDEN, tie
 
@@ -42,7 +42,7 @@ class Tunnel:
         c = [self.prog, "tunnel", "--no-autoupdate"]
         return [*c, "run"] if self.token else [*c, "--url", f"http://{self.address}"]
 
-    def about(self): return {"host": self.host, "state": self.state, "streams": bool(self.token)}
+    def about(self): return {"host": self.host, "state": self.state, "own": bool(self.token)}
 
     def write(self):
         try: self.note.write_text(json.dumps(self.about()), "utf8")
@@ -91,7 +91,7 @@ class Tunnel:
 
 class Kept:
     """The tunnel of the server before a restart, seen from the one after it."""
-    def __init__(self, note): self.note, self.read, self.last = pathlib.Path(note), 0, {"host": None, "state": "connecting", "streams": False}
+    def __init__(self, note): self.note, self.read, self.last = pathlib.Path(note), 0, {"host": None, "state": "connecting", "own": False}
 
     def about(self):
         if time.time() - self.read > 1:

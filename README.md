@@ -175,13 +175,14 @@ start-all-models.bat --tunnel
 |---|---|---|
 | Needs | Nothing more | A Cloudflare account and a domain there |
 | Address | Random, new at each start | Always the same |
-| Replies | Arrive whole, because Cloudflare does not stream them here. Long ones can time out | Appear as they are written |
+| Meant for | Trying it out: Cloudflare does not promise that it stays up | Lasting use |
 | Start | `--tunnel` | `--tunnel --tunnel-host chat.example.com`, with the tunnel's token in `CLOUDFLARE_TUNNEL_TOKEN` |
 
 - The address is printed in the server's window and shown on the monitor page, under "Connect a harness".
 - For your own tunnel, set its service to `http://localhost:8484` in Cloudflare's dashboard.
 - **Whoever has the address and the key can use the server**, read recent requests on the monitor page, and shut it down. Cloudflare can see what passes through.
 - Workspace tools do not work through the tunnel, so nobody can change files or run commands from outside.
+- **Let your program stream its replies.** Cloudflare gives up when nothing arrives for about two minutes (error 524). With streaming the server keeps the connection alive while it reads a long prompt or waits its turn: a reply of 143 s came through whole. Without streaming, one that took longer failed after 125 s. Tested with a quick tunnel.
 - After ten wrong keys an address has to wait a minute.
 - The address stays the same when you restart the server from the monitor page.
 

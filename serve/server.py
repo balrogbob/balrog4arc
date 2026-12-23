@@ -1564,7 +1564,7 @@ def main():
     o("--port", type=int, default=8484)
     o("--host", default="127.0.0.1", help="another address opens the server to the network, and then needs --api-key")
     o("--api-key", default=os.environ.get("BALROG_API_KEY"), help="also read from BALROG_API_KEY")
-    o("--tunnel", action="store_true", help="make the server reachable from the internet through a Cloudflare tunnel; needs --api-key and Cloudflare's program cloudflared. Without more, the address is a new random one at each start and replies are not streamed. With a tunnel's token in CLOUDFLARE_TUNNEL_TOKEN, and --tunnel-host, it is your own")
+    o("--tunnel", action="store_true", help="make the server reachable from the internet through a Cloudflare tunnel; needs --api-key and Cloudflare's program cloudflared. Without more, the address is a new random one at each start. With a tunnel's token in CLOUDFLARE_TUNNEL_TOKEN, and --tunnel-host, it is your own")
     o("--tunnel-host", metavar="NAME", help="the public name of your own tunnel, such as chat.example.com")
     o("--cloudflared", metavar="PROGRAM", default=os.environ.get("CLOUDFLARED") or None, help="where cloudflared is, if it is not on the PATH (also read from CLOUDFLARED)")
     o("-c", "--context", type=int, default=131072, help="tokens of context (default 131072)")
