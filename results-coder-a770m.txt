@@ -1,6 +1,6 @@
 Qwen3.8 Coder (Qwen3.8 Flash Next with half of its experts pruned; GSQ-RCO IQ1_M, 29.6 GB plus a 28.8 GB n-gram table) on an Arc A770M 16 GB,
 64 GB of RAM, 25 W CPU limit, 2026-12-21. Module qwen3.8-coder: 48 layers of 256 experts (10 used) of 2560 x 640, kernels in src/kernels_wide.hpp.
-No drafter. Experts placed by profiles/qwen3.8-coder.bin (16,651 tokens of source code counted twice, 14,824 of README prose once).
+No drafter, except in the last section. Experts placed by profiles/qwen3.8-coder.bin (16,651 tokens of source code counted twice, 14,824 of README prose once).
 
 Kernels against CPU arithmetic (bench_wide, 4 format pairs: IQ3_XXS, IQ2_S, IQ3_S, IQ4_XS gate/up with IQ4_NL or Q2_0 down), relative error:
   one token 1.3e-07 against the CPU on the same int8 values; 2 to 8 tokens grouped 0.0011-0.0023; batches of 64 tokens 0.0025-0.0032; router 2e-07
@@ -47,3 +47,19 @@ and 32 GB are free (B4A_GRAM_WARM=0 turns it off); with moving experts they are 
 2026-12-22: as much of the n-gram table as fits is held in RAM (23.8 of 28.8 GB), and a prompt's rows are read ahead of the batch: 35,040 tokens at 192 tok/s
 (170 before), 20 of 20. Writing at that depth 17.6 (code) and 18.5 (prose); 13.5-13.9 in the first minutes, while the table is still being read from a
 slow drive. Computing its missing experts on the CPU, as for Flash Next, was no faster (16.2-17.5), so its experts keep moving after each token instead.
+
+With the MTP layer of Qwen3.8 Flash Next as drafter (experimental), 2026-12-23, 50 W CPU limit
+The layer has 512 experts, Coder's own layers have 256. All 512 stay in VRAM: 8,731 of 12,800 experts are in RAM then, 7,843 of 12,288 without it.
+250 tokens, greedy, server, 131,072 tokens of context, two runs each. Each configuration was loaded by itself and measured after its n-gram table was in
+RAM (7 minutes from a slow drive), with 5.5-5.7 GiB of VRAM for experts. "Right" is per round.
+                     no layer loaded    3 drafts               right
+  code                 16.1-16.5        19.6-19.7   +21%       2.64     tok/s
+  refactoring          16.8-17.9        19.0-19.9   +12%       2.39
+  story                16.6-17.3        14.7-15.2   -12%       1.24
+  explanation          16.2-16.9        15.1-15.3    -8%       1.69
+1 against 3 drafts, in another session with 6.3 GiB for experts (not comparable with the table above):
+  code 18.0 / 21.1, refactoring 19.4 / 21.0, story 17.8 / 16.0, explanation 17.7 / 16.4; right per round with 1 draft: 0.93, 0.92, 0.67, 0.81
+7 drafts, measured right after loading: 19.4 / 20.4 / 10.0 / 10.6. With the layer loaded but unused: 13-16.
+The text is the same with 1, 3 and 7 drafts, and differs from the text without drafts in all four answers (first at characters 568, 27, 35 and 491):
+one token and several tokens use different kernels, which round differently. The answers looked right, only worded differently.
+33 API checks pass with 1 and with 3 drafts, and so does recall at 17,766 tokens (20 of 20). With 1 draft: 17,766 tokens read at 426 tok/s; at that depth 19.4 tok/s on code, 17.2 on a story.

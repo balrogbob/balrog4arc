@@ -447,7 +447,9 @@ For `qwen35moe` files, an MTP layer can come as a separate GGUF. Pass it as the 
 
 In `engine.hpp`, the MTP layer is `blk.<LAYERS>.nextn.*`. It has three kinds of pass: `MtpMain` (reads the model's hidden states), `MtpChain` (its own), and `MtpHead` (its output head). `guess()` runs them. `draft()` and `propose()` give the host the guesses.
 
-The server and host options are `--mtp FILE` and `--draft N` (1 to 3 for MTP, up to 7 for DFlash2).
+The MTP layer may have another number of experts than the model, such as a layer made for the unpruned model. Set `MTP_EXPERTS` in `config.hpp` then (Qwen3.8 Coder: `EXPERTS = 256, MTP_EXPERTS = 512`). An expert's number is `layer * EXPERTS + place`, and the MTP layer comes last, so only its own count differs (`ExpertLayer::count`).
+
+The server and host options are `--mtp FILE` and `--draft N` (1 to 3 for MTP, up to 7 for DFlash2). To compare draft counts without loading the model each time, name a file in `B4A_DRAFTS` and write the number into it: it is read before every step.
 
 ### 6.2 DFlash2 drafter
 

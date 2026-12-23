@@ -18,6 +18,7 @@
   {"id": "pack-of-pups", "file": "%PUPS%", "drafter": "%QWEN4%", "draft": 3, "vision": "%QWEN4_VISION%", "context": 131072, "kv": "int8", "batch": 1024},
   {"id": "pack-of-pups-loop", "file": "%PUPS%", "drafter": "%QWEN4%", "draft": 3, "loop": "%QWEN4_LOOP%", "vision": "%QWEN4_VISION%", "context": 131072, "kv": "int8", "batch": 1024},
   {"id": "qwen3.8-coder", "file": "%QWEN38_CODER%", "context": 131072, "kv": "int8", "batch": 4096},
+  {"id": "qwen3.8-coder-mtp", "file": "%QWEN38_CODER%", "drafter": "%FLASH_MTP%", "draft": 3, "context": 131072, "kv": "int8", "batch": 4096},
   {"id": "swift-flash-next", "file": "%SWIFT_FLASH%", "drafter": "%FLASH_MTP%", "draft": 3, "context": 65536, "kv": "int8", "batch": 3072, "park_gib": 1, "load_timeout": 20},
   {"id": "qwen3.8-flash-next", "file": "%QWEN38_FLASH%", "drafter": "%FLASH_MTP%", "draft": 3, "context": 65536, "kv": "int8", "batch": 2048, "park_gib": 1, "load_timeout": 30},
   {"id": "lfm3-omni-2b", "file": "%OMNI%", "vision": "%OMNI_VISION%", "llama_server": "%LLAMA_SERVER%", "takes": ["image", "audio"], "context": 32768},

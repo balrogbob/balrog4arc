@@ -28,6 +28,8 @@ struct ServeOptions { int draft = 1, batch = 1024, marks = 16; double park_gib =
 class Server {
     struct Picture { std::string key; int w = 0, h = 0; std::vector<uint8_t> rgb; };
     struct Job { std::vector<Picture> pictures; std::string kind; long long id = 0; int max = 0, top_k = 20; double temp = 0, top_p = 1, min_p = 0, presence = 0, frequency = 0; unsigned long long seed = 0; bool cold = false; std::string text; };
+    // B4A_DRAFTS names a file with a number of drafts, read before every step: for comparing them without loading the model each time.
+    int drafts() const { static const char* path = std::getenv("B4A_DRAFTS"); int n = o.draft; if (path) if (FILE* f = std::fopen(path, "r")) { if (std::fscanf(f, "%d", &n) != 1) n = o.draft; std::fclose(f); } return n; }
     struct Mark { int pos; std::shared_ptr<B4aMark> m; };
     struct Parked { std::vector<int> have; std::vector<Mark> marks; std::shared_ptr<B4aMark> all; uint64_t bytes = 0; };
     Keeper files;                   // conversations kept in files, for the next time this model is loaded
@@ -189,7 +191,7 @@ class Server {
         // The prompt's last token is fed by the first step below, which also yields the first new one.
         const double t2 = now(); double t3 = t2; int made = 0; const char* why = "cancel"; Sampler s(j); std::vector<float> own; long long rounds = 0, right = 0; int next = t[P - 1]; const bool greedy = s.greedy(); bool go = !stop;
         while (go) {
-            int got[8], n = 0, k = 0; const int size = std::min(o.draft, 7);
+            int got[8], n = 0, k = 0; const int size = std::min(drafts(), 7);
             if (int(have.size()) + 1 > st.context) { why = "length"; break; }
             if (greedy) { if (size > 0) { must(M->draft(e, next, size, got, &n, err, sizeof err)); } else { must(M->eval(e, &next, 1, got, nullptr, err, sizeof err)); n = 1; } have.push_back(next); for (int i = 0; i + 1 < n; i++) have.push_back(got[i]); k = n - 1; }
             else {

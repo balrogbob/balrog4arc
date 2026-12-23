@@ -7,7 +7,7 @@
 namespace b4a {
 struct Config {
     static constexpr const char *name = "qwen3.8-coder", *arch = "qwen4exp", *signature = "c184e06fe0f8a8f8";
-    static constexpr int LAYERS = 48, EMBD = 2560, VOCAB = 248320, HEADS = 24, KV_HEADS = 2, HEAD_DIM = 256, ROPE_DIM = 64, ATTN_EVERY = 4, STATE = 128, K_HEADS = 16, V_HEADS = 48, EXPERTS = 256, EXPERTS_USED = 10, FF = 640, GRAM_HEADS = 16, GRAM_DIM = 160, GRAM_LAYER = 1, GRAM_EOS = 248044, GRAM_IMAGE = 248056;
+    static constexpr int LAYERS = 48, EMBD = 2560, VOCAB = 248320, HEADS = 24, KV_HEADS = 2, HEAD_DIM = 256, ROPE_DIM = 64, ATTN_EVERY = 4, STATE = 128, K_HEADS = 16, V_HEADS = 48, EXPERTS = 256, MTP_EXPERTS = 512, EXPERTS_USED = 10, FF = 640, GRAM_HEADS = 16, GRAM_DIM = 160, GRAM_LAYER = 1, GRAM_EOS = 248044, GRAM_IMAGE = 248056;
     static constexpr float ROPE_BASE = 10000000.0f, EPS = 9.99999997e-07f;
     // The n-gram table: how a token and those before it choose its rows.
     static constexpr unsigned long long GRAM_MUL[3] = {23703573157769ull, 20109073645365ull, 8052911324071ull},
