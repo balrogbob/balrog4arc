@@ -83,6 +83,13 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       reference values were worked out. The kernels, the CPU code (cpu_strata.hpp) and the moving of experts (expert_store.hpp) are our own.
       The headers are packed with Zstandard; the decoder (zstd.hpp) was written from RFC 8878. The models keep their own licences.
 
+  Qwen4 35B "Compact", as a .strata file made by Strata, MIT    https://github.com/Niko1221/Strata
+      Copyright (c) 2026 Niko1221 and the Strata contributors
+      The file's layout, its number formats S1.5_K and S2_E8P, the Hadamard transform of its matrices and the order of the experts' arithmetic
+      (strata_qwen4.hpp, compact_format.hpp, mixed_format.hpp, kernels_compact.hpp) follow Strata's terminal/tools/qwen4_strata_reader.py and
+      engine/src/q4lite. How the 1.6-bit weights are packed for the card follows llama.cpp's TQ1_0. No code was copied; the kernels are our own.
+      The model keeps its own licence.
+
   DFlash2, Apache-2.0, by z-lab and Inco AI    https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2
       The drafter's design: blocks of 8 tokens, the window, and which layers of the main model it reads (draft_flash.hpp).
       The forward pass follows llama.cpp's dflash code, MIT. The code is our own. The file we test with is the

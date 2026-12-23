@@ -33,6 +33,8 @@ set "QWEN4_DFLASH=C:\models\qwen4-35b-a3b-dflash2.q4_0-selq4.pack"
 set "QWEN4_VISION=C:\models\mmproj-Qwen4-35B-A3B-BF16.gguf"
 set "QWEN4_LOOP=C:\models\Qwen4-35B-A3B-Loop.safetensors"
 set "PUPS=C:\models\pack-of-pups-PTQ1_S.gguf"
+rem Qwen4 as made by Strata. It has no tokenizer: that comes from QWEN4, or from the original model's tokenizer.json (with its chat_template.jinja beside it).
+set "QWEN4_COMPACT=C:\models\Qwen4-35B-A3B-Compact.strata"
 set "QWEN38_CODER=C:\models\Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf"
 set "SWIFT_FLASH=C:\models\Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
 set "QWEN38_FLASH=C:\models\Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"

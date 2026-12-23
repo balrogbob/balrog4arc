@@ -16,10 +16,10 @@ using U16 = es::simd<uint32_t, 16>; using F16 = es::simd<float, 16>;
 // work-groups costs more than it saves. The IQ3_XXS table has the signs applied: entry [index << 4 | sign of each of the 4 weights].
 // For IQ3_S that table would take 32 KB, and reading it was slower than applying the signs.
 template <MFmt F> constexpr bool m_signed() { return F == MFmt::IQ3_XXS; }
-template <MFmt F> constexpr int m_table() { return F == MFmt::IQ3_S ? 2048 : F == MFmt::IQ3_XXS || F == MFmt::IQ1_S ? 16384 : F == MFmt::IQ2_S ? 8192 : F == MFmt::IQ2_XS ? 4096 : F == MFmt::IQ2_XXS ? 2048 : F == MFmt::IQ4_XS ? 512 : 0; }
+template <MFmt F> constexpr int m_table() { return F == MFmt::IQ3_S ? 2048 : F == MFmt::IQ3_XXS || F == MFmt::IQ1_S ? 16384 : F == MFmt::IQ2_S ? 8192 : F == MFmt::IQ2_XS ? 4096 : F == MFmt::IQ2_XXS || F == MFmt::S2_E ? 2048 : F == MFmt::IQ4_XS ? 512 : 0; }
 inline std::vector<uint8_t> m_table_data(uint32_t type) {
     std::vector<uint8_t> o; auto set = [&](const auto& v) { o.resize(v.size() * sizeof(v[0])); std::memcpy(o.data(), v.data(), o.size()); };
-    if (type == 23) set(iq4_pair_table()); else if (type == 21) set(grid_table<Fmt::IQ3_S>()); else if (type == 18) set(signed_table<Fmt::IQ3_XXS>()); else if (type == 16) set(grid_table<Fmt::IQ2_XXS>()); else if (type == 17) set(grid_table<Fmt::IQ2_XS>()); else if (type == 22) set(grid_table<Fmt::IQ2_S>());
+    if (type == 1007) set(e8p_table()); else if (type == 23) set(iq4_pair_table()); else if (type == 21) set(grid_table<Fmt::IQ3_S>()); else if (type == 18) set(signed_table<Fmt::IQ3_XXS>()); else if (type == 16) set(grid_table<Fmt::IQ2_XXS>()); else if (type == 17) set(grid_table<Fmt::IQ2_XS>()); else if (type == 22) set(grid_table<Fmt::IQ2_S>());
     else if (type == 19) { o.resize(16384); for (int e = 0; e < 2048; e++) for (int i = 0; i < 8; i++) o[e * 8 + i] = uint8_t(int8_t(8 * (int(q4iq::h_iq1s_grid_gpu[e] >> (8 * (i & 3) + (i < 4 ? 0 : 4)) & 15) - 1))); }  // eight times the weights -1, 0, 1
     return o;
 }
@@ -34,6 +34,14 @@ template <MFmt F> struct MHead {  // the head of a unit
     B4A_ESIMD U16 bytes(int at) { es::simd<uint8_t, 16> v = b.template select<4, 1>(at / 4).template bit_cast_view<uint8_t>(); return es::convert<uint32_t>(v); }
     B4A_ESIMD F16 sbytes(int at) { es::simd<int8_t, 16> v = b.template select<4, 1>(at / 4).template bit_cast_view<int8_t>(); return es::convert<float>(v); }
 };
+// Parts a .. a + L - 1 of a unit whose weights begin at p. A part of S1_K takes 8 of the unit's 13 blocks.
+template <MFmt F, int L> B4A_ESIMD es::simd<uint32_t, L * MTr<F>::words * 16> m_parts(const uint8_t* p, int a) {
+    constexpr int W = MTr<F>::words; if constexpr (F != MFmt::S1_K) return ld<L * W * 16>(p + a * W * 64);
+    else { es::simd<uint32_t, L * W * 16> o;
+#pragma unroll
+        for (int k = 0; k < L * 8; k++) o.template select<16, 1>(k * 16) = ld<16>(p + (a * 8 + k) % 13 * 64);
+        return o; }
+}
 // Part j of a unit: the bytes of rows 0-7, then of rows 8-15, each [word][row]. value = f0 * byte - m0, and with f1 and m1 for the last 16 columns.
 template <MFmt F, int W, bool LOCAL> B4A_ESIMD void m_unpack(const void* tab, MHead<F>& h, es::simd<uint32_t, W * 16> w, int j, const F16& d, const F16& dm, es::simd<uint32_t, 128>& v, F16& f0, F16& f1, F16& m0, F16& m1) {
     constexpr int SC = m_dd<F>(), MN = SC + MTr<F>::scale, HI = MN + MTr<F>::min; auto word = [&](int k) SYCL_ESIMD_FUNCTION -> U16 { return w.template select<16, 1>(k * 16); };
@@ -51,6 +59,15 @@ template <MFmt F, int W, bool LOCAL> B4A_ESIMD void m_unpack(const void* tab, MH
             if constexpr (F == MFmt::S6_K) { a |= ((word(4) >> (2 * k)) & 0x03030303u) << 4; b |= ((word(5) >> (2 * k)) & 0x03030303u) << 4; }
             constexpr uint32_t top = 0x01010101u * ((1u << (MTr<F>::type - 1000)) - 1); a = (((a << 1) | 0x80808080u) - top) ^ 0x80808080u; b = (((b << 1) | 0x80808080u) - top) ^ 0x80808080u; put(k, a); put(k + 4, b); }  // 2 q - top
         f0 = d * (1.0f / 510.0f) * es::convert<float>(h.bytes(SC + j / 2 * 16));
+    } else if constexpr (F == MFmt::S1_K) {
+#pragma unroll
+        for (int k = 0; k < 8; k++) { const uint32_t m = uint32_t(0x511B090301ull >> (8 * ((j * 8 + k) / 13))) & 255; U16 x = word(k), lo = ((x & 0x00FF00FFu) * m) & 0x00FF00FFu, hi = (((x >> 8) & 0x00FF00FFu) * m) & 0x00FF00FFu;  // two bytes to a word, so that nothing runs over
+            lo = ((lo * 3u) >> 8) & 0x00030003u; hi = (hi * 3u) & 0x03000300u; put(k, (((lo | hi) | 0x80808080u) - 0x01010101u) ^ 0x80808080u); }
+        f0 = d * (1.0f / 255.0f) * es::convert<float>(h.bytes(SC + j / 2 * 16));
+    } else if constexpr (F == MFmt::S2_E) { U16 ix = word(0), s = word(1); auto sign = [&](U16 x, U16 nib) SYCL_ESIMD_FUNCTION -> U16 { U16 m = ((nib * 0x00204081u) & 0x01010101u) * 255u; return ((x | 0x80808080u) - ((x & m) << 1)) ^ 0x80808080u; };  // sizes can be 0
+#pragma unroll
+        for (int l = 0; l < 4; l++) { U16 off = ((ix >> (8 * l)) & 255) * 8; es::simd<uint32_t, 32> g = m_look<uint32_t, LOCAL, 2>(tab, off); put(l * 2, sign(g.template select<16, 1>(0), (s >> (8 * l)) & 15)); put(l * 2 + 1, sign(g.template select<16, 1>(16), (s >> (8 * l + 4)) & 15)); }
+        f0 = d * (1.0f / 255.0f) * es::convert<float>(h.bytes(SC + j / 2 * 16));
     } else if constexpr (F == MFmt::IQ4_XS) {
 #pragma unroll
         for (int k = 0; k < 8; k++) { U16 b = word(k >> 1) >> (16 * (k & 1)), lo = (b & 255) * 2, hi = ((b >> 8) & 255) * 2; es::simd<uint16_t, 16> x = m_look<uint16_t, LOCAL>(tab, lo), y = m_look<uint16_t, LOCAL>(tab, hi); put(k, es::convert<uint32_t>(x) | (es::convert<uint32_t>(y) << 16)); }
@@ -101,7 +118,7 @@ template <MFmt F, int T, int M, bool LOCAL = M == 1> B4A_ESIMD void m_product(co
     constexpr int W = MTr<F>::words, L = M > 1 ? 1 : T > 2 ? (W <= 4 ? 2 : 1) : W <= 4 ? 4 : 2, G = T <= 2 ? T : T <= 4 ? 4 : 8; w += size_t(u0) * m_unit<F>();  // L: parts read ahead
     for (int u = u0; u < u1; u++, w += m_unit<F>()) {
         MHead<F> h; h.b = ld<(m_head<F>() + 3) / 4>(w); F16 d = 0, dm = 0; if constexpr (m_dd<F>() > 0) d = h.half16(0); if constexpr (MTr<F>::mn) dm = h.half16(32);
-        for (int a = 0; a < 8; a += L) { es::simd<uint32_t, L * W * 16> pl = ld<L * W * 16>(w + m_head<F>() + a * W * 64); es::simd<int8_t, L * M * G * 32> xv; es::simd<float, M * 8> dx;
+        for (int a = 0; a < 8; a += L) { es::simd<uint32_t, L * W * 16> pl = m_parts<F, L>(w + m_head<F>(), a); es::simd<int8_t, L * M * G * 32> xv; es::simd<float, M * 8> dx;
 #pragma unroll
             for (int m = 0; m < M; m++) { dx.template select<8, 1>(m * 8) = es::block_load<float, 8>(xd + m * K / 16 + (u * 2 + a / 4) * 8, es::properties{es::alignment<32>});
 #pragma unroll

@@ -50,6 +50,10 @@ struct Tensor { uint32_t type = 0; std::vector<uint64_t> dims; uint64_t offset =
 // An expert in a .strata file: its vector of scales, then gate and up in one matrix of format 1000 + gu, and from `down` on the last matrix, 1000 + dn.
 struct StrataExpert { uint16_t id = 0, flags = 0; uint8_t gu = 0, dn = 0; uint64_t offset = 0; uint32_t bytes = 0, down = 0; };
 
+// A tensor that is put together from others of the file (strata_qwen4.hpp). order: which of their rows come first. op: what happens to the values.
+class Gguf; void present_qwen4(Gguf& f, const Json& conf);
+struct Made { struct Piece { std::string from; uint64_t first = 0, rows = 0; int order = 0; }; std::vector<Piece> parts; int op = 0; uint64_t width = 0; };
+
 class Gguf {
 public:
     std::string path; uint64_t file_size = 0;
@@ -57,7 +61,7 @@ public:
     std::unordered_map<std::string, std::vector<std::string>> str_arrays; std::unordered_map<std::string, std::vector<int64_t>> int_arrays;  // tokenizer and Hadamard data only
     std::map<std::string, Tensor> tensors;
     // Only .strata files: [layer of experts * 512 + rank], the most used first, and what else their header says.
-    std::vector<StrataExpert> strata_experts; uint64_t strata_bodies = 0; Json strata;
+    std::vector<StrataExpert> strata_experts; uint64_t strata_bodies = 0; Json strata; std::map<std::string, Tensor> own; std::map<std::string, Made> made; uint64_t e8p_at = 0;  // where the table of S2_E is
 
     // partial: accept an unfinished download (tests only); check complete() before reading a tensor.
     // other: the first 4 bytes of another format to accept; such a file is only opened, and `foreign` is set.
@@ -72,7 +76,9 @@ public:
     const Tensor& at(const std::string& n) const { auto it = tensors.find(n); if (it == tensors.end()) fail("missing tensor " + n); return it->second; }
     bool complete(const Tensor& t) const { return t.offset <= file_size && t.bytes <= file_size - t.offset; }
     // Identifies a quant by its tensors' names, types and shapes. tools/make_module.py computes the same value.
+    std::string sign_; void sign() { sign_ = signature(); }  // the names it was made from may be replaced later
     std::string signature() const {
+        if (!sign_.empty()) return sign_;
         uint64_t h = 0xcbf29ce484222325ull; auto add = [&](const std::string& s) { for (unsigned char c : s) h = (h ^ c) * 0x100000001b3ull; };
         for (auto& [n, t] : tensors) { std::string d; for (auto x : t.dims) d += (d.empty() ? "" : "x") + std::to_string(x); add(n + "|" + std::to_string(t.type) + "|" + d + ";"); }
         char s[17]; snprintf(s, sizeof s, "%016llx", (unsigned long long)h); return s;
@@ -165,6 +171,13 @@ private:
     }
     // Strata's container (its docs and strata_reader.hpp, MIT): magic, six sections, and a header in JSON packed with Zstandard. What the tokenizer and the engines
     // ask for goes where a GGUF would have it; tensors keep their names, with the shape turned around as in a GGUF.
+    // A tokenizer for a file that has none: from a GGUF of the same model, or a tokenizer.json with the chat_template.jinja beside it. B4A_TOKENIZER names it;
+    // otherwise a tokenizer.json in the model's folder will do.
+    void borrow_tokenizer() {
+        const char* e = std::getenv("B4A_TOKENIZER"); std::string from = e ? e : ""; const size_t cut = path.find_last_of("/\\"); if (from.empty()) { from = (cut == std::string::npos ? "" : path.substr(0, cut + 1)) + "tokenizer.json"; if (FILE* f = fopen(from.c_str(), "rb")) fclose(f); else return; }
+        auto text = [](const std::string& p, std::string& out) { FILE* f = fopen(p.c_str(), "rb"); if (!f) return false; char b[65536]; for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0;) out.append(b, n); fclose(f); return true; };
+        if (from.ends_with(".json")) { Json j, c; j.kind = c.kind = Json::Text; if (!text(from, j.s)) fail("cannot read the tokenizer " + from); const size_t d = from.find_last_of("/\\"); strata.o.emplace_back("tokenizer_json", std::move(j)); if (text((d == std::string::npos ? "" : from.substr(0, d + 1)) + "chat_template.jinja", c.s)) strata.o.emplace_back("chat_template", std::move(c)); return; }
+        const Gguf g(from); auto take = [](auto& to, auto& have) { for (auto& [k, v] : have) if (k.rfind("tokenizer.", 0) == 0 || k.rfind("general.sampling", 0) == 0) to[k] = v; }; take(strs, g.strs); take(ints, g.ints); take(floats, g.floats); take(str_arrays, g.str_arrays); take(int_arrays, g.int_arrays); }
     void parse_strata() {
         std::vector<uint8_t> h(4096); if (file_size < h.size()) fail("header is truncated"); read(0, h.data(), h.size()); struct Section { uint64_t offset, bytes; uint8_t sha[32]; uint32_t id, flags; uint64_t rest; } s[6]; static_assert(sizeof(Section) == 64);
         bool found = false; for (int at : {0x10, 0x20}) { std::memcpy(s, h.data() + at, sizeof s); bool ok = true; for (int i = 0; i < 6; i++) ok &= s[i].id == uint32_t(i) && s[i].offset <= file_size && s[i].bytes <= file_size - s[i].offset; if (ok) { found = true; break; } } if (!found || std::memcmp(h.data(), "STRATA\0\1", 8)) fail("not a .strata file this program can read, or an unfinished download");
@@ -172,15 +185,16 @@ private:
         const Json* conf = strata.get("config"); if (conf && conf->get("text_config")) conf = conf->get("text_config"); const std::string arch = conf && conf->get("model_type") ? conf->at("model_type").s : ""; strs["general.architecture"] = arch; auto num = [&](const char* to, const char* k) { if (const Json* v = conf ? conf->get(k) : nullptr; v && v->kind == Json::Int) ints[arch + "." + to] = v->i; };
         num("context_length", "max_position_embeddings"); num("block_count", "num_hidden_layers"); num("embedding_length", "hidden_size"); num("vocab_size", "vocab_size"); num("expert_used_count", "num_experts_per_tok"); num("expert_count", conf && conf->get("n_routed_experts") ? "n_routed_experts" : "num_experts");
         auto type_of = [&](const std::string& f) -> uint32_t { static const std::pair<const char*, uint32_t> k[] = {{"F32", 0}, {"F16", 1}, {"BF16", 30}, {"I8", 24}, {"U16", 25}, {"S3_K", 1003}, {"S4_K", 1004}, {"S5_K", 1005}, {"S6_K", 1006}, {"S8_K", 1008}, {"Q8_ROW", 1009}}; for (auto& [n, t] : k) if (f == n) return t; return 9999; };
-        const Json* list = strata.get("trunk_tensors"); if (!list) list = strata.get("tensors"); if (list) for (auto& x : list->a) { Tensor t; const std::string n = x.at("name").s; t.type = type_of(x.get("format") ? x.at("format").s : x.at("dtype").s); if (t.type == 9999) continue; const auto& d = x.at("shape").a; uint64_t ne = 1; for (size_t i = d.size(); i--;) { t.dims.push_back(uint64_t(d[i].i)); ne *= t.dims.back(); } t.offset = s[1].offset + uint64_t(x.at("offset").i); t.bytes = uint64_t(x.at("bytes").i);
+        const Json* list = strata.get("trunk_tensors"); if (!list) list = strata.get("tensors"); if (list) for (auto& x : list->a) { Tensor t; const std::string n = x.at("name").s; if (n == "sq.e8p_tables") { e8p_at = s[1].offset + uint64_t(x.at("offset").i); if (x.at("bytes").i != 2048 || e8p_at + 2048 > file_size) fail("damaged table"); } t.type = type_of(x.get("format") ? x.at("format").s : x.at("dtype").s); if (t.type == 9999) continue; const auto& d = x.at("shape").a; uint64_t ne = 1; for (size_t i = d.size(); i--;) { t.dims.push_back(uint64_t(d[i].i)); ne *= t.dims.back(); } t.offset = s[1].offset + uint64_t(x.at("offset").i); t.bytes = uint64_t(x.at("bytes").i);
             const auto b = block_info(t.type); const uint64_t want = t.type == 1009 ? t.dims.at(1) * (t.dims[0] + 4) : t.type == 24 ? ne : t.type == 25 ? ne * 2 : t.dims[0] % b.weights ? 0 : ne / b.weights * b.bytes; if (t.bytes != want || !complete(t)) fail("tensor " + n + " has an unexpected size"); tensors[n] = std::move(t); }
-        const Json *nl = strata.get("n_moe_layers"), *ne = strata.get("n_experts_per_layer"); if (nl && ne && nl->i > 0 && ne->i > 0) {
+        const Json *nl = strata.get("n_moe_layers"), *ne = strata.get("n_experts_per_layer"); if (arch == "qwen4_moe_text" && !nl && !ne && strata.get("trunk_tensors")) { nl = conf->get("num_hidden_layers"); ne = conf->get("num_experts"); } if (nl && ne && nl->i > 0 && ne->i > 0) {
             const uint64_t n = uint64_t(nl->i) * uint64_t(ne->i); if (n > 1 << 20 || n * 32 > s[3].bytes) fail("implausible list of experts"); std::vector<uint8_t> d(n * 32); read(s[3].offset, d.data(), d.size());
             for (uint64_t i = 0; i < n; i++) { const uint8_t* p = &d[i * 32]; StrataExpert e; std::memcpy(&e.id, p, 2); e.gu = p[2]; e.dn = p[3]; std::memcpy(&e.flags, p + 6, 2); std::memcpy(&e.offset, p + 8, 8); std::memcpy(&e.bytes, p + 16, 4); std::memcpy(&e.down, p + 20, 4); if (e.id >= ne->i || e.down >= e.bytes || e.offset > s[4].bytes || e.bytes > s[4].bytes - e.offset) fail("damaged list of experts"); strata_experts.push_back(e); } }
+        if (arch == "qwen4_moe_text") { const Json c = *conf; present_qwen4(*this, c); borrow_tokenizer(); }
         if (const Json* t = strata.get("chat_template"); t && t->kind == Json::Text) strs["tokenizer.chat_template"] = t->s;
         if (const Json* t = strata.get("tokenizer_json")) { Json own; if (t->kind == Json::Text) { own = Json::parse(t->s.data(), t->s.data() + t->s.size()); t = &own; } const Json& m = t->at("model"); auto &text = str_arrays["tokenizer.ggml.tokens"], &merges = str_arrays["tokenizer.ggml.merges"]; auto& kind = int_arrays["tokenizer.ggml.token_type"]; text.reserve(m.at("vocab").o.size() + 1024);
             auto put = [&](size_t id, const std::string& x, int k) { if (id > 1 << 22) fail("implausible vocabulary"); if (text.size() <= id) { text.resize(id + 1); kind.resize(id + 1, 5); } text[id] = x; kind[id] = k; }; for (auto& [x, id] : m.at("vocab").o) put(size_t(id.i), x, 1); for (auto& x : m.at("merges").a) merges.push_back(x.kind == Json::Text ? x.s : x.a.at(0).s + " " + x.a.at(1).s);
-            if (const Json* a = t->get("added_tokens")) for (auto& x : a->a) put(size_t(x.at("id").i), x.at("content").s, x.at("special").i ? 3 : 4); strs["tokenizer.ggml.pre"] = arch; }
+            if (const Json* a = t->get("added_tokens")) for (auto& x : a->a) put(size_t(x.at("id").i), x.at("content").s, x.at("special").i ? 3 : 4); strs["tokenizer.ggml.pre"] = arch == "qwen4_moe_text" ? "qwen4" : arch; }
         for (auto& [k, v] : strata.o) if (k == "tokenizer_json" || k == "trunk_tensors" || k == "tensors" || k == "chat_template") v = Json{};
     }
     void parse() {
@@ -204,3 +218,4 @@ private:
     }
 };
 } // namespace b4a
+#include "strata_qwen4.hpp"

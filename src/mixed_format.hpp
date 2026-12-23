@@ -3,13 +3,14 @@
 #pragma once
 #include "dense_formats.hpp"
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <string>
 #include <sycl/sycl.hpp>
 
 namespace b4a {
 // Numbered apart from Fmt and DFmt: see dense_formats.hpp.
-enum class MFmt { Q8_0 = 200, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, Q4_0, S3_K, S4_K, S5_K, S6_K, S8_K };
+enum class MFmt { Q8_0 = 200, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, Q4_0, S3_K, S4_K, S5_K, S6_K, S8_K, S1_K, S2_E };
 
 // A unit is 256 columns of 16 rows: [head][8 parts of 32 columns, each `words` x 16 rows of u32].
 // The head holds, each 16 rows wide: fp16 d (and dmin) | scale bytes: part, or half part when `two` | minimum bytes | high index bytes.
@@ -37,15 +38,19 @@ B4A_MTR(S4_K, 1004, 134, 4, 64, 0, 0, false, false)
 B4A_MTR(S5_K, 1005, 166, 5, 64, 0, 0, false, false)
 B4A_MTR(S6_K, 1006, 198, 6, 64, 0, 0, false, false)
 B4A_MTR(S8_K, 1008, 262, 8, 64, 0, 0, false, false)
+// Strata's two smallest, for experts, with the same scales. S1_K: -1, 0 or 1, five to a byte. S2_E: 8 weights take a row of a table of sizes (e8p_table) and a byte of signs.
+B4A_MTR(S1_K, 1001, 58, 8, 64, 0, 0, false, false)  // 8 words once unpacked to bytes; stored as 13 blocks of 64 bytes, see m_pack
+B4A_MTR(S2_E, 1007, 70, 2, 64, 0, 0, false, false)
 #undef B4A_MTR
 template <MFmt F> constexpr bool m_strata() { return F >= MFmt::S3_K && F <= MFmt::S8_K; }
 template <MFmt F> constexpr int m_dd() { return F == MFmt::Q8_0 || F == MFmt::Q4_0 ? 0 : MTr<F>::mn ? 64 : 32; }
 template <MFmt F> constexpr int m_head() { return m_dd<F>() + MTr<F>::scale + MTr<F>::min + MTr<F>::hi; }
-template <MFmt F> constexpr int m_unit() { return m_head<F>() + 8 * 64 * MTr<F>::words; }
+template <MFmt F> constexpr int m_unit() { return m_head<F>() + (F == MFmt::S1_K ? 13 * 64 : 8 * 64 * MTr<F>::words); }
+inline std::vector<uint8_t>& e8p_table() { static std::vector<uint8_t> t(2048); return t; }  // [256][8], from the model file
 template <MFmt F> constexpr size_t m_bytes(size_t N, int K) { return (N + 15) / 16 * (K / 256) * m_unit<F>(); }
 
 template <class Fn> bool with_mfmt(uint32_t t, Fn&& f) {
-    return [&]<size_t... I>(std::index_sequence<I...>) { return ((MTr<MFmt(200 + I)>::type == int(t) && (f.template operator()<MFmt(200 + I)>(), true)) || ...); }(std::make_index_sequence<19>{});
+    return [&]<size_t... I>(std::index_sequence<I...>) { return ((MTr<MFmt(200 + I)>::type == int(t) && (f.template operator()<MFmt(200 + I)>(), true)) || ...); }(std::make_index_sequence<21>{});
 }
 
 // Packs row r (0 to 15) of a unit. p: its 256 weights in the file.
@@ -58,6 +63,12 @@ template <MFmt F> void m_pack(const uint8_t* p, uint8_t* dst, int r) {
                 if constexpr (F == MFmt::S3_K) { w[k / 16] |= uint32_t(l[i / 4] >> (2 * (i % 4)) & 3) << (8 * (k & 3) + 2 * (k / 4 & 3)); w[2] |= one << (8 * (k & 3) + k / 4); } else w[k / 4 & 3] |= uint32_t(l[i / 2] >> (4 * (i & 1)) & 15) << (8 * (k & 3) + (k < 16 ? 0 : 4));
                 if constexpr (F == MFmt::S5_K) w[4] |= one << (8 * (k & 3) + k / 4); if constexpr (F == MFmt::S6_K) w[4 + k / 16] |= two << (8 * (k & 3) + 2 * (k / 4 & 3)); }
             for (int k = 0; k < W; k++) put(j, k, w[k]); } }
+    else if constexpr (F == MFmt::S1_K) { d[r] = rd16(p); for (int i = 0; i < 4; i++) sc[i * 16 + r] = p[2 + i];
+        // Block i of 13 holds columns 4 g .. 4 g + 3 for g = i, i + 13, .. i + 52, the first of them in the highest digit, scaled so that a multiplication
+        // by 3 pushes out one digit after the other (the idea of llama.cpp's TQ1_0).
+        static const auto digits = [] { std::array<std::array<uint8_t, 5>, 256> t{}; for (int v = 0; v < 256; v++) for (int k = 0, x = v; k < 5; k++, x /= 3) t[v][k] = uint8_t(x % 3); return t; }(); static constexpr int P3[5] = {81, 27, 9, 3, 1};
+        uint8_t w[260]; for (int b = 0; b < 52; b++) std::memcpy(w + b * 5, digits[p[6 + b]].data(), 5); for (int i = 0; i < 13; i++) { uint32_t o = 0; for (int c = 0; c < 4; c++) { int v = 0; for (int k = 0; k < 5; k++) { const int g = i + 13 * k; v += (g < 64 ? w[g * 4 + c] : 1) * P3[k]; } o |= uint32_t((v * 256 + 242) / 243) << (8 * c); } pl[i * 16 + r] = o; } }
+    else if constexpr (F == MFmt::S2_E) { d[r] = rd16(p); for (int i = 0; i < 4; i++) sc[i * 16 + r] = p[2 + i]; for (int j = 0; j < 8; j++) { uint32_t ix = 0, sg = 0; for (int k = 0; k < 4; k++) { ix |= uint32_t(p[6 + j * 8 + k * 2]) << (8 * k); sg |= uint32_t(p[7 + j * 8 + k * 2]) << (8 * k); } put(j, 0, ix); put(j, 1, sg); } }
     else if constexpr (F == MFmt::Q8_0) { for (int j = 0; j < 8; j++) { const uint8_t* b = p + j * 34; std::memcpy(sc + (j * 16 + r) * 2, b, 2); for (int k = 0; k < 8; k++) put(j, k, rd32(b + 2 + k * 4)); } }
     else if constexpr (F == MFmt::Q4_0) { for (int j = 0; j < 8; j++) { const uint8_t* b = p + j * 18; std::memcpy(sc + (j * 16 + r) * 2, b, 2); for (int k = 0; k < 4; k++) put(j, k, rd32(b + 2 + k * 4)); } }
     else if constexpr (F == MFmt::Q2_K) {  // word h: columns 16 h + 4 q + b at bits 8 b + 2 q
@@ -100,6 +111,8 @@ inline void any_row(uint32_t type, const uint8_t* p, int K, float* out) {
         case 1003: case 1004: case 1005: case 1006: case 1008: for (int b = 0; b < K / 256; b++) { const float d = half_to_float(rd16(p)); const uint8_t *u = p + 2, *l = p + 6, *h = l + (type == 1003 ? 64 : 128); const int top = type == 1008 ? 0 : (1 << (type - 1000)) - 1;
             for (int i = 0; i < 256; i++) { int v; if (type == 1008) v = 2 * int(int8_t(l[i])); else { v = type == 1003 ? l[i / 4] >> (2 * (i % 4)) & 3 : l[i / 2] >> (4 * (i & 1)) & 15; const int one = h[i / 8] >> (i % 8) & 1; if (type == 1003) v |= one << 2; if (type == 1005) v |= one << 4; if (type == 1006) v |= (h[i / 4] >> (2 * (i % 4)) & 3) << 4; v = 2 * v - top; }
                 out[b * 256 + i] = d * float(u[i / 64]) * (1.0f / 510.0f) * float(v); } p += type == 1003 ? 102 : type == 1004 ? 134 : type == 1005 ? 166 : type == 1006 ? 198 : 262; } return;
+        case 1001: for (int b = 0; b < K / 256; b++, p += 58) { const float d = half_to_float(rd16(p)); for (int i = 0; i < 256; i++) { int v = p[6 + i / 5]; for (int k = 0; k < i % 5; k++) v /= 3; out[b * 256 + i] = d * float(p[2 + i / 64]) * (1.0f / 255.0f) * float(v % 3 - 1); } } return;
+        case 1007: for (int b = 0; b < K / 256; b++, p += 70) { const float d = half_to_float(rd16(p)); for (int i = 0; i < 256; i++) { const uint8_t* g = p + 6 + i / 8 * 2; const float m = float(e8p_table()[size_t(g[0]) * 8 + i % 8]); out[b * 256 + i] = d * float(p[2 + i / 64]) * (1.0f / 255.0f) * (g[1] >> (i % 8) & 1 ? -m : m); } } return;
         case 29: for (int b = 0; b < K / 256; b++, p += 56) {  // IQ1_M: 8 weights share a grid entry of -1, 0, 1 and a shift of 1/8 up or down
             const uint8_t *qh = p + 32, *s = p + 48; uint16_t sc[4]; std::memcpy(sc, s, 8); const float d = half_to_float(uint16_t((sc[0] >> 12) | ((sc[1] >> 8) & 0xF0) | ((sc[2] >> 4) & 0xF00) | (sc[3] & 0xF000)));
             for (int g = 0; g < 32; g++) { const int j = g / 4, h = qh[g / 2] >> (4 * (g & 1)) & 15; const uint32_t e = q4iq::h_iq1s_grid_gpu[p[g] | (h & 7) << 8]; const float dl = d * float(2 * (sc[j / 2] >> (6 * (j & 1) + 3 * (g % 4 / 2)) & 7) + 1);

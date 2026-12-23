@@ -89,6 +89,7 @@ Then list the tensors and their type numbers. The type table is `FMT` in `make_m
 | `qwen35` | `mixed()` | `engine.hpp` (dense) | Dense models in any mix of formats. An MTP layer in the file is not used. |
 | `qwen35moe` | the MoE branch in `main()` | `engine.hpp` (MoE) | Qwen3.6 and the Qwen3.8 MoE files. Experts are 2048 by 512. |
 | `qwen4exp` | `qwen4()` | `engine.hpp` with `HYPER` on | Qwen4, and Pack-of-Pups. Adds the n-gram table fields. Give the ordinary Qwen4 file as a third argument when its MTP layer should draft for a file that has none. |
+| `qwen4_moe_text` (a .strata file) | `compact()` | `engine.hpp` with `HYPER` and `COMPACT` on | Qwen4 as made by Strata. The third argument is required: a GGUF of the ordinary Qwen4, for the settings the pack does not name and for its MTP layer. |
 | `inkling2_loop` | `inkling()` | `engine_inkling.hpp` | Inkling 2 only. The script checks exact sizes. |
 | `sensenova_loop` | `sensenova()` | `engine.hpp` with `TWIN` on | SenseNova-Loop. Two streams, and middle layers that run twice. |
 | `nemochonk` | `nemochonk()` | `engine_nemo.hpp` | Mistral 5 Nano only. The script checks exact sizes. Give it the first of the two files. |
@@ -233,6 +234,7 @@ Kernels live in `src/kernels_*.hpp`. The main files are:
 - `kernels_ternary.hpp`: ternary matrices.
 - `kernels_qwen4.hpp`: Qwen4 only (hyper-connections, the indexer, the score and select steps).
 - `kernels_fold.hpp`: the rotation of the experts' inputs, for PTQ1_S experts (Pack-of-Pups).
+- `kernels_compact.hpp`: the experts of Strata's Qwen4 Compact. Every expert has one of four formats, which the lowest bits of its entry in the pointer table name.
 - `kernels_inkling.hpp`: Inkling only.
 
 Steps:
@@ -260,6 +262,8 @@ A quant format has several parts. They all have to agree.
 6. **The script.** In `tools/make_module.py`, add the type number to `FMT`. Add it to `DENSE`, `IQ`, or `MIXED`, whichever matches. `AS_Q8` lists the types that are converted to Q8_0 on load (F16, IQ1_M and BF16). Note that the MoE path rejects BF16 matrices, but the mixed path converts them.
 7. **The decoder.** The CPU decoder must match the format exactly. Check it against llama.cpp's decoder (section 5.2).
 8. **The packing.** Each format has a host-side pack function and a device kernel that reads the packed layout. The packing functions are `m_pack<F>` (mixed) and `pack_matrix` / `pack_unit` (dense). Read the one for your format's family before you add a format.
+
+**An example: a file that is laid out differently** (Qwen4 Compact). `strata_qwen4.hpp` shows the pack to the loader under the names and shapes of a GGUF (`Gguf::made`), `compact_format.hpp` makes those matrices when they are read, and the rest of the engine does not know the difference. Only the experts keep their own formats and kernels.
 
 **An example: PTQ1_S** (Pack-of-Pups, type 146). Every 4 weights are one of 81 ternary patterns with one of 4 multiplier codes, so 324 combinations: a 9-bit index into a table of signed bytes. Packed that way it uses the kernels of IQ3_S, without signs and scales, at 2.38 bits per weight. Two things made it more than a table:
 
@@ -510,6 +514,7 @@ Add an object to the `models` list. The keys are checked by `read_models()` in `
 | `draft` | How many drafts to ask for. |
 | `vision` | The `mmproj` file, if any. |
 | `template` | A Jinja chat template file (for a GGUF without one). |
+| `tokenizer` | For a model file without a tokenizer: a GGUF of the same model, or its `tokenizer.json`. |
 | `image_tokens` | The most tokens one image may take. |
 | `context` | The context size. |
 | `kv` | The cache format, for example `int8`, `int8/int4`, `tq4`. |

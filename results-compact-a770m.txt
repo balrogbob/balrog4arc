@@ -1,0 +1,40 @@
+Qwen4-35B-A3B Compact, as made by Strata (11.5 GB .strata file), on an Arc A770M 16 GB, 50 W CPU limit, 2026-12-23
+Its 10,240 experts have four formats, mixed within every layer: 6,560 at 1.8 bits a weight (three-valued), 2,576 at 2.2, 784 at 3.2 and 4.2, 320 at 4.2.
+The trunk is made Q8_0 when it is loaded. Undoing the transform it is stored with gives the matrices of the ordinary Qwen4 GGUF: cosine at least 0.9999.
+The n-gram table (21 GB, Q8_0) is a file beside it. The tokenizer comes from the ordinary Qwen4 GGUF or the original tokenizer.json: same tokens on four texts.
+
+Kernels against plain arithmetic in double precision (one expert of each format, 8 tokens), relative error, inputs rounded to 8 bits as everywhere:
+  1, 2, 4 and 8 tokens at a time 0.0118, 0.0115, 0.0114, 0.0112; prompt kernels 0.0108 to 0.0118 for the four formats
+  a layer's experts, one token: 176 us (outside a recorded graph)
+Reading in batches and in short passes: the same five likeliest tokens but for the fifth, scores within 0.24.
+
+VRAM with 4K of context, alone: 10.79 GiB, of which experts 7.93 and trunk 2.37; everything on the card.
+With 131K of context, Qwen4's MTP layer and the vision encoder: 1,035 experts have their place in RAM, and 1,003 of them lodge in cache that is not used yet.
+(Another program held 3 GB of VRAM during these tests; both models of the comparison below had the same room.)
+Limited to 7 GiB of VRAM, as on an 8 GB card, 4K of context, alone: 5,610 experts in RAM, the same scores and text as with all in VRAM,
+  31.7 tok/s; reading 1,024 tokens 198 tok/s with the table still on the slow drive.
+Loading: 182 s from a USB drive (about 60 MB/s), 9 s when the file is in the system's cache.
+
+Next to Pack-of-Pups and the ordinary Qwen4 (GSQ-RCO IQ3_XXS)      Compact      Pack-of-Pups    Qwen4
+  Perplexity (lower is better), and how often the likeliest token was right
+    notes, 1,281 tokens                                             25.6  38.8%  31.4  37.2%     24.1  39.7%
+    Python code, 909 tokens                                          4.8  64.7%   5.0  64.6%      4.1  69.2%
+    documentation, 896 tokens                                       11.2  48.9%  14.3  45.4%     10.5  50.9%
+  Questions with one right answer, greedy, without thinking
+    facts                                                           29 of 30     28 of 30        not run
+    sums                                                            30 of 30     30 of 30
+    small Python programs, run against tests                        10 of 12     11 of 12
+  Writing 300 tokens after a short prompt, alone, tok/s
+    code / story                                                    40.5 / 41.8  41.0 / 39.8
+  Through the server, 131K of context, vision encoder loaded, Qwen4's MTP layer, 3 drafts, table in RAM
+    code / story / explanation, 400 tokens                          63.7 / 35.9 / 49.0    62.2 / 34.8 / 42.3
+    reading 8,286 tokens                                            1,246 tok/s  992 tok/s
+    recall of 20 hidden numbers                                     20 of 20     20 of 20
+    code / story behind that text                                   65.1 / 39.8  56.1 / 34.3
+  A long text, Compact only: 112,717 tokens read at 652 tok/s with the table in RAM. While the table was still being read from the USB drive
+    114,057 tokens went at 225 tok/s; behind them recall 20 of 20, code 58.3 and story 40.2 tok/s
+The questions are too few and too easy to tell the two apart (69 of 72 each); the perplexities do, on all three texts.
+
+API checks: 32 of 33. The one that failed wants an answer after going back in a conversation to equal a fresh one letter for letter: the same
+sentence came with "Record 12:" in bold. Asked with longer answers, both were equal. Batches and short passes round differently, and this was a near tie.
+A test picture (red circle, blue square, "ARC 770") was read correctly with Qwen4's vision encoder.

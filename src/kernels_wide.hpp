@@ -40,12 +40,12 @@ B4A_ESIMD F16 one(es::simd<uint32_t, 128>& v, es::simd<int8_t, 32> x) {
 struct Mid { int8_t* q; float* d; };
 constexpr es::properties a4{es::alignment<4>};
 // 16 rows by token t of x (t < 8), over units u0 .. u1 - 1.
-template <MFmt F> B4A_ESIMD F16 rows_by_one(const void* tab, const uint8_t* w, ActM x, int t, int u0, int u1) {
+template <MFmt F, bool LOCAL = true> B4A_ESIMD F16 rows_by_one(const void* tab, const uint8_t* w, ActM x, int t, int u0, int u1) {
     static_assert(!MTr<F>::mn); constexpr int W = MTr<F>::words, L = W <= 4 ? 4 : 2; F16 acc = 0.0f; w += size_t(u0) * m_unit<F>();
     for (int u = u0; u < u1; u++, w += m_unit<F>()) { MHead<F> h; h.b = ld<(m_head<F>() + 3) / 4>(w); F16 d = 0, dm = 0; if constexpr (m_dd<F>() > 0) d = h.half16(0);
-        for (int a = 0; a < 8; a += L) { es::simd<uint32_t, L * W * 16> pl = ld<L * W * 16>(w + m_head<F>() + a * W * 64); es::simd<float, 1> dx = es::block_load<float, 1>(x.d + (u * 2 + a / 4) * 8 + t, a4);
+        for (int a = 0; a < 8; a += L) { es::simd<uint32_t, L * W * 16> pl = m_parts<F, L>(w + m_head<F>(), a); es::simd<float, 1> dx = es::block_load<float, 1>(x.d + (u * 2 + a / 4) * 8 + t, a4);
 #pragma unroll
-            for (int l = 0; l < L; l++) { const int j = a + l; es::simd<uint32_t, 128> v; F16 f0, f1, m0, m1; m_unpack<F, W, true>(tab, h, pl.template select<W * 16, 1>(l * W * 16), j, d, dm, v, f0, f1, m0, m1);
+            for (int l = 0; l < L; l++) { const int j = a + l; es::simd<uint32_t, 128> v; F16 f0, f1, m0, m1; m_unpack<F, W, LOCAL>(tab, h, pl.template select<W * 16, 1>(l * W * 16), j, d, dm, v, f0, f1, m0, m1);
                 es::simd<int8_t, 32> xv = es::block_load<int8_t, 32>(x.q + (u * 8 + j) * 256 + t * 32, a4);
                 if constexpr (MTr<F>::two) { es::simd<int8_t, 32> lo = xv, hi = xv; lo.template select<16, 1>(16) = int8_t(0); hi.template select<16, 1>(0) = int8_t(0); acc += (one(v, lo) * f0 + one(v, hi) * f1) * float(dx[0]); }
                 else acc += one(v, xv) * f0 * float(dx[0]); } } }

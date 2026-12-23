@@ -17,6 +17,7 @@
   {"id": "qwen4-35b-a3b-loop", "file": "%QWEN4%", "drafter": "%QWEN4%", "draft": 3, "loop": "%QWEN4_LOOP%", "vision": "%QWEN4_VISION%", "context": 131072, "kv": "int8", "batch": 1024},
   {"id": "pack-of-pups", "file": "%PUPS%", "drafter": "%QWEN4%", "draft": 3, "vision": "%QWEN4_VISION%", "context": 131072, "kv": "int8", "batch": 1024},
   {"id": "pack-of-pups-loop", "file": "%PUPS%", "drafter": "%QWEN4%", "draft": 3, "loop": "%QWEN4_LOOP%", "vision": "%QWEN4_VISION%", "context": 131072, "kv": "int8", "batch": 1024},
+  {"id": "qwen4-compact", "file": "%QWEN4_COMPACT%", "drafter": "%QWEN4%", "draft": 3, "vision": "%QWEN4_VISION%", "tokenizer": "%QWEN4%", "context": 131072, "kv": "int8", "batch": 1024},
   {"id": "qwen3.8-coder", "file": "%QWEN38_CODER%", "context": 131072, "kv": "int8", "batch": 4096},
   {"id": "qwen3.8-coder-mtp", "file": "%QWEN38_CODER%", "drafter": "%FLASH_MTP%", "draft": 3, "context": 131072, "kv": "int8", "batch": 4096},
   {"id": "swift-flash-next", "file": "%SWIFT_FLASH%", "drafter": "%FLASH_MTP%", "draft": 3, "context": 65536, "kv": "int8", "batch": 3072, "park_gib": 1, "load_timeout": 20},

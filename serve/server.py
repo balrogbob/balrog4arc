@@ -198,6 +198,7 @@ class Engine:
             base = pathlib.Path(os.environ.get("ONEAPI_ROOT", r"C:\Program Files (x86)\Intel\oneAPI"))
             libs = [base / p for p in ("compiler/2025.3/bin", "2025.3/bin", "umf/latest/bin", "tcm/latest/bin", "tbb/latest/bin")]
             env["PATH"] = os.pathsep.join([str(p) for p in libs if p.is_dir()] + [env.get("PATH", "")])
+            if self.args.tokenizer: env["B4A_TOKENIZER"] = self.args.tokenizer
             self.state, self.error, self.status, self.started, self.held, self.broke = "loading", "", {}, time.time(), False, False
             self.paced = 0
             self.log.clear()
@@ -1562,17 +1563,17 @@ def read_models(a):
         rows = listed["models"]
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.llama_server, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision", "server")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
-    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "image_tokens": "image_tokens", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes"}
+    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
         m = argparse.Namespace(**vars(a))
-        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "loop", "llama_server") else v)
+        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "tokenizer", "loop", "llama_server") else v)
         if "llama_server" in r:
             m.guest, m.vram_gib = m.guest or "llama-server.exe", m.vram_gib or 3  # beside another model only if there is room for it
             m.kv, m.mtp = "llama.cpp", None
         if not m.name or not m.model: sys.exit(f"{a.models}: each model needs an id and a file")
-        lost = [f for f in (m.model, m.mtp, m.mmproj, m.template, m.loop, m.guest) if f and not pathlib.Path(f).is_file()]
+        lost = [f for f in (m.model, m.mtp, m.mmproj, m.template, m.tokenizer, m.loop, m.guest) if f and not pathlib.Path(f).is_file()]
         if lost: print(f"left out {m.name}: cannot find {lost[0]}", file=sys.stderr, flush=True)
         elif any(m.name == o.name for o in out): sys.exit(f"{a.models}: two models are called {m.name}")
         else: out.append(m)
@@ -1600,6 +1601,7 @@ def main():
     o("--draft", type=int, default=1, choices=(1, 2, 3, 7), help="tokens per draft (default 1: best at long context; 3 is best at short; 7 with a DFlash2 drafter)")
     o("--mmproj", help="GGUF with the model's vision encoder, for images")
     o("--template", help="a chat template file (jinja), for models whose GGUF has none")
+    o("--tokenizer", metavar="FILE", help="for a model file without a tokenizer (Qwen4 Compact): a GGUF of the same model, or its tokenizer.json")
     o("--image-tokens", type=int, default=1024, help="most tokens for one image, 16 to 4096; 1024 is about one megapixel (default 1024)")
     o("--workspace", help="a project folder the chat page may work in: the model gets tools to read, change and search files and to run commands there")
     o("--skills", help="a folder of skills (name/SKILL.md), besides the ones in skills/ and in the workspace's .balrog/skills")

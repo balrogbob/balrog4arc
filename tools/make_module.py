@@ -56,10 +56,23 @@ def read_strata(path):
     f.seek(s[0][0]); m = f.read(s[0][1]); m = json.loads(zstd.decompress(m) if m[:4] == b'\x28\xb5\x2f\xfd' else m.rstrip(b'\0'))
     code = {'F32': 0, 'F16': 1, 'BF16': 30, 'I8': 24, 'U16': 25, 'S3_K': 1003, 'S4_K': 1004, 'S5_K': 1005, 'S6_K': 1006, 'S8_K': 1008, 'Q8_ROW': 1009}
     T = {t['name']: (code[t['format']], tuple(reversed(t['shape']))) for t in m['trunk_tensors'] if t['format'] in code}
-    n = m['n_moe_layers'] * m['n_experts_per_layer']; f.seek(s[3][0]); d = f.read(n * 32)
+    c = m['config'].get('text_config', m['config']); n = m.get('n_moe_layers', c['num_hidden_layers']) * m.get('n_experts_per_layer', c.get('num_experts')); f.seek(s[3][0]); d = f.read(n * 32)
     return m, T, sorted({(d[i * 32 + 2], d[i * 32 + 3]) for i in range(n)})
 
 
+def compact(path, name, other):
+    """Strata's Qwen4 35B. Its trunk becomes Q8_0 when it is loaded. other: a GGUF of the same model, for the settings this file does not name, and for its MTP layer."""
+    m, T, pairs = read_strata(path); c = m['config']['text_config']; kv, O = read_header(other); g = lambda k, d=None: kv.get(f'qwen4exp.{k}', d); layers = c['num_hidden_layers']
+    if kv['general.architecture'] != 'qwen4exp' or g('embedding_length') != c['hidden_size'] or g('block_count') - g('nextn_predict_layers', 0) != layers: sys.exit(f'{other}: not the same model')
+    if not set(pairs) <= {(1, 1), (7, 7), (3, 4), (4, 4)}: sys.exit(f'experts in {pairs}: no kernels for all of these')
+    mtp = {n: t for n, (t, d) in O.items() if n.startswith(f'blk.{layers}.') and len(d) > 1}; kinds = {8} | {t for n, t in mtp.items() if '_exps.' not in n and t in MIXED}; gu, dn = ({t for n, t in mtp.items() if k in n} for k in ('gate_exps', 'down_exps')); gram = g('ple.layers')
+    dims = dict(LAYERS=layers, EMBD=c['hidden_size'], VOCAB=c['vocab_size'], HEADS=c['num_attention_heads'], KV_HEADS=c['num_key_value_heads'], HEAD_DIM=c['head_dim'], ROPE_DIM=g('rope.dimension_count'), ATTN_EVERY=c['full_attention_interval'], STATE=c['linear_key_head_dim'], K_HEADS=c['linear_num_key_heads'], V_HEADS=c['linear_num_value_heads'], EXPERTS=c['num_experts'], EXPERTS_USED=c['num_experts_per_tok'], FF=c['moe_intermediate_size'],
+                GRAM_HEADS=2 * c['heads_per_ngram'], GRAM_DIM=g('embedding_length_per_layer_input'), GRAM_LAYER=gram[0], GRAM_EOS=g('ple.eos_token_id'), GRAM_IMAGE=g('ple.image_token_id'))
+    row = lambda k: '{' + ', '.join(f'{v}ull' for v in g(k)) + '}'; lst = lambda c, e, s, names: 'List<' + ', '.join(f'{c}<{e}::{names[t]}>' for t in sorted(s)) + '>;'
+    lists = ['    // The n-gram table: how a token and those before it choose its rows.', f'    static constexpr unsigned long long GRAM_MUL[3] = {row("ple.layer_multipliers")},', f'        GRAM_SIZE[{dims["GRAM_HEADS"]}] = {row("ple.head_vocab_sizes")},', f'        GRAM_OFFSET[{dims["GRAM_HEADS"]}] = {row("ple.head_offsets")};',
+             '    static constexpr bool STRATA_EXPERTS = true;  // kernels_compact.hpp', '    // Matrix formats, then those of the MTP layer\'s experts.', '    using Mixed = ' + lst('MFmtC', 'MFmt', kinds, MIXED), '    using Dense = List<>;']
+    for nm, s in (('GateUp', gu), ('Down', dn)): lists += [f'    using {nm}IQ = ' + lst('FmtC', 'Fmt', s & IQ, FMT), f'    using {nm}K = ' + lst('DFmtC', 'DFmt', s & DENSE, FMT)]
+    write(path, name, 'qwen4exp', signature(T), dims, g, lists, window=8); print(f'{name}: {layers} layers, {len(pairs)} kinds of experts, signature {signature(T)}')
 def strata(path, name):
     """Hy4 Flash and Ling 3.2 Air as made by Strata. Their engines are written for one size of model and check the shape themselves."""
     m, T, pairs = read_strata(path); c = m['config'].get('text_config', m['config']); arch = c['model_type']
@@ -191,7 +204,7 @@ def write(path, name, arch, sig, dims, g, lists, window=None, engine=None, width
 def main():
     path, name = sys.argv[1:3]; mtp = sys.argv[3] if len(sys.argv) > 3 else None
     if not re.fullmatch(r'[a-z0-9][a-z0-9.-]*', name): sys.exit('module names use a-z, 0-9, dot and dash')
-    if path.endswith('.strata'): return strata(path, name)
+    if path.endswith('.strata'): return compact(path, name, mtp) if mtp else strata(path, name)
     kv, T = read_header(path); arch = kv['general.architecture']; g = lambda k, d=None: kv.get(f'{arch}.{k}', d)
     if arch == 'qwen35' and kv.get('prism.hadamard.version') == 1: return ternary(path, name, kv, T, g)
     if arch == 'qwen35': return mixed(path, name, kv, T, g)

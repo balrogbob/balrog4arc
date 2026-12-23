@@ -493,6 +493,7 @@ Each model has its own module, built for that file's quant, and its own start fi
 |  | `QWEN4_VISION` | ISTA-DASLab / Qwen4-35B-A3B-GSQ-RCO-GGUF | `mmproj-Qwen4-35B-A3B-BF16.gguf` |
 |  | `QWEN4_LOOP` | Strata's version, downloaded by Strata | `Qwen4-35B-A3B-Loop.safetensors` |
 | Pack-of-Pups (ternary, derived from Qwen4-35B-A3B) | `PUPS` | DogukanUrker / Pack-of-Pups-PTQ1_S-GGUF | `pack-of-pups-PTQ1_S.gguf`; its MTP layer, Loop adapter and vision encoder are Qwen4's, from the rows above |
+| Qwen4-35B-A3B Compact | `QWEN4_COMPACT` | Strata's version, downloaded by Strata | `Qwen4-35B-A3B-Compact.strata`, and beside it `Qwen4-35B-A3B-PLE-Q8_0.gguf`: its n-gram table. Its tokenizer, MTP layer and vision encoder come from the Qwen4 rows above |
 | Ternary-Bonsai-2.5-27B Loop4 | `LOOP4` | AtomicChat / Ternary-Bonsai-2.5-27B-Loop4-GGUF | `Ternary-Bonsai-2.5-27B-Loop4-PTQ1_0.gguf` |
 |  | `LOOP4_DFLASH` | troed / Qwen3.8-27B-ASCII-Condensed | `Qwen3.8-27B-ASCII-Condensed-DFlash2-Q2_K_S-MIX.gguf` |
 |  | `LOOP4_VISION` | AtomicChat / Ternary-Bonsai-2.5-27B-Loop4-GGUF | `Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf` |
@@ -533,6 +534,7 @@ Writing speed after a short prompt, greedy, alone and with the drafter. Long con
 | Qwen3.8-35B-A3B Distill (Mini) | the MTP layer of Qwen3.6, 2 drafts | 82.8 → 118.4 | 82.6 → 100.7 | 7.5K at 1,530 tok/s (longer not tested) | not tested |
 | Qwen4-35B-A3B (GSQ-RCO IQ3_XXS) | its own MTP layer, 3 drafts | 43.5 → 76.3-78.6 | 45.5 → 70.6-71.4 | 114K at 566 tok/s | 20 of 20 |
 | Pack-of-Pups (PTQ1_S) | the MTP layer of Qwen4, 3 drafts | 39.2 → 75.8 | 39.9 → 61.1 (story) | 114K at 592 tok/s | 20 of 20 |
+| Qwen4-35B-A3B Compact (Strata) | the MTP layer of Qwen4, 3 drafts | 40.5 → 63.7 | 41.8 → 35.9 (story) | 113K at 652 tok/s | 20 of 20 |
 | Inkling-2-Mini (IQ3_S) | DSpark (Q8_0), 7 drafts | 32.0 → 70.6 | 32.1 → 41.0 | 88K at 495 tok/s | 20 of 20 |
 | Ternary-Bonsai-2.5-27B-Loop4 (PTQ1_0) | DFlash2 of ASCII-Condensed | 29.9 → 44.3 | 29.9 → 29.7 (story) | 114K at 224 tok/s | 20 of 20 |
 | Ternary-Bonsai-2-27B swift_unc | DFlash2 of ASCII-Condensed, 3 drafts | 31.1 → 41.3 | 31.1 → 35.1 | 114K at 239 tok/s | 20 of 20 |
@@ -613,6 +615,18 @@ Through the server at 131K, MTP with 3 drafts: 10K tokens read at 508 tok/s, rec
 | MTP, 3 drafts, with the Loop (`pack-of-pups-loop` in models.json, or `--loop`) | 55.9 | 574 tok/s | 20 of 20 |
 
 Use its recommended sampling (temperature 1, top_p 0.95, top_k 20), which the server does by default: always taking the likeliest token, it fell into a loop on one plain text. No reference engine was run for it; the kernels were checked against the exact weights instead ([results-pups](results-pups-a770m.txt)).
+
+**Qwen4 Compact** (`start-qwen4-compact.bat`) is Strata's smallest pack of the same Qwen4-35B-A3B: 11.5 GB, with experts in four formats from 1.8 to 4.2 bits a weight. Here too the experts fit on the card. The pack has no tokenizer, MTP layer or vision encoder in the file; all three come from the ordinary Qwen4 files. Side by side, both with Qwen4's MTP layer and 3 drafts, through the server at 131K:
+
+| | Qwen4 Compact | Pack-of-Pups | Qwen4 (IQ3_XXS) |
+|---|---|---|---|
+| Perplexity on notes / code / documentation (lower is better) | **25.6 / 4.8 / 11.2** | 31.4 / 5.0 / 14.3 | 24.1 / 4.1 / 10.5 |
+| 60 questions and 12 small programs | 69 of 72 | 69 of 72 | not run |
+| Writing code / story / explanation | 63.7 / 35.9 / 49.0 tok/s | 62.2 / 34.8 / 42.3 | not run here |
+| Reading 8.3K tokens | 1,246 tok/s | 992 tok/s | not run here |
+| Recall | 20 of 20 | 20 of 20 | not run here |
+
+Of the two small ones, Compact is the better default: it stays closer to the ordinary Qwen4 on every text tried and is a little faster. Pack-of-Pups keeps one advantage, its n-gram table of 4.5 GB instead of 21 ([results-compact](results-compact-a770m.txt)).
 
 **Inkling-2-Mini** writes in its own chat format, which the server turns into OpenAI messages and tool calls; its DSpark drafter guesses up to seven tokens. It sees pictures with its own encoder (`INKLING_VISION`), about 0.15 s for a small one and 0.4 s for one of 1,200 x 1,000 pixels. The encoder loads first and takes 0.12 GiB of video memory. The suggested context is 90,112 tokens with the encoder and 98,304 without it. Details: [results-inkling-a770m.txt](results-inkling-a770m.txt).
 
@@ -702,6 +716,7 @@ The main options from the usage text in [src/balrog.cpp](src/balrog.cpp):
 | `--spread N` | Long-context test: spread the prompt over positions up to N. |
 | `--probes F` | Recall test: ask each `question<TAB>answer` line of F and score the answers. |
 | `--fill N` | Long-context speed test: start with N blank tokens in the cache. |
+| `--score` | How well the model foresees the text given with `-p` or `--file`: its perplexity. |
 | `--ids`, `--tokenize`, `--trace` | Print token ids, only tokenize, or print each layer's output. |
 | `--batch N` | Tokens per pass when reading a prompt. See [Prompt reading](#prompt-reading). |
 | `--max-temp C` (server) | The card's temperature at which the engine starts to pause between steps (80; 0: never). Also a switch on the monitor page. |
@@ -746,7 +761,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - [llama-cpp-turboquant-SYCL](https://github.com/balrogbob/llama-cpp-turboquant-SYCL) by balrogbob (MIT): the design of the tq4, tq3 and tq2 cache formats. The method is TurboQuant, [arXiv 2504.19874](https://arxiv.org/abs/2504.19874).
 - [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) by Iwan Kawrakow (MIT): how the CPU kernels lay out and multiply the IQ formats, adapted here to the card's own layout.
 - [Strata](https://github.com/Niko1221/Strata) (MIT): the fp16 scale per 64 values in the int8 cache, the mixed int8/int4 format, keeping part of the cache in system RAM, and how the MTP layer is wired to the main model. Sharing the missing experts between the bus and the CPU follows it, too. The colours and type of the web page are Strata's, and so is the idea of a chat with a monitor beside it.
-- Strata also made the .strata files of Hy4 Flash and Ling 3.2 Air. How the files are laid out, their number formats, and the forward passes of both models follow its source.
+- Strata also made the .strata files of Hy4 Flash, Ling 3.2 Air and Qwen4 Compact. How the files are laid out, their number formats, the forward passes of the first two and the experts' arithmetic of the third follow its source.
 - [DFlash2](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2) by z-lab and Inco AI (Apache-2.0): the drafter's design. The file tested is troed's quant for the ASCII-Condensed model.
 - [Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups) by LoyalAI (Apache-2.0), and its [GGUF](https://huggingface.co/DogukanUrker/Pack-of-Pups-PTQ1_S-GGUF) by DogukanUrker: the PTQ1_S format and its multipliers.
 - [SenseNova-Loop-9B](https://huggingface.co/sensenova/SenseNova-Loop-9B) by SenseTime (Apache-2.0): the modelling code the forward pass follows. [GuideboardLabs' llama.cpp fork](https://github.com/GuideboardLabs/llama.cpp-sensenova-loop) (MIT): the GGUF layout. The closed form of its 20 Sinkhorn steps follows an idea by blueswhen. The files tested, with the drafter, are satellitedown's.
