@@ -380,7 +380,7 @@ class Guest(Engine):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
-        c = [a.guest, "-m", a.model, "--host", "127.0.0.1", "--port", str(self.port), "-np", "1", "-c", str(a.context), "-ngl", "99", "-t", "6", "--no-webui"]
+        c = [a.guest, "-m", a.model, "--host", "127.0.0.1", "--port", str(self.port), "-np", "1", "-c", str(a.context), "-t", "6", "--no-webui"] + omni.on_card(a.guest)
         return c + (["-mm", a.mmproj] if a.mmproj else [])
 
     def errors(self, p):  # its log goes to our memory only
@@ -949,9 +949,9 @@ class App:
 
     @contextlib.contextmanager
     def helper(self):
-        """The omni model, to use at once when it runs on the CPU. On the GPU it takes turns with the replies."""
+        """The omni model, to use at once when it runs on the CPU or the graphics unit inside it. On the card it takes turns with the replies."""
         if not self.omni: raise ApiError(501, "no omni model is set up, so this server cannot hear or speak", "no_omni")
-        if self.omni.running() and self.omni.where == "cpu":
+        if self.omni.running() and self.omni.where != "gpu":
             yield self.omni
             return
         with self.line(): yield self.omni
@@ -1608,7 +1608,7 @@ def main():
     o("--llama-server", help="llama.cpp's llama-server program, which runs the omni model")
     o("--in-llama", dest="guest", metavar="LLAMA_SERVER", help="run the model in this llama-server program instead of balrog4arc's engine, for the small LFM3 models")
     o("--takes", type=lambda s: s.split(","), default=None, help="with --in-llama: what the model understands besides text: image, audio or image,audio")
-    o("--omni-device", choices=("auto", "gpu", "cpu"), default="auto", help="auto: on the GPU if 4 GiB of VRAM are free when it is needed, otherwise the CPU (default). gpu: always, loaded before the main model, which gets 3 GiB less")
+    o("--omni-device", choices=("auto", "gpu", "igpu", "cpu"), default="auto", help="auto: on the graphics card if 4 GiB of VRAM are free when it is needed, otherwise on the graphics unit inside the processor, otherwise the CPU (default). gpu: always the card, loaded before the main model, which gets 3 GiB less. igpu: always the unit inside the processor")
     o("--batch", type=int, default=1024, help="tokens per pass when reading (default 1024)")
     o("--kv", default="int8", help="cache format (default int8)")
     o("--kv-in-vram", type=int, default=0, help="tokens of cache to keep in VRAM (default: all)")

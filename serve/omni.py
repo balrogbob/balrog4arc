@@ -1,6 +1,7 @@
 """Eyes, ears and a voice for every model: a small omni model (LFM3-Omni-2B) beside the main one.
 
-It runs in llama.cpp's server as a process of its own, started when it is first needed: on the GPU if there is room, otherwise on the CPU.
+It runs in llama.cpp's server as a process of its own, started when it is first needed: on the graphics card if there is room, otherwise on the graphics unit
+inside the processor ("igpu"), otherwise on the CPU.
 What it sees and hears goes to the main model as text, in the place of the image, recording or video.
 """
 import base64, collections, ctypes, hashlib, json, pathlib, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
@@ -15,6 +16,27 @@ MAX_VIDEO_S = 600
 
 
 class OmniError(Exception): pass
+
+
+INSIDE = re.compile(r"\b(Iris|U?HD Graphics|Radeon(\(TM\))?( \d+M| Vega \d+)? Graphics|Arc(\(TM\))?( 1[34]0[VT])?( GPU| Graphics)$)", re.I)  # shares the system RAM
+found = {}
+
+
+def devices(server):
+    """The names llama.cpp has for the graphics card and for the graphics unit inside the processor, "" for what is missing. None if it cannot tell."""
+    if server not in found:
+        try: r = subprocess.run([server, "--list-devices"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, creationflags=HIDDEN)
+        except (OSError, subprocess.TimeoutExpired): return None
+        rows = re.findall(r"^\s+(\w+): (.+?) \(\d+ MiB", r.stdout.decode("utf8", "replace"), re.M)
+        if r.returncode: return None
+        found[server] = tuple(next((n for n, what in rows if bool(INSIDE.search(what)) == inside), "") for inside in (False, True))
+    return found[server]
+
+
+def on_card(server):
+    """Options that keep a model on the graphics card. Without them llama.cpp spreads it over every graphics unit it finds."""
+    d = devices(server)
+    return ["-ngl", "99"] + (["--device", d[0]] if d and d[0] else [])
 
 
 def tie(p):
@@ -58,6 +80,7 @@ class Omni:
         self.load_s = load_minutes * 60 or float("inf")
         self.server, self.model, self.mmproj, self.device, self.vram_gib, self.threads, self.free = server, model, mmproj, device, vram_gib, threads, free
         self.proc, self.port, self.where, self.lock = None, 0, "", threading.RLock()
+        self.no_inside = False  # the graphics unit inside the processor failed once: "auto" leaves it alone
         self.notes, self.tail = collections.OrderedDict(), collections.deque(maxlen=40)  # notes: what was seen and heard, so that a later turn gets the same words
         self.timings = collections.deque(maxlen=50)
 
@@ -66,14 +89,16 @@ class Omni:
     def start(self):
         with self.lock:
             if self.running(): return
-            gpu = self.device == "gpu" or (self.device == "auto" and self.free() >= self.vram_gib + 1)
+            seen = devices(self.server)
+            where = self.device if self.device != "auto" else "gpu" if self.free() >= self.vram_gib + 1 else "igpu" if seen and seen[1] and not self.no_inside else "cpu"
+            if where == "igpu" and not (seen and seen[1]): raise OmniError("llama.cpp finds no graphics unit inside the processor: it may be switched off, or this llama.cpp cannot use it")
             with socket.socket() as s:
                 s.bind(("127.0.0.1", 0))
                 self.port = s.getsockname()[1]
             c = [self.server, "-m", self.model, "-mm", self.mmproj, "--host", "127.0.0.1", "--port", str(self.port), "-np", "1", "-c", "8192", "-t", str(self.threads), "--reasoning", "off", "--image-max-tokens", "512", "--no-webui"]
-            c += ["-ngl", "99"] if gpu else ["--device", "none", "-ngl", "0", "--no-mmproj-offload"]
+            c += on_card(self.server) if where == "gpu" else ["--device", seen[1], "-ngl", "99"] if where == "igpu" else ["--device", "none", "-ngl", "0", "--no-mmproj-offload"]
             self.tail.clear()
-            self.where, t0 = "gpu" if gpu else "cpu", time.time()
+            self.where, t0 = where, time.time()
             try: self.proc = subprocess.Popen(c, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=HIDDEN | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
             except OSError as x: raise OmniError(f"the omni model's server does not start: {x}")
             self.job = tie(self.proc)  # an earlier job has no process left
@@ -85,6 +110,10 @@ class Omni:
                     return
                 except OSError: time.sleep(0.2)
             self.stop()
+            if where == "igpu" and self.device == "auto":
+                print("the omni model does not start on the graphics unit inside the processor; using the CPU", file=sys.stderr, flush=True)
+                self.no_inside = True
+                return self.start()
             raise OmniError("the omni model did not start: " + " / ".join([s for s in self.tail if "error" in s.lower()][-2:] or list(self.tail)[-2:]))
 
     def listen(self, p):

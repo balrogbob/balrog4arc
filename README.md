@@ -322,7 +322,21 @@ The chat page takes recordings and videos as files, has a Speak button, and can 
 | saying a short sentence (2.6 s and 2.2 s of sound) | 2.6 s | 1.6 s |
 | a video of 10 s | 56 s | 7.1 s |
 
-`--omni-device auto` (the default) uses the GPU only if 4 GiB of VRAM are free when the omni model is first needed. `gpu` loads it before the main model and keeps it there: the main model gets 3 GiB less.
+`--omni-device auto` (the default) uses the graphics card only if 4 GiB of VRAM are free when the omni model is first needed. Otherwise it uses the graphics unit inside the processor, if llama.cpp finds one, and otherwise the CPU. `gpu` loads it before the main model and keeps it there: the main model gets 3 GiB less. `igpu` and `cpu` pick one of the others for good.
+
+**The graphics unit inside the processor** (here the Iris Xe of an i7-12700H, through llama.cpp's Vulkan) needs no VRAM and leaves the CPU to the main model. That helps most where the CPU computes experts. Both columns were measured at 50 W:
+
+| | CPU | Iris Xe |
+| --- | ---: | ---: |
+| a picture of 1,600 x 1,000 pixels, with 80 tokens of description | 8.1 s | 5.7 s |
+| processor time for that | 48 s | 2.2 s |
+| a recording of 16 s | 3.8 s | 3.3 s |
+| a video of 10 s | 31 s | 21 s |
+| saying a short sentence | 2.3 s | 3.2 s |
+| Swift Flash Next writing while the omni model listens | 10.4 tok/s | 19.3 tok/s |
+| Qwen3.6 writing while the omni model listens (101 alone) | 98.7 tok/s | 94.6 tok/s |
+
+The first request of each kind after a start takes a few seconds longer there. If the unit does not show up, it may be switched off in the Device Manager or the BIOS.
 
 The main model sees only the omni model's words. Details that a 2B model misses or gets wrong are lost, so use the model's own `mmproj` where there is one.
 
