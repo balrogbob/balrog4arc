@@ -26,6 +26,7 @@ set "SWIFT_UNC_VISION=C:\models\Ternary-Bonsai-2-27B-mmproj-BF16.gguf"
 set "INKLING=C:\models\Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf"
 set "INKLING_DSPARK=C:\models\dspark-Inkling-2-Mini-Q8_0.gguf"
 set "INKLING_TEMPLATE=C:\models\chat_template.jinja"
+set "INKLING_VISION=C:\models\mmproj-Inkling-2-Mini-BF16.gguf"
 rem Qwen4 needs its n-gram table (Qwen4-35B-A3B-PLE-Q8_0.gguf) in the same folder. The drafter is the pack of the Strata engine; its draft_vocab.bin goes beside it.
 set "QWEN4=C:\models\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
 set "QWEN4_DFLASH=C:\models\qwen4-35b-a3b-dflash2.q4_0-selq4.pack"

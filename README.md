@@ -501,6 +501,7 @@ Each model has its own module, built for that file's quant, and its own start fi
 | Inkling-2-Mini | `INKLING` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` |
 |  | `INKLING_DSPARK` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `dspark-Inkling-2-Mini-Q8_0.gguf` |
 |  | `INKLING_TEMPLATE` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `chat_template.jinja` |
+|  | `INKLING_VISION` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `mmproj-Inkling-2-Mini-BF16.gguf` |
 | LFM3-Omni-2B (hearing, speaking) | `OMNI` | abliter8-ai / lfm3-2b-omni-abliter8-gguf | `LFM3-Omni-2B-Abliter8-Q6_K.gguf` |
 |  | `OMNI_VISION` | abliter8-ai / lfm3-2b-omni-abliter8-gguf | `mmproj-LFM3-Omni-2B-Abliter8-BF16.gguf` |
 | LFM3-Audio-2B (answers recordings) | `LFM_AUDIO` | LiquidAI / LFM3-Audio-2B-GGUF | `LFM3-Audio-2B-Q4_K_M.gguf` |
@@ -596,7 +597,7 @@ Through the server at 131K, MTP with 3 drafts: 10K tokens read at 508 tok/s, rec
 
 Use its recommended sampling (temperature 1, top_p 0.95, top_k 20), which the server does by default: always taking the likeliest token, it fell into a loop on one plain text. No reference engine was run for it; the kernels were checked against the exact weights instead ([results-pups](results-pups-a770m.txt)).
 
-**Inkling-2-Mini** writes in its own chat format, which the server turns into OpenAI messages and tool calls; its DSpark drafter guesses up to seven tokens. Its own vision tower is not supported; images go through the omni helper instead. Details: [results-inkling-a770m.txt](results-inkling-a770m.txt).
+**Inkling-2-Mini** writes in its own chat format, which the server turns into OpenAI messages and tool calls; its DSpark drafter guesses up to seven tokens. It sees pictures with its own encoder (`INKLING_VISION`), about 0.15 s for a small one and 0.4 s for one of 1,200 x 1,000 pixels. The encoder loads first and takes 0.12 GiB of video memory; since this model keeps everything there, its context is 90,112 tokens with the encoder and 98,304 without it. Details: [results-inkling-a770m.txt](results-inkling-a770m.txt).
 
 The drafters of other models work through the vocabulary matching described above. The Qwen3.8 Distill has no MTP layer of its own and uses Qwen3.6's.
 

@@ -1,7 +1,7 @@
 // The engine as a background process for serve/server.py. Reads commands on stdin, writes one JSON object per line to stdout.
 //   gen ID MAX TEMP TOP_K TOP_P MIN_P PRESENCE FREQUENCY SEED COLD BYTES IMAGES\n<prompt><images>     stop ID\n     tok ID BYTES\n<text>     quit\n
 // Text goes out as hex, since a token can end in the middle of a UTF-8 character.
-// An image is KEY WIDTH HEIGHT\n<RGB bytes>. KEY identifies its content. The prompt has one <|image_pad|> for each.
+// An image is KEY WIDTH HEIGHT\n<RGB bytes>. KEY identifies its content. The prompt has one <|image_pad|> (or what the model has in its place) for each.
 #pragma once
 #include "module_api.h"
 #include "tokenizer.hpp"
@@ -33,6 +33,7 @@ class Server {
     Keeper files;                   // conversations kept in files, for the next time this model is loaded
     const B4aModule* M; B4aEngine* e; const Tokenizer& tok; const int vocab; const ServeOptions o; char err[1024] = ""; bool copied = true;
     std::vector<int> have;          // the tokens in the context. An image row has an id above all tokens, made from the image's content
+    int cell = 32;                  // the pixels that one image row covers, along each side
     static constexpr int ROW = 1 << 30; std::deque<std::pair<std::string, std::shared_ptr<std::vector<float>>>> seen;  // images already turned into rows, newest last
     std::vector<Mark> marks;        // checkpoints along them, in order
     std::vector<Parked> parked;     // other conversations, put aside in system RAM, oldest first
@@ -54,7 +55,7 @@ class Server {
             if (w[0] == "gen" && w.size() == 13) { j.id = std::atoll(w[1].c_str()); j.max = std::atoi(w[2].c_str()); j.temp = std::atof(w[3].c_str()); j.top_k = std::atoi(w[4].c_str()); j.top_p = std::atof(w[5].c_str()); j.min_p = std::atof(w[6].c_str()); j.presence = std::atof(w[7].c_str()); j.frequency = std::atof(w[8].c_str()); j.seed = std::strtoull(w[9].c_str(), nullptr, 10); j.cold = w[10] == "1"; bytes = std::strtoull(w[11].c_str(), nullptr, 10); j.pictures.resize(std::min(256ull, std::strtoull(w[12].c_str(), nullptr, 10))); }
             else if (w[0] == "tok" && w.size() == 3) { j.id = std::atoll(w[1].c_str()); bytes = std::strtoull(w[2].c_str(), nullptr, 10); } else { fprintf(stderr, "bad command\n"); break; }
             j.text.resize(bytes); if (bytes && fread(j.text.data(), 1, bytes, stdin) != bytes) break;
-            bool ok = true; for (auto& p : j.pictures) { std::string h; char k[80] = ""; ok = line(h) && sscanf(h.c_str(), "%79s %d %d", k, &p.w, &p.h) == 3 && o.vision && p.w >= 32 && p.h >= 32 && p.w % 32 == 0 && p.h % 32 == 0 && int64_t(p.w / 32) * (p.h / 32) <= o.image_tokens; if (!ok) break; p.key = k; p.rgb.resize(size_t(p.w) * p.h * 3); if (fread(p.rgb.data(), 1, p.rgb.size(), stdin) != p.rgb.size()) { ok = false; break; } }
+            bool ok = true; for (auto& p : j.pictures) { std::string h; char k[80] = ""; ok = line(h) && sscanf(h.c_str(), "%79s %d %d", k, &p.w, &p.h) == 3 && o.vision && p.w >= cell && p.h >= cell && p.w % cell == 0 && p.h % cell == 0 && int64_t(p.w / cell) * (p.h / cell) <= o.image_tokens; if (!ok) break; p.key = k; p.rgb.resize(size_t(p.w) * p.h * 3); if (fread(p.rgb.data(), 1, p.rgb.size(), stdin) != p.rgb.size()) { ok = false; break; } }
             if (!ok) { fprintf(stderr, "bad image\n"); break; }
             { std::lock_guard<std::mutex> g(mu); jobs.push_back(std::move(j)); } cv.notify_one();
         }
@@ -159,10 +160,10 @@ class Server {
         // Each image marker becomes one entry per row. at: every token's three positions. base: the position the text has reached there.
         struct Shown { int from, n; const Picture* p; std::shared_ptr<std::vector<float>> rows; }; std::vector<Shown> shown; std::vector<int> at, base;
         if (!j.pictures.empty()) {
-            int pad = tok.find("<|image_pad|>"); if (pad < 0) pad = tok.find("<\xEF\xBD\x9Chy_image\xE2\x96\x81pad:opensource\xEF\xBD\x9C>"); const bool centred = tok.find("<|role_end|>") >= 0;  // Ling: an image takes one position of the text, and its pieces lie around it
+            int pad = tok.find("<|image_pad|>"); if (pad < 0) pad = tok.find("<\xEF\xBD\x9Chy_image\xE2\x96\x81pad:opensource\xEF\xBD\x9C>"); if (pad < 0) pad = tok.find("<|unused_200054|>"); /* Inkling, whose positions simply count on */ const bool centred = tok.find("<|role_end|>") >= 0;  // Ling: an image takes one position of the text, and its pieces lie around it
             int c0, c1, extra; uint64_t c2; o.eyes->about(o.vision, &c0, &c1, &extra, &c2); std::vector<int> all; int r = 0; size_t k = 0;
             for (int x : t) { if (x != pad || k == j.pictures.size()) { all.push_back(x); base.push_back(r); at.insert(at.end(), {r, r, r}); r++; continue; }
-                const Picture& p = j.pictures[k++]; const int nx = p.w / 32 + extra, ny = p.h / 32, n = nx * ny, up = centred ? (ny - 1) / 2 : 0, left = centred ? (nx - 1) / 2 : 0; uint64_t h = 0xcbf29ce484222325ull; for (unsigned char c : p.key) h = (h ^ c) * 0x100000001b3ull; shown.push_back({int(all.size()), n, &p, nullptr});
+                const Picture& p = j.pictures[k++]; const int nx = p.w / cell + extra, ny = p.h / cell, n = nx * ny, up = centred ? (ny - 1) / 2 : 0, left = centred ? (nx - 1) / 2 : 0; uint64_t h = 0xcbf29ce484222325ull; for (unsigned char c : p.key) h = (h ^ c) * 0x100000001b3ull; shown.push_back({int(all.size()), n, &p, nullptr});
                 for (int i = 0; i < n; i++) { uint64_t z = h + uint64_t(i) * 0x9e3779b97f4a7c15ull; z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull; z ^= z >> 27; all.push_back(ROW | int(z & (ROW - 1))); base.push_back(r); at.insert(at.end(), {r, r + i / nx - up, r + i % nx - left}); } r += centred ? 1 : std::max(nx, ny); }
             if (k != j.pictures.size() || (!all.empty() && all.back() >= ROW)) { say("{\"ev\":\"end\",\"id\":%lld,\"reason\":\"images\"}", j.id); return; } base.push_back(r); t = std::move(all);
         }
@@ -203,10 +204,10 @@ class Server {
     }
 
 public:
-    Server(const B4aModule* m, B4aEngine* en, const Tokenizer& t, int v, ServeOptions op) : M(m), e(en), tok(t), vocab(v), o(op) { files.open(o.keep_dir, o.key, o.keep_gib); }
+    Server(const B4aModule* m, B4aEngine* en, const Tokenizer& t, int v, ServeOptions op) : M(m), e(en), tok(t), vocab(v), o(op) { files.open(o.keep_dir, o.key, o.keep_gib); if (o.vision) { int row, extra; uint64_t vram; o.eyes->about(o.vision, &row, &cell, &extra, &vram); } }
     int run(const Gguf& g, const char* name) {
         _setmode(_fileno(stdin), _O_BINARY); auto f = [&](const char* k, double d) { auto it = g.floats.find(k); return it == g.floats.end() ? d : double(it->second); }; auto title = g.strs.find("general.name"); auto k = g.ints.find("general.sampling.top_k"); const bool mistral = tok.find("[MODEL_SETTINGS]") >= 0;  // its card asks for temperature 1 and min_p 0.005, and nothing else; the file does not say so
-        say("{\"ev\":\"ready\",\"module\":\"%s\",\"name\":\"%s\",\"trained_context\":%lld,\"draft\":%d,\"batch\":%d,\"image_tokens\":%d,\"temperature\":%g,\"top_p\":%g,\"top_k\":%d,\"min_p\":%g,\"template\":\"%s\"}", name, hex(title == g.strs.end() ? name : title->second).c_str(), (long long)g.arch_int("context_length", 0), o.draft, o.batch, o.image_tokens, f("general.sampling.temp", 1.0), f("general.sampling.top_p", mistral ? 1.0 : 0.95), k == g.ints.end() ? (mistral ? 0 : 20) : int(k->second), f("general.sampling.min_p", mistral ? 0.005 : 0.0), hex(tok.chat_template).c_str()); resume(); status();
+        say("{\"ev\":\"ready\",\"module\":\"%s\",\"name\":\"%s\",\"trained_context\":%lld,\"draft\":%d,\"batch\":%d,\"image_tokens\":%d,\"cell\":%d,\"temperature\":%g,\"top_p\":%g,\"top_k\":%d,\"min_p\":%g,\"template\":\"%s\"}", name, hex(title == g.strs.end() ? name : title->second).c_str(), (long long)g.arch_int("context_length", 0), o.draft, o.batch, o.image_tokens, cell, f("general.sampling.temp", 1.0), f("general.sampling.top_p", mistral ? 1.0 : 0.95), k == g.ints.end() ? (mistral ? 0 : 20) : int(k->second), f("general.sampling.min_p", mistral ? 0.005 : 0.0), hex(tok.chat_template).c_str()); resume(); status();
         std::thread ear([&] { listen(); });
         for (;;) { Job j; { std::unique_lock<std::mutex> l(mu); cv.wait(l, [&] { return closed || !jobs.empty(); }); if (closed) break; j = std::move(jobs.front()); jobs.pop_front(); }
             try { if (j.kind == "tok") say("{\"ev\":\"count\",\"id\":%lld,\"n\":%zu}", j.id, tok.encode(j.text).size()); else { current = j.id; generate(j); current = -1; } }

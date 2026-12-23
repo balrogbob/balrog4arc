@@ -42,6 +42,7 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       The design of the tq4, tq3 and tq2 cache formats: rotation in groups of 128, levels for a Gaussian, and the
       length-preserving scale. A fork of llama.cpp. The method is TurboQuant, arXiv 2504.19874.
   Strata, MIT, (c) 2026 Niko1221 and the Strata contributors    https://github.com/Niko1221/Strata
+      Inkling 2's image encoder (vision_qwen.cpp) and its picture preparation (serve/pictures.py) follow engine/src/inkling2/ink_vision.h.
       One fp16 scale per 64 values in the int8 cache, the mixed int8/int4 format, and keeping part of the cache in system RAM.
       How the MTP layer is wired (embedding first, then the normalized hidden state) was checked against its q36_engine.cu.
       The web page's plan, a chat with a monitor that lists every request, follows its interface. The page's code is our own.

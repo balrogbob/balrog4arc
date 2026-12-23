@@ -15,3 +15,10 @@ Reading        7,616 tokens    771 tok/s (32K context, no drafter)
               67,487 tokens    546 tok/s (with the drafter)
               88,265 tokens    495 tok/s (with the drafter)
 After 88,265 tokens: 20 of 20 hidden numbers found; code 32.3 tok/s, prose 19.0 tok/s.
+
+Its own image encoder (BF16, 0.64 GB in system RAM, 0.12 GiB of VRAM), 50 W CPU limit, 2026-12-22
+  Rows against PyTorch in double precision: 0.16 to 0.28 % apart on average, 2.2 % at worst (40 x 40 to 1,200 x 1,000 pixels)
+  Time per picture: 640 x 400 0.13 s, 1,200 x 1,000 0.37 s
+  Context with the encoder: 90,112 tokens (12.45 GiB); 98,304 no longer fitted beside it with the desktop's use that day
+  Read correctly: shapes, colours and text; two rows of a table of numbers; a 2,600 x 1,800 chart; two pictures in one question;
+  a code in a picture in the middle of a long text

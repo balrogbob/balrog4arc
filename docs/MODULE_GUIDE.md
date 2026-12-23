@@ -474,7 +474,13 @@ A vision encoder turns pixels into rows that replace token embeddings. Its file 
 
 For a model with no vision encoder, the omni helper (`serve/omni.py`, LFM3-Omni-2B through llama.cpp's server) describes images for it. The main model sees only the omni model's words.
 
-Inkling's own vision tower is not supported. Its images go through the omni helper (README, "Models").
+Inkling's encoder is the odd one in `vision_qwen.cpp`:
+
+- Patches of 20 x 20 pixels, so one row covers 40 x 40. The module reports that as `cell`; the host passes it to the server in the `ready` event, and `pictures.py` sizes the image for it.
+- Images are not stretched to fit. They keep their size (or shrink to the token limit) and are filled up with black to the right and below. Inkling's own preprocessor fills with a value just below black (-1 of 255), which the 8-bit interface cannot carry.
+- A summary token takes part in the layers and is dropped at the end. It sits after the patches, so that groups of 2 x 2 stay aligned.
+- Its attention scores reach 125. The other encoders' fixed offset (`exp(score - 20)`) would overflow there, so `attention64` subtracts the best score so far and scales down what it has summed up when a better one turns up.
+- Against PyTorch in double precision, the rows differ by 0.3 % on average and 2.2 % at worst.
 
 ---
 

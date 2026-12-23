@@ -11,7 +11,7 @@
   {"id": "mistral-5-nano", "file": "%MISTRAL5%", "drafter": "%MISTRAL5%", "draft": 3, "context": 65536, "kv": "int8", "batch": 2048, "park_gib": 2},
   {"id": "hy4-flash", "file": "%HY4%", "vision": "%HY4_VISION%", "context": 32768, "kv": "int8", "batch": 2048, "park_gib": 2},
   {"id": "ling-3.2-air", "file": "%LING%", "vision": "%LING_VISION%", "context": 65536, "kv": "int8", "batch": 2048, "park_gib": 2},
-  {"id": "inkling-2-mini", "file": "%INKLING%", "drafter": "%INKLING_DSPARK%", "draft": 7, "template": "%INKLING_TEMPLATE%", "context": 98304, "kv": "int8", "batch": 1024},
+  {"id": "inkling-2-mini", "file": "%INKLING%", "drafter": "%INKLING_DSPARK%", "draft": 7, "vision": "%INKLING_VISION%", "template": "%INKLING_TEMPLATE%", "context": 90112, "kv": "int8", "batch": 1024},
   {"id": "qwen4-35b-a3b", "file": "%QWEN4%", "drafter": "%QWEN4_DFLASH%", "draft": 3, "vision": "%QWEN4_VISION%", "context": 131072, "kv": "int8", "batch": 1024},
   {"id": "qwen4-35b-a3b-mtp", "file": "%QWEN4%", "drafter": "%QWEN4%", "draft": 3, "vision": "%QWEN4_VISION%", "context": 131072, "kv": "int8", "batch": 1024},
   {"id": "qwen4-35b-a3b-loop", "file": "%QWEN4%", "drafter": "%QWEN4%", "draft": 3, "loop": "%QWEN4_LOOP%", "vision": "%QWEN4_VISION%", "context": 131072, "kv": "int8", "batch": 1024},

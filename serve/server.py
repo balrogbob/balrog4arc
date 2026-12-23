@@ -551,7 +551,7 @@ class Media:
 
     def __init__(self, e, helper, check=False):
         self.own, self.hears, self.most, self.helper, self.check, self.images = "image" in e.takes, "audio" in e.takes, e.args.image_tokens, helper, check, []
-        self.guest = isinstance(e, Guest)
+        self.guest, self.cell = isinstance(e, Guest), e.info.get("cell") or pictures.CELL
 
     def need(self, what):
         if not self.helper: raise ApiError(400, f"this model cannot take {what}: no vision encoder or omni model is set up for it", "no_" + what)
@@ -560,7 +560,7 @@ class Media:
         if self.own:
             if self.check: pictures.decode(url)
             elif self.guest: return [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(pictures.png(url, self.most)).decode()}}]
-            else: self.images.append(pictures.load(url, self.most))
+            else: self.images.append(pictures.load(url, self.most, self.cell))
             return [{"type": "image"}]
         self.need("images")
         if self.check:
@@ -1396,7 +1396,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/tokenize":
             text, _, _, images = self.app.prompt(b, e, check=needs_helper(b["messages"], e)) if "messages" in b else (b.get("text", ""), 0, 0, [])
             if not isinstance(text, (str, dict)) or (isinstance(text, dict) and "messages" not in b): raise ApiError(400, "text must be text")
-            return self.reply(200, {"tokens": e.count(text) if isinstance(text, dict) else e.count(text) + sum(w * h // pictures.CELL ** 2 - 1 for _, w, h, _ in images)})
+            return self.reply(200, {"tokens": e.count(text) if isinstance(text, dict) else e.count(text) + sum(w * h // (e.info.get("cell") or pictures.CELL) ** 2 - 1 for _, w, h, _ in images)})
         else: raise ApiError(404, "not found")
         self.reply(200, {"state": e.state})
 
