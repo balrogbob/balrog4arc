@@ -1,0 +1,11 @@
+Failover through the relay, 2026-12-22. serve/relay.py on Ubuntu (WSL 2) with TLS; two balrog4arc servers with SmolSwarm-9B (context 32,768, int8 cache, 7 GiB of VRAM each)
+on one A770M laptop chip. Each prompt ran twice, streamed, temperature 0: once undisturbed, once with the server at work killed (its process and its engine) after some pieces.
+
+Prompt                          killed after   longest gap   compared with the undisturbed run              tokens, prompt and reply, both runs
+A story, 500 tokens             150 pieces      2.1 s        same for 1,823 characters, then other words    28, 500
+Thinking, 700 tokens             60 pieces      2.1 s        same for 1,100 characters, then other words    42, 700
+Text, then a tool call           40 pieces      2.1 s        identical, the call included                   308, 141
+List records, long prompt       120 pieces     11.4 s        identical                                      15,834, 362
+
+No text was lost or repeated where the second server took over. The later differences are most likely rounding: the second server reads the text so far in one batch.
+A llama-server (LFM3-VL-2B on the CPU) behind serve/link.py answered through the relay as well. serve/test_relay.py passes on Windows and on Ubuntu.

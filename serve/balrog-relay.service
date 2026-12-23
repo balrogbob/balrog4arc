@@ -1,0 +1,27 @@
+# The relay as a service under systemd.
+#   1. Put relay.py and the folder web in /opt/balrog-relay
+#   2. sudo mkdir -p /etc/balrog-relay, with the certificate in it as fullchain.pem and privkey.pem
+#   3. Make keys: sudo python3 /opt/balrog-relay/relay.py --keys /etc/balrog-relay/keys.json --add-machine office-1   (and --add-person anna)
+#   4. sudo cp balrog-relay.service /etc/systemd/system/ && sudo systemctl enable --now balrog-relay
+#   Its log: journalctl -u balrog-relay
+[Unit]
+Description=balrog4arc relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/balrog-relay/relay.py --host 0.0.0.0 --port 8490 --keys %d/keys.json --cert %d/fullchain.pem --cert-key %d/privkey.pem
+# systemd hands these files to the service, so it needs no rights of its own. Keys or certificates changed later need: systemctl restart balrog-relay
+LoadCredential=keys.json:/etc/balrog-relay/keys.json
+LoadCredential=fullchain.pem:/etc/balrog-relay/fullchain.pem
+LoadCredential=privkey.pem:/etc/balrog-relay/privkey.pem
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

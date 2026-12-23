@@ -12,7 +12,9 @@ $("theme").onclick = () => { const t = document.documentElement.dataset.theme ==
 
 function tab(name) {
   for (const t of ["chat", "monitor", "options"]) { $(t).hidden = t !== name; $("tab-" + t).setAttribute("aria-selected", t === name); }
+  $("machines").hidden = true;
   history.replaceState(null, "", { chat: "/", monitor: "/monitor", options: "/model" }[name]);
+  if (state?.relay && name !== "chat") return machines();
   if (name === "options") options(true);
   if (name === "monitor" && state) monitor(); else if (name === "chat") $("input").focus();
 }
@@ -53,7 +55,7 @@ $("new").onclick = fresh;
 
 function draw() {
   const log = $("log"); log.replaceChildren();
-  if (!chat.msgs.length) { const e = el("div", "empty"); e.append(el("h1", "", "What can I help with?"), el("p", "muted", "The model runs on this computer. Nothing you type leaves it.")); log.append(e); }
+  if (!chat.msgs.length) { const e = el("div", "empty"); e.append(el("h1", "", "What can I help with?"), el("p", "muted", !state ? "" : state.relay ? "The model runs on one of the computers behind this address." : "The model runs on this computer. Nothing you type leaves it.")); log.append(e); }
   for (const m of chat.msgs) if (m.role !== "tool") log.append(message(m));
   $("scroll").scrollTop = $("scroll").scrollHeight; meter();
 }
@@ -227,7 +229,7 @@ async function turn(c, stop) {
         const v = JSON.parse(line.slice(6)); dirty = true; if (v.error) throw new Error(v.error.message);
         if (v.prompt_progress) { const p = v.prompt_progress; m.note = "Reading, " + num(p.processed) + " of " + num(p.total) + " tokens"; }
         if (v.usage) m.used = v.usage.total_tokens;
-        const ch = v.choices?.[0]; if (!ch) continue; const d = ch.delta;
+        if (v.relay_notice) { m.note = v.relay_notice; continue; } const ch = v.choices?.[0]; if (!ch) continue; const d = ch.delta;
         for (const t of d.tool_calls || []) { let args = {}; try { args = JSON.parse(t.function.arguments || "{}"); } catch { args = { arguments: t.function.arguments }; } (m.calls ||= []).push({ id: t.id, name: t.function.name, args }); m.note = "Using tools…"; }
         if (d.reasoning_content || d.content) { m.think += d.reasoning_content || ""; m.content += d.content || ""; m.note = "Writing…"; }
         if (v.timings) { const t = v.timings; m.stats = num(t.predicted_n) + " tokens" + (t.predicted_per_second ? " at " + one(t.predicted_per_second) + " tok/s" : "") + ", first token after " + secs(t.first_token_ms / 1000); if (ch.finish_reason === "length") m.stats += ", cut at the length limit"; }
@@ -271,6 +273,16 @@ function showTunnel(t) {
   $("c-out").textContent = t.host ? "https://" + t.host + "/v1" : ""; $("c-out-note").textContent = t.state === "ready" ? (t.own ? "" : "New address at each start.") : t.state === "failed" ? "The tunnel did not start." : "Connecting…";
 }
 
+// Behind a relay (relay.py) there is no single engine to look at: the monitor becomes a list of computers, and there is no Model tab.
+function machines() {
+  $("tab-monitor").textContent = "Computers"; $("tab-options").hidden = true;
+  if ($("tab-chat").getAttribute("aria-selected") === "true") return;
+  $("monitor").hidden = $("options").hidden = true; $("machines").hidden = false; $("tab-monitor").setAttribute("aria-selected", true); $("tab-options").setAttribute("aria-selected", false);
+  const all = state.machines, on = all.filter(m => m.online); $("k-sub").textContent = on.length + " of " + all.length + " connected";
+  $("k-table").tBodies[0].replaceChildren(...all.map(m => { const tr = el("tr"), td = (v, c) => tr.append(el("td", c || "", v)); td(m.name); td(!m.online ? "Not connected" : m.active ? "Busy" : m.state === "ready" ? "Ready" : m.state === "loading" ? "Loading" : m.state === "failed" ? "Engine stopped" : "No model loaded"); td(m.online && m.model || "–"); td(m.online ? num(m.active) : "–", "n"); td(m.online ? num(m.done) : "–", "n"); td(m.models.join(", ") || "–"); return tr; }));
+  $("k-url").textContent = location.origin + "/v1"; $("k-models").textContent = state.models.map(m => m.id).join(", ") || "–";
+}
+
 function monitor() {
   const s = state, st = s.status, r = s.requests.find(q => q.state === "reading" || q.state === "writing"), cur = s.samples.length ? s.samples[s.samples.length - 1] : samples[samples.length - 1] || {};
   $("m-model").textContent = s.model; $("m-sub").textContent = [num(s.context) + " tokens of context", s.kv + " cache", s.draft ? "drafting " + s.draft + (s.draft > 1 ? " tokens" : " token") : "no drafting"].join(", ");
@@ -304,7 +316,7 @@ function monitor() {
     else { td(num(q.prompt), "n"); td(num(q.cached), "n"); td(num(t.prompt_per_second), "n"); td(t.first_token_ms ? secs(t.first_token_ms / 1000) : "–", "n"); td(num(q.made), "n"); td(one(t.predicted_per_second), "n"); td(secs(live ? s.now - q.t : q.took), "n"); }
     const b = el("button", "btn small", "View"), last_ = el("td"); b.dataset.id = q.id; b.onclick = () => look(q.id); last_.append(b); tr.append(last_); return tr;
   })); if (focus) document.querySelector(`[data-id="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
-  $("m-omni").textContent = s.omni ? "Omni model: " + ({ idle: "not started, it starts when it is needed", cpu: "ready on the CPU", gpu: "ready on the GPU" })[s.omni] : ""; $("c-url").textContent = location.origin + "/v1"; showTunnel(s.tunnel); $("c-model").textContent = s.models.map(m => m.id).join(", ");
+  $("m-omni").textContent = s.omni ? "Omni model: " + ({ idle: "not started, it starts when it is needed", cpu: "ready on the CPU", gpu: "ready on the GPU" })[s.omni] : ""; $("c-url").textContent = location.origin + "/v1"; showTunnel(s.tunnel); $("c-link-t").hidden = $("c-link").hidden = !s.link; if (s.link) $("c-link").textContent = s.link.state === "ready" ? "Connected to " + s.link.host : "Not connected to " + s.link.host + (s.link.error ? ": " + s.link.error : ""); $("c-model").textContent = s.models.map(m => m.id).join(", ");
 }
 async function look(id) { seen = id; try { detail = await api("/api/requests/" + encodeURIComponent(id)); } catch (e) { notice(e.message); return; } showDetail(); $("r-detail").scrollIntoView({ block: "nearest" }); }
 function showDetail() { $("r-detail").hidden = !detail; if (!detail) return; $("d-title").textContent = new Date(detail.t * 1000).toLocaleTimeString() + "  " + detail.path + "  " + detail.model; $("d-in").setAttribute("aria-pressed", pane === "input"); $("d-out").setAttribute("aria-pressed", pane === "output"); $("d-text").textContent = detail[pane] || "Nothing yet"; }
@@ -384,12 +396,12 @@ let pollTimer = 0, polling = false;
 async function poll() {
   if (polling) return; polling = true; clearTimeout(pollTimer);
   try {
-    const s = await api("/api/state?since=" + (last ? last.toFixed(2) : 0)); if (state && s.now < last) samples = []; state = s; samples.push(...s.samples); if (samples.length > 900) samples = samples.slice(-900); if (samples.length) last = samples[samples.length - 1].t;
+    const s = await api("/api/state?since=" + (last ? last.toFixed(2) : 0)); if (state && s.now < last) samples = []; const met = !state; state = s; if (met && chat && !chat.msgs.length) draw(); samples.push(...s.samples); if (samples.length > 900) samples = samples.slice(-900); if (samples.length) last = samples[samples.length - 1].t;
     if (pageError.startsWith("Cannot reach") || pageError.startsWith("This server needs")) pageError = "";
     const now = s.samples[s.samples.length - 1], r = s.requests.find(q => q.state === "writing" || q.state === "reading"); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models();
     $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) : "Writing, " + one(now.write)) + " tok/s" : "Ready";
     $("revive").checked = s.auto_restart; $("revive").disabled = false; $("spare").disabled = false; if (document.activeElement !== $("spare")) $("spare").value = s.reserve_ram ?? ""; $("cool").checked = s.max_temp > 0; $("cool").disabled = $("coolat").disabled = false; if (s.max_temp > 0 && document.activeElement !== $("coolat")) $("coolat").value = s.max_temp; { const w = s.samples.at(-1)?.pause_ms; $("cooling").textContent = w ? ` It is cooling now: ${w} ms after every step.` : ""; } $("again").disabled = $("off").disabled = s.leaving || s.state === "loading" || s.state === "unloading";
-    showNotice(); if (chat) meter(); if (!$("monitor").hidden) monitor(); if (!$("options").hidden) options();
+    showNotice(); if (chat) meter(); if (s.relay) { machines(); $("pill-text").textContent = s.state === "ready" ? "Ready" : "No computer"; } else if (!$("monitor").hidden) monitor(); if (!s.relay && !$("options").hidden) options();
   } catch (e) { $("pill").dataset.state = "failed"; $("pill-text").textContent = "No connection"; notice(e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message); }
   polling = false; pollTimer = setTimeout(poll, document.hidden ? 5000 : 1000);
 }

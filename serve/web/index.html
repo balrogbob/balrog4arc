@@ -99,7 +99,16 @@
       </div>
     </section>
     <section class="card"><h2>Connect a harness</h2><p>Any tool that speaks the OpenAI chat completions API can use this server.</p>
-      <dl><dt>Base URL</dt><dd><code id="c-url"></code></dd><dt id="c-out-t" hidden>From the internet</dt><dd id="c-out-d" hidden><code id="c-out"></code> <span class="muted small" id="c-out-note"></span></dd><dt>Model</dt><dd><code id="c-model"></code></dd><dt>API key</dt><dd>Any text, unless the server was started with one</dd></dl></section>
+      <dl><dt>Base URL</dt><dd><code id="c-url"></code></dd><dt id="c-out-t" hidden>From the internet</dt><dd id="c-out-d" hidden><code id="c-out"></code> <span class="muted small" id="c-out-note"></span></dd><dt id="c-link-t" hidden>Relay</dt><dd id="c-link" hidden></dd><dt>Model</dt><dd><code id="c-model"></code></dd><dt>API key</dt><dd>Any text, unless the server was started with one</dd></dl></section>
+  </div>
+</main>
+
+<main id="machines" role="tabpanel" aria-labelledby="tab-monitor" hidden>
+  <div class="page">
+    <div><h1>Computers</h1><p class="muted" id="k-sub"></p></div>
+    <section class="card requests"><div class="table"><table id="k-table"><thead><tr><th>Name</th><th>State</th><th>Model</th><th class="n">At work</th><th class="n">Requests done</th><th>Can run</th></tr></thead><tbody></tbody></table></div></section>
+    <section class="card"><h2>Connect a harness</h2><p>Any tool that speaks the OpenAI chat completions API can use this address. A conversation stays on the computer that has read it. If that one fails, another goes on.</p>
+      <dl><dt>Base URL</dt><dd><code id="k-url"></code></dd><dt>Model</dt><dd><code id="k-models"></code></dd><dt>API key</dt><dd>Your own, from whoever runs the relay</dd></dl></section>
   </div>
 </main>
 

@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import omni, options, pictures, tunnel, workspace
+import link, omni, options, pictures, relay, tunnel, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -853,7 +853,7 @@ class App:
         self.args, self.engines, self.records, self.sensors = args, [Guest(m) if m.guest else Engine(m) for m in models], collections.deque(maxlen=100), Sensors()
         self.leaving = None  # "restart" or "shutdown", once asked for
         self.cpu = Cpu()
-        self.tunnel, self.guard = None, tunnel.Guard()
+        self.tunnel, self.link, self.guard = None, None, tunnel.Guard()
         self.engine = self.engines[0]  # the one used last
         self.pause = 0.0
         self.samples, self.waiting, self.turn = collections.deque(maxlen=900), collections.deque(), threading.Condition()
@@ -880,6 +880,12 @@ class App:
             if name == e.name: return e
         if not name or len(self.engines) == 1: return self.engine
         raise ApiError(404, f"there is no model named {name}. There is: " + ", ".join(e.name for e in self.engines), "model_not_found")
+
+    def report(self):
+        """What a relay is told about this computer."""
+        reset = any(o.state == "failed" and RESET in o.error for o in self.engines)
+        return {"model": self.engine.name, "state": self.engine.state, "waiting": len(self.waiting), "omni": bool(self.omni), "resumes": True,
+                "models": [{"id": e.name, "state": e.state, "context": e.args.context, "vision": bool("image" in e.takes or self.omni), "usable": not self.leaving and (e.state == "ready" or not (reset or e.state == "failed" or (e.held and e.state == "stopped")))} for e in self.engines]}
 
     REVIVALS, SPAN = 3, 600  # with auto_restart: at most 3 restarts in 10 minutes. Many driver restarts in a row can freeze the machine
     SETTLE = 5  # seconds that the graphics driver gets to come back
@@ -1005,9 +1011,10 @@ class App:
         self.check_leaving()
         threading.Thread(target=work, daemon=True).start()
 
-    def generate(self, e, build, gone, rec):
+    def generate(self, e, build, gone, rec, go_on=None):
         """Waits for its turn, loads the model if needed, and yields the events of one reply. The GPU does one reply at a time; leave()
-        says in which order. build() makes the prompt, once the model is there. Without it the model is only loaded."""
+        says in which order. build() makes the prompt, once the model is there. Without it the model is only loaded. go_on: the text and the
+        number of tokens of a reply that another computer began."""
         beat = time.time()
         me = types.SimpleNamespace(e=e, t=beat)
         with self.turn: self.waiting.append(me)
@@ -1022,7 +1029,7 @@ class App:
                 if time.time() - beat > 8:
                     beat = time.time()
                     yield {"ev": "beat"}
-            job, said, made, again = None, "", 0, False
+            (said, made), job, again = go_on or ("", 0), None, False
             while True:
                 try:
                     for _ in self.bring(e, rec, build is None):
@@ -1036,11 +1043,12 @@ class App:
                     job = job or build()
                     text, p, images = job
                     # After a crash the reply so far becomes part of the prompt, and the model goes on from there.
-                    for m in e.generate(text + said if said else text, dict(p, max=p["max"] - made) if made else p, images, gone, rec):
+                    for m in e.generate(text + said if said else text, dict(p, max=max(1, p["max"] - made)) if made else p, images, gone, rec):
                         if m["ev"] in ("text", "end"): said += m["text"]
                         if m["ev"] == "text": made += m["n"]
                         elif m["ev"] == "start" and again and before: rec["prompt"], rec["cached"] = before, min(before, rec["cached"])
-                        elif m["ev"] == "end" and again: m["made"] = made
+                        elif m["ev"] == "start" and go_on: rec["prompt"], rec["cached"] = max(1, rec["prompt"] - go_on[1]), min(rec["cached"], max(1, rec["prompt"] - go_on[1]))
+                        elif m["ev"] == "end" and (again or go_on): m["made"] = made
                         yield m
                     return
                 except ApiError:
@@ -1188,7 +1196,7 @@ class App:
 class Handler(BaseHTTPRequestHandler):
     protocol_version, server_version, sys_version = "HTTP/1.1", "balrog4arc", ""
     app: App = None
-    streaming = outside = False
+    streaming = outside = relayed = False
 
     def log_message(self, *a): pass
 
@@ -1203,6 +1211,11 @@ class Handler(BaseHTTPRequestHandler):
         """Keeps other web sites open in the same browser away from the server."""
         a, host = self.app.args, self.headers.get("Host", "")
         local = {"127.0.0.1", "localhost", "::1"}
+        self.relayed = self.outside = False
+        if mark := self.headers.get(link.MARK):  # from a relay: it has checked who is asking
+            if not self.app.link or not hmac.compare_digest(mark.encode("utf8", "replace"), self.app.link.secret.encode()) or path not in relay.PASSED: raise ApiError(403, "not allowed through a relay")
+            self.relayed = self.outside = True
+            return
         out = self.app.tunnel.about() if self.app.tunnel else None
         self.outside = bool(out) and tunnel.through(self.headers, host, out)
         if self.outside:
@@ -1268,7 +1281,7 @@ class Handler(BaseHTTPRequestHandler):
             since = float(m[1]) if m and m[1].count(".") < 2 and m[1] != "." else 0
             rows = [{k: v for k, v in r.items() if k not in ("input", "output")} for r in reversed(list(app.records))]
             return self.reply(200, {"now": time.time(), "model": e.name, "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
-                                    "kv": "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.space.root) if app.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
+                                    "kv": "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.space.root) if app.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
         if path.startswith("/api/requests/"):
             for r in list(app.records):
                 if r["id"] == path.rsplit("/", 1)[1]: return self.reply(200, r)
@@ -1410,6 +1423,8 @@ class Handler(BaseHTTPRequestHandler):
         app, stream = self.app, bool(b.get("stream"))
         e, stops = app.pick(b.get("model")), app.stops(b)
         app.sampling(b, e)  # finds mistakes before the request has to wait
+        go = b.pop("_go_on", None)
+        go = (go["text"], go["made"]) if self.relayed and go else None
         text, think, tools, images = None, False, [], []
         aloud = chat and "audio" in (b.get("modalities") or [])
         if aloud and not app.omni: raise ApiError(400, "no omni model is set up, so there is no voice for audio replies", "no_omni")
@@ -1446,19 +1461,22 @@ class Handler(BaseHTTPRequestHandler):
             if text is None:
                 text, think, tools, images = app.prompt(b, e)
             parser = parse()
+            for k, v in parser.feed(go[0]) if go else (): said[k].append(v)  # the client has this part
             if e.mistral and not chat and not text.startswith("<s>"): text = "<s>" + text
             return {"prompt": text, "stop": stops} if guest and not chat else text, app.sampling(b, e), images
 
-        run = app.generate(e, build, self.gone, rec)
+        run = app.generate(e, build, self.gone, rec, go)
         try:
             for m in run:
                 ev = m["ev"]
                 if stream and not self.streaming:
                     self.begin_stream()
-                    if chat: delta({"role": "assistant", "content": ""})
+                    if chat and not go: delta({"role": "assistant", "content": ""})
                 if ev == "beat" and stream: self.chunk(": working\n\n")
                 elif ev in ("start", "read") and stream and b.get("return_progress"): self.event(base | {"choices": [], "prompt_progress": {"total": rec["prompt"], "cache": rec["cached"], "processed": rec["at"]}})
-                elif ev == "text": out(m["parts"] if "parts" in m else parser.feed(m["text"]))
+                elif ev == "text":
+                    out(m["parts"] if "parts" in m else parser.feed(m["text"]))
+                    if self.relayed and stream: self.chunk(": said " + json.dumps({"text": None if guest else m["text"], "made": m["n"]}) + "\n\n")
                 elif ev == "end":
                     end = m
                     out(parser.feed(m["text"], last=True))
@@ -1567,6 +1585,8 @@ def main():
     o("--tunnel", action="store_true", help="make the server reachable from the internet through a Cloudflare tunnel; needs --api-key and Cloudflare's program cloudflared. Without more, the address is a new random one at each start. With a tunnel's token in CLOUDFLARE_TUNNEL_TOKEN, and --tunnel-host, it is your own")
     o("--tunnel-host", metavar="NAME", help="the public name of your own tunnel, such as chat.example.com")
     o("--cloudflared", metavar="PROGRAM", default=os.environ.get("CLOUDFLARED") or None, help="where cloudflared is, if it is not on the PATH (also read from CLOUDFLARED)")
+    o("--relay", metavar="URL", help="connect to a relay (serve/relay.py on another machine), so that this server can be used through its address without an open port here. Needs this computer's key in BALROG_RELAY_KEY")
+    o("--relay-ca", metavar="FILE", help="the certificate to trust (PEM), if the relay has made its own")
     o("-c", "--context", type=int, default=131072, help="tokens of context (default 131072)")
     o("--mtp", help="GGUF with the MTP layer or a DFlash2 drafter")
     o("--loop", help="Qwen4: its Loop adapter (Qwen4-35B-A3B-Loop.safetensors); the core layers run again on a second pass")
@@ -1608,6 +1628,9 @@ def main():
         try: tunnel.check(a.api_key, a.tunnel_host, token or ("kept" if os.environ.get("BALROG_CHILD") and a.tunnel_host else ""))
         except tunnel.TunnelError as x: sys.exit(str(x))
         if not (cloudflared := tunnel.program(a.cloudflared)): sys.exit(f"cannot find {a.cloudflared or 'cloudflared'}. --tunnel needs Cloudflare's program: https://github.com/cloudflare/cloudflared/releases")
+    relay_key = os.environ.pop("BALROG_RELAY_KEY", "").strip()  # not handed on to the engines
+    try: target = link.check(a.relay, relay_key, a.relay_ca) if a.relay else None
+    except link.LinkError as x: sys.exit(str(x))
     if bool(a.model) == bool(a.models): sys.exit("give one model file, or --models with a list")
     if a.keep_gib is None: a.keep_gib = 8
     listed = read_models(a) if a.models else [a]
@@ -1630,6 +1653,7 @@ def main():
     if a.tunnel:
         note = ROOT / "cache" / f"tunnel-{a.port}.json"  # over a restart the first server keeps the tunnel up, so that its address stays
         app.tunnel = tunnel.Kept(note) if os.environ.get("BALROG_CHILD") else tunnel.Tunnel(cloudflared, f"{'127.0.0.1' if a.host in ('0.0.0.0', 'localhost') else a.host}:{a.port}", note, a.tunnel_host, token or None)
+    if target: app.link = link.Link(target, relay_key, ("127.0.0.1" if a.host in ("0.0.0.0", "localhost") else a.host, a.port), app.report)
     if last := next((e for e in app.engines if e.name == again.get("model") and time.time() - again.get("time", 0) < 900), None): app.engine, last.resume = last, again.get("since", 0)
     app.load(app.engine)
     print(f"balrog4arc: http://{a.host}:{a.port}  (API: http://{a.host}:{a.port}/v1)", flush=True)
@@ -1642,6 +1666,7 @@ def main():
         journal("server stopping" if app.leaving != "restart" else "server restarting")
         web.server_close()
         app.close()
+        if app.link: app.link.close()
         if app.leaving == "restart":
             try: back.write_text(json.dumps({"model": app.engine.name, "since": since if app.was_ready else 0, "time": time.time()}), "utf8")
             except OSError as x: print(f"the restart will not bring the conversations back: {x}", file=sys.stderr, flush=True)
@@ -1649,15 +1674,15 @@ def main():
         web.drop()
     if app.leaving == "restart":
         if os.environ.get("BALROG_CHILD"): sys.exit(AGAIN)
-        watch(app.tunnel)
+        watch(app.tunnel, {"BALROG_RELAY_KEY": relay_key} if a.relay else {})
     if app.tunnel: app.tunnel.close()
 
 
-def watch(kept=None):
+def watch(kept=None, env={}):
     """Runs the server again as a child, as often as it asks for that, so that the window and the start file it came from stay the same."""
     c, code = [sys.executable, *sys.orig_argv[1:], "--no-open"], AGAIN
     while code == AGAIN:
-        p = subprocess.Popen(c, env=dict(os.environ, BALROG_CHILD="1"))
+        p = subprocess.Popen(c, env=dict(os.environ, BALROG_CHILD="1", **env))
         while True:
             try: code = p.wait(); break
             except KeyboardInterrupt: pass  # the child got it, too, and is saving

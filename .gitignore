@@ -15,3 +15,5 @@ local-paths.bat
 *.dll
 # conversations saved when a model is unloaded: private
 cache/
+relay-keys.json
+relay-keys.new

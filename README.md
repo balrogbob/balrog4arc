@@ -4,6 +4,26 @@ balrog4arc is an LLM inference engine written from scratch for the Intel Arc A77
 
 It comes with a chat page, a live monitor and an OpenAI-compatible API, so coding tools can use it.
 
+## 🛟 New: a computer dies in the middle of a reply, and another one finishes the sentence
+
+**Put several computers behind one address, and a reply survives the one that was writing it.** The relay knows the exact text the model has written so far. When a computer fails, another one with the same model reads the conversation and goes on from that spot: no text lost, none repeated, and the person sees a short message about the delay. It works in the middle of thinking and before a tool call, too.
+
+Measured with two servers behind an encrypted relay, one of them killed while it was writing (SmolSwarm-9B, both servers on one A770M; [details](results-relay-a770m.txt)):
+
+| Killed during | Pause | Text lost or repeated |
+|---|---|---|
+| A story | 2.1 s | none |
+| Thinking | 2.1 s | none |
+| Text before a tool call | 2.1 s | none, and the same tool call |
+| A conversation of 15,800 tokens | 11.4 s | none |
+
+- **No open ports:** the computers connect out to the relay, so they can sit behind any router or firewall.
+- **Everyone stays with their context:** a conversation goes back to the computer that has read it already.
+- **The relay is one Python file** plus the chat page. It runs on a small Linux server and needs no GPU.
+- **Other OpenAI-compatible servers can join**, such as [Balrog4CPU](https://github.com/balrogbob/Balrog4CPU) or llama-server. They share the work, but cannot go on with a reply that another computer began.
+
+Made for an office or a group with a few cards. Replies have to be streamed for this; without streaming, the request is asked again from the start. After the move the wording can differ slightly from what the first computer would have written. It has not been tested between computers in different places yet. How to set it up: [Many computers behind one address](#many-computers-behind-one-address).
+
 ## 🚀 Run a whole team of agents on one graphics card
 
 **balrog4arc remembers every agent's context, so agents can take turns on one model without reading everything again.** Most agent requests repeat tens of thousands of tokens: the system prompt, the tool descriptions and the work so far. Without a cache for each agent, every switch between them can mean reading all of that from the start. Here an agent picks up where it left off.
@@ -32,7 +52,7 @@ Other engines have pieces of this. llama.cpp can write a conversation to a file 
 
 Limits: a crash loses what was only in RAM, and conversations that no longer fit the limits are dropped, oldest first. **The files hold what was said**, so treat `cache/` as private.
 
-## 🔥 New: 47 GiB of experts on a 16 GB card, at up to 27 tok/s
+## 🔥 47 GiB of experts on a 16 GB card, at up to 27 tok/s
 
 **Qwen3.8 Flash Next** and its fine-tune **Swift** have experts that take three times the memory of the card. They run because the card and the processor share the work:
 
@@ -127,6 +147,7 @@ The same files and the same text, on the A770M. llama.cpp is the Vulkan build b1
 
 Each point links to where it was measured.
 
+- **Replies that outlive the computer writing them**: behind the relay, another computer goes on from the same spot, 2.1 s later in a short chat ([Many computers behind one address](#many-computers-behind-one-address)).
 - **Context that outlives the model, in RAM and on disk**: five agents sharing one model took 88.8% of their prompt tokens from saved context ([Run a whole team of agents](#-run-a-whole-team-of-agents-on-one-graphics-card)); going back, switching conversations, or swapping models keeps what was read; a swap with 14,000 tokens in context took 13 to 16 s and kept 13,984 of them ([Several models behind one address](#several-models-behind-one-address)).
 - **Int8 prompt kernels on the XMX units**: 4 to 9 times llama.cpp's reading speed (above), and 576 tok/s over a 126K-token text where 4-token passes gave 81.8 ([Prompt reading](#prompt-reading)).
 - **Experts that move while it runs**: experts that did not fit sit in the empty rows of the KV cache until the context needs them, 63.8 → 78.5 tok/s, with no restart ([Expert lodging](#expert-lodging)). A usage profile places the most-used experts in VRAM: 63.8-66.9 → 72.1-81.0.
@@ -159,6 +180,7 @@ Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat
 | `--no-think`, `--temp T` | Defaults for requests that do not say. |
 | `--port N`, `--host H`, `--api-key K` | Where to listen. Only this computer can connect, unless you set a host and a key. |
 | `--tunnel` | Makes the server reachable from the internet. See [Reach it from anywhere](#reach-it-from-anywhere). |
+| `--relay` | Connects this computer to a relay, which shares requests out between several computers. See [Many computers behind one address](#many-computers-behind-one-address). |
 
 **Why going back needs care:** 30 of Qwen3.6's 40 layers keep a running state that cannot be rewound. The server saves that state at the start of messages, about 80 MB each time, and goes back to the nearest one. In the coding session below, 97% of all prompt tokens were already in place.
 
@@ -185,6 +207,49 @@ start-all-models.bat --tunnel
 - **Let your program stream its replies.** Cloudflare gives up when nothing arrives for about two minutes (error 524). With streaming the server keeps the connection alive while it reads a long prompt or waits its turn: a reply of 143 s came through whole. Without streaming, one that took longer failed after 125 s. Tested with a quick tunnel.
 - After ten wrong keys an address has to wait a minute.
 - The address stays the same when you restart the server from the monitor page.
+
+### Many computers behind one address
+
+The relay ([serve/relay.py](serve/relay.py)) is a small program for a server that everyone can reach, for example in an office. Computers with balrog4arc connect out to it, so none of them needs an open port. People and programs use the relay's address like a single server.
+
+- **A conversation stays on the computer that has read it.** New ones go to a computer that is free, if possible the one that person used last.
+- **If a computer fails in the middle of a reply, another one goes on from the same word.** It has to read the conversation first, and the person is told why it takes longer. This works between balrog4arc computers that have the same model. A reply without streaming is asked for again from the start.
+- **Other servers can join**, such as [Balrog4CPU](https://github.com/balrogbob/Balrog4CPU) or llama.cpp's llama-server. If one of those fails in the middle of a reply, the person has to send the message again.
+
+**On the relay's server** (Linux, Windows or macOS; Python 3.9 or newer, nothing else to install and no GPU), copy `serve/relay.py` and the folder `serve/web` there, then:
+
+```
+python3 relay.py --add-machine office-1
+python3 relay.py --add-person anna
+python3 relay.py --host 0.0.0.0 --port 8490 --cert fullchain.pem --cert-key privkey.pem
+```
+
+The first two lines each print a key, once. Give every computer and every person their own. `--remove NAME` takes one away, without a restart. [serve/balrog-relay.service](serve/balrog-relay.service) runs the relay as a service under systemd.
+
+**On each computer with balrog4arc:**
+
+```
+set BALROG_RELAY_KEY=the-key-of-this-computer
+start-all-models.bat --relay https://relay.example.com:8490
+```
+
+**For another OpenAI-compatible server**, copy `serve/link.py` and `serve/relay.py` to its computer and run this beside it:
+
+```
+BALROG_RELAY_KEY=the-key-of-this-computer python3 link.py --relay https://relay.example.com:8490 --server http://127.0.0.1:8080
+```
+
+Models count as the same when their names are the same (`--alias` in llama-server).
+
+Good to know:
+
+- **Encryption:** the relay does not open to the network without a certificate, unless you say `--plain`. For a certificate you made yourself, give the computers `--relay-ca cert.pem`. The relay can also stay on 127.0.0.1 behind a web server that passes on `Upgrade` headers (not tested yet).
+- **Who sees what:** the relay does not store conversations, but whoever runs it could read them. The owner of a computer sees the requests it answers on its monitor page.
+- **What can be reached:** only chat, completions, audio, video and token counts. Settings, the request list, restart, shutdown and the workspace of a computer stay out of reach.
+- A failed computer is noticed at once if its connection closes, and after about 20 seconds if it just falls silent. A request moves at most twice.
+- What a computer has read is not copied to another one yet; the next one reads it again.
+
+Tested with the relay on Linux (Ubuntu in WSL), and two servers with SmolSwarm-9B on one A770M, one of them killed in the middle of a reply. The reply went on after 2 seconds, or 11 seconds with 15,800 tokens to read again. Not tested yet between computers in different places. `python serve/test_relay.py` checks the relay without a GPU.
 
 ### Change a model's settings
 
