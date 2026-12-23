@@ -257,7 +257,7 @@ The start files and [models.json](models.json) hold the settings that tested bes
 
 - **Longer context than suggested:** the cache takes video memory from the model's experts first, and what still does not fit goes to system RAM. The tab says afterwards how many tokens ended up where.
 - **What it costs:** little while the text is short, more as it grows. Qwen3.6 with 1,048,576 tokens of context still wrote a short reply at 93 tok/s, against 101 with the suggested 131,072. Bonsai Loop4, held to 4,096 tokens of cache in video memory, wrote code at 28 tok/s and prose at 13 after 18,368 tokens, and still found 20 of 20 hidden numbers.
-- **Limits:** Mistral and Inkling keep the whole cache in video memory, so a context that does not fit there is refused. So is one that would put more into system RAM than the graphics driver bears, about 26 GiB on a 64 GB computer. Beyond the length a model was trained for, positions are stretched and recall suffers.
+- **Limits:** Mistral and Inkling keep the whole cache in video memory (their experts give way to it), so a context that does not fit there is refused. So is one that would put more into system RAM than the graphics driver bears, about 26 GiB on a 64 GB computer. Beyond the length a model was trained for, positions are stretched and recall suffers.
 - **Conversations:** those saved with another context length, cache format or drafter are read again.
 - **Back to the start:** "Use suggested settings". Your own are kept in `cache/model-options.json`. File paths can be seen but not changed there, because the page can be open to a network.
 - **As API calls:** `GET /api/model?model=NAME`, and `POST /api/model` with `{"model": NAME, "options": {"context": 262144}, "reload": true}`. A value of `null` goes back to the suggested one.
@@ -597,7 +597,17 @@ Through the server at 131K, MTP with 3 drafts: 10K tokens read at 508 tok/s, rec
 
 Use its recommended sampling (temperature 1, top_p 0.95, top_k 20), which the server does by default: always taking the likeliest token, it fell into a loop on one plain text. No reference engine was run for it; the kernels were checked against the exact weights instead ([results-pups](results-pups-a770m.txt)).
 
-**Inkling-2-Mini** writes in its own chat format, which the server turns into OpenAI messages and tool calls; its DSpark drafter guesses up to seven tokens. It sees pictures with its own encoder (`INKLING_VISION`), about 0.15 s for a small one and 0.4 s for one of 1,200 x 1,000 pixels. The encoder loads first and takes 0.12 GiB of video memory; since this model keeps everything there, its context is 90,112 tokens with the encoder and 98,304 without it. Details: [results-inkling-a770m.txt](results-inkling-a770m.txt).
+**Inkling-2-Mini** writes in its own chat format, which the server turns into OpenAI messages and tool calls; its DSpark drafter guesses up to seven tokens. It sees pictures with its own encoder (`INKLING_VISION`), about 0.15 s for a small one and 0.4 s for one of 1,200 x 1,000 pixels. The encoder loads first and takes 0.12 GiB of video memory. The suggested context is 90,112 tokens with the encoder and 98,304 without it. Details: [results-inkling-a770m.txt](results-inkling-a770m.txt).
+
+**Inkling with less video memory.** Its 3,072 experts take 8.9 GiB. Those that do not fit on the card wait in system RAM, and after every token the ones used most of late change places with the ones used least. The text stays exactly the same. This was measured on the 16 GB card with `--vram-gib`, not on a smaller card:
+
+| Video memory used | Context | Experts in RAM | Code | Story | Reading 11,758 tokens |
+|---|---|---|---|---|---|
+| 11.5 GiB (all of it) | 32,768 | none | 62.1 tok/s | 34.5 tok/s | 760 tok/s |
+| 10.2 GiB, as on a 12 GB card | 65,536 | 660 | 55.3 tok/s | 32.2 tok/s | 631 tok/s |
+| 6.2 GiB, as on an 8 GB card | 32,768 | 1,890 | 32.0 tok/s | 24.3 tok/s | 463 tok/s |
+
+At the 8 GB setting it found 20 of 20 hidden numbers in 26,181 tokens. Nothing has to be set for a smaller card except a shorter context: `start-inkling.bat -c 32768`. The computer needs about 14 GB of free RAM for this, or a little less if the experts stay in fixed places. The engine still runs only on Arc A-series cards with the large chip; the 12 GB Battlemage cards need a build and tests of their own.
 
 The drafters of other models work through the vocabulary matching described above. The Qwen3.8 Distill has no MTP layer of its own and uses Qwen3.6's.
 
@@ -688,7 +698,7 @@ The main options from the usage text in [src/balrog.cpp](src/balrog.cpp):
 
 - PC: an Intel NUC 12 with 64 GB of DDR4-3200. The card's bus carries 9 to 11 GB/s, the processor reads RAM at 42 GB/s (`diag_pcie`, `bench_ram`).
 - CPU: Intel i7-12700H, limited to 25 W (4 GHz on one core, 2.7 GHz on all). This is how this machine is normally run. The figures for experts computed on the CPU were measured at 50 W and say so.
-- GPU: Intel Arc A770M, 16 GB. The desktop runs on this card. Its HDMI and DisplayPort outputs are wired to it, and the integrated Iris Xe is disabled.
+- GPU: Intel Arc A770M, 16 GB. The desktop runs on this card. Its HDMI and DisplayPort outputs are wired to it, and the integrated Iris Xe was disabled for all measurements up to 2026-12-22.
 - GPU driver: 32.0.101.8626.
 - OS: Windows 10.
 - Model files: Qwen3.6-35B-A3B-APEX-I-Mini; Ternary-Bonsai-2.5-27B-Loop4-PTQ1_0 with the drafter Qwen3.8-27B-ASCII-Condensed-DFlash2-Q2_K_S-MIX; the files named in [Models](#models).

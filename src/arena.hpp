@@ -28,6 +28,7 @@ inline uint64_t free_vram(const sycl::queue& q) {
 struct Slot { int arena; uint64_t offset; };
 
 class VramArenas {
+    struct Arena { uint64_t cap, used; uint8_t* base; };
 public:
     // Windows moves whole allocations to system RAM without an error, and the larger they are, the earlier it does. Of 14.6 GiB free it kept
     // 13.6 GiB resident in blocks of 256 MiB, but moved 1.0 GiB of it in blocks of 512 MiB and 1.6 GiB in blocks of 1 GiB (src/diag_vram.cpp).
@@ -57,6 +58,9 @@ public:
         auto s = try_plan(bytes); if (!s) throw FitError(what + " (" + fmt_gib(bytes) + ") does not fit in the " + fmt_gib(budget_) + " VRAM budget, in pieces of at most " + fmt_gib(max_) + "; " + fmt_gib(planned()) + " is already planned");
         return *s;
     }
+    // To try a plan and take it back.
+    auto snapshot() const { return arenas_; }
+    template <class S> void restore(S s) { if (committed_) throw std::logic_error("VRAM is already committed"); arenas_ = std::move(s); }
     void commit() {
         std::vector<Arena*> order; for (auto& a : arenas_) if (a.used) order.push_back(&a); std::stable_sort(order.begin(), order.end(), [](const Arena* a, const Arena* b) { return a->used > b->used; });  // the large ones while there is the most room
         for (Arena* p : order) {
@@ -79,7 +83,6 @@ public:
     void release() { if (committed_) { try { q_.wait(); } catch (...) {} } for (auto& a : arenas_) { if (a.base) sycl::free(a.base, q_); a.base = nullptr; } committed_ = false; }
 
 private:
-    struct Arena { uint64_t cap, used; uint8_t* base; };
     sycl::queue q_; uint64_t reserve_, max_, budget_ = 0, free_at_start_ = 0; std::vector<Arena> arenas_; bool committed_ = false;
 };
 } // namespace b4a

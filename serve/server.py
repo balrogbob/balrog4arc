@@ -78,6 +78,7 @@ class Sensors:
             if self.z.zesInit(0): return
             for driver in self.handles("zesDriverGet"):
                 for dev in self.handles("zesDeviceGet", driver): self.devices.append({k: self.handles(f, dev) for k, f in kinds})
+            self.devices.sort(key=lambda d: not any(self.own_memory(m) for m in d["mem"]))  # the graphics unit inside the CPU can come first, and tells no temperature
         except (OSError, AttributeError): self.devices = []
 
     def handles(self, fn, *a):
@@ -85,6 +86,11 @@ class Sensors:
         if f(*a, ctypes.byref(n), None) or not n.value: return []
         h = (ctypes.c_void_p * n.value)()
         return [] if f(*a, ctypes.byref(n), h) else [ctypes.c_void_p(x) for x in h]
+
+    def own_memory(self, mem):  # zes_mem_properties_t: is this memory on a card, not system RAM?
+        b = (ctypes.c_uint32 * 16)()
+        b[0] = 0xB
+        return not self.z.zesMemoryGetProperties(mem, ctypes.byref(b)) and b[7] == 1
 
     def free_gib(self):
         b = (ctypes.c_uint64 * 8)()

@@ -344,6 +344,8 @@ Windows silently moves large VRAM allocations to system RAM. In one test, a 3.75
 
 Give each thread a fair amount of work. Inkling's loop controllers used one thread per 8 rows of a 64-column matrix: 221,184 threads of four `dpas` steps each for a batch of 1024 tokens. The driver reset at random points, and a run with progress marks showed that step as the first one unfinished. `half_up` in `kernels_inkling.hpp` now does 16 row blocks per thread, about 14,000 threads. The same text then read 8 times without a reset, and the old kernel crashed on it right after. Why the card hangs is not known.
 
+A driver reset can also be a plain mistake in a table of pointers: a kernel that writes to an address nobody allocated stops the card as well. Never change an index in the statement that uses it (`f[c] = g[c++]`): in C++17 the right side runs first.
+
 To find a kernel that resets the driver in the Inkling engine:
 
 - `B4A_TRACE=1` waits after every kernel of a batch and names the one that failed. The waits can hide the failure.

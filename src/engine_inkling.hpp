@@ -1,9 +1,12 @@
-// Runs an Inkling 2 model with its loop: 24 layers, of which 6 to 17 run three times, so 48 visits, each with its own cache. All of it stays in VRAM.
+// Runs an Inkling 2 model with its loop: 24 layers, of which 6 to 17 run three times, so 48 visits, each with its own cache. The cache is always in VRAM.
+// Experts that do not fit there wait in system RAM: the kernels read those from where they are, prompts bring them to the card in groups, and after every
+// token the ones used most of late change places with the ones used least. The layers that run three times get their places first.
 // Passes of 1, 4 or 8 tokens are recorded once and replayed; prompts go through the same kernels in batches.
 // With a DSpark drafter (draft_spark.hpp), every pass also shows the drafter its inner states, for all its tokens: wrong guesses are overwritten later.
 #pragma once
 #include "draft_spark.hpp"
 #include "loader.hpp"
+#include "kernels_expert.hpp"
 #include "module_lists.hpp"
 #include <functional>
 #include <sstream>
@@ -19,7 +22,7 @@ template <class C> class Engine {
     struct Mat { const uint8_t* w = nullptr; uint32_t type = 0; int N = 0, K = 0; };
     struct Layer { bool window = true; Mat q, k, v, gate, out; const half *rel = nullptr, *kd = nullptr, *vd = nullptr, *router = nullptr, *curves = nullptr, *down[4] = {}, *gf[4] = {};
         const float *norm[3] = {}, *ffn_norm = nullptr, *q_clip = nullptr, *rel_clip = nullptr, *kw = nullptr, *vw = nullptr, *pw = nullptr, *fw = nullptr, *query = nullptr, *ffn_query = nullptr, *bias = nullptr, *msg = nullptr;
-        uint8_t** table = nullptr; uint32_t gu = 0, dn = 0; size_t dn_off = 0, blob = 0; std::vector<uint8_t*> ptr; };
+        uint8_t** table = nullptr; uint32_t gu = 0, dn = 0; size_t dn_off = 0, blob = 0; int at = 0, cold = 0; std::vector<uint8_t*> ptr, home; std::vector<uint8_t> hot; };  // ptr: where the kernels find an expert. home: its copy in RAM, if it has one
     struct Visit { int layer, pass; ink::Cache c; float* past; };
     struct Spark { std::unique_ptr<Gguf> file; struct Layer { Mat q, k, v, out, gate, up, down, kc, vc; const float *norm = nullptr, *ffn_norm = nullptr, *cn = nullptr, *qn = nullptr, *kn = nullptr, *kcn = nullptr; std::array<float, ink::TAPS> mix{}; ink::Cache c; bool window; } l[3]; Mat joint, w2; uint8_t* w1 = nullptr; const float *joint_b = nullptr, *w2_b = nullptr, *fin = nullptr, *head_n = nullptr; std::array<float, ink::TAPS> head_mix{};
         float *tap[ink::TAPS], *context, *block, *x, *y, *gate, *up, *hidden, *base, *state, *jo, *bias, *turns, *sink; half* see[2]; ActM ja, ma, a, af; int* guess; ink::Win *win, *host_win; std::vector<float> tok_norm; float* host_x; int* host_guess; int row = 0; }; std::unique_ptr<Spark> sp;  // row: which row of `context` belongs to the last token kept
@@ -53,12 +56,47 @@ template <class C> class Engine {
         const std::string b = "blk." + std::to_string(i) + ".ffn_"; const Tensor &g = file.at(b + "gate_up_exps.weight"), &d = file.at(b + "down_exps.weight"); l.gu = g.type; l.dn = d.type; size_t gb = 0, db = 0;
         if (!with_mfmt(g.type, [&]<MFmt F> { gb = m_bytes<F>(E, E); }) || !with_down(d.type, [&]<ink::Down F> { db = ink::down_bytes<F>(); })) throw std::runtime_error(b + "*: no kernel for its format");
         l.dn_off = (gb + 63) & ~size_t(63); l.blob = l.dn_off + db; l.ptr.resize(ink::EXPERTS); stage_size = std::max(stage_size, l.blob * ink::EXPERTS);
-        auto load = [this, &l, b] { const Tensor &g = file.at(b + "gate_up_exps.weight"), &d = file.at(b + "down_exps.weight"); const size_t ge = g.bytes / ink::EXPERTS, de = d.bytes / ink::EXPERTS, rb = ge / E;
+        l.at = i; l.home.resize(ink::EXPERTS); l.hot.resize(ink::EXPERTS); want(ink::EXPERTS * 8, "the expert table", dense_bytes, [&l](uint8_t* a) { l.table = reinterpret_cast<uint8_t**>(a); });
+    }
+    void load_experts(Layer& l) {
+        const std::string b = "blk." + std::to_string(l.at) + ".ffn_"; { const Tensor &g = file.at(b + "gate_up_exps.weight"), &d = file.at(b + "down_exps.weight"); const size_t ge = g.bytes / ink::EXPERTS, de = d.bytes / ink::EXPERTS, rb = ge / E;
             read(g, 0, g.bytes); parallel_for(ink::EXPERTS, [&](int e) { std::memset(stage + e * l.blob, 0, l.blob); with_mfmt(l.gu, [&]<MFmt F> { for (int r = 0; r < E; r++) for (int u = 0; u < E / 256; u++) m_pack<F>(raw.data() + e * ge + r * rb + u * (rb / 9), stage + e * l.blob + (size_t(r / 16) * 9 + u) * m_unit<F>(), r % 16); }); });
             read(d, 0, d.bytes); parallel_for(ink::EXPERTS, [&](int e) { with_down(l.dn, [&]<ink::Down F> { ink::down_pack<F>(raw.data() + e * de, stage + e * l.blob + l.dn_off); }); });
-            for (int e = 0; e < ink::EXPERTS; e++) q.memcpy(l.ptr[e], stage + e * l.blob, l.blob); q.wait_and_throw(); };
-        for (int e = 0; e < ink::EXPERTS; e++) want(l.blob, "an expert", hot_bytes, [&l, e](uint8_t* a) { l.ptr[e] = a; }, e ? std::function<void()>() : std::function<void()>(load));
-        want(ink::EXPERTS * 8, "the expert table", dense_bytes, [&l](uint8_t* a) { l.table = reinterpret_cast<uint8_t**>(a); }, [this, &l] { send(l.table, l.ptr.data(), ink::EXPERTS * 8); });
+            for (int e = 0; e < ink::EXPERTS; e++) if (l.hot[e]) q.memcpy(l.ptr[e], stage + e * l.blob, l.blob); parallel_for(ink::EXPERTS, [&](int e) { if (l.home[e]) std::memcpy(l.home[e], stage + e * l.blob, l.blob); }, 8); q.wait_and_throw(); send(l.table, l.ptr.data(), ink::EXPERTS * 8); }
+    }
+    // Where the experts live. Planned last, in the VRAM that is left: by the uses a profile counted, or, without one, those of the layers that run three times first.
+    static constexpr int LOT = 32, N_EX = LAYERS * ink::EXPERTS; std::vector<std::pair<int, Slot>> hot_slots; int cold_n = 0; uint64_t cold_bytes = 0; bool homes = false, counting = false; std::vector<uint32_t> rank; size_t biggest = 0;
+    uint32_t *USES = nullptr, *host_uses = nullptr; uint8_t *LOTS = nullptr, **LOT_TABLE = nullptr, **LOT_FROM = nullptr, **host_table = nullptr, **host_from = nullptr; int* host_jobs = nullptr;
+    void place(const LoadOptions& o) {
+        rank.assign(N_EX, 0); if (!o.profile.empty()) { std::unique_ptr<FILE, int (*)(FILE*)> f(fopen(o.profile.c_str(), "rb"), [](FILE* p) { return p ? fclose(p) : 0; }); uint32_t magic = 0; if (!f || fread(&magic, 4, 1, f.get()) != 1 || magic != 0x50453451u || fread(rank.data(), 4, rank.size(), f.get()) != rank.size()) throw std::runtime_error(o.profile + ": not an expert profile for this model"); }
+        else for (int i = 0; i < N_EX; i++) { const int l = i / ink::EXPERTS; rank[i] = l >= START && l < END ? PASSES : 1; }
+        std::vector<int> order(N_EX); std::iota(order.begin(), order.end(), 0); auto worth = [&](int i) { return double(rank[i]) / double(L[i / ink::EXPERTS].blob); }; std::stable_sort(order.begin(), order.end(), [&](int a, int b) { const double x = worth(a), y = worth(b); return x != y ? x > y : a % ink::EXPERTS < b % ink::EXPERTS; });
+        uint64_t all = 0; for (auto& l : L) { all += l.blob * ink::EXPERTS; biggest = std::max(biggest, l.blob); } auto fit = [&] { hot_slots.clear(); for (int id : order) if (auto s = vram.try_plan(L[id / ink::EXPERTS].blob)) hot_slots.push_back({id, *s}); return hot_slots.size() == size_t(N_EX); };
+        counting = std::getenv("B4A_COUNT") != nullptr; if (counting) runtime(USES, N_EX); const auto before = vram.snapshot(); if (!fit()) { vram.restore(before); if (!counting) runtime(USES, N_EX); counting = true; if (batched) { runtime(LOTS, size_t(LOT) * biggest); runtime(LOT_TABLE, ink::EXPERTS); runtime(LOT_FROM, 2 * LOT); } fit(); }
+        for (auto& [id, s] : hot_slots) { L[id / ink::EXPERTS].hot[id % ink::EXPERTS] = 1; hot_bytes += L[id / ink::EXPERTS].blob; } for (auto& l : L) for (auto h : l.hot) if (!h) l.cold++, cold_n++, cold_bytes += l.blob; if (!cold_n) return;
+        const uint64_t fr = free_ram(), taken = o.ram_reserve + stage_size + 512 * MiB; if (cold_bytes + taken > fr) throw BudgetError("needs " + fmt_gib(cold_bytes + taken - o.ram_reserve) + " of system RAM for experts that do not fit in VRAM, but only " + fmt_gib(fr) + " is free and " + fmt_gib(o.ram_reserve) + " is reserved");
+        if (cold_bytes > most_shared()) throw BudgetError(fmt_gib(cold_bytes) + " of experts do not fit in VRAM, and the graphics card can safely read only " + fmt_gib(most_shared()) + " of this computer's RAM: use a shorter context");
+        homes = swaps_most() > 0 && all + taken <= fr && all <= most_shared();  // with a copy of all of them in RAM, experts can change places
+    }
+    void settle_in() {  // after vram.commit()
+        for (auto& [id, s] : hot_slots) L[id / ink::EXPERTS].ptr[id % ink::EXPERTS] = vram.ptr(s); hot_slots.clear(); if (cold_n) for (auto& l : L) if (const int n = homes ? ink::EXPERTS : l.cold) { uint8_t* p = pin<uint8_t>(n * l.blob); for (int e = 0; e < ink::EXPERTS; e++) if (homes || !l.hot[e]) { l.home[e] = p; p += l.blob; if (!l.hot[e]) l.ptr[e] = l.home[e]; } }
+        if (counting) host_uses = pin<uint32_t>(N_EX); if (!cold_n) return; host_table = pin<uint8_t*>(size_t(ink::EXPERTS) * (ink::EXPERTS / LOT + 2) + N_EX); host_from = pin<uint8_t*>(std::max(2 * LOT * (ink::EXPERTS / LOT + 2), 2 * MOVES)); host_jobs = pin<int>(ink::max_jobs(cap));
+        double sum = 0; for (auto x : rank) sum += x; heat.resize(N_EX); was.assign(N_EX, 0); for (int i = 0; i < N_EX; i++) heat[i] = rank[i] / sum * VISITS * ink::USED * 20;  // as if the profile had been the last few dozen tokens
+    }
+    // After a pass, when nothing runs: n tokens were fed. Every expert has a score that halves in 64 tokens. As in engine.hpp (move_experts). B4A_SWAPS: the most moves after a token, 0 for none. A long prompt may change more places.
+    static constexpr int MOVES = 1024; static int swaps_most() { static const int n = [] { const char* s = std::getenv("B4A_SWAPS"); return s ? std::clamp(std::atoi(s), 0, MOVES) : 32; }(); return n; }
+    std::vector<double> heat; std::vector<uint32_t> was; uint64_t uses_all = 0, uses_ram = 0, moved = 0; double move_s = 0; int unsettled = 0;
+    void count_uses() { q.memcpy(host_uses, USES, size_t(N_EX) * 4).wait_and_throw(); for (int i = 0; i < N_EX; i++) { const uint32_t d = host_uses[i] - was[i]; uses_all += d; if (!L[i / ink::EXPERTS].hot[i % ink::EXPERTS]) uses_ram += d; } }
+    void rearrange(int n) {
+        if (!cold_n || (unsettled += n) < 1) return; const double a = secs(); n = unsettled; unsettled = 0; count_uses(); const double keep = std::pow(0.5, n / 64.0), gain = n == 1 ? 1.0 : (1 - keep) / (n * (1 - std::pow(0.5, 1 / 64.0))); for (int i = 0; i < N_EX; i++) { heat[i] = heat[i] * keep + (host_uses[i] - was[i]) * gain; was[i] = host_uses[i]; } if (!homes) return;
+        struct Pair { double win; int in, out; }; std::vector<Pair> pairs; std::map<size_t, std::pair<std::vector<int>, std::vector<int>>> sizes; for (int i = 0; i < N_EX; i++) { auto& l = L[i / ink::EXPERTS]; auto& s = sizes[l.blob]; if (l.hot[i % ink::EXPERTS]) s.second.push_back(i); else if (heat[i] > 0.25) s.first.push_back(i); }
+        const int most = std::min(swaps_most() * n, std::clamp(n, 256, MOVES)); for (auto& [bytes, s] : sizes) { auto& [in, out] = s; const size_t k = std::min({in.size(), out.size(), size_t(most)}); std::partial_sort(in.begin(), in.begin() + k, in.end(), [&](int x, int y) { return heat[x] > heat[y]; }); std::partial_sort(out.begin(), out.begin() + k, out.end(), [&](int x, int y) { return heat[x] < heat[y]; });
+            for (size_t i = 0; i < k && heat[in[i]] > heat[out[i]] * 1.1 + 0.2; i++) pairs.push_back({(heat[in[i]] - heat[out[i]]) * double(bytes), in[i], out[i]}); }
+        if (!pairs.empty()) { std::sort(pairs.begin(), pairs.end(), [](auto& x, auto& y) { return x.win > y.win; }); if (int(pairs.size()) > most) pairs.resize(most); std::sort(pairs.begin(), pairs.end(), [&](auto& x, auto& y) { return L[x.in / ink::EXPERTS].blob < L[y.in / ink::EXPERTS].blob; }); std::vector<uint8_t> touched(LAYERS); const int P = int(pairs.size());
+            for (int i = 0; i < P; i++) { Layer &I = L[pairs[i].in / ink::EXPERTS], &O = L[pairs[i].out / ink::EXPERTS]; const int x = pairs[i].in % ink::EXPERTS, y = pairs[i].out % ink::EXPERTS; host_from[i] = I.home[x]; host_from[MOVES + i] = I.ptr[x] = O.ptr[y]; I.hot[x] = 1; I.cold--; O.ptr[y] = O.home[y]; O.hot[y] = 0; O.cold++; touched[I.at] = touched[O.at] = 1; }
+            for (int i = 0; i < P;) { const size_t b = L[pairs[i].in / ink::EXPERTS].blob; int k = i + 1; while (k < P && k - i < LOT && L[pairs[k].in / ink::EXPERTS].blob == b) k++; experts_in(q, k - i, host_from + i, host_from + MOVES + i, b); i = k; }
+            for (auto& l : L) if (touched[l.at]) { uint8_t** t = host_table + l.at * ink::EXPERTS; std::copy(l.ptr.begin(), l.ptr.end(), t); q.memcpy(l.table, t, ink::EXPERTS * 8); } moved += P; q.wait_and_throw(); }
+        move_s += secs() - a;
     }
     void table(uint32_t type) {
         if (tabs.count(type)) return; auto v = std::make_shared<std::vector<uint8_t>>(m_table_data(type)); const void*& p = tabs[type]; p = nullptr; if (v->empty()) return; want(v->size(), "a codebook", dense_bytes, [&p](uint8_t* a) { p = a; }, [this, &p, v] { send(const_cast<void*>(p), v->data(), v->size()); }); }
@@ -100,8 +138,8 @@ template <class C> class Engine {
         for (int i = 1; i <= size; i++) { step_in(q, i, s.state, s.w1, s.guess, s.hidden, s.context, s.win, s.ja); mat(s.joint, s.ja, 1, s.jo); step_out(q, s.jo, s.joint_b, s.state, s.ma); mat(s.w2, s.ma, 1, s.bias); { float* b = s.bias; const float *c = s.w2_b, *l = s.base + size_t(i) * C::VOCAB; q.parallel_for(sycl::range<1>(C::VOCAB), [=](sycl::id<1> j) { b[j] += c[j] + l[j]; }); } argmax(q, s.bias, C::VOCAB, TMP, s.guess + i); }
     }
     void fill() {
-        vram.commit(); for (auto& w : wants) w.set(vram.ptr(w.slot)); pairs = tabs.at(23); stage = sycl::malloc_host<uint8_t>(stage_size, q); if (!stage) throw BudgetError("could not pin staging memory");
-        try { for (auto& w : wants) if (w.load) w.load(); } catch (...) { sycl::free(stage, q); stage = nullptr; throw; } sycl::free(stage, q); stage = nullptr;
+        vram.commit(); for (auto& w : wants) w.set(vram.ptr(w.slot)); settle_in(); pairs = tabs.at(23); stage = sycl::malloc_host<uint8_t>(stage_size, q); if (!stage) throw BudgetError("could not pin staging memory");
+        try { for (auto& w : wants) if (w.load) w.load(); from = &file; for (auto& l : L) load_experts(l); } catch (...) { sycl::free(stage, q); stage = nullptr; throw; } sycl::free(stage, q); stage = nullptr;
         tok_norm = floats("token_embd_norm.weight"); const Tensor& t = file.at("token_embd.weight"); emb_type = t.type; emb_row = t.bytes / t.dims[1]; emb_store.resize(emb_row * C::VOCAB); constexpr uint64_t S = 8 * MiB;
         parallel_for(int((emb_store.size() + S - 1) / S), [&](int i) { file.read(t.offset + i * S, emb_store.data() + i * S, std::min<uint64_t>(S, emb_store.size() - i * S)); }, 8); wants.clear(); raw.clear(); raw.shrink_to_fit();
     }
@@ -123,8 +161,19 @@ template <class C> class Engine {
         const void* tab = tabs.at(m.type); const int Q = mixed_split(m.K, m.N);
         if (!pick(typename C::Mixed{}, [&](auto f) { return uint32_t(MTr<decltype(f)::F>::type) == m.type; }, [&](auto f) { constexpr MFmt F = decltype(f)::F; if (n == 1) mixed_mv<F, 1>(q, m.w, m.N, m.K, Q, x, y, tab); else if (n == 4) mixed_mv<F, 4>(q, m.w, m.N, m.K, Q, x, y, tab); else if (n == 8) mixed_mv<F, 8>(q, m.w, m.N, m.K, Q, x, y, tab); else mixed_batch<F>(q, m.w, m.N, m.K, x, n, y, tab); })) throw std::logic_error("no kernel for a matrix"); }
     void small(int count, ink::HJobs j, int N, int K, int n) { if (n > 8 || K < 1024) ink::half_mm<1>(q, count, j, N, K, n); else ink::half_mm<16>(q, count, j, N, K, n); }
+    // A prompt batch with experts that are in RAM. Its jobs are in the order of the experts, so they are cut where LOT experts from RAM are together: those are copied to the card, and that part runs.
+    void in_lots(const Layer& l, int JN) {
+        using namespace ink; q.memcpy(host_jobs, J.expert, size_t(JN) * 4).wait_and_throw(); int lot = 0;
+        for (int a = 0; a < JN && host_jobs[a] >= 0; lot++) {
+            uint8_t **t = host_table + lot * EXPERTS, **f = host_from + lot * 2 * LOT; std::copy(l.ptr.begin(), l.ptr.end(), t); int b = a, c = 0, last = -1; for (; b < JN && host_jobs[b] >= 0; b++) if (const int e = host_jobs[b]; e != last) { if (!l.hot[e]) { if (c == LOT) break; f[c] = l.ptr[e]; t[e] = LOTS + size_t(c) * biggest; f[LOT + c] = t[e]; c++; } last = e; }
+            if (c) { q.memcpy(LOT_FROM, f, 2 * LOT * 8); experts_in(q, c, LOT_FROM, LOT_FROM + LOT, l.blob); } q.memcpy(LOT_TABLE, t, EXPERTS * 8); lap("experts brought"); const int n = b - a; const size_t r = size_t(a) * 8; const ActM s{SA.q + r * FF, SA.d + r * FF / 128, nullptr};
+            if (!pick(typename C::GateUp{}, [&](auto g) { return uint32_t(MTr<decltype(g)::F>::type) == l.gu; }, [&](auto g) { gate_up<decltype(g)::F, 8, 1>(q, n, J.expert + a, LOT_TABLE, XJ + r * E, XD + r * E / 128, Y1, tabs.at(l.gu)); })) throw std::logic_error("no kernel for the experts"); lap("experts up");
+            situ(q, n, 8, J.expert + a, J.token + r, Y1, s); lap("situ"); with_down(l.dn, [&]<Down G> { ink::down<G, 8, 1>(q, n, J.expert + a, LOT_TABLE, l.dn_off, s, Y2 + r * E, pairs); }); lap("experts down"); a = b; }
+    }
     void experts_run(const Layer& l, int n) {
-        using namespace ink; const int JN = max_jobs(n), T = n == 1 ? 1 : 8; const int* ex = n == 1 ? IDS : J.expert; const int8_t* x = AI[0].q; const float* d = AI[0].d; if (n > 1) { make_jobs(q, n, IDS, J); lap("jobs"); gather(q, n, J, TQ, TD, XJ, XD); x = XJ; d = XD; lap("gather"); }
+        using namespace ink; if (counting) { const int* id = IDS; uint32_t* u = USES + l.at * EXPERTS; q.parallel_for(sycl::range<1>(size_t(n) * USED), [=](sycl::id<1> i) { sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space>(u[id[i]]).fetch_add(1); }); }
+        const int JN = max_jobs(n), T = n == 1 ? 1 : 8; const int* ex = n == 1 ? IDS : J.expert; const int8_t* x = AI[0].q; const float* d = AI[0].d; if (n > 1) { make_jobs(q, n, IDS, J); lap("jobs"); gather(q, n, J, TQ, TD, XJ, XD); x = XJ; d = XD; lap("gather"); }
+        if (n > 8 && l.cold) { in_lots(l, JN); collect(q, n, Y2, J.where, SH, FO); lap("collect"); return; }
         if (!pick(typename C::GateUp{}, [&](auto f) { return uint32_t(MTr<decltype(f)::F>::type) == l.gu; }, [&](auto f) { constexpr MFmt F = decltype(f)::F; const void* tab = tabs.at(l.gu); if (n == 1) gate_up<F, 1, 3>(q, JN, ex, l.table, x, d, Y1, tab); else if (n <= 8) gate_up<F, 8, 3>(q, JN, ex, l.table, x, d, Y1, tab); else gate_up<F, 8, 1>(q, JN, ex, l.table, x, d, Y1, tab); })) throw std::logic_error("no kernel for the experts"); lap("experts up");
         situ(q, JN, T, ex, J.token, Y1, SA); lap("situ"); with_down(l.dn, [&]<Down G> { if (n == 1) ink::down<G, 1, 3>(q, JN, ex, l.table, l.dn_off, SA, Y2, pairs); else if (n <= 8) ink::down<G, 8, 3>(q, JN, ex, l.table, l.dn_off, SA, Y2, pairs); else ink::down<G, 8, 1>(q, JN, ex, l.table, l.dn_off, SA, Y2, pairs); }); lap("experts down");
         collect(q, n, Y2, n == 1 ? nullptr : J.where, SH, FO); lap("collect");
@@ -205,7 +254,7 @@ template <class C> class Engine {
 public:
     Engine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int, double, const KvPair&, bool, int batch) : q(qq), file(path), vram(qq, o.reserve, o.limit), ctx((context + 15) / 16 * 16), rows((ctx + 64 + 63) / 64 * 64), cap(std::clamp(batch / 32 * 32, W, MOST)), batched(batch >= 32) {
         if (file.signature() != C::signature) throw std::runtime_error(path + ": this module was built for a different file"); check_device(q.get_device()); if (const char* s = std::getenv("B4A_SLICE")) cap = std::clamp(std::atoi(s) / 32 * 32, 32, MOST);
-        try { plan(); scratch(); if (!o.mtp.empty()) plan_spark(o.mtp); } catch (FitError& x) { throw BudgetError(std::string(x.what()) + ". This model keeps everything in VRAM: use a smaller context"); }
+        try { plan(); scratch(); if (!o.mtp.empty()) plan_spark(o.mtp); place(o); } catch (FitError& x) { throw BudgetError(std::string(x.what()) + ". This model keeps its whole cache in VRAM: use a smaller context"); }
         try { fill(); host_x = pin<float>(size_t(SLOTS) * W * E); host_win = pin<ink::Win>(SLOTS); host_tau = pin<float>(SLOTS * W); host_logits = pin<float>(size_t(W) * C::VOCAB); host_next = pin<int>(W); bulk_x = pin<float>(size_t(cap) * E); bulk_tau = pin<float>(cap); if (sp) { sp->host_win = pin<ink::Win>(SLOTS); sp->host_x = pin<float>(size_t(SLOTS) * E); sp->host_guess = pin<int>(ink::BLOCK); } reset(); } catch (...) { release(); throw; }
     }
     ~Engine() { try { q.wait(); } catch (...) {} release(); }
@@ -213,7 +262,7 @@ public:
     void reset() { q.wait_and_throw(); pos = last_next = proposed = resting = 0; earning = 2; wide = false; for (auto& v : V) q.memset(v.past, 0, size_t(ink::PAST) * ink::CHANNELS * 4); q.wait_and_throw(); }
     int eval(const int* t, int n, float* logits) {
         int i = 0, k = 0; while (batched && n - i > 32) { k = std::min(cap, (n - i - 1) / 32 * 32); bulk(t + i, k); i += k; } for (; i < n; i += k) { k = std::min<int>(W, n - i); pass(t + i, k); pos += k; }
-        if (logits) q.memcpy(host_logits, LOGIT + size_t(k - 1) * C::VOCAB, size_t(C::VOCAB) * 4); q.memcpy(host_next, NEXT + k - 1, 4).wait_and_throw(); if (logits) std::memcpy(logits, host_logits, size_t(C::VOCAB) * 4); return last_next = *host_next;
+        if (logits) q.memcpy(host_logits, LOGIT + size_t(k - 1) * C::VOCAB, size_t(C::VOCAB) * 4); q.memcpy(host_next, NEXT + k - 1, 4).wait_and_throw(); if (logits) std::memcpy(logits, host_logits, size_t(C::VOCAB) * 4); rearrange(n); return last_next = *host_next;
     }
     void read(const int* t, int n) { if (n < 32 || n % 32) throw std::logic_error("read: bad batch"); bulk(t, n); }
     void feed(const int* t, int n, const float* r, const int*, int) { if (n < 1 || !r) throw std::logic_error("feed: bad batch"); given = r; try { if (n >= 32 && n % 32 == 0) bulk(t, n); else for (int i = 0; i < n; i += W) { const int k = std::min<int>(W, n - i); pass(t + i, k); pos += k; } } catch (...) { given = nullptr; throw; } given = nullptr; }
@@ -227,10 +276,10 @@ public:
     }
     int draft(int token, int size, int* out) {
         size = guesses(size); if (!size) { if (resting) resting--; out[0] = eval(&token, 1, nullptr); return 1; } int t[W]; think(token, size, t); pass(t, size + 1); q.memcpy(host_next, NEXT, size_t(size + 1) * 4).wait_and_throw();
-        int n = 0; while (n < size && host_next[n] == t[n + 1]) n++; pos += n + 1; sp->row = n; learn(n); std::copy(host_next, host_next + n + 1, out); last_next = out[n]; return n + 1;
+        int n = 0; while (n < size && host_next[n] == t[n + 1]) n++; pos += n + 1; sp->row = n; learn(n); std::copy(host_next, host_next + n + 1, out); last_next = out[n]; rearrange(n + 1); return n + 1;
     }
     int propose(int token, int size, int* t, const float** logits) { size = guesses(size); if (size) think(token, size, t); else { if (resting) resting--; t[0] = token; } pass(t, size + 1); q.memcpy(host_logits, LOGIT, size_t(size + 1) * C::VOCAB * 4).wait_and_throw(); proposed = size + 1; *logits = host_logits; return size; }
-    void accept(int n) { if (n < 1 || n > proposed) throw std::logic_error("nothing to accept"); if (proposed > 1) learn(n - 1); pos += n; if (sp) sp->row = n - 1; proposed = 0; }
+    void accept(int n) { if (n < 1 || n > proposed) throw std::logic_error("nothing to accept"); if (proposed > 1) learn(n - 1); pos += n; if (sp) sp->row = n - 1; proposed = 0; rearrange(n); }
 
     // ---- Checkpoints. They hold what is overwritten as the conversation goes on: the convolutions' last inputs and the rows of the layers with a window.
     struct MarkTop { int pos, last; bool whole; }; struct Mark : MarkTop { std::unique_ptr<uint8_t[]> data; size_t size = 0; };
@@ -261,11 +310,12 @@ public:
     void trace(int token) {
         upload(&token, 1, 1, host_x, host_tau, host_win); std::vector<float> a(E); body(1, true, [&](int v) { dump(v); q.memcpy(a.data(), X, E * 4).wait_and_throw(); double s = 0; for (float x : a) s += x; printf("l_out-%d %.4f %.4f %.4f %.4f sum %.6f\n", v, a[0], a[1], a[2], a[E - 1], s); }); finish(1); int nx; q.memcpy(&nx, NEXT, 4).wait_and_throw(); printf("next %d\n", nx); fflush(stdout); pos++;
     }
-    void save_profile(const std::string&) { throw std::runtime_error("this model keeps all its experts in VRAM and needs no profile"); }
+    void save_profile(const std::string& path) {
+        if (!counting) throw std::runtime_error("nothing was counted: set B4A_COUNT=1 before starting"); std::vector<uint32_t> c(N_EX); q.memcpy(c.data(), USES, c.size() * 4).wait_and_throw(); FILE* f = fopen(path.c_str(), "wb"); const uint32_t magic = 0x50453451u; bool ok = f && fwrite(&magic, 4, 1, f) == 1 && fwrite(c.data(), 4, c.size(), f) == c.size(); if (f) ok = fclose(f) == 0 && ok; if (!ok) throw std::runtime_error("could not write " + path); }
     struct Status { int pos, ctx, resident, experts, experts_ram, lodging; double planned, runtime, dense, hot, free, uses = 0, uses_ram = 0, copied = 0; };
-    Status status() { return {pos, ctx, ctx, LAYERS * ink::EXPERTS, 0, 0, gib(vram.planned()), gib(runtime_bytes), gib(dense_bytes), gib(hot_bytes), gib(free_vram(q))}; }
+    Status status() { return {pos, ctx, ctx, N_EX - cold_n, cold_n, 0, gib(vram.planned()), gib(runtime_bytes), gib(dense_bytes), gib(hot_bytes), gib(free_vram(q)), double(uses_all), double(uses_ram), double(moved)}; }
     std::string stats() {
-        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (" << ctx << " in VRAM, KV int8) | VRAM " << gib(vram.planned()) << " GiB (runtime " << gib(runtime_bytes) << ", dense " << gib(dense_bytes) << ", experts " << gib(hot_bytes) << "), free " << gib(free_vram(q)) << " GiB | recording " << record_s << " s";
+        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (" << ctx << " in VRAM, KV int8) | VRAM " << gib(vram.planned()) << " GiB (runtime " << gib(runtime_bytes) << ", dense " << gib(dense_bytes) << ", experts " << gib(hot_bytes) << "), free " << gib(free_vram(q)) << " GiB | recording " << record_s << " s"; if (cold_n) s << " | experts: " << N_EX - cold_n << " in VRAM, " << cold_n << " (" << gib(cold_bytes) << " GiB) in RAM" << (homes ? "" : ", in fixed places") << "; " << (uses_all ? 100.0 * double(uses_ram) / double(uses_all) : 0) << "% of the uses came from RAM, " << moved << " moved in " << move_s << " s";
         if (bulk_n) { s << " | " << bulk_n << " prompt tokens in batches of " << cap << " at " << double(bulk_n) / bulk_s << " tok/s"; for (auto& [k, t] : laps) s << "\n    " << k << ": " << t * 1e6 / double(bulk_n) << " us per token"; }
         int all = 0, right = 0; for (int i = 0; i < W; i++) all += rounds[i], right += i * rounds[i]; if (all) { s << " | " << all << " drafts, " << double(right) / all << " right on average (by number right:"; for (int i = 0; i < W; i++) s << " " << rounds[i]; s << "), guessing " << guess_s * 1000 / all << " ms each"; }
         if (prof) for (int T : {1, 4, 8}) if (passes[T]) s << parts(T); return s.str();

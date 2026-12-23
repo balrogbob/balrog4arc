@@ -22,3 +22,17 @@ Its own image encoder (BF16, 0.64 GB in system RAM, 0.12 GiB of VRAM), 50 W CPU 
   Context with the encoder: 90,112 tokens (12.45 GiB); 98,304 no longer fitted beside it with the desktop's use that day
   Read correctly: shapes, colours and text; two rows of a table of numbers; a 2,600 x 1,800 chart; two pictures in one question;
   a code in a picture in the middle of a long text
+
+Less VRAM: experts that do not fit wait in system RAM (--vram-gib on the 16 GB card), 50 W CPU limit, 2026-12-22, Iris Xe enabled
+DSpark, 7 drafts, 300 tokens, greedy. The text was the same in all runs.
+  limit      context   experts in RAM      code          prose         uses read from RAM (code)   reading 11,758 tokens
+  none       32,768    0                   62.1 tok/s    34.5 tok/s    0                           760 tok/s
+  10.2 GiB   65,536    660 (1.95 GiB)      55.3 tok/s    32.2 tok/s    1.2 %                       631 tok/s
+  6.2 GiB    32,768    1,890 (5.37 GiB)    32.0 tok/s    24.3 tok/s    13.8 %                      463 tok/s
+  3 drafts instead of 7 at 6.2 GiB: code 33.5 tok/s; no drafter: 24.8 tok/s
+Moving experts, no drafter, 6.8 GiB, 16,384 tokens of context: 27.0 tok/s, 8 % from RAM. In fixed places (B4A_SWAPS=0): 20.8 tok/s, 20 %.
+Through the server at 6.3 GiB with the image encoder: all API checks pass, pictures are read correctly, 8 of 8 seeded requests agree,
+20 of 20 hidden numbers in 26,181 tokens; after them code 22.7 tok/s, prose 17.6 tok/s. GPU 68 C at most.
+The usage profile (profiles/inkling-2-mini.bin) comes from three texts and five answers. On two other answers, with 75 % of the experts in VRAM, 7.1 and
+5.5 % of the uses miss, against 12.5 % when only the three passes of the looped layers are counted.
+The CPU computes none of these experts: at 6.2 GiB about 30 to 50 a token are missing, and 48 hand-overs a token are estimated to cost what that would save. Not measured.
