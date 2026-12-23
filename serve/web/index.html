@@ -76,6 +76,8 @@
       <p class="muted small">Near this temperature the engine pauses briefly after every step, longer while the card stays hot. Once it has cooled by 4 degrees, it goes on at full speed.<span id="cooling"></span></p>
       <label class="check"><span>Keep free for other programs:</span> <input type="number" id="spare" min="2" max="1024" step="1" placeholder="5" disabled aria-label="System RAM to keep free, in gigabytes"> GB of system RAM</label>
       <p class="muted small">Takes effect when a model is loaded next. Large models fill the RAM with their experts and get slower with less of it. Empty: about 5 GB.</p>
+      <label class="check"><span>Keep free for the desktop:</span> <input type="number" id="margin" min="512" max="8192" step="1" placeholder="1024" disabled aria-label="Video memory to keep free, in mebibytes"> MiB of video memory</label>
+      <p class="muted small">Takes effect when a model is loaded next. Less can help a model that only just does not fit, on a computer that is used from other devices. It made none of the tested models faster, and if other programs then need the memory, the model gets much slower. Empty: 1024 MiB.</p>
       <p class="muted small"><strong>Restart</strong> waits for the reply at work, saves the conversations, starts the server again with the model that is loaded now, and loads its conversations again. <strong>Shut down</strong> saves them too; the next start loads the first model of the list, and a conversation comes back when you go on with it.</p>
     </div>
     <div class="tiles">

@@ -93,6 +93,7 @@ class Options:
         if own:
             add("vram_gib", "Memory", "Most video memory to use, in GiB", "number", min=1, max=1024, step="any", empty="All that is free")
             add("reserve_system_ram", "Memory", "System RAM to keep free, in GB", "number", "For this model only.", min=2, max=1024, step="any", empty="As on the monitor page")
+            add("reserve_vram", "Memory", "Video memory to keep free, in MiB", "number", "For this model only. Less can help a model that only just does not fit. It made none of the tested ones faster, and other programs can then slow it down.", min=512, max=8192, step="any", empty="As on the monitor page")
             add("park_gib", "Memory", "System RAM for other conversations, in GiB", "number", "They wait there while another one runs.", min=0, max=1024, step="any")
             add("checkpoints", "Memory", "Points a conversation can go back to", "number", "Each takes some system RAM.", min=0, max=256, step=1, whole=True)
         add("load_timeout", "Memory", "Stop loading after, in minutes", "number", "0: no limit.", min=0, max=1440, step="any")
@@ -106,7 +107,7 @@ class Options:
         v = getattr(self.base, key)
         return None if key in ("kv_in_vram", "vram_gib") and not v else v
 
-    LIMITS = {"context": (256, 1 << 20, True), "kv_in_vram": (256, 1 << 20, True), "image_tokens": (16, 4096, True), "checkpoints": (0, 256, True), "temp": (0, 5, False), "vram_gib": (1, 1024, False), "reserve_system_ram": (2, 1024, False), "park_gib": (0, 1024, False), "load_timeout": (0, 1440, False)}
+    LIMITS = {"context": (256, 1 << 20, True), "kv_in_vram": (256, 1 << 20, True), "image_tokens": (16, 4096, True), "checkpoints": (0, 256, True), "temp": (0, 5, False), "vram_gib": (1, 1024, False), "reserve_system_ram": (2, 1024, False), "reserve_vram": (512, 8192, False), "park_gib": (0, 1024, False), "load_timeout": (0, 1440, False)}
     LISTS = {"kv": tuple(KV), "batch": tuple(range(32, 8193, 32)), "draft": (1, 2, 3, 7), "loop_passes": (2, 3)}
 
     def check(self, key, v):

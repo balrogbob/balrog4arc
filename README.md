@@ -400,6 +400,23 @@ int8 cache, 262,144-token window, tok/s (fixed placement vs lodging, from sectio
 
 At 262K, no lodgers remain, so the lodging run has no gain there. The file shows 27.5 tok/s against 27.9 tok/s.
 
+### A smaller VRAM margin
+
+A model leaves 1,024 MiB of video memory free for the desktop. If the computer is used from other devices, that can be less: `--reserve-vram 512` for the server, or the field on the monitor page. It takes effect when a model is loaded next. The least is 512 MiB.
+
+No model we tried got faster from it. Qwen3.6 and Qwen4 Compact have all their experts on the card anyway. Qwen3.8 Coder, most of whose experts are in system RAM, got 0.5 GiB more room, but wrote 9.9 tok/s instead of 12.1 to 12.4 (one run against two; the cause is not known). It may help when a model or a context only just does not fit.
+
+There is something to lose if another program needs the memory while the model runs. Qwen3.6, writing, beside a program that keeps using what it took:
+
+| Taken by the other program | 1,024 MiB left free | 512 MiB left free |
+|---|---|---|
+| nothing | 76.9 tok/s | 77.0 tok/s |
+| 256 MiB | 74.2 tok/s | 72.7 tok/s |
+| 512 MiB | 73.8 tok/s | 64.3 tok/s |
+| 768 MiB | 63.0 tok/s | 15.0 tok/s |
+
+All runs are in [results-margin-a770m.txt](results-margin-a770m.txt).
+
 ## TurboQuant and the other cache formats
 
 The KV cache precision is set with `--kv keys/values`, or in the Model tab. Nine formats are available: `int8` (default), `int8/int4`, `int4`, `tq4`, `tq4/tq3`, `tq3`, `tq4/tq2`, `tq3/tq2` and `tq2`.
@@ -786,6 +803,7 @@ The main options from the usage text in [src/balrog.cpp](src/balrog.cpp):
 | `--batch N` | Tokens per pass when reading a prompt. See [Prompt reading](#prompt-reading). |
 | `--max-temp C` (server) | The card's temperature at which the engine starts to pause between steps (80; 0: never). Also a switch on the monitor page. |
 | `--reserve-system-ram GB` | System RAM to keep free for other programs when a model is loaded (about 5, at least 2). Also on the monitor page, for the next model that loads. Flash Next, Swift and Mistral fill the RAM with experts and get slower with less. |
+| `--reserve-vram MIB` (server) | Video memory to leave free for the desktop (1024; 512 to 8192). Also on the monitor page, and per model in the Model tab and in `models.json` (`reserve_vram`). See [A smaller VRAM margin](#a-smaller-vram-margin). |
 | `--load-timeout MIN` (server) | How long a model may take to load (10; 0: no limit). |
 | `--mtp F`, `--draft N` | MTP drafting. See [MTP drafting](#mtp-drafting). |
 | `--save-session F`, `--load-session F` | Save a conversation, or start from a saved one. |

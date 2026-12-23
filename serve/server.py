@@ -64,7 +64,8 @@ class Cpu:
         return out
 
 
-shared = {"reserve_ram": None, "store": None}  # set on the monitor page, read when an engine starts
+shared = {"reserve_ram": None, "reserve_vram": None, "store": None}  # set on the monitor page, read when an engine starts
+VRAM_MARGIN = 512, 8192  # MiB of video memory to leave free: the least and the most
 
 
 class Sensors:
@@ -158,6 +159,7 @@ class Engine:
         self.proc, self.state, self.error = None, "stopped", ""  # stopped, loading, ready, unloading, failed
         self.broke = False  # it failed in the middle of its work or with a driver restart, not because it could not be loaded
         self.fitted, self.held, self.used = 0.0, False, 0.0  # held: unloaded by hand, so requests do not bring it back. fitted: the VRAM use that last worked
+        self.fitted_with = self.began_with = None  # the video memory to leave free that belongs to it, and to this start
         self.info, self.status, self.live = {}, {}, {}
         self.ids, self.log = iter(range(1, 1 << 62)), collections.deque(maxlen=200)
         self.write_total, self.read_rate = 0, 0.0  # tokens written so far; speed of the latest batch read
@@ -171,15 +173,21 @@ class Engine:
         a = self.args
         c = [str(ROOT / "bin" / "balrog.exe"), a.model, "--serve", "-c", str(a.context), "--batch", str(a.batch), "--kv", a.kv, "--checkpoints", str(a.checkpoints), "--park-gib", str(a.park_gib)]
         if (r := a.reserve_system_ram if a.reserve_system_ram is not None else shared["reserve_ram"]) is not None: c += ["--reserve-system-ram", f"{r:g}"]
+        if (r := self.margin()) is not None: c += ["--reserve-gib", f"{r / 1024:g}"]
         if a.mtp: c += ["--mtp", a.mtp, "--draft", str(a.draft)]
         if a.loop: c += ["--loop", a.loop, "--loop-passes", str(a.loop_passes)]
         if a.mmproj: c += ["--mmproj", a.mmproj, "--image-tokens", str(a.image_tokens)]
         if a.kv_in_vram: c += ["--kv-in-vram", str(a.kv_in_vram)]
         if a.vram_gib: c += ["--vram-gib", str(a.vram_gib)]
-        elif self.fitted: c += ["--vram-try", f"{self.fitted + 0.2:.2f}"]
+        elif self.fitted and self.fitted_with == self.margin(): c += ["--vram-try", f"{self.fitted + 0.2:.2f}"]
         if a.keep_gib: c += ["--keep-dir", str(a.keep_dir), "--keep-gib", str(a.keep_gib)]
         if a.keep_gib and self.resume: c += ["--resume", f"{self.resume:.3f}"]
+        self.began_with = self.margin()
         return c
+
+    def margin(self):
+        """MiB of video memory to leave free. None: the engine's own 1,024."""
+        return self.args.reserve_vram if self.args.reserve_vram is not None else shared["reserve_vram"]
 
     def environment(self):
         env = dict(os.environ, ZES_ENABLE_SYSMAN="1", UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS="1")
@@ -278,7 +286,7 @@ class Engine:
                 except jinja2.TemplateError as x:
                     why = f"the model's chat template does not compile: {x}"
                     self.send(b"quit\n")
-            elif ev == "status": self.status, self.fitted = m, m["vram_gib"]
+            elif ev == "status": self.status, self.fitted, self.fitted_with = m, m["vram_gib"], self.began_with
             elif ev == "fatal": why = bytes.fromhex(m["hex"]).decode("utf8", "replace"); continue  # the waiting request hears of it below
             if q := self.live.get(m.get("id")): q.put(m)
         self.ended(p, too_slow(self.args) if self.late is p else why)
@@ -877,9 +885,11 @@ class App:
         if self.max_temp is None:
             try: self.max_temp = min(110.0, max(0.0, float(json.loads(self.saved.read_text("utf8")).get("max_temp", 80))))
             except (OSError, ValueError, AttributeError, TypeError): self.max_temp = 80.0
-        try: v = json.loads(self.saved.read_text("utf8")).get("reserve_ram")
-        except (OSError, ValueError, AttributeError): v = None
-        shared["reserve_ram"] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and 2 <= v <= 1024 else None
+        try: kept = dict(json.loads(self.saved.read_text("utf8")))
+        except (OSError, ValueError, TypeError): kept = {}
+        for key, low, high in (("reserve_ram", 2, 1024), ("reserve_vram", *VRAM_MARGIN)):
+            v = kept.get(key)
+            shared[key] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and low <= v <= high else None
         self.space = workspace.Workspace(args.workspace, pathlib.Path(args.keep_dir or HERE.parent / "cache") / "undo", args.skills) if args.workspace else None
         self.omni = omni.Omni(args.llama_server, args.omni, args.omni_mmproj, args.omni_device, free=self.sensors.free_gib, load_minutes=args.load_timeout) if args.omni else None
         threading.Thread(target=self.sample, daemon=True).start()
@@ -909,16 +919,16 @@ class App:
         self.max_temp = t
         self.keep_settings()
 
-    def set_reserve_ram(self, gb):
-        """For the models that are loaded from now on. None: the usual 5."""
-        shared["reserve_ram"] = gb
+    def set_reserve(self, key, v):
+        """For the models that are loaded from now on. None: the usual 5 GB of system RAM, or 1,024 MiB of video memory."""
+        shared[key] = v
         self.keep_settings()
 
     def keep_settings(self):
         journal("auto restart", "on" if self.auto_restart else "off", "| slow down at", f"{self.max_temp:g} C" if self.max_temp else "never")
         try:
             self.saved.parent.mkdir(parents=True, exist_ok=True)
-            self.saved.write_text(json.dumps({"auto_restart": self.auto_restart, "max_temp": self.max_temp, "reserve_ram": shared["reserve_ram"]}), "utf8")
+            self.saved.write_text(json.dumps({"auto_restart": self.auto_restart, "max_temp": self.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"]}), "utf8")
         except OSError as x: raise ApiError(500, f"the setting holds until the server stops, but could not be saved: {x}")
 
     def revive(self):
@@ -1094,7 +1104,7 @@ class App:
         while e.state != "loading":
             others = sorted((o for o in self.engines if o is not e and o.args.igpu == e.args.igpu and o.state in ("loading", "ready", "unloading")), key=lambda o: o.used)
             if any(o.state != "ready" for o in others): yield pause()
-            elif not others or (e.args.vram_gib and self.sensors.free_gib() >= e.args.vram_gib + 1): e.start(); break
+            elif not others or (e.args.vram_gib and self.sensors.free_gib() >= e.args.vram_gib + (e.margin() or 1024) / 1024): e.start(); break
             else:
                 t = threading.Thread(target=others[0].stop)
                 t.start()
@@ -1294,7 +1304,7 @@ class Handler(BaseHTTPRequestHandler):
             since = float(m[1]) if m and m[1].count(".") < 2 and m[1] != "." else 0
             rows = [{k: v for k, v in r.items() if k not in ("input", "output")} for r in reversed(list(app.records))]
             return self.reply(200, {"now": time.time(), "model": e.name, "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
-                                    "kv": "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.space.root) if app.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
+                                    "kv": "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.space.root) if app.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
         if path.startswith("/api/requests/"):
             for r in list(app.records):
                 if r["id"] == path.rsplit("/", 1)[1]: return self.reply(200, r)
@@ -1370,13 +1380,14 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/v1/audio/transcriptions", "/v1/audio/speech", "/api/watch"): return self.sounds(path)
         b = self.body()
         if path == "/api/settings":
-            if not {"auto_restart", "max_temp", "reserve_ram"} & b.keys(): raise ApiError(400, "nothing to set: auto_restart, max_temp or reserve_ram")
+            if not {"auto_restart", "max_temp", "reserve_ram", "reserve_vram"} & b.keys(): raise ApiError(400, "nothing to set: auto_restart, max_temp, reserve_ram or reserve_vram")
             if "auto_restart" in b:
                 if not isinstance(b["auto_restart"], bool): raise ApiError(400, "auto_restart must be true or false")
                 self.app.set_auto_restart(b["auto_restart"])
             if "max_temp" in b: self.app.set_max_temp(float(self.app.number(b, "max_temp", 80, 0, 110)))
-            if "reserve_ram" in b: self.app.set_reserve_ram(None if b["reserve_ram"] is None else float(self.app.number(b, "reserve_ram", 5, 2, 1024)))
-            return self.reply(200, {"auto_restart": self.app.auto_restart, "max_temp": self.app.max_temp, "reserve_ram": shared["reserve_ram"]})
+            if "reserve_ram" in b: self.app.set_reserve("reserve_ram", None if b["reserve_ram"] is None else float(self.app.number(b, "reserve_ram", 5, 2, 1024)))
+            if "reserve_vram" in b: self.app.set_reserve("reserve_vram", None if b["reserve_vram"] is None else float(self.app.number(b, "reserve_vram", 1024, *VRAM_MARGIN)))
+            return self.reply(200, {"auto_restart": self.app.auto_restart, "max_temp": self.app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"]})
         if path == "/api/tools/call":
             if not self.app.space: raise ApiError(404, "this server was started without --workspace")
             try:
@@ -1569,7 +1580,7 @@ def read_models(a):
         rows = listed["models"]
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.llama_server, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision", "server")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
-    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes"}
+    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
@@ -1624,6 +1635,7 @@ def main():
     o("--vram-gib", type=float, default=0, help="cap VRAM use")
     o("--max-temp", type=float, help="the graphics card's temperature in degrees C at which the engine starts to pause between steps, so that it cools. 0: never (default: as last set on the monitor page, at first 80)")
     o("--reserve-system-ram", type=float, metavar="GB", help="system RAM to keep free for other programs when a model is loaded, at least 2 (default: as last set on the monitor page, at first about 5). Large models get slower with more")
+    o("--reserve-vram", type=float, metavar="MIB", help="video memory to leave free for the desktop and other programs when a model is loaded, 512 to 8192 MiB (default: as last set on the monitor page, at first 1024). Less can help a model that only just does not fit, on a computer whose screen is hardly used")
     o("--load-timeout", type=float, default=10, help="minutes a model may take to load before it is stopped (default 10, 0: no limit). A large model on a slow drive can need more")
     o("--checkpoints", type=int, default=16, help="points a conversation can go back to without reading it again, in system RAM (default 16)")
     o("--park-gib", type=float, default=8, help="system RAM for conversations put aside while another runs (default 8)")
@@ -1651,6 +1663,8 @@ def main():
     if bool(a.model) == bool(a.models): sys.exit("give one model file, or --models with a list")
     if a.keep_gib is None: a.keep_gib = 8
     listed = read_models(a) if a.models else [a]
+    for m in listed:
+        if m.reserve_vram is not None and not (isinstance(m.reserve_vram, (int, float)) and VRAM_MARGIN[0] <= m.reserve_vram <= VRAM_MARGIN[1]): sys.exit("the video memory to leave free must be {} to {} MiB".format(*VRAM_MARGIN))
     if a.tune is not None:  # not a server this time: one model finds its best settings and ends
         found = [m for m in listed if not a.tune or m.name == a.tune]
         if not found or found[0].guest: sys.exit(f"--tune: no such model here: {a.tune}")

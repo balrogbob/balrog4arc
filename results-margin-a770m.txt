@@ -1,0 +1,26 @@
+How much video memory to leave free (--reserve-gib of balrog.exe, --reserve-vram of the server) on an Arc A770M 16 GB, 64 GB of RAM, Windows 10,
+CPU limit 50 W, 2026-12-23. A prompt of 4,492 tokens (C++ code), then 300 tokens, greedy, one run each. "Free" is the least that was free at any time.
+
+Model and setting               asked to leave   experts on the card   free       reading      writing
+Qwen3.6, 262,144 int8           1024 MiB         9.77 GiB              930 MiB    1,375 tok/s  76.9 tok/s
+                                 900             9.89                  809        1,368        76.6
+                                 512             10.02 (after a retry) 758        1,373        77.0
+Qwen4 Compact, 512,000 tq4/tq3  1024             8.36 (all)            912        1,287        60.4
+                                 512             8.36 (all)            822        1,282        60.3
+Qwen3.8 Coder, 65,536 int8,     1024             8.94                  801          66.1        12.4
+  600 tokens                    1024 (again)     8.95                  687          62.8        12.1
+                                 512             9.45                  574          66.6         9.9
+
+With 512 MiB asked for, Windows moved 0.27 GiB of Qwen3.6 to system RAM without an error. The engine noticed, gave everything back and tried again with
+0.25 GiB less. So about 0.25 GiB more than with the usual margin is all it got.
+Qwen3.6 and Compact have every expert on the card either way (in part lodged in unused cache), so more room changes nothing for them.
+Coder did get 0.5 GiB more, and a token then needed 77 experts from system RAM instead of 84. It still wrote about a fifth slower. That is one run
+against two; why it is slower was not looked into. Its last run at 1024 shared the drive with a download.
+
+Another program takes video memory once the model is loaded, and writes to all of it ten times a second (Qwen3.6 as above, 700 tokens, tok/s writing):
+  it takes        1024 MiB left    512 MiB left
+  nothing         76.9             77.0  (300 tokens)
+  256 MiB         74.2             72.7
+  512 MiB         73.8             64.3
+  768 MiB         63.0             15.0
+No driver resets in any of these runs.
