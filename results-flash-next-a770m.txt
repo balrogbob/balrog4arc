@@ -63,3 +63,14 @@ Memory: VirtualLock counts against Windows' limit on committed memory in full (3
 keeps the pages of the model file in RAM as well. With it, all 25,088 experts (MTP layer included) have a place in RAM, and nothing is read from the
 model file while writing. About 5 GB of RAM stay free. The graphics card stayed at or below 70 C.
 Asked to leave 12 GB of RAM free (--reserve-system-ram 12): 11.1 were, 1,536 experts had no place in RAM, code 17.1 tok/s, story 13.3.
+
+---- 2026-12-23: the tuning run (tune.bat, balrog.exe --tune), CPU limit 50 W
+Milliseconds for a pass of 4 tokens, on average over four texts (two of code, a story, an explanation) that the model wrote before. All settings get the same tokens.
+Missing experts sent over the bus       0%     4%     8%    12%    18%    26%    40%      (8 experts moved into VRAM after a token)
+  Swift                              128.2  115.6  111.0  110.3  113.0  119.4  127.2
+  Flash Next                         133.8  118.1  120.9  114.0  118.2  127.4  135.2
+Moved into VRAM after a token           0      3      8     16     32                   (12% over the bus)
+  Swift                              121.0  117.5  114.1  112.9  115.6
+  Flash Next                         126.4  119.8  115.6  113.5  117.0
+The defaults, 12% and 8, stay: 16 moves were 1 to 2% faster, and the same setting came out up to 3.4% apart in the two rounds. So the tuning run asks for 4%.
+It measures passes with known tokens, without the drafter's own time, so its gains are a little larger than those in tok/s.

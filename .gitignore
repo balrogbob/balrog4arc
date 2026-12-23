@@ -17,3 +17,5 @@ local-paths.bat
 cache/
 relay-keys.json
 relay-keys.new
+# made by tune.bat for this computer
+tuning/

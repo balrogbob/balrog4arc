@@ -181,6 +181,14 @@ class Engine:
         if a.keep_gib and self.resume: c += ["--resume", f"{self.resume:.3f}"]
         return c
 
+    def environment(self):
+        env = dict(os.environ, ZES_ENABLE_SYSMAN="1", UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS="1")
+        base = pathlib.Path(os.environ.get("ONEAPI_ROOT", r"C:\Program Files (x86)\Intel\oneAPI"))
+        libs = [base / p for p in ("compiler/2025.3/bin", "2025.3/bin", "umf/latest/bin", "tcm/latest/bin", "tbb/latest/bin")]
+        env["PATH"] = os.pathsep.join([str(p) for p in libs if p.is_dir()] + [env.get("PATH", "")])
+        if self.args.tokenizer: env["B4A_TOKENIZER"] = self.args.tokenizer
+        return env
+
     def settle(self):
         """Takes over what was set on the Model tab, unless the engine is running: then it waits for the next start."""
         with self.lock:
@@ -194,11 +202,7 @@ class Engine:
         with self.lock:
             if self.state in ("loading", "ready", "unloading"): return
             self.settle()
-            env = dict(os.environ, ZES_ENABLE_SYSMAN="1", UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS="1")
-            base = pathlib.Path(os.environ.get("ONEAPI_ROOT", r"C:\Program Files (x86)\Intel\oneAPI"))
-            libs = [base / p for p in ("compiler/2025.3/bin", "2025.3/bin", "umf/latest/bin", "tcm/latest/bin", "tbb/latest/bin")]
-            env["PATH"] = os.pathsep.join([str(p) for p in libs if p.is_dir()] + [env.get("PATH", "")])
-            if self.args.tokenizer: env["B4A_TOKENIZER"] = self.args.tokenizer
+            env = self.environment()
             self.state, self.error, self.status, self.started, self.held, self.broke = "loading", "", {}, time.time(), False, False
             self.paced = 0
             self.log.clear()
@@ -1585,6 +1589,7 @@ def main():
     a = argparse.ArgumentParser(description="Chat page, monitor and OpenAI-compatible API for balrog4arc.")
     o = a.add_argument
     o("model", nargs="?", help="the GGUF file")
+    o("--tune", nargs="?", const="", metavar="MODEL", help="find the fastest settings for a model on this computer, keep them in the folder tuning, and end")
     o("--models", help="a JSON file with several models, swapped as requests ask for them (see models.json)")
     o("--port", type=int, default=8484)
     o("--host", default="127.0.0.1", help="another address opens the server to the network, and then needs --api-key")
@@ -1642,6 +1647,17 @@ def main():
     if bool(a.model) == bool(a.models): sys.exit("give one model file, or --models with a list")
     if a.keep_gib is None: a.keep_gib = 8
     listed = read_models(a) if a.models else [a]
+    if a.tune is not None:  # not a server this time: one model finds its best settings and ends
+        found = [m for m in listed if not a.tune or m.name == a.tune]
+        if not found or found[0].guest: sys.exit(f"--tune: no such model here: {a.tune}")
+        shared["store"] = options.Store(pathlib.Path(a.keep_dir) / "model-options.json")
+        e = Engine(found[0])
+        c = e.command()
+        c[c.index("--serve")] = "--tune"
+        for k in ("--checkpoints", "--park-gib", "--keep-dir", "--keep-gib", "--mmproj", "--image-tokens"):
+            if k in c: del c[c.index(k):c.index(k) + 2]
+        print(f"tuning {e.name}: this takes some minutes, best with nothing else running", flush=True)
+        sys.exit(subprocess.call(c, env=e.environment()))
     if a.omni and (lost := [f for f in (a.omni, a.omni_mmproj, a.llama_server) if not f or not pathlib.Path(f).is_file()]):
         print(f"no omni model: cannot find {lost[0] or 'one of its three files'}", file=sys.stderr, flush=True)
         a.omni = None

@@ -71,6 +71,14 @@ What each step brought, Swift Flash Next, writing 300 tokens through the server 
 
 18,383 tokens into a conversation it writes code at 27 tok/s. The last two rows were measured at a CPU limit of 50 W, the first two at 25 W. Details: [results-flash-next](results-flash-next-a770m.txt).
 
+### Find the best split for your computer
+
+12% is the best share here, with this processor and this bus. Another computer may want another one. `tune.bat swift-flash-next` finds it: the model writes four texts, then every setting is timed on the same tokens, in changing order. It takes about 6 minutes after loading. Stop the server first.
+
+It tries 0 to 40% of the missing experts over the bus, then 0 to 32 experts moved onto the card after each token. The fastest goes to `tuning/<module>.txt`, and every later start uses it. A setting must be at least 4% faster than the usual one to be taken. `B4A_SPLIT` and `B4A_SWAPS` still win over the file, and deleting the file goes back to the usual settings. Tune again when you change the processor's power limit.
+
+This works for Qwen3.8 Flash Next and Swift Flash Next. For all other models it says that there is nothing to tune.
+
 ### The processor matters: VNNI, even where it is said to be missing
 
 The CPU kernels use AVX2, and VNNI where the processor has it, which is up to 30% faster on some formats. **Do not trust feature lists here.** Many say that Intel's 12th generation has no VNNI, probably because AVX-512 VNNI is switched off there. The i7-12700H in this machine runs the AVX-VNNI instructions, with exact results. Windows 10 under Hyper-V even reports them as missing, so the engine tries one instead of asking. `bench_cpu` shows what your processor can do. On processors with fast and slow cores, the work stays on the fast ones.
@@ -717,6 +725,7 @@ The main options from the usage text in [src/balrog.cpp](src/balrog.cpp):
 | `--probes F` | Recall test: ask each `question<TAB>answer` line of F and score the answers. |
 | `--fill N` | Long-context speed test: start with N blank tokens in the cache. |
 | `--score` | How well the model foresees the text given with `-p` or `--file`: its perplexity. |
+| `--tune` | Find the fastest split between CPU and GPU, for models that compute experts on the CPU. See [Find the best split for your computer](#find-the-best-split-for-your-computer). |
 | `--ids`, `--tokenize`, `--trace` | Print token ids, only tokenize, or print each layer's output. |
 | `--batch N` | Tokens per pass when reading a prompt. See [Prompt reading](#prompt-reading). |
 | `--max-temp C` (server) | The card's temperature at which the engine starts to pause between steps (80; 0: never). Also a switch on the monitor page. |

@@ -690,6 +690,7 @@ template <class C> class Engine {
     int picked(int row = 0) { q.memcpy(host_next, NEXT + row, 4).wait_and_throw(); return *host_next; }
 
 public:
+    bool tune(int split, int moves) { if (!m.fetching || !on_cpu()) return false; m.send = std::clamp(split, 0, 100); m.moves_most = std::clamp(moves, 0, 80); return true; }  // see tune.hpp
     Engine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int keep, double scale, const KvPair& kv, bool share, int batch_) : q(qq), fl(STEPS && !o.mtp.empty() && !(HYPER && is_gguf(o.mtp)) ? new Flash(qq, o.mtp) : nullptr), ctx((context + 15) / 16 * 16), resident(std::min(ctx, (keep + 15) / 16 * 16)), m(qq, path, with_parts(o, ctx, resident, kv, share, batch_, fl.get())), batch(batch_) {
         if (m.file.signature() != C::signature) throw std::runtime_error(path + ": this module was built for a different file"); make_sub_head(path);
         set_rope(scale); kcs.resize(m.blocks); vcs.resize(m.blocks); part_of.resize(m.blocks); int part = 0; const size_t in_ram = size_t(ctx - resident);

@@ -24,7 +24,7 @@ A module is one DLL that holds the kernels for one model quant, and no others. T
 The pieces:
 
 - **`tools/make_module.py`** reads the GGUF header. It writes `modules/<name>/config.hpp` and `modules/<name>/signature.txt`. `config.hpp` lists the model sizes and the kernel formats the file needs. The file says "Do not edit", because the script regenerates it.
-- **`src/module.cpp`** is compiled once per module. It includes `config.hpp` through the macro `B4A_CONFIG`. It exports one C function, `b4a_module()`, that returns a table of function pointers (`B4aModule`, in `src/module_api.h`).
+- **`src/module.cpp`** is compiled once per module. It includes `config.hpp` through the macro `B4A_CONFIG`. It exports one C function, `b4a_module()`, that returns a table of function pointers (`B4aModule`, in `src/module_api.h`). Two more exports are optional, and the host looks for them by name: `b4a_ahead` (the prompt that will be read next) and `b4a_tune` (how missing experts are shared between CPU and GPU, for `--tune`; 0 when the model has no such choice). The host finds them only if the engine's functions are public: otherwise the module builds without a warning and does nothing.
 - **`src/engine.hpp`** is the shared engine. It is compiled into each module with the module's `Config`. A module can name a different engine header with `B4A_ENGINE`. Inkling (`src/engine_inkling.hpp`) and Mistral 5 Nano (`src/engine_nemo.hpp`) do this.
 - **`bin/balrog.exe`** holds no GPU code. It reads the GGUF, computes a signature, and loads the matching module.
 
