@@ -76,9 +76,9 @@ template <class C> class Engine : public StrataEngine<C> {
             mix<8>(q, N, X, l.am.fn, l.am.scale, l.am.base, M); Out a; a.a = AX; hy4::read(q, N, X, M, l.norm, a); lap("streams"); attend(l, N, p0); hy4::write(q, N, X, M, U, nullptr, l.out_norm); if (after) after('a', il);
             mix<8>(q, N, X, l.fm.fn, l.fm.scale, l.fm.base, M); Out f; f.a = AX; f.h = il ? PH : nullptr; hy4::read(q, N, X, M, l.ffn_norm, f); lap("streams");
             if (il) { experts(il, N, n); hy4::write(q, N, X, M, RT, SX, l.ffn_out); } else { for (int a = 0; a < N; a += PART) { const int m = std::min(PART, N - a); mat(l.wide, part(AX, a, E), m, WG); mat(l.up, part(AX, a, E), m, WU); const float *x = WG, *y = WU; quant<FF>(m, WA, [=](const sycl::sub_group& sg, size_t i) { return silu(blk1(sg, x + i)) * blk1(sg, y + i); }); mat(l.down, WA, m, U + size_t(a) * E); } hy4::write(q, N, X, M, U, nullptr, l.ffn_out); lap("dense"); } if (after) after('m', il); }
-        if (out) finish(n - 1);
+        if (out) finish(n);
     }
-    void finish(int row) { using namespace hy4; const float* x = X + size_t(row) * WIDE; mix<4>(q, 1, x, hm.fn, hm.scale, hm.base, M); Out o; o.a = AX; hy4::read(q, 1, x, M, head_norm, o); mat(head, AX, 1, LOGIT); argmax(q, LOGIT, C::VOCAB, TMP, NEXT); lap("head"); }
+    void finish(int n) { using namespace hy4; const int m = this->tops, k = m > 1 ? 16 : 1; const float* x = X + size_t(n - m) * WIDE; mix<4>(q, k, x, hm.fn, hm.scale, hm.base, M); Out o; o.a = AX; hy4::read(q, k, x, M, head_norm, o); mat(head, AX, k, LOGIT); for (int i = 0; i < m; i++) argmax(q, LOGIT + size_t(i) * C::VOCAB, C::VOCAB, TMP, NEXT + i); lap("head"); }
 
     // The rows of the windowed layers, and those of an unfinished group of the indexes.
     size_t state_bytes(bool whole, int p) const override { using namespace hy4; size_t n = 0; for (auto& l : L) if (!l.all) n += size_t(std::min(p, SWA)) * ROW * 2; else { n += size_t(p % 4) * 2 * ID * 4; if (whole) n += size_t(p) * ROW * 2 + size_t(p / 4) * ID * 2; } return n; }

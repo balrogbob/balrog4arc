@@ -1076,6 +1076,7 @@ class App:
 
     def bring(self, e, rec, asked):
         """Loads e, and unloads others when they do not fit beside it, the one used longest ago first. Yields while it waits.
+        A model on the graphics unit inside the processor (igpu) and one on the graphics card do not get in each other's way.
         asked: a person pressed Load, so a model that failed or was unloaded by hand may start again."""
         def pause():
             time.sleep(0.2)
@@ -1091,7 +1092,7 @@ class App:
             except omni.OmniError as x: print(x, file=sys.stderr, flush=True)
         elif self.omni and self.omni.where == "gpu": self.omni.stop()  # it comes back when needed, where there is room then
         while e.state != "loading":
-            others = sorted((o for o in self.engines if o is not e and o.state in ("loading", "ready", "unloading")), key=lambda o: o.used)
+            others = sorted((o for o in self.engines if o is not e and o.args.igpu == e.args.igpu and o.state in ("loading", "ready", "unloading")), key=lambda o: o.used)
             if any(o.state != "ready" for o in others): yield pause()
             elif not others or (e.args.vram_gib and self.sensors.free_gib() >= e.args.vram_gib + 1): e.start(); break
             else:
@@ -1100,7 +1101,7 @@ class App:
                 while t.is_alive(): yield pause()
                 if others[0].state == "failed" and RESET in others[0].error: raise others[0].down()
         while e.state == "loading": yield pause()
-        beside = [o for o in self.engines if o is not e and o.state == "ready"]
+        beside = [o for o in self.engines if o is not e and o.args.igpu == e.args.igpu and o.state == "ready"]
         if e.state == "failed" and beside and RESET not in e.error:  # it did not fit beside the others after all
             for o in beside:
                 t = threading.Thread(target=o.stop)
@@ -1201,6 +1202,7 @@ class App:
         if e.tags == "": text = text.replace("<|image_pad|><|vision_end|>", "<|image_pad|><|vision_end|>\n")  # Ling's own processor does this
         if e.ink and not think and not tools: text += InkParser.OPEN  # it thinks even at effort 0, unless its text has already begun
         if e.mistral and not think: text += "[THINK][/THINK]"  # its lowest effort still thinks
+        if e.args.open_think: text += "<think>" if think else "<think>\n\n</think>\n\n"  # its template leaves that to the model
         return text, bool(think), tools, see.images
 
 
@@ -1504,7 +1506,7 @@ class Handler(BaseHTTPRequestHandler):
             usage = {"prompt_tokens": prompt, "completion_tokens": made, "total_tokens": prompt + made, "prompt_tokens_details": {"cached_tokens": cached}}
             per = lambda n, ms: round(n * 1e3 / ms, 1) if ms and n > 0 else None
             timings = {"cache_n": cached, "prompt_n": read, "prompt_ms": m.get("read_ms"), "prompt_per_second": per(read, m.get("read_ms")), "predicted_n": made, "predicted_ms": m.get("write_ms"), "predicted_per_second": per(made - 1, m.get("write_ms")),
-                       "first_token_ms": m.get("first_ms"), "draft_rounds": m.get("rounds", 0) if e.args.mtp else 0, "draft_n_accepted": m.get("drafted", 0), "draft_size": e.args.draft if e.args.mtp else 0} | ({"image_n": len(images), "image_ms": m.get("see_ms")} if images else {})
+                       "first_token_ms": m.get("first_ms"), "draft_rounds": m.get("rounds", 0) if e.args.mtp or m.get("drafted") else 0, "draft_n_accepted": m.get("drafted", 0), "draft_size": e.args.draft if e.args.mtp else 0} | ({"image_n": len(images), "image_ms": m.get("see_ms")} if images else {})
             rec.update(state="completed", finish=finish, timings=timings, made=made)
             sound = None
             if aloud and (words := omni.sayable("".join(said["content"]))):
@@ -1567,7 +1569,7 @@ def read_models(a):
         rows = listed["models"]
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.llama_server, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision", "server")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
-    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes"}
+    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
@@ -1629,6 +1631,8 @@ def main():
     o("--keep-dir", default=str(ROOT / "cache"), help="where to save them (default: cache, beside the server). They hold what was said")
     o("--auto-restart", action=argparse.BooleanOptionalAction, help="after a crash of the engine or the graphics driver, load the model again and go on with the reply: once per request, at most 3 times in 10 minutes (default: as last set on the monitor page, at first off)")
     o("--temp", type=float, help="default temperature (default: the model's own)")
+    o("--open-think", action="store_true", help="the model thinks, but its chat template does not begin the thinking (VibeThinker)")
+    o("--igpu", action="store_true", help="the model runs on the graphics unit inside the processor, so it may stay loaded beside one on the graphics card")
     o("--no-think", action="store_true", help="do not think unless a request asks for it")
     o("--open", action=argparse.BooleanOptionalAction, default=False, help="open the chat page in the browser")
     o("--name", help="model name to report (default: the file name)")

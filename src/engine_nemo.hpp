@@ -245,7 +245,7 @@ template <class C> class Engine {
     // ---- Passes.
     using Graph = ex::command_graph<ex::graph_state::executable>; struct Piece { std::unique_ptr<Graph> graph; int layer = -1, ids = 0; bool gate = false; }; using Pieces = std::vector<Piece>;  // layer: whose choice this piece ends with. gate: the next piece needs those experts
     Pieces graphs[W + 1], guessing; int* host_ids = nullptr; double record_s = 0; int passes[W + 1] = {}; static constexpr int SLOTS = 8;
-    float *host_x = nullptr, *host_logits = nullptr, *bulk_x = nullptr; nemo::Win* host_win = nullptr; int *host_next = nullptr, *host_guess = nullptr; int turn = 0, pos = 0, from = 0, last_next = 0, proposed = 0; const float* given = nullptr;
+    float *host_x = nullptr, *host_logits = nullptr, *bulk_x = nullptr; nemo::Win* host_win = nullptr; int *host_next = nullptr, *host_guess = nullptr; int turn = 0, pos = 0, from = 0, last_next = 0, proposed = 0, by_hint = 0; const float* given = nullptr;
     uint64_t bulk_n = 0; double bulk_s = 0, lap_t = 0; bool prof = std::getenv("B4A_PROF") != nullptr, timing = false, loud = false; std::map<std::string, double> laps;
     static double secs() { return Model::secs(); }
     void lap(const char* name) { if (!timing) return; q.wait_and_throw(); const double t = secs(); laps[name] += t - lap_t; lap_t = t; if (loud) { printf("  %s ok\n", name); fflush(stdout); } }
@@ -296,12 +296,15 @@ public:
         const double a = secs(); if (guessing.empty()) guessing = record([&] { guess(); }); q.memcpy(HN, HB + size_t(1 + from) * E, size_t(E) * 4); t[0] = token;
         for (int i = 0; i < size; i++) { const int k = ++turn % SLOTS; if (!k) q.wait_and_throw(); float* x = host_x + size_t(k) * W * E; embed(t[i], x); host_win[k] = {pos, 0, pos - 1 + i, {}}; q.memcpy(MWIN, host_win + k, sizeof(nemo::Win)); q.memcpy(XE, x, size_t(E) * 4); play(guessing); q.memcpy(host_guess, GUESS, 4).wait_and_throw(); t[i + 1] = *host_guess; } guess_s += secs() - a;
     }
+    // Guesses that come from outside, for the next draft() or propose(): see echo.hpp. Returns how many of them that will check.
+    int hints[W], hint_n = 0;
+    int hint(const int* g, int n) { hint_n = 0; if (!g) return W - 1; hint_n = std::max(0, std::min({n, W - 1, ctx - pos - W - 1})); std::copy(g, g + hint_n, hints); return hint_n; }
     int draft(int token, int size, int* out) {
-        const double start = secs(); size = guesses(size); if (!size) { if (resting) resting--; out[0] = eval(&token, 1, nullptr); average(single_s, secs() - start); return 1; } int t[W]; think(token, size, t); const double a = secs(); pass(t, size + 1); q.memcpy(host_next, NEXT, size_t(size + 1) * 4).wait_and_throw(); check_s += secs() - a; average(round_s, secs() - start);
-        int n = 0; while (n < size && host_next[n] == t[n + 1]) n++; pos += n + 1; from = n; learn(n); std::copy(host_next, host_next + n + 1, out); last_next = out[n]; return n + 1;
+        const double start = secs(); const int given_n = std::exchange(hint_n, 0); size = given_n ? given_n : guesses(size); if (!size) { if (resting) resting--; out[0] = eval(&token, 1, nullptr); average(single_s, secs() - start); return 1; } int t[W]; if (given_n) { t[0] = token; std::copy(hints, hints + size, t + 1); } else think(token, size, t); const double a = secs(); pass(t, size + 1); q.memcpy(host_next, NEXT, size_t(size + 1) * 4).wait_and_throw(); check_s += secs() - a; if (!given_n) average(round_s, secs() - start);
+        int n = 0; while (n < size && host_next[n] == t[n + 1]) n++; pos += n + 1; from = n; if (!given_n) learn(n); std::copy(host_next, host_next + n + 1, out); last_next = out[n]; return n + 1;
     }
-    int propose(int token, int size, int* t, const float** logits) { const double start = secs(); size = guesses(size); if (size) think(token, size, t); else { if (resting) resting--; t[0] = token; } pass(t, size + 1); q.memcpy(host_logits, LOGIT, size_t(size + 1) * C::VOCAB * 4).wait_and_throw(); average(size ? round_s : single_s, secs() - start); proposed = size + 1; *logits = host_logits; return size; }
-    void accept(int n) { if (n < 1 || n > proposed) throw std::logic_error("nothing to accept"); if (proposed > 1) learn(n - 1); pos += n; from = n - 1; proposed = 0; }
+    int propose(int token, int size, int* t, const float** logits) { const double start = secs(); by_hint = std::exchange(hint_n, 0); size = by_hint ? by_hint : guesses(size); if (by_hint) { t[0] = token; std::copy(hints, hints + size, t + 1); } else if (size) think(token, size, t); else { if (resting) resting--; t[0] = token; } pass(t, size + 1); q.memcpy(host_logits, LOGIT, size_t(size + 1) * C::VOCAB * 4).wait_and_throw(); if (!by_hint) average(size ? round_s : single_s, secs() - start); proposed = size + 1; *logits = host_logits; return size; }
+    void accept(int n) { if (n < 1 || n > proposed) throw std::logic_error("nothing to accept"); if (proposed > 1 && !by_hint) learn(n - 1); pos += n; from = n - 1; proposed = 0; }
 
     // ---- Checkpoints: the recurrent states, the convolutions' last inputs and the last output. The rows of the attention layers are never overwritten
     // before the conversation goes back, so only a whole one has them.

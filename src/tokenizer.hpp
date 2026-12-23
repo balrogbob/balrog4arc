@@ -78,7 +78,7 @@ class Tokenizer {
         return s;
 #endif
     }
-    bool hy4_ = false, ling_ = false;
+    bool hy4_ = false, ling_ = false, qwen2_ = false;  // Qwen2 splits text as Ling does
     bool gpt4o_ = false, tekken_ = false, whole_ = false;  // also: a piece that is a token as a whole is never taken apart
     static std::vector<std::string> split(const std::string& s) {
         std::vector<uint32_t> c; std::vector<size_t> at; decode(s, c, at); const size_t n = c.size(); std::vector<std::string> out; auto low = [&](size_t i) { return i < n ? (c[i] | 32) : 0u; };
@@ -104,7 +104,7 @@ class Tokenizer {
 public:
     int eos = -1; std::string chat_template;
     explicit Tokenizer(const Gguf& g) {
-        if (!g.str_arrays.count("tokenizer.ggml.tokens") && !g.made.empty()) throw std::runtime_error("this model file has no tokenizer: set B4A_TOKENIZER to a GGUF of the same model, or to its tokenizer.json"); auto it = g.strs.find("tokenizer.ggml.pre"); if (it == g.strs.end() || (it->second != "qwen35" && it->second != "qwen4" && it->second != "inkling2" && it->second != "tekken-num3" && it->second != "hy_v4_flash" && it->second.rfind("bailing", 0) != 0)) throw std::runtime_error("unsupported tokenizer"); hy4_ = it->second == "hy_v4_flash"; ling_ = it->second.rfind("bailing", 0) == 0; gpt4o_ = it->second == "inkling2"; tekken_ = it->second == "tekken-num3"; whole_ = it->second != "qwen35" && !hy4_ && !ling_;
+        if (!g.str_arrays.count("tokenizer.ggml.tokens") && !g.made.empty()) throw std::runtime_error("this model file has no tokenizer: set B4A_TOKENIZER to a GGUF of the same model, or to its tokenizer.json"); auto it = g.strs.find("tokenizer.ggml.pre"); if (it == g.strs.end() || (it->second != "qwen2" && it->second != "qwen35" && it->second != "qwen4" && it->second != "inkling2" && it->second != "tekken-num3" && it->second != "hy_v4_flash" && it->second.rfind("bailing", 0) != 0)) throw std::runtime_error("unsupported tokenizer"); hy4_ = it->second == "hy_v4_flash"; qwen2_ = it->second == "qwen2"; ling_ = it->second.rfind("bailing", 0) == 0; gpt4o_ = it->second == "inkling2"; tekken_ = it->second == "tekken-num3"; whole_ = it->second != "qwen35" && !qwen2_ && !hy4_ && !ling_;
         text_ = g.str_arrays.at("tokenizer.ggml.tokens"); type_ = g.int_arrays.at("tokenizer.ggml.token_type"); auto& mr = g.str_arrays.at("tokenizer.ggml.merges"); for (size_t i = 0; i < mr.size(); i++) rank_.emplace(mr[i], int(i));
         for (size_t i = 0; i < text_.size(); i++) { id_.emplace(text_[i], int(i)); if (type_[i] == 3 || type_[i] == 4) special_.push_back({text_[i], int(i)}); } std::sort(special_.begin(), special_.end(), [](auto& a, auto& b) { return a.first.size() > b.first.size(); });
         int extra = 0; for (int b = 0; b < 256; b++) { uint32_t c = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174 ? uint32_t(b) : 256u + extra++; byte_[b] = utf8(c); unbyte_[c] = uint8_t(b); }
@@ -114,7 +114,7 @@ public:
     static constexpr const char* kPlain = "\xEF\xA3\xBF";  // U+F8FF, which is removed
     std::vector<int> encode(const std::string& s) const {
         std::vector<int> out; size_t from = 0; bool first[256] = {}; for (auto& sp : special_) if (!sp.first.empty()) first[uint8_t(sp.first[0])] = true;
-        auto text = [&](size_t a, size_t b) { std::string p = s.substr(a, b - a); for (size_t i; (i = p.find(kPlain)) != std::string::npos;) p.erase(i, 3); if (ling_) p = composed(p); for (auto& x : hy4_ ? split_hy4(p) : ling_ ? split_ling(p) : tekken_ ? split_tekken(p) : gpt4o_ ? split4o(p) : split(p)) bpe(x, out); };
+        auto text = [&](size_t a, size_t b) { std::string p = s.substr(a, b - a); for (size_t i; (i = p.find(kPlain)) != std::string::npos;) p.erase(i, 3); if (ling_ || qwen2_) p = composed(p); for (auto& x : hy4_ ? split_hy4(p) : ling_ || qwen2_ ? split_ling(p) : tekken_ ? split_tekken(p) : gpt4o_ ? split4o(p) : split(p)) bpe(x, out); };
         for (size_t i = 0; i < s.size();) { const std::pair<std::string, int>* hit = nullptr; if (first[uint8_t(s[i])]) for (auto& sp : special_) if (!sp.first.empty() && s.compare(i, sp.first.size(), sp.first) == 0) { hit = &sp; break; }  // longest first
             if (!hit) { i++; continue; } if (i > from) text(from, i); out.push_back(hit->second); from = i += hit->first.size(); }
         if (from < s.size()) text(from, s.size()); return out; }

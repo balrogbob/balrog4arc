@@ -6,6 +6,7 @@
 #include "module_api.h"
 #include "tokenizer.hpp"
 #include "keep.hpp"
+#include "echo.hpp"
 #include "vision_api.h"
 #include <atomic>
 #include <chrono>
@@ -22,6 +23,7 @@
 #include <thread>
 
 namespace b4a {
+inline int (*hint_module)(B4aEngine*, const int*, int) = nullptr;  // a module's b4a_hint, if it has one
 inline void (*tell_ahead)(B4aEngine*, const int*, int) = nullptr;  // a module's b4a_ahead, if it has one
 struct ServeOptions { int draft = 1, batch = 1024, marks = 16; double park_gib = 8, keep_gib = 0, resume = 0; std::string keep_dir, key; const B4aVisionModule* eyes = nullptr; B4aVision* vision = nullptr; int image_tokens = 0; };
 
@@ -30,6 +32,8 @@ class Server {
     struct Job { std::vector<Picture> pictures; std::string kind; long long id = 0; int max = 0, top_k = 20; double temp = 0, top_p = 1, min_p = 0, presence = 0, frequency = 0; unsigned long long seed = 0; bool cold = false; std::string text; };
     // B4A_DRAFTS names a file with a number of drafts, read before every step: for comparing them without loading the model each time.
     int drafts() const { static const char* path = std::getenv("B4A_DRAFTS"); int n = o.draft; if (path) if (FILE* f = std::fopen(path, "r")) { if (std::fscanf(f, "%d", &n) != 1) n = o.draft; std::fclose(f); } return n; }
+    // Guesses from the conversation's own text (echo.hpp). B4A_ECHO=0 turns them off; the name of a file with 0 or 1 in it: read before every request, for comparing.
+    Echo echo; bool echoes() const { static const char* s = std::getenv("B4A_ECHO"); if (!hint_module) return false; if (!s) return true; if (s[1] == 0) return *s != '0'; int n = 1; if (FILE* f = std::fopen(s, "r")) { if (std::fscanf(f, "%d", &n) != 1) n = 1; std::fclose(f); } return n != 0; }
     struct Mark { int pos; std::shared_ptr<B4aMark> m; };
     struct Parked { std::vector<int> have; std::vector<Mark> marks; std::shared_ptr<B4aMark> all; uint64_t bytes = 0; };
     Keeper files;                   // conversations kept in files, for the next time this model is loaded
@@ -190,14 +194,16 @@ class Server {
         while (!stop && int(have.size()) < P - 1) { feed(std::min(4, P - 1 - int(have.size())), false); stop = gone(); }
         // The prompt's last token is fed by the first step below, which also yields the first new one.
         const double t2 = now(); double t3 = t2; int made = 0; const char* why = "cancel"; Sampler s(j); std::vector<float> own; long long rounds = 0, right = 0; int next = t[P - 1]; const bool greedy = s.greedy(); bool go = !stop;
+        const int hints = echoes() ? std::min(hint_module(e, nullptr, 0), 7) : 0; if (hints > 0) { const int pays = hint_module(e, nullptr, -1); echo.bar = pays > 0 ? pays / 100.0 : 1.6; echo.begin(hints, std::min(drafts(), 7)); }
         while (go) {
-            int got[8], n = 0, k = 0; const int size = std::min(drafts(), 7);
+            int got[8], n = 0, k = 0, own_n = 0; const int size = std::min(drafts(), 7);
             if (int(have.size()) + 1 > st.context) { why = "length"; break; }
-            if (greedy) { if (size > 0) { must(M->draft(e, next, size, got, &n, err, sizeof err)); } else { must(M->eval(e, &next, 1, got, nullptr, err, sizeof err)); n = 1; } have.push_back(next); for (int i = 0; i + 1 < n; i++) have.push_back(got[i]); k = n - 1; }
+            if (hints > 0) { int g[8]; if (const int h = echo.guess(have, next, hints, g)) echo.took(own_n = hint_module(e, g, h)); }
+            if (greedy) { if (size > 0 || own_n) { must(M->draft(e, next, size, got, &n, err, sizeof err)); } else { must(M->eval(e, &next, 1, got, nullptr, err, sizeof err)); n = 1; } have.push_back(next); for (int i = 0; i + 1 < n; i++) have.push_back(got[i]); k = n - 1; }
             else {
                 int g[8]; const float* l = nullptr; must(M->propose(e, next, size, g, &k, &l, err, sizeof err)); for (n = 0; n <= k; n++) { const int x = got[n] = s.pick(l + size_t(n) * vocab, vocab, own); s.seen[x]++; if (n == k || x != g[n + 1] || tok.is_end(x)) { n++; break; } }
                 must(M->accept(e, n, err, sizeof err)); have.push_back(next); for (int i = 0; i + 1 < n; i++) have.push_back(got[i]); k = n - 1; }
-            rounds++; right += k; if (!made) t3 = now(); breathe(); std::string out; int sent = 0;
+            if (hints > 0) echo.learn(n); rounds++; right += k; if (!made) t3 = now(); breathe(); std::string out; int sent = 0;
             for (int i = 0; i < n && go; i++) { if (tok.is_end(got[i])) { why = "stop"; go = false; break; } out += tok.decode_marked(got[i]); sent++; if (++made >= j.max) { why = "length"; go = false; } }
             if (sent) say("{\"ev\":\"text\",\"id\":%lld,\"n\":%d,\"hex\":\"%s\"}", j.id, sent, hex(out).c_str()); next = got[n - 1]; if (go && gone()) { why = "cancel"; go = false; }
         }

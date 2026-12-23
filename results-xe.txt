@@ -1,0 +1,34 @@
+VibeThinker-3B (Q5_K_M) on the Iris Xe of an i7-12700H, 2026-12-23. CPU power cap 50 W. A server with a large model was in use on the A770M during all runs, for both programs.
+
+| On the Iris Xe, Q5_K_M | balrog4arc | llama.cpp (Vulkan, b13368) |
+|---|---|---|
+| Writing after a short prompt | 14-16 tok/s | 13.9 |
+| Reading 1,300 tokens (llama.cpp: 512) | 364 tok/s | 216 |
+| Reading 14,800 tokens | 203 tok/s | 109 |
+| Writing after 14,800 tokens | 12.5 tok/s | 10.0 |
+| Hidden numbers found in them, of 20 | 12 | 12 |
+
+Kernels (src/bench_xe.cpp), with the scale of the inputs per 32 numbers: Q5_K product 1 token at once 31 GB/s of weights (45 G products/s), 16 at once 965 G products/s; Q6_K 8 at once 629.
+A pass (engine clock, before the finer scales): 1 token 74 ms, 4 tokens 84 ms, 8 tokens 85 ms, 512 tokens 1484 ms.
+
+Agreement with llama.cpp on the Xe without 8-bit inputs (GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1, GGML_VK_DISABLE_F16=1), 382 positions of the model's own prose:
+  mean KL   same top token   what
+  0.199     85.3%            ours, a scale per 256 inputs, cache with a scale per 128 numbers
+  0.089     91.4%            ours, a scale per 32 inputs
+  0.046     92.7%            ours, also the cache with a scale per 32 numbers (kept)
+  0.022     96.6%            llama.cpp on the Xe as it comes
+  0.176     87.2%            llama.cpp on the CPU
+
+Drafting from the conversation's own text (src/echo.hpp), greedy, one run each, the same text both ways:
+| Task, first 300 tokens | Without | With | Tokens a pass |
+|---|---|---|---|
+| Return a file with docstrings added | 14.7 tok/s | 61.8 | 4.7 |
+| List the comments and messages in a file | 14.5 | 27.1 | 2.0 |
+| A list as JSON | 14.6 | 23.1 | 1.7 |
+| Rename a variable in a file (the model discussed it instead) | 14.8 | 16.0 | 1.1 |
+| New code | 14.6 | 14.8 | 1.0 |
+| Explanation | 14.4 | 14.8 | 1.0 |
+| Story | 14.2 | 14.6 | 1.0 |
+
+API checks (serve/test_api.py): 29 of 32 checks passed; the three others are the model's own: two for tool calls, one for plain completion.
+Tokens: the same as llama.cpp's for 3,514 tokens of code, documents, tags, marks and emoji.

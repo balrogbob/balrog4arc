@@ -52,6 +52,15 @@ In `src/balrog.cpp` (around lines 96 to 100), the host:
 
 `src/module_api.h` is plain C. It has the options struct (`B4aOptions`), the engine calls (`eval`, `draft`, `read`, `propose`, `accept`, `mark`, `rewind`, `session`, and others), and the status struct. The host and the module do not share SYCL types. The header defines `B4A_API_VERSION` (currently 11). If you change this header, bump the version and update the host.
 
+### Optional exports
+
+- `b4a_hint(engine, guesses, n)` gives the engine guesses for its next `draft` or `propose`, instead of its drafter's. The server takes them from the conversation's text (`src/echo.hpp`). It returns how many will be checked. `guesses = NULL` asks for the most it can check, and with `n = -1` for how many hundredths of a single pass one with guesses costs (0: not known). An engine without `hint()` answers 0, and the server then leaves it alone.
+- `src/test_hint.cpp` checks an engine's side of this: right and wrong guesses must leave the same probabilities as one token at a time.
+
+### Modules for the graphics unit inside the processor
+
+A `jit.txt` in the module's folder (`make_module.py` writes it for the Qwen2 architecture) makes `build_module.bat` leave the kernels to the graphics driver, which compiles them at the first start. Such a module uses `src/engine_xe.hpp` and runs on a GPU without XMX. The register check is skipped, because there is no finished kernel to look at.
+
 ### Vision encoders
 
 A vision encoder is a separate DLL, `bin\vision_qwen.dll`. It is built from `src/vision_qwen.cpp` by `build_vision.bat`. It exports `b4a_vision()`, which returns a `B4aVisionModule` (see `src/vision_api.h`). Section 6 covers it.

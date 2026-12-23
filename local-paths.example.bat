@@ -46,5 +46,7 @@ set "HY4=C:\models\Hy4-Flash\Hy4-Flash-SQ-96.strata"
 set "LING=C:\models\Ling-3.2-Air\Ling-3.2-Air-SQ-96.strata"
 set "HY4_VISION=C:\models\Hy4-Flash\Hy4-Flash-Vision.strata"
 set "LING_VISION=C:\models\Ling-3.2-Air\Ling-3.2-Air-Vision.strata"
+rem Runs on the graphics unit inside the processor (Iris Xe):
+set "VIBETHINKER=C:\models\VibeThinker-3B\VibeThinker-3B.i1-Q5_K_M.gguf"
 rem Cloudflare's program, for --tunnel, if it is not on the PATH:
 rem set "CLOUDFLARED=C:\tools\cloudflared.exe"

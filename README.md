@@ -461,6 +461,42 @@ After a 125,865-token text in a 131,072-token window, 400 greedy tokens ([result
 
 One draft with the whole cache in VRAM is the fastest here. The gain is smaller than at short context, because each checked token has to read the whole history. Moving cache to system RAM to make room for the MTP layer is much slower than giving up experts. Every setup wrote the same tokens as plain generation.
 
+### Drafting from the conversation's own text
+
+Replies often repeat what is already in the conversation: a file with a small change, a name, a table as JSON. When the last three or more tokens have occurred before, the server takes the tokens that followed them as guesses, and the model checks them in one pass. This needs no drafter model and no memory. Guesses that are often wrong are left out for a while, separately for short and long matches.
+
+It also works beside a drafter: when the text itself has the better guesses, they replace the drafter's. On the A770M, greedy, the first 200 to 300 tokens of each reply (one run each, 50 W CPU limit):
+
+| Speed without → with, tok/s | Its own drafter | File with docstrings | Comments listed | List as JSON | New code | Story |
+|---|---|---|---|---|---|---|
+| SmolSwarm-9B | none | 47 → 257 | 45 → 95 | 47 → 77 | 45 → 48 | 43 → 42 |
+| Qwen4 | DFlash, 3 | 47 → 132 | 44 → 72 | 65 → 69 | 61 → 62 | 40 → 40 |
+| Qwen4 Compact | MTP, 3 | 84 → 125 | 71 → 81 | 82 → 85 | 63 → 65 | 36 → 37 |
+| Qwen3.6 | MTP, 1 | 104 → 145 | 98 → 109 | 90 → 91 | 95 → 93 | 82 → 80 |
+| Bonsai Loop4 | DFlash2, 7 | 106 → 139 | 75 → 76 | 134 → 134 | 48 → 51 | 30 → 30 |
+| Swift 1.5 | DFlash2, 7 | 72 → 85 | | | 41 → 41 | |
+| SenseNova Loop | DFlash2, 7 | 124 → 161 | | 145 → 144 | 92 → 92 | |
+| Inkling 2 Mini | DSpark, 7 | 94 → 110 | 74 → 82 | 83 → 83 | 67 → 64 | 32 → 32 |
+| Qwen3.8 Coder | none | 16 → 32 | | 17 → 20 | | |
+
+Measured with VibeThinker-3B on the Iris Xe, greedy. The text was the same with and without:
+
+| Task, first 300 tokens | Without | With | Tokens a pass |
+|---|---|---|---|
+| Return a file with docstrings added | 14.7 tok/s | 61.8 | 4.7 |
+| List the comments and messages in a file | 14.5 | 27.1 | 2.0 |
+| A list as JSON | 14.6 | 23.1 | 1.7 |
+| Rename a variable in a file (the model discussed it instead) | 14.8 | 16.0 | 1.1 |
+| New code | 14.6 | 14.8 | 1.0 |
+| Explanation | 14.4 | 14.8 | 1.0 |
+| Story | 14.2 | 14.6 | 1.0 |
+
+- **What it cannot do:** new text has little to repeat, so stories, explanations and fresh code gain nothing.
+- **Same text?** The model picks every token itself. The replies were word for word the same, except one each with Loop4, Inkling and Qwen3.8 Coder, where a near-tie went the other way. Inkling does that between two runs without this drafting, too.
+- **Hy4 Flash and Ling 3.2 Air** have no drafter of their own, so this is their only one. Checking 8 tokens takes them 1.7 and 1.5 times as long as one, if all experts are in RAM. On a PC where most experts come from a drive, expect no gain. These times come from a run with other experts' bytes in place of the missing ones. The checking itself was also tested with Ling's real experts: the same likeliest token at all 16 places.
+- **Qwen3.8 Coder's figures are rough:** experts were still being read from the drive during the first runs. Mistral 5 Nano gained nothing measurable, for the same reason and because its own drafter was already right most of the time.
+- `B4A_ECHO=0` turns it off.
+
 ## Bonsai Loop4 and DFlash2
 
 [Ternary-Bonsai-2.5-27B-Loop4](https://huggingface.co/AtomicChat/Ternary-Bonsai-2.5-27B-Loop4-GGUF) stores each weight as -1, 0 or +1. We keep them in 2 bits, which the Arc's matrix units take directly. DFlash2 is a 5-layer drafter that proposes a block of tokens at once from what it hears inside the main model.
@@ -521,6 +557,7 @@ Each model has its own module, built for that file's quant, and its own start fi
 |  | `HY4_VISION` | Strata's version, downloaded by Strata | `Hy4-Flash-Vision.strata` |
 | Ling 3.2 Air (512 experts per layer) | `LING` | Strata's version, downloaded by Strata | `Ling-3.2-Air-SQ-96.strata` |
 |  | `LING_VISION` | Strata's version, downloaded by Strata | `Ling-3.2-Air-Vision.strata` |
+| VibeThinker-3B (runs on the Iris Xe) | `VIBETHINKER` | mradermacher / VibeThinker-3B-i1-GGUF | `VibeThinker-3B.i1-Q5_K_M.gguf` |
 | Inkling-2-Mini | `INKLING` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` |
 |  | `INKLING_DSPARK` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `dspark-Inkling-2-Mini-Q8_0.gguf` |
 |  | `INKLING_TEMPLATE` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `chat_template.jinja` |
@@ -650,6 +687,25 @@ At the 8 GB setting it found 20 of 20 hidden numbers in 26,181 tokens. Nothing h
 
 The drafters of other models work through the vocabulary matching described above. The Qwen3.8 Distill has no MTP layer of its own and uses Qwen3.6's.
 
+### VibeThinker-3B on the graphics unit inside the processor
+
+The first model that needs no graphics card at all. It runs on the Iris Xe of the i7-12700H, with its own kernels ([kernels_xe.hpp](src/kernels_xe.hpp)), because that unit has no XMX. It takes about 3 GB of system RAM and no video memory. So it can stay loaded beside a large model: in `models.json` it has `"igpu": true`, and the server then never swaps one for the other. Requests still take turns. Tried with Qwen3.6 on the card: both stayed loaded, and wrote at 16 and 101 tok/s.
+
+| On the Iris Xe, Q5_K_M | balrog4arc | llama.cpp (Vulkan, b13368) |
+|---|---|---|
+| Writing after a short prompt | 14-16 tok/s | 13.9 |
+| Reading 1,300 tokens (llama.cpp: 512) | 364 tok/s | 216 |
+| Reading 14,800 tokens | 203 tok/s | 109 |
+| Writing after 14,800 tokens | 12.5 tok/s | 10.0 |
+| Hidden numbers found in them, of 20 | 12 | 12 |
+
+- **What it is good for:** maths and code. It thinks before it answers. Its tool calls are not usable (it does not follow the format of its own template), and it cannot continue plain text without a chat template; llama.cpp gives the same kind of nonsense there.
+- **Accuracy:** the inputs of each matrix are rounded to 8 bits, with a scale for every 32 numbers. This model is sensitive to that. Against a calculation without 8-bit inputs, the mean KL divergence is 0.046 here, 0.022 in llama.cpp on the Xe and 0.176 in llama.cpp on the CPU, which has a scale for every 256. Perplexity: 9.07 here, 9.04 for the reference.
+- **The first start takes a few seconds longer.** Intel's offline compiler no longer builds for this chip, so the graphics driver compiles the kernels when they first run.
+- **Other chips:** only this one was tested. Files of the same kind (Qwen2 architecture, Q5_K and Q6_K matrices, 128 numbers per attention head) can be tried with `build_module.bat <name> "model.gguf"`.
+
+`start-vibethinker-3b.bat` starts it on port 8485, so that it can run next to a server for a large model on 8484.
+
 ## Prompt reading
 
 These figures are for Qwen3.6. Bonsai Loop4 reads a 2,933-token prompt at 495 tok/s.
@@ -758,7 +814,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - On the command line, MTP drafting is greedy only.
 - With experts computed on the CPU (Flash Next, Swift, Hy4 Flash, Ling 3.2 Air), the same request with the same seed can give another text: which side computes an expert depends on what came before, and the two round differently. `B4A_SPLIT=0` and `B4A_SWAPS=0` together make it repeatable, and slower. For Hy4 Flash and Ling, `B4A_CPU_EXPERTS=0` does. The other models repeat exactly.
 - The server handles one request at a time.
-- Hy4 Flash and Ling 3.2 Air keep the whole cache in VRAM and have no drafter yet. They have only been run on a PC with 64 GB of RAM, not on the 128 GB they are meant for.
+- Hy4 Flash and Ling 3.2 Air keep the whole cache in VRAM and have no drafter model. They have only been run on a PC with 64 GB of RAM, not on the 128 GB they are meant for.
 - Mistral 5 Nano leaves about 8 GB of memory for everything else on a PC with 64 GB. Its speed was measured without a separate run without drafts; the figure for that is the engine's own clock.
 - Only one coding tool, opencode, has been tested with the server.
 - The desktop takes about 2 to 2.5 GiB of VRAM on this machine, so some experts live in system RAM.

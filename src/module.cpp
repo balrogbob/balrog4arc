@@ -18,8 +18,13 @@ static B4aEngine* open(const char* gguf, const B4aOptions* o, char* err, int n, 
     if (refused) *refused = 0;
     try {
         sycl::device dev; bool found = false;
+#ifdef B4A_XE  // for the graphics unit inside a processor, which has no XMX
+        for (auto& p : sycl::platform::get_platforms()) if (p.get_backend() == sycl::backend::ext_oneapi_level_zero) for (auto& d : p.get_devices()) if (!found && d.is_gpu() && !d.has(sycl::aspect::ext_intel_matrix)) { dev = d; found = true; }
+        if (!found) throw std::runtime_error("no Intel graphics unit inside the processor found; it may be disabled in the BIOS or have no driver");
+#else
         for (auto& p : sycl::platform::get_platforms()) if (p.get_backend() == sycl::backend::ext_oneapi_level_zero) for (auto& d : p.get_devices()) if (!found && d.has(sycl::aspect::ext_intel_matrix)) { dev = d; found = true; }
         if (!found) throw std::runtime_error("no Arc GPU found");
+#endif
         sycl::queue q(dev, [](sycl::exception_list l) { for (auto& e : l) std::rethrow_exception(e); }, sycl::property::queue::in_order{});
         LoadOptions lo; lo.limit = uint64_t(o->vram_limit_gib * double(GiB)); lo.reserve = uint64_t(o->reserve_gib * double(GiB)); if (o->profile) lo.profile = o->profile; if (o->mtp) lo.mtp = o->mtp;
         const KvPair& kv = find_kv(o->kv ? o->kv : "int8");
@@ -63,6 +68,9 @@ static void status(B4aEngine* e, B4aStatus* s) { guard(nullptr, 0, [&] { auto a 
 
 // Not every module has it: tokens that will be read next, all of them, before the first read(). For what can be fetched from a drive meanwhile.
 extern "C" B4A_EXPORT void b4a_ahead(B4aEngine* e, const int* t, int n) { guard(nullptr, 0, [&] { [&](auto& x) { if constexpr (requires { x.ahead(t, n); }) x.ahead(t, n); }(*e->e); }); }
+// Guesses for the next draft() or propose(), from echo.hpp. Returns how many will be checked; g = NULL asks for the most (0: this engine cannot),
+// or with n = -1 for the tokens that a pass with guesses must bring to pay, in hundredths (0: not known).
+extern "C" B4A_EXPORT int b4a_hint(B4aEngine* e, const int* g, int n) { int r = 0; if (!g && n < 0) return []<class T>(T*) { if constexpr (requires { T::HINT_PAYS; }) return int(T::HINT_PAYS); else return 0; }(static_cast<EngineT*>(nullptr)); guard(nullptr, 0, [&] { [&](auto& x) { if constexpr (requires { x.hint(g, n); }) r = x.hint(g, n); }(*e->e); }); return r; }
 // How the experts that are not in VRAM are shared out, for tune.hpp. 0: this model has no such choice.
 extern "C" B4A_EXPORT int b4a_tune(B4aEngine* e, int split, int moves) { int r = 0; guard(nullptr, 0, [&] { [&](auto& x) { if constexpr (requires { x.tune(split, moves); }) r = x.tune(split, moves); }(*e->e); }); return r; }
 extern "C" B4A_EXPORT const B4aModule* b4a_module(void) { static const B4aModule m = {info, open, eval, reset, seek, draft, session, save, trace, stats, close, read, propose, accept, mark, bytes, rewind_to, unmark, status, pack, unpack, feed}; return &m; }

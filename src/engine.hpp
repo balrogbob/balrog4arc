@@ -643,7 +643,7 @@ template <class C> class Engine {
     static constexpr size_t RAW_BYTES = size_t(q4::RAW_RING) * q4::RAW * 4, GRAM_BYTES = size_t(q4::GRAM_RING) * q4::R * 4;
     template <class Fn> void hyper_state(int pos, bool all, Fn&& move) { move(gram_ring.p, GRAM_BYTES); auto one = [&](int l) { if (!recurrent(l)) { move(raws[l].p, RAW_BYTES); if (all && pos >= 4) move(keys[l], size_t(pos / 4) * q4::ID * 2); } }; for (int l = 0; l < C::LAYERS; l++) one(l); loop_layers(one); }
     size_t hyper_bytes(int pos, bool all) const { const size_t n = attn_layers(C::LAYERS) + size_t(loop_T - 1) * (attn_layers(LC1) - attn_layers(LC0)); return sizeof past + GRAM_BYTES + n * (RAW_BYTES + (all ? size_t(pos / 4) * q4::ID * 2 : 0)); }
-    int proposed = 0; uint8_t* mark_buf = nullptr; static constexpr size_t MARK_STEP = 16 * MiB;
+    int proposed = 0, by_hint = 0; uint8_t* mark_buf = nullptr; static constexpr size_t MARK_STEP = 16 * MiB;
     void marked(auto& k, bool save) {
         if (!mark_buf) mark_buf = m.pin<uint8_t>(MARK_STEP); uint8_t* at = k.data.get();
         auto move = [&](void* p, size_t n) { auto* d = static_cast<uint8_t*>(p); for (size_t o = 0; o < n; o += MARK_STEP) { const size_t c = std::min(MARK_STEP, n - o); if (save) { q.memcpy(mark_buf, d + o, c).wait_and_throw(); std::memcpy(at, mark_buf, c); } else { std::memcpy(mark_buf, at, c); q.memcpy(d + o, mark_buf, c).wait_and_throw(); } at += c; } };
@@ -745,19 +745,23 @@ public:
     int guesses(int size) const {  // how many of `size` guesses the next pass can check
         size = std::min<int>({size, W - 1, ctx - pos - 1}); if (fl) { if (resting > 0) return 0; while (size > 0 && pass_size(size + 1) != size + 1) size--; return std::max(size, 0); } return m.side && prev.n ? std::max(size, 0) : 0;
     }
+    // Guesses that come from outside, for the next draft() or propose(): see echo.hpp. Returns how many of them that will check.
+    int hints[W], hint_n = 0;
+    int hint(const int* g, int n) { hint_n = 0; if (!g) return W - 1; n = std::min({n, W - 1, ctx - pos - 1, WIDE ? wide_pass() - 1 : W - 1}); while (n > 0 && pass_size(n + 1) != n + 1) n--; hint_n = std::max(n, 0); std::copy(g, g + hint_n, hints); return hint_n; }
+    int hinted(int token, int* t) { const int n = std::exchange(hint_n, 0); if (n) { t[0] = token; std::copy(hints, hints + n, t + 1); pass(t, n + 1); launch(Head, n + 1); } return n; }
     int draft(int token, int size, int* out) {
-        size = guesses(size); if (size < 1) { if (resting) resting--; out[0] = eval(&token, 1, nullptr); return 1; }
-        int t[W]; guess(token, size, t); const double t1 = Model::secs(); q.memcpy(host_next, NEXT, (size + 1) * 4).wait_and_throw(); check_s += Model::secs() - t1;
-        int n = 0; while (n < size && host_next[n] == t[n + 1]) n++; settle(n + 1); rounds[n]++; learn(n); std::copy(host_next, host_next + n + 1, out); last_next = out[n]; return n + 1;
+        int t[W]; const int given_n = hinted(token, t); size = given_n ? given_n : guesses(size); if (size < 1) { if (resting) resting--; out[0] = eval(&token, 1, nullptr); return 1; }
+        if (!given_n) guess(token, size, t); const double t1 = Model::secs(); q.memcpy(host_next, NEXT, (size + 1) * 4).wait_and_throw(); check_s += Model::secs() - t1;
+        int n = 0; while (n < size && host_next[n] == t[n + 1]) n++; settle(n + 1); if (!given_n) { rounds[n]++; learn(n); } std::copy(host_next, host_next + n + 1, out); last_next = out[n]; return n + 1;
     }
     // The same in two steps, for a caller that picks tokens itself (sampling). propose() leaves the guesses in t[1..n] and returns n, with
     // the model's scores after each of t[0..n]. accept(k) then keeps t[0..k-1]. Picking each token from its scores and keeping a guess
     // only when it is the token picked gives exactly the distribution that plain sampling gives.
     int propose(int token, int size, int* t, const float** logits) {
-        if (pos + 1 > ctx) throw std::runtime_error("the context is full"); size = guesses(size);
-        if (size) guess(token, size, t); else { if (resting) resting--; t[0] = token; pass(t, 1); launch(Head, 1); } q.memcpy(host_logits, LOGIT, size_t(size + 1) * C::VOCAB * 4).wait_and_throw(); proposed = size + 1; *logits = host_logits; return size;
+        if (pos + 1 > ctx) throw std::runtime_error("the context is full"); by_hint = hinted(token, t); size = by_hint ? by_hint : guesses(size);
+        if (by_hint) {} else if (size) guess(token, size, t); else { if (resting) resting--; t[0] = token; pass(t, 1); launch(Head, 1); } q.memcpy(host_logits, LOGIT, size_t(size + 1) * C::VOCAB * 4).wait_and_throw(); proposed = size + 1; *logits = host_logits; return size;
     }
-    void accept(int n) { if (n < 1 || n > proposed) throw std::logic_error("nothing to accept"); if (proposed > 1) { rounds[n - 1]++; learn(n - 1); } proposed = 0; settle(n); }
+    void accept(int n) { if (n < 1 || n > proposed) throw std::logic_error("nothing to accept"); if (proposed > 1 && !by_hint) { rounds[n - 1]++; learn(n - 1); } proposed = 0; settle(n); }
     void ahead(const int* t, int n) { if constexpr (HYPER) if (grams) grams->ahead(t, n, past); }  // the prompt that is about to be read
     // Reads n prompt tokens (a multiple of 32, up to `batch`) and leaves no prediction. For a caller that wants to watch or stop a long read.
     void read(const int* t, int n) { if (!batch || n < 32 || n > batch || n % 32) throw std::logic_error("read: bad batch"); bulk(t, n); }

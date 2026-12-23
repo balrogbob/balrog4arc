@@ -33,13 +33,16 @@ template <class C> class Engine : public StrataEngine<C> {
         shared_at = 0; for (auto& x : P) share(x, n * CH); share(BT, n * H); share(QKV, n * 3 * CH); share(O, n * CH); input(CA, n, CH, true);
         shared_at = 0; share(P[0], n * H * QD); share(KF, n * ROW); share(GL, n * H); share(AO, n * CH); input(CA, n, CH, true); share(NO, s * H * NOPE); share(AS, s * H * ROW); share(LIST_, room); share(S_, room * H * 4); share(PW, room * H * 4); share(BL, s * H * LATENT);
         shared_at = 0; input(FX, n, E, true); share(LG, n * EXPERTS); share(SH, n * USED); share(IDS, n * USED); share(FG, n * LAT); share(FU, n * LAT); input(FA, n, LAT, true); share(SX, n * E); share(RT, n * E); this->share_experts(n);
-        shared_at = 0; share(WG, p * FF); share(WU, p * FF); input(WA, p, FF, true); this->share_all(); runtime(spare_block, size_t(LAYERS - LAYERS / 6) * (STATE + PAST));
+        shared_at = 0; share(WG, p * FF); share(WU, p * FF); input(WA, p, FF, true); this->share_all(); runtime(spare_block, size_t(LAYERS - LAYERS / 6) * (STATE + PAST)); runtime(kept, size_t(LAYERS) * KEPT);
     }
 
     // ---- One pass of N tokens (1 or a multiple of 16), of which n are real.
     void recur(Layer& l, int N, int n) {  // only the real tokens may change the state
-        using namespace ling; for (int j = 0; j < 5; j++) mat(l.p[j], AX, N, P[j]); half_mat(l.beta, PH, BT, H, E, N); lap("recurrent, in"); conv(q, N, P[0], P[1], P[2], l.conv_all, l.past, QKV); keep_past(q, n, P[0], P[1], P[2], l.past); rates(q, N, P[3], l.a, l.dt, BT); lap("recurrent, prepared"); scan(q, n, QKV, P[3], BT, l.state, O); lap("recurrent, state"); close(q, N, O, P[4], l.o_norm, CA); mat(l.out, CA, N, U); lap("recurrent, out");
+        using namespace ling; for (int j = 0; j < 5; j++) mat(l.p[j], AX, N, P[j]); half_mat(l.beta, PH, BT, H, E, N); lap("recurrent, in"); conv(q, N, P[0], P[1], P[2], l.conv_all, l.past, QKV); keep_past(q, n, P[0], P[1], P[2], l.past); rates(q, N, P[3], l.a, l.dt, BT); lap("recurrent, prepared"); if (n > 1 && n <= Base::W && this->tops > 1) { float* k = kept + size_t(&l - L.data()) * KEPT; q.memcpy(k, QKV, size_t(n) * 3 * CH * 4); q.memcpy(k + KEEP_F, P[3], size_t(n) * CH * 4); q.memcpy(k + KEEP_B, BT, size_t(n) * H * 4); for (int j = 0; j < 3; j++) q.memcpy(k + KEEP_P + size_t(j) * Base::W * CH, P[j], size_t(n) * CH * 4); } scan(q, n, QKV, P[3], BT, l.state, O); lap("recurrent, state"); close(q, N, O, P[4], l.o_norm, CA); mat(l.out, CA, N, U); lap("recurrent, out");
     }
+    // What the states' step took from a pass with guesses, by layer: when only some of its tokens stay, that step runs again with those, and nothing else.
+    static constexpr size_t KEEP_F = size_t(Base::W) * 3 * ling::CH, KEEP_B = KEEP_F + size_t(Base::W) * ling::CH, KEEP_P = KEEP_B + size_t(Base::W) * ling::H, KEPT = KEEP_P + size_t(Base::W) * 3 * ling::CH; float* kept = nullptr;
+    void redo(int n) override { unhold(); for (auto& l : L) if (!l.row) { const float* k = kept + size_t(&l - L.data()) * KEPT; const float* p = k + KEEP_P; const size_t s = size_t(Base::W) * ling::CH; ling::keep_past(q, n, p, p + s, p + 2 * s, l.past); ling::scan(q, n, k, k + KEEP_F, k + KEEP_B, l.state, O); } }
     void attend(Layer& l, int N, int p0) {
         const hy4::At places{Base::AT, 0};
         using namespace ling; const float scale = 0.07216878364870322f;  // 1 / sqrt(192)
@@ -55,7 +58,7 @@ template <class C> class Engine : public StrataEngine<C> {
             if (ex) { half_mat(l.router, PH, LG, EXPERTS, E, N); route(q, N, LG, l.bias, IDS, SH); auto chosen = q.memcpy(host_ids, IDS, size_t(n) * USED * 4); lap("router"); mat(l.wide, AX, N, FG); mat(l.up, AX, N, FU); { const float *a = FG, *b = FU; quant<LAT>(N, FA, [=](const sycl::sub_group& sg, size_t i) { return glu(blk1(sg, a + i), blk1(sg, b + i), lim); }); } mat(l.down, FA, N, SX); lap("shared expert");
                 const float limit = l.limit; run_experts(il - FIRST, N, n, FX, chosen, limit, true, [&](int J, int T, uint8_t* const* e, const int* t) { ling::act(q, J, T, e, t, Y1, limit, SA); }); collect(q, N, Y2, WHERE, SH, RT); add(q, N, X, RT, SX); lap("experts together"); }
             else { for (int a = 0; a < N; a += PART) { const int m = std::min(PART, N - a); mat(l.wide, part(AX, a, E), m, WG); mat(l.up, part(AX, a, E), m, WU); const float *x = WG, *y = WU; quant<FF>(m, WA, [=](const sycl::sub_group& sg, size_t i) { return silu(blk1(sg, x + i)) * blk1(sg, y + i); }); mat(l.down, WA, m, U + size_t(a) * E); } add(q, N, X, U, nullptr); lap("dense"); } if (after) after('m', il); }
-        if (out) { ling::read(q, 1, X + size_t(n - 1) * E, head_norm, AX, {}, nullptr); mat(head, AX, 1, LOGIT); argmax(q, LOGIT, C::VOCAB, TMP, NEXT); lap("head"); }
+        if (out) { const int m = this->tops, k = m > 1 ? 16 : 1; ling::read(q, k, X + size_t(n - m) * E, head_norm, AX, {}, nullptr); mat(head, AX, k, LOGIT); for (int i = 0; i < m; i++) argmax(q, LOGIT + size_t(i) * C::VOCAB, C::VOCAB, TMP, NEXT + i); lap("head"); }
     }
 
     // The recurrent states; the attention's rows only in whole checkpoints.
