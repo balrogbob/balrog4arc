@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import omni, options, pictures, workspace
+import omni, options, pictures, tunnel, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -155,7 +155,7 @@ class Engine:
         self.info, self.status, self.live = {}, {}, {}
         self.ids, self.log = iter(range(1, 1 << 62)), collections.deque(maxlen=200)
         self.write_total, self.read_rate = 0, 0.0  # tokens written so far; speed of the latest batch read
-        self.started, self.template, self.ink, self.efforts, self.mistral = 0.0, None, False, False, False
+        self.started, self.template, self.ink, self.efforts, self.mistral, self.tags = 0.0, None, False, False, False, None
         self.resume = 0.0  # load the conversations saved since this time when it starts next
         self.late = None  # a process that was stopped for loading too long
         self.paced = 0  # the pause it was told to make after every step, in ms
@@ -261,7 +261,7 @@ class Engine:
                 m["name"], source = bytes.fromhex(m["name"]).decode("utf8", "replace"), bytes.fromhex(m.pop("template")).decode("utf8")
                 try:
                     if self.args.template: source = pathlib.Path(self.args.template).read_text("utf8")
-                    self.template, self.ink, self.info, self.efforts, self.mistral = compile_template(source), INK in source, m, "('xhigh', 'high', 'low', 'off')" in source, "[MODEL_SETTINGS]" in source
+                    self.template, self.ink, self.info, self.efforts, self.mistral, self.tags = compile_template(source), INK in source, m, "('xhigh', 'high', 'low', 'off')" in source, "[MODEL_SETTINGS]" in source, ":opensource" if "':opensource'" in source else "" if "<arg_key>" in source and "<|role_end|>" in source else None  # Hy4, Ling
                     with self.lock:
                         if self.state == "loading": self.state = "ready"
                 except jinja2.TemplateError as x:
@@ -539,7 +539,7 @@ def compile_template(source):
 def plain(v, mistral=False):
     """Control tokens inside a message must reach the model as ordinary text, or a file that mentions one would end the turn.
     U+F8FF marks them; the tokenizer removes it. Mistral's look like [INST], </s> or <SPECIAL_20>."""
-    if isinstance(v, str): return re.sub(r"\[(?=/?[A-Z])|<(?=/?[A-Za-z])", lambda m: m[0] + "\uf8ff", v.replace("\uf8ff", "")) if mistral else v.replace("\uf8ff", "").replace("<|", "<\uf8ff|")
+    if isinstance(v, str): return re.sub(r"\[(?=/?[A-Z])|<(?=/?[A-Za-z])", lambda m: m[0] + "\uf8ff", v.replace("\uf8ff", "")) if mistral else re.sub(r"<(?=[|\uff5c]|/?role>)", "<\uf8ff", v.replace("\uf8ff", ""))
     if isinstance(v, list): return [plain(x, mistral) for x in v]
     if isinstance(v, dict): return {plain(k, mistral): plain(x, mistral) for k, x in v.items()}
     return v
@@ -674,6 +674,8 @@ class Parser:
     """Splits the model's text into thinking, content and tool calls as it arrives. feed() returns (kind, value) pairs."""
     CALL, THINK_CALL, END = "<tool_call>", "<tool_call>\n<function=", re.compile(r"</function>\s*</tool_call>")
 
+    CLOSE, DROP = "</think>", ()  # DROP: tags that only wrap others
+
     def __init__(self, thinking, tools, stops):
         self.state, self.buf, self.stops, self.stopped, self.begun, self.calls = "think" if thinking else "text", "", [s for s in stops if s], False, False, 0
         self.schemas = {t["function"]["name"]: (t["function"].get("parameters") or {}).get("properties") or {} for t in tools}
@@ -700,14 +702,16 @@ class Parser:
                 else: self.emit(out, raw)
                 if not self.buf: break
                 continue
-            tags = [("</think>", "text")] if self.state == "think" else [(s, "stop") for s in self.stops]
+            tags = [(self.CLOSE, "text")] if self.state == "think" else [(s, "stop") for s in self.stops]
             if self.schemas: tags.append((self.THINK_CALL if self.state == "think" else self.CALL, "call"))
+            if self.schemas: tags += [(t, "drop") for t in self.DROP]
             hit = min(((i, -len(t), t, to) for t, to in tags if (i := self.buf.find(t)) >= 0), default=None)
             if hit:
                 i, _, tag, to = hit
                 self.emit(out, self.buf[:i] if to == "stop" else self.buf[:i].rstrip())
                 self.buf = self.buf[i if to == "call" else i + len(tag):]
                 if to == "stop": self.stopped = True
+                elif to == "drop": continue
                 else: self.state, self.begun = to, False
                 continue
             if last:
@@ -729,6 +733,25 @@ class Parser:
         name, body = m[1].strip(), m[2][:m[2].rindex("</function>")]
         props = self.schemas.get(name, {})
         args = {k.strip(): typed(v, props.get(k.strip())) for k, v in re.findall(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>\s*(?=<parameter=|$)", body, re.S)}
+        return {"index": self.calls, "id": "call_" + uuid.uuid4().hex[:24], "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+
+
+class ArgParser(Parser):
+    """The same for Ling and Hy4: <tool_call>name, then <arg_key>..</arg_key><arg_value>..</arg_value> for each argument. Hy4 adds :opensource to every tag."""
+
+    def __init__(self, thinking, tools, stops, tail=""):
+        super().__init__(thinking, tools, stops)
+        self.CALL = self.THINK_CALL = f"<tool_call{tail}>"
+        self.CLOSE, self.END, self.DROP = f"</think{tail}>", re.compile(f"</tool_call{tail}>"), (f"<tool_calls{tail}>", f"</tool_calls{tail}>") if tail else ()
+        self.ARG = re.compile(rf"<arg_key{tail}>(.*?)</arg_key{tail}>\s*<arg_value{tail}>(.*?)</arg_value{tail}>", re.S)
+
+    def call(self, raw, complete):
+        if not complete: return None
+        body = raw[len(self.CALL):raw.rindex("</tool_call")]
+        name = re.split(r"<arg_key", body, maxsplit=1)[0].strip()
+        if not name or "<" in name: return None
+        props = self.schemas.get(name, {})
+        args = {k.strip(): typed(v, props.get(k.strip())) for k, v in self.ARG.findall(body)}
         return {"index": self.calls, "id": "call_" + uuid.uuid4().hex[:24], "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
 
 
@@ -830,6 +853,7 @@ class App:
         self.args, self.engines, self.records, self.sensors = args, [Guest(m) if m.guest else Engine(m) for m in models], collections.deque(maxlen=100), Sensors()
         self.leaving = None  # "restart" or "shutdown", once asked for
         self.cpu = Cpu()
+        self.tunnel, self.guard = None, tunnel.Guard()
         self.engine = self.engines[0]  # the one used last
         self.pause = 0.0
         self.samples, self.waiting, self.turn = collections.deque(maxlen=900), collections.deque(), threading.Condition()
@@ -1144,6 +1168,7 @@ class App:
         more = {"preserve_thinking": True} if kw.get("preserve_thinking") else {}
         if e.ink: more["reasoning_effort"] = b.get("reasoning_effort") if think and b.get("reasoning_effort") in ("minimal", "low", "medium", "high", "xhigh", "max") else 0.9 if think else "none"
         if e.efforts and think and (much := {"low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh"}.get(str(b.get("reasoning_effort")))): more["reasoning_effort"] = much  # Qwen4
+        if e.tags: more["reasoning_effort"] = "no_think" if not think else "max" if b.get("reasoning_effort") in ("xhigh", "max") else "high"  # Hy4
         if e.mistral: more |= {"bos_token": "<s>", "eos_token": "</s>", "reasoning_effort": {"minimal": "low", "low": "low", "xhigh": "max", "max": "max"}.get(str(b.get("reasoning_effort")), "high") if think else "low"}
         see = Media(e, self.omni, check)
         if isinstance(e, Guest):  # llama-server has the template. It wants the arguments of tool calls as text
@@ -1154,6 +1179,7 @@ class App:
             return {"messages": told, "stop": self.stops(b), "chat_template_kwargs": {"enable_thinking": bool(think)}} | ({"tools": tools} if tools else {}), bool(think), tools, []
         try: text = e.template.render(messages=plain(clean_messages(b.get("messages"), see), e.mistral), tools=plain(tools, e.mistral) or None, add_generation_prompt=True, enable_thinking=bool(think), **more)
         except jinja2.TemplateError as x: raise ApiError(400, f"the chat template rejected these messages: {x}")
+        if e.tags == "": text = text.replace("<|image_pad|><|vision_end|>", "<|image_pad|><|vision_end|>\n")  # Ling's own processor does this
         if e.ink and not think and not tools: text += InkParser.OPEN  # it thinks even at effort 0, unless its text has already begun
         if e.mistral and not think: text += "[THINK][/THINK]"  # its lowest effort still thinks
         return text, bool(think), tools, see.images
@@ -1162,7 +1188,7 @@ class App:
 class Handler(BaseHTTPRequestHandler):
     protocol_version, server_version, sys_version = "HTTP/1.1", "balrog4arc", ""
     app: App = None
-    streaming = False
+    streaming = outside = False
 
     def log_message(self, *a): pass
 
@@ -1177,12 +1203,22 @@ class Handler(BaseHTTPRequestHandler):
         """Keeps other web sites open in the same browser away from the server."""
         a, host = self.app.args, self.headers.get("Host", "")
         local = {"127.0.0.1", "localhost", "::1"}
-        if a.host in local and urlsplit("//" + host).hostname not in local: raise ApiError(403, "unexpected Host header")
+        out = self.app.tunnel.about() if self.app.tunnel else None
+        self.outside = bool(out) and tunnel.through(self.headers, host, out)
+        if self.outside:
+            if host.lower() != out["host"]: raise ApiError(403, "unexpected Host header")
+        elif a.host in local and urlsplit("//" + host).hostname not in local: raise ApiError(403, "unexpected Host header")
         origin = self.headers.get("Origin")
         if origin and urlsplit(origin).netloc != host: raise ApiError(403, "requests from other web sites are not allowed")
         if a.api_key and path.startswith(("/v1/", "/api/", "/chat/", "/completions", "/models")):
             given = self.headers.get("Authorization", "").removeprefix("Bearer ")
-            if not hmac.compare_digest(given.encode(), a.api_key.encode()): raise ApiError(401, "wrong or missing API key", "invalid_api_key")
+            who = self.headers.get("Cf-Connecting-Ip", "") if self.outside else None
+            right = hmac.compare_digest(given.encode("utf8", "replace"), a.api_key.encode())
+            if self.outside and self.app.guard.full(who): raise ApiError(429, "too many wrong API keys: wait a minute", "rate_limited")
+            if not right:
+                if self.outside and given: self.app.guard.miss(who)
+                raise ApiError(401, "wrong or missing API key", "invalid_api_key")
+        if self.outside and path.startswith("/api/tools/"): raise ApiError(403, "the workspace cannot be used through the tunnel")
 
     def gone(self):
         try: return bool(select.select([self.connection], [], [], 0)[0]) and self.connection.recv(1, socket.MSG_PEEK) == b""
@@ -1225,14 +1261,14 @@ class Handler(BaseHTTPRequestHandler):
             row = lambda o, name: {"id": name, "object": "model", "created": int(o.started), "owned_by": "balrog4arc", "state": "loaded" if o.state == "ready" else "not-loaded", "context_length": o.args.context, "max_model_len": o.args.context,
                                    "meta": {"n_ctx": o.args.context, "n_ctx_train": o.info.get("trained_context")}}
             return self.reply(200, {"object": "list", "data": [row(o, name) for o in app.engines for name in (o.name, o.name + QUIET)]})
-        if path == "/api/tools": return self.reply(200, self.app.space.about() if self.app.space else {"folder": None, "tools": [], "system": ""})
+        if path == "/api/tools": return self.reply(200, self.app.space.about() if self.app.space and not self.outside else {"folder": None, "tools": [], "system": ""})
         if path == "/api/model": return self.reply(200, self.about(app.pick(next(iter(parse_qs(urlsplit(self.path).query).get("model", [])), ""))))
         if path == "/api/state":
             m = re.search(r"(?:^|&)since=([0-9.]{1,20})(?:&|$)", urlsplit(self.path).query)
             since = float(m[1]) if m and m[1].count(".") < 2 and m[1] != "." else 0
             rows = [{k: v for k, v in r.items() if k not in ("input", "output")} for r in reversed(list(app.records))]
             return self.reply(200, {"now": time.time(), "model": e.name, "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
-                                    "kv": "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.space.root) if app.space else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "leaving": bool(app.leaving), "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
+                                    "kv": "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.space.root) if app.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
         if path.startswith("/api/requests/"):
             for r in list(app.records):
                 if r["id"] == path.rsplit("/", 1)[1]: return self.reply(200, r)
@@ -1391,7 +1427,7 @@ class Handler(BaseHTTPRequestHandler):
         app.records.append(rec)
         base = {"id": rid, "object": "chat.completion.chunk" if chat and stream else "chat.completion" if chat else "text_completion", "created": int(time.time()), "model": e.name}
         guest = isinstance(e, Guest)
-        parse = lambda: Sorted() if guest else InkParser(tools, stops, not chat, chat and not think and not tools) if e.ink else MistralParser(tools, stops) if e.mistral else Parser(think, tools, stops)
+        parse = lambda: Sorted() if guest else InkParser(tools, stops, not chat, chat and not think and not tools) if e.ink else MistralParser(tools, stops) if e.mistral else ArgParser(think, tools, stops, e.tags) if e.tags is not None else Parser(think, tools, stops)
         parser, said = parse(), {"reasoning": [], "content": [], "call": []}
         opt, end, finish = b.get("stream_options") or {}, None, "stop"
 
@@ -1528,6 +1564,9 @@ def main():
     o("--port", type=int, default=8484)
     o("--host", default="127.0.0.1", help="another address opens the server to the network, and then needs --api-key")
     o("--api-key", default=os.environ.get("BALROG_API_KEY"), help="also read from BALROG_API_KEY")
+    o("--tunnel", action="store_true", help="make the server reachable from the internet through a Cloudflare tunnel; needs --api-key and Cloudflare's program cloudflared. Without more, the address is a new random one at each start and replies are not streamed. With a tunnel's token in CLOUDFLARE_TUNNEL_TOKEN, and --tunnel-host, it is your own")
+    o("--tunnel-host", metavar="NAME", help="the public name of your own tunnel, such as chat.example.com")
+    o("--cloudflared", metavar="PROGRAM", default=os.environ.get("CLOUDFLARED") or None, help="where cloudflared is, if it is not on the PATH (also read from CLOUDFLARED)")
     o("-c", "--context", type=int, default=131072, help="tokens of context (default 131072)")
     o("--mtp", help="GGUF with the MTP layer or a DFlash2 drafter")
     o("--loop", help="Qwen4: its Loop adapter (Qwen4-35B-A3B-Loop.safetensors); the core layers run again on a second pass")
@@ -1563,6 +1602,12 @@ def main():
     a = a.parse_args()
     for f in (sys.stdout, sys.stderr): f.reconfigure(encoding="utf8", errors="replace")
     if a.host not in ("127.0.0.1", "localhost", "::1") and not a.api_key: sys.exit("--host opens the server to the network: set an --api-key too")
+    if a.tunnel_host and not a.tunnel: sys.exit("--tunnel-host needs --tunnel")
+    token = os.environ.pop("CLOUDFLARE_TUNNEL_TOKEN", "").strip()  # not handed on to the engines
+    if a.tunnel:
+        try: tunnel.check(a.api_key, a.tunnel_host, token or ("kept" if os.environ.get("BALROG_CHILD") and a.tunnel_host else ""))
+        except tunnel.TunnelError as x: sys.exit(str(x))
+        if not (cloudflared := tunnel.program(a.cloudflared)): sys.exit(f"cannot find {a.cloudflared or 'cloudflared'}. --tunnel needs Cloudflare's program: https://github.com/cloudflare/cloudflared/releases")
     if bool(a.model) == bool(a.models): sys.exit("give one model file, or --models with a list")
     if a.keep_gib is None: a.keep_gib = 8
     listed = read_models(a) if a.models else [a]
@@ -1582,6 +1627,9 @@ def main():
     journal.open(ROOT / "cache" / f"server-{a.port}.log")
     journal("server started,", len(app.engines), "models")
     app.web = web
+    if a.tunnel:
+        note = ROOT / "cache" / f"tunnel-{a.port}.json"  # over a restart the first server keeps the tunnel up, so that its address stays
+        app.tunnel = tunnel.Kept(note) if os.environ.get("BALROG_CHILD") else tunnel.Tunnel(cloudflared, f"{'127.0.0.1' if a.host in ('0.0.0.0', 'localhost') else a.host}:{a.port}", note, a.tunnel_host, token or None)
     if last := next((e for e in app.engines if e.name == again.get("model") and time.time() - again.get("time", 0) < 900), None): app.engine, last.resume = last, again.get("since", 0)
     app.load(app.engine)
     print(f"balrog4arc: http://{a.host}:{a.port}  (API: http://{a.host}:{a.port}/v1)", flush=True)
@@ -1601,10 +1649,11 @@ def main():
         web.drop()
     if app.leaving == "restart":
         if os.environ.get("BALROG_CHILD"): sys.exit(AGAIN)
-        watch()
+        watch(app.tunnel)
+    if app.tunnel: app.tunnel.close()
 
 
-def watch():
+def watch(kept=None):
     """Runs the server again as a child, as often as it asks for that, so that the window and the start file it came from stay the same."""
     c, code = [sys.executable, *sys.orig_argv[1:], "--no-open"], AGAIN
     while code == AGAIN:
@@ -1612,6 +1661,7 @@ def watch():
         while True:
             try: code = p.wait(); break
             except KeyboardInterrupt: pass  # the child got it, too, and is saving
+    if kept: kept.close()
     sys.stdout.flush()
     os._exit(code)
 

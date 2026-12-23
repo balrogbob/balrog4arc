@@ -1,4 +1,4 @@
-// Byte-level BPE with the splitting rules of "qwen35" ("qwen4" is the same), GPT-4o ("inkling2") or Mistral ("tekken-num3"), from the vocabulary inside the GGUF.
+// Byte-level BPE with the splitting rules of "qwen35" ("qwen4" is the same), GPT-4o ("inkling2"), Mistral ("tekken-num3"), Hy4 or Ling, from the vocabulary inside the GGUF.
 #pragma once
 #include "gguf.hpp"
 #include "unicode_ranges.hpp"
@@ -43,6 +43,42 @@ class Tokenizer {
             if (e == i) { size_t k = i, last = 0; while (k < n && S(c[k])) { if (c[k] == 13 || c[k] == 10) last = k + 1; k++; } e = last ? last : k == n || k - i == 1 ? k : k - 1; }
             if (e == i) e = i + 1; out.push_back(s.substr(at[i], at[e] - at[i])); i = e; }
         return out; }
+    // Hy4: digits in threes, runs of Chinese and Japanese, and in what lies between them words, signs with the Latin word after them, and white space.
+    static bool sign(uint32_t c) { return in(kSign, c); }
+    static std::vector<std::string> split_hy4(const std::string& s) {
+        std::vector<uint32_t> c; std::vector<size_t> at; decode(s, c, at); const size_t n = c.size(); std::vector<std::string> out; auto put = [&](size_t a, size_t b) { if (b > a) out.push_back(s.substr(at[a], at[b] - at[a])); }; auto az = [&](size_t i, size_t e) { return i < e && (c[i] | 32) >= 'a' && (c[i] | 32) <= 'z'; }; auto nl = [&](size_t i) { return c[i] == 13 || c[i] == 10; };
+        auto part = [&](size_t i, size_t e) { size_t gap = i; while (i < e) { size_t k = i;
+                if (c[i] < 128 && sign(c[i]) && az(i + 1, e)) { k = i + 1; while (az(k, e)) k++; }
+                if (k == i) { size_t a = !nl(i) && !L(c[i]) && !sign(c[i]) && i + 1 < e && (L(c[i + 1]) || M(c[i + 1])) ? i + 1 : i; while (a < e && (L(c[a]) || M(c[a]))) a++; k = a; }
+                if (k == i) { size_t a = c[i] == ' ' && i + 1 < e && sign(c[i + 1]) ? i + 1 : i; if (sign(c[a])) { while (a < e && sign(c[a])) a++; while (a < e && nl(a)) a++; k = a; } }
+                if (k == i && S(c[i])) { size_t a = i, last = 0; while (a < e && S(c[a])) { if (nl(a)) last = a + 1; a++; } k = last ? last : a == e || a - i == 1 ? a : a - 1; }
+                if (k == i) { i++; continue; } put(gap, i); put(i, k); gap = i = k; } put(gap, e); };  // what no rule takes stays together
+        auto cjk = [&](uint32_t x) { return (x >= 0x4E00 && x <= 0x9FA5) || (x >= 0x3040 && x <= 0x30FF); };
+        for (size_t i = 0; i < n;) { size_t k = i; if (N(c[i])) { while (k < n && k < i + 3 && N(c[k])) k++; put(i, k); } else { const bool j = cjk(c[i]); while (k < n && !N(c[k]) && cjk(c[k]) == j) k++; part(i, k); } i = k; }
+        return out; }
+    // Ling: as Qwen, but marks count as signs, and digits stand alone.
+    static std::vector<std::string> split_ling(const std::string& s) {
+        std::vector<uint32_t> c; std::vector<size_t> at; decode(s, c, at); const size_t n = c.size(); std::vector<std::string> out; auto low = [&](size_t i) { return i < n && c[i] < 128 ? c[i] | 32 : 0u; }; auto sym = [&](size_t k) { return k < n && !S(c[k]) && !L(c[k]) && !N(c[k]); };
+        for (size_t i = 0; i < n;) { size_t e = i;
+            if (c[i] == '\'') { const uint32_t a = low(i + 1), b = low(i + 2); if (a == 's' || a == 'd' || a == 'm' || a == 't') e = i + 2; else if ((a == 'l' && b == 'l') || (a == 'v' && b == 'e') || (a == 'r' && b == 'e')) e = i + 3; }
+            if (e == i) { size_t k = c[i] != 13 && c[i] != 10 && !L(c[i]) && !N(c[i]) ? i + 1 : i; if (k < n && L(c[k])) { while (k < n && L(c[k])) k++; e = k; } }
+            if (e == i && N(c[i])) e = i + 1;
+            if (e == i) { size_t k = c[i] == ' ' && sym(i + 1) ? i + 1 : i; if (sym(k)) { while (sym(k)) k++; while (k < n && (c[k] == 13 || c[k] == 10)) k++; e = k; } }
+            if (e == i) { size_t k = i, last = 0; while (k < n && S(c[k])) { if (c[k] == 13 || c[k] == 10) last = k + 1; k++; } e = last ? last : k == n || k - i == 1 ? k : k - 1; }
+            if (e == i) e = i + 1; out.push_back(s.substr(at[i], at[e] - at[i])); i = e; }
+        return out; }
+    // Letters with marks as single characters where Unicode has them (NFC). Windows does it; bytes that are not valid text stay as they are.
+    static std::string composed(const std::string& s) {
+#ifdef _WIN32
+        bool plain = true; for (unsigned char b : s) plain &= b < 0xCC; if (plain) return s;
+        using Fn = int(WINAPI*)(int, const wchar_t*, int, wchar_t*, int); static const auto fn = [] { HMODULE m = GetModuleHandleA("kernel32.dll"); auto* f = m ? GetProcAddress(m, "NormalizeString") : nullptr; if (!f) { m = LoadLibraryExA("normaliz.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32); f = m ? GetProcAddress(m, "NormalizeString") : nullptr; } return reinterpret_cast<Fn>(reinterpret_cast<void*>(f)); }(); if (!fn || s.size() > 1u << 28) return s;
+        const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), int(s.size()), nullptr, 0); if (n <= 0) return s; std::wstring w(size_t(n), 0); MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), n); std::wstring o(size_t(n) * 3 + 16, 0); const int m = fn(1, w.data(), n, o.data(), int(o.size())); if (m <= 0) return s;
+        const int b = WideCharToMultiByte(CP_UTF8, 0, o.data(), m, nullptr, 0, nullptr, nullptr); std::string r(size_t(b), 0); WideCharToMultiByte(CP_UTF8, 0, o.data(), m, r.data(), b, nullptr, nullptr); return r;
+#else
+        return s;
+#endif
+    }
+    bool hy4_ = false, ling_ = false;
     bool gpt4o_ = false, tekken_ = false, whole_ = false;  // also: a piece that is a token as a whole is never taken apart
     static std::vector<std::string> split(const std::string& s) {
         std::vector<uint32_t> c; std::vector<size_t> at; decode(s, c, at); const size_t n = c.size(); std::vector<std::string> out; auto low = [&](size_t i) { return i < n ? (c[i] | 32) : 0u; };
@@ -68,7 +104,7 @@ class Tokenizer {
 public:
     int eos = -1; std::string chat_template;
     explicit Tokenizer(const Gguf& g) {
-        auto it = g.strs.find("tokenizer.ggml.pre"); if (it == g.strs.end() || (it->second != "qwen35" && it->second != "qwen4" && it->second != "inkling2" && it->second != "tekken-num3")) throw std::runtime_error("unsupported tokenizer"); gpt4o_ = it->second == "inkling2"; tekken_ = it->second == "tekken-num3"; whole_ = it->second != "qwen35";
+        auto it = g.strs.find("tokenizer.ggml.pre"); if (it == g.strs.end() || (it->second != "qwen35" && it->second != "qwen4" && it->second != "inkling2" && it->second != "tekken-num3" && it->second != "hy_v4_flash" && it->second.rfind("bailing", 0) != 0)) throw std::runtime_error("unsupported tokenizer"); hy4_ = it->second == "hy_v4_flash"; ling_ = it->second.rfind("bailing", 0) == 0; gpt4o_ = it->second == "inkling2"; tekken_ = it->second == "tekken-num3"; whole_ = it->second != "qwen35" && !hy4_ && !ling_;
         text_ = g.str_arrays.at("tokenizer.ggml.tokens"); type_ = g.int_arrays.at("tokenizer.ggml.token_type"); auto& mr = g.str_arrays.at("tokenizer.ggml.merges"); for (size_t i = 0; i < mr.size(); i++) rank_.emplace(mr[i], int(i));
         for (size_t i = 0; i < text_.size(); i++) { id_.emplace(text_[i], int(i)); if (type_[i] == 3 || type_[i] == 4) special_.push_back({text_[i], int(i)}); } std::sort(special_.begin(), special_.end(), [](auto& a, auto& b) { return a.first.size() > b.first.size(); });
         int extra = 0; for (int b = 0; b < 256; b++) { uint32_t c = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174 ? uint32_t(b) : 256u + extra++; byte_[b] = utf8(c); unbyte_[c] = uint8_t(b); }
@@ -78,15 +114,15 @@ public:
     static constexpr const char* kPlain = "\xEF\xA3\xBF";  // U+F8FF, which is removed
     std::vector<int> encode(const std::string& s) const {
         std::vector<int> out; size_t from = 0; bool first[256] = {}; for (auto& sp : special_) if (!sp.first.empty()) first[uint8_t(sp.first[0])] = true;
-        auto text = [&](size_t a, size_t b) { std::string p = s.substr(a, b - a); for (size_t i; (i = p.find(kPlain)) != std::string::npos;) p.erase(i, 3); for (auto& x : tekken_ ? split_tekken(p) : gpt4o_ ? split4o(p) : split(p)) bpe(x, out); };
+        auto text = [&](size_t a, size_t b) { std::string p = s.substr(a, b - a); for (size_t i; (i = p.find(kPlain)) != std::string::npos;) p.erase(i, 3); if (ling_) p = composed(p); for (auto& x : hy4_ ? split_hy4(p) : ling_ ? split_ling(p) : tekken_ ? split_tekken(p) : gpt4o_ ? split4o(p) : split(p)) bpe(x, out); };
         for (size_t i = 0; i < s.size();) { const std::pair<std::string, int>* hit = nullptr; if (first[uint8_t(s[i])]) for (auto& sp : special_) if (!sp.first.empty() && s.compare(i, sp.first.size(), sp.first) == 0) { hit = &sp; break; }  // longest first
             if (!hit) { i++; continue; } if (i > from) text(from, i); out.push_back(hit->second); from = i += hit->first.size(); }
         if (from < s.size()) text(from, s.size()); return out; }
     int find(const std::string& name) const { auto it = id_.find(name); return it == id_.end() ? -1 : it->second; }
     std::string decode(int id) const {
-        if (id < 0 || id >= int(text_.size())) return ""; if (type_[id] == 3 && text_[id].rfind("<|", 0) == 0) return ""; if (type_[id] == 3 || type_[id] == 4) return text_[id];  /* Qwen4 counts <think> and <tool_call> as control tokens */ std::vector<uint32_t> c; std::vector<size_t> at; decode(text_[id], c, at); std::string s; for (uint32_t x : c) { auto it = unbyte_.find(x); if (it != unbyte_.end()) s += char(it->second); } return s; }
+        if (id < 0 || id >= int(text_.size())) return ""; if (type_[id] == 3 && (text_[id].rfind("<|", 0) == 0 || text_[id].rfind("<\xEF\xBD\x9C", 0) == 0)) return ""; if (type_[id] == 3 || type_[id] == 4) return text_[id];  /* Qwen4 counts <think> and <tool_call> as control tokens */ std::vector<uint32_t> c; std::vector<size_t> at; decode(text_[id], c, at); std::string s; for (uint32_t x : c) { auto it = unbyte_.find(x); if (it != unbyte_.end()) s += char(it->second); } return s; }
     // For the server: with Inkling and Mistral, control tokens tell thinking, text and tool calls apart. They come out as their names after a U+F8FF, which plain text never has.
     std::string decode_marked(int id) const { return id >= 0 && id < int(text_.size()) && type_[id] == 3 && (tekken_ || find("<|content_invoke_tool_json|>") >= 0) ? "\xEF\xA3\xBF" + text_[id] : decode(id); }
-    bool is_end(int id) const { if (id == eos) return true; if (id < 0 || id >= int(text_.size())) return false; auto& t = text_[id]; return t == "<|im_end|>" || t == "<|endoftext|>"; }
+    bool is_end(int id) const { if (id == eos) return true; if (id < 0 || id >= int(text_.size())) return false; auto& t = text_[id]; return t == "<|im_end|>" || t == "<|endoftext|>" || (hy4_ && t == "<\xEF\xBD\x9Chy_end:opensource\xEF\xBD\x9C>") || (ling_ && t == "<|role_end|>"); }
 };
 } // namespace b4a

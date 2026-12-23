@@ -4,7 +4,26 @@ the network must not be able to choose which files are opened or which program i
 import argparse, json, os, pathlib, struct, threading
 
 KV = {"int8": "int8 (most exact)", "int8/int4": "int8/int4", "int4": "int4 (half the size)", "tq4": "tq4 (TurboQuant, half the size)", "tq4/tq3": "tq4/tq3", "tq3": "tq3", "tq4/tq2": "tq4/tq2", "tq3/tq2": "tq3/tq2", "tq2": "tq2 (smallest, least exact)"}
-FIXED = ("nemochonk", "inkling")  # these engines keep the whole cache in VRAM, as int8
+FIXED = ("nemochonk", "inkling", "hy_v4", "bailing")  # these engines keep the whole cache in VRAM, in one format
+
+
+def strata(f):
+    """The same for a .strata file, whose header is JSON packed with Zstandard, which Python reads from version 3.14 on."""
+    try: from compression import zstd
+    except ImportError: return {}
+    f.seek(0)
+    b = f.read(4096)
+    at = next((x for x in (16, 32) if [struct.unpack_from("<I", b, x + 64 * i + 48)[0] for i in range(5)] == [0, 1, 2, 3, 4]), None)  # the table of sections
+    if at is None: return {}
+    offset, size = struct.unpack_from("<QQ", b, at)
+    if size > 1 << 28: return {}
+    f.seek(offset)
+    m = f.read(size)
+    try: c = json.loads(zstd.decompress(m) if m[:4] == b"\x28\xb5\x2f\xfd" else m.rstrip(b"\0"))["config"]
+    except (zstd.ZstdError, ValueError, TypeError): return {}
+    c = c.get("text_config") or c
+    arch = str(c.get("model_type", ""))
+    return {"general.architecture": arch, arch + ".context_length": c.get("max_position_embeddings")}
 
 
 def head(path):
@@ -22,7 +41,9 @@ def head(path):
                     for _ in range(n): value(kind)
                 else: f.seek(n * struct.calcsize(size[kind]), 1)
                 return None
-            if f.read(4) != b"GGUF": return {}
+            magic = f.read(4)
+            if magic == b"STRA": return strata(f)
+            if magic != b"GGUF": return {}
             get("I"), get("Q")
             out = {}
             for _ in range(get("Q")):

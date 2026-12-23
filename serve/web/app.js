@@ -266,6 +266,11 @@ function plot(c) {
   c.svg.replaceChildren(...out);
 }
 const bar = (id, part) => { $(id).firstElementChild.style.width = Math.max(0, Math.min(1, part || 0)) * 100 + "%"; };
+function showTunnel(t) {
+  for (const id of ["c-out-t", "c-out-d"]) $(id).hidden = !t; if (!t) return;
+  $("c-out").textContent = t.host ? "https://" + t.host + "/v1" : ""; $("c-out-note").textContent = t.state === "ready" ? (t.streams ? "" : "New address at each start. Replies arrive whole.") : t.state === "failed" ? "The tunnel did not start." : "Connecting…";
+}
+
 function monitor() {
   const s = state, st = s.status, r = s.requests.find(q => q.state === "reading" || q.state === "writing"), cur = s.samples.length ? s.samples[s.samples.length - 1] : samples[samples.length - 1] || {};
   $("m-model").textContent = s.model; $("m-sub").textContent = [num(s.context) + " tokens of context", s.kv + " cache", s.draft ? "drafting " + s.draft + (s.draft > 1 ? " tokens" : " token") : "no drafting"].join(", ");
@@ -299,7 +304,7 @@ function monitor() {
     else { td(num(q.prompt), "n"); td(num(q.cached), "n"); td(num(t.prompt_per_second), "n"); td(t.first_token_ms ? secs(t.first_token_ms / 1000) : "–", "n"); td(num(q.made), "n"); td(one(t.predicted_per_second), "n"); td(secs(live ? s.now - q.t : q.took), "n"); }
     const b = el("button", "btn small", "View"), last_ = el("td"); b.dataset.id = q.id; b.onclick = () => look(q.id); last_.append(b); tr.append(last_); return tr;
   })); if (focus) document.querySelector(`[data-id="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
-  $("m-omni").textContent = s.omni ? "Omni model: " + ({ idle: "not started, it starts when it is needed", cpu: "ready on the CPU", gpu: "ready on the GPU" })[s.omni] : ""; $("c-url").textContent = location.origin + "/v1"; $("c-model").textContent = s.models.map(m => m.id).join(", ");
+  $("m-omni").textContent = s.omni ? "Omni model: " + ({ idle: "not started, it starts when it is needed", cpu: "ready on the CPU", gpu: "ready on the GPU" })[s.omni] : ""; $("c-url").textContent = location.origin + "/v1"; showTunnel(s.tunnel); $("c-model").textContent = s.models.map(m => m.id).join(", ");
 }
 async function look(id) { seen = id; try { detail = await api("/api/requests/" + encodeURIComponent(id)); } catch (e) { notice(e.message); return; } showDetail(); $("r-detail").scrollIntoView({ block: "nearest" }); }
 function showDetail() { $("r-detail").hidden = !detail; if (!detail) return; $("d-title").textContent = new Date(detail.t * 1000).toLocaleTimeString() + "  " + detail.path + "  " + detail.model; $("d-in").setAttribute("aria-pressed", pane === "input"); $("d-out").setAttribute("aria-pressed", pane === "output"); $("d-text").textContent = detail[pane] || "Nothing yet"; }

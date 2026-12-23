@@ -1,7 +1,8 @@
-// The vision encoder of the Qwen3-VL family (projector qwen3vl_merger), used by Qwen3.5, Qwen3.6, Qwen3.8, Qwen4 and Bonsai files.
+// The vision encoder of the Qwen3-VL family (projector qwen3vl_merger), used by Qwen3.5, Qwen3.6, Qwen3.8, Qwen4 and Bonsai files, and its two relatives in
+// .strata files: Ling's is the same with another last step; Hy4's has no rotation, other positions, and a learned row after each line of the image.
 // 27 layers over patches of 16 x 16 pixels, every patch seeing every other; then 2 x 2 patches become one row for the language model.
 // The weights stay in system RAM and are copied to VRAM one matrix at a time, about 3 ms per layer, so the language model keeps its VRAM.
-// Follows llama.cpp's tools/mtmd/models/qwen3vl.cpp (MIT). Matrix work runs on the XMX units in fp16: with bf16, the format
+// Follows llama.cpp's tools/mtmd/models/qwen3vl.cpp (MIT), for Ling and Hy4 Strata's source (MIT). Matrix work runs on the XMX units in fp16: with bf16, the format
 // of the files, scores of up to 70 were rounded too far. Only the attention weights and the values are bf16, for its range.
 #include "vision_api.h"
 #include "gguf.hpp"
@@ -86,7 +87,7 @@ void attention(sycl::queue& q, const half* qs, const half* ks, const bf16* vs, i
 
 struct Vision {
     sycl::queue q; std::unique_ptr<Gguf> g;
-    int E, FF, layers, side, most, row; float eps; struct Mat { half* w; float* b; int K, N; }; struct Norm { float *w, *b; }; struct Layer { Mat qkv, out, up, down; Norm a, b; };
+    int E, FF, layers, side, most, row, mid; enum { Qwen, Ling, Hy4 } kind = Qwen; std::vector<float> line; float mean[3] = {0.5f, 0.5f, 0.5f}, spread[3] = {0.5f, 0.5f, 0.5f}; float eps; struct Mat { half* w; float* b; int K, N; }; struct Norm { float *w, *b; }; struct Layer { Mat qkv, out, up, down; Norm a, b; };
     std::vector<Layer> L; Mat m0, m2; Norm post; std::vector<float> patch, patch_bias, table; std::vector<void*> host; std::mutex mu; uint8_t* vram = nullptr; uint64_t vram_bytes = 0;
     float *X, *QKV, *O, *BIAS, *NB, *PW; half *A, *QQ, *KK, *F, *STAGE; bf16* VV; float *pin_x, *pin_rope, *ROPE;
 
@@ -97,36 +98,54 @@ struct Vision {
     }
     float* vec(const std::string& name, int n) { auto f = floats(name, n); float* p = keep<float>(n); std::copy(f.begin(), f.end(), p); return p; }
     Norm norm(const std::string& s) { return {vec(s + ".weight", E), vec(s + ".bias", E)}; }
-    Mat mat(const std::string& s, int K, int N) {
-        auto f = floats(s + ".weight", uint64_t(K) * N); half* p = keep<half>(size_t(K) * N);
-        for (int n = 0; n < N; n++) for (int k = 0; k < K; k++) p[size_t(n / 8) * 8 * K + size_t(k / 16) * 128 + (k % 16 / 2) * 16 + n % 8 * 2 + k % 2] = f[size_t(n) * K + k]; return {p, vec(s + ".bias", N), K, N};
+    Mat mat(const std::string& s, int K, int N) { return pack(floats(s + ".weight", uint64_t(K) * N), vec(s + ".bias", N), K, N); }
+    Mat pack(const std::vector<float>& f, float* bias, int K, int N) {
+        half* p = keep<half>(size_t(K) * N);
+        for (int n = 0; n < N; n++) for (int k = 0; k < K; k++) p[size_t(n / 8) * 8 * K + size_t(k / 16) * 128 + (k % 16 / 2) * 16 + n % 8 * 2 + k % 2] = f[size_t(n) * K + k]; return {p, bias, K, N};
     }
 
     Vision(const char* path, int most_tokens) : g(new Gguf(path)), most((most_tokens + 3) / 4 * 4) {
         sycl::device dev; bool found = false; for (auto& p : sycl::platform::get_platforms()) if (p.get_backend() == sycl::backend::ext_oneapi_level_zero) for (auto& d : p.get_devices()) if (!found && d.has(sycl::aspect::ext_intel_matrix)) { dev = d; found = true; } if (!found) throw std::runtime_error("no Arc GPU found");
         q = sycl::queue(dev, [](sycl::exception_list l) { for (auto& e : l) std::rethrow_exception(e); }, sycl::property::queue::in_order{});
-        auto num = [&](const char* k) { auto it = g->ints.find(std::string("clip.vision.") + k); if (it == g->ints.end()) throw std::runtime_error(std::string("the vision file has no ") + k); return int(it->second); };
-        auto type = g->strs.find("clip.projector_type"); if (type == g->strs.end()) type = g->strs.find("clip.vision.projector_type"); if (type == g->strs.end() || type->second != "qwen3vl_merger") throw std::runtime_error("this vision file is for another kind of model");
-        E = num("embedding_length"); FF = num("feed_forward_length"); layers = num("block_count"); row = num("projection_dim"); if (E != HEADS * 72 || num("attention.head_count") != HEADS || num("patch_size") != 16 || num("spatial_merge_size") != 2 || FF % 16 || row % 16) throw std::runtime_error("this vision encoder has another shape");
-        for (auto& [n, t] : g->tensors) if (n.rfind("v.deepstack", 0) == 0) throw std::runtime_error("this vision encoder feeds several layers (deepstack), which is not supported"); auto ep = g->floats.find("clip.vision.attention.layer_norm_epsilon"); eps = ep == g->floats.end() ? 1e-6f : ep->second;
+        if (!g->strata.o.empty()) {
+            const auto& c = g->strata.at("vision_config"); const std::string t = c.at("model_type").s; kind = t == "qwen3_moe_vit" ? Ling : t == "hy_v4_flash" ? Hy4 : Qwen; if (kind == Qwen) throw std::runtime_error("this vision file is for another kind of model"); auto num = [&](const char* k) { return int(c.at(k).num()); };
+            E = num("hidden_size"); FF = num("intermediate_size"); layers = num(kind == Ling ? "depth" : "num_hidden_layers"); if (E != HEADS * 72 || num(kind == Ling ? "num_heads" : "num_attention_heads") != HEADS || num("patch_size") != 16 || num("spatial_merge_size") != 2 || FF % 16) throw std::runtime_error("this vision encoder has another shape");
+            if (kind == Ling) { if (!c.at("deepstack_visual_indexes").a.empty()) throw std::runtime_error("this vision encoder feeds several layers (deepstack), which is not supported"); eps = 1e-6f; row = mid = int(g->at("linear_proj.2.bias").dims.at(0)); const float m[3] = {0.48145466f, 0.4578275f, 0.40821073f}, d[3] = {0.26862954f, 0.26130258f, 0.27577711f}; std::copy(m, m + 3, mean); std::copy(d, d + 3, spread); }
+            else { eps = float(c.at("rms_norm_eps").num()); row = num("out_hidden_size"); mid = 4 * E; }
+        } else {
+            auto num = [&](const char* k) { auto it = g->ints.find(std::string("clip.vision.") + k); if (it == g->ints.end()) throw std::runtime_error(std::string("the vision file has no ") + k); return int(it->second); };
+            auto type = g->strs.find("clip.projector_type"); if (type == g->strs.end()) type = g->strs.find("clip.vision.projector_type"); if (type == g->strs.end() || type->second != "qwen3vl_merger") throw std::runtime_error("this vision file is for another kind of model");
+            E = num("embedding_length"); FF = num("feed_forward_length"); layers = num("block_count"); row = num("projection_dim"); if (E != HEADS * 72 || num("attention.head_count") != HEADS || num("patch_size") != 16 || num("spatial_merge_size") != 2 || FF % 16 || row % 16) throw std::runtime_error("this vision encoder has another shape");
+            for (auto& [n, t] : g->tensors) if (n.rfind("v.deepstack", 0) == 0) throw std::runtime_error("this vision encoder feeds several layers (deepstack), which is not supported"); auto ep = g->floats.find("clip.vision.attention.layer_norm_epsilon"); eps = ep == g->floats.end() ? 1e-6f : ep->second; mid = 4 * E;
+        }
+        if (row % 16 || mid % 16) throw std::runtime_error("this vision encoder has another shape");
         L.resize(layers); std::atomic<int> next{0}; std::exception_ptr bad; std::vector<std::thread> ts;
-        auto work = [&] { try { for (int l; (l = next++) < layers;) { const std::string s = "v.blk." + std::to_string(l) + "."; L[l] = {mat(s + "attn_qkv", E, 3 * E), mat(s + "attn_out", E, E), mat(s + "ffn_up", E, FF), mat(s + "ffn_down", FF, E), norm(s + "ln1"), norm(s + "ln2")}; } } catch (...) { std::lock_guard<std::mutex> l(mu); bad = std::current_exception(); next = layers; } };
+        auto work = [&] { try { for (int l; (l = next++) < layers;) { L[l] = kind == Ling ? ling_layer(l) : kind == Hy4 ? hy4_layer(l) : Layer{}; if (kind != Qwen) continue; const std::string s = "v.blk." + std::to_string(l) + "."; L[l] = {mat(s + "attn_qkv", E, 3 * E), mat(s + "attn_out", E, E), mat(s + "ffn_up", E, FF), mat(s + "ffn_down", FF, E), norm(s + "ln1"), norm(s + "ln2")}; } } catch (...) { std::lock_guard<std::mutex> l(mu); bad = std::current_exception(); next = layers; } };
         for (int i = 0; i < 6; i++) ts.emplace_back(work); for (auto& t : ts) t.join(); if (bad) std::rethrow_exception(bad);
-        m0 = mat("mm.0", 4 * E, 4 * E); m2 = mat("mm.2", 4 * E, row); post = norm("v.post_ln");
-        patch = floats("v.patch_embd.weight", 768ull * E); auto second = floats("v.patch_embd.weight.1", 768ull * E); for (size_t i = 0; i < patch.size(); i++) patch[i] += second[i]; patch_bias = floats("v.patch_embd.bias", E);
-        const uint64_t np = g->at("v.position_embd.weight").dims.at(1); side = int(std::lround(std::sqrt(double(np)))); if (uint64_t(side) * side != np) throw std::runtime_error("bad position table"); table = floats("v.position_embd.weight", np * E);
-        const size_t P = (size_t(most) * 4 + 15) / 16 * 16, stage = size_t(4 * E) * std::max(4 * E, row); size_t used = 0; auto lay = [&](bool real) { used = 0; auto take = [&]<class T>(T*& p, size_t n) { if (real) p = reinterpret_cast<T*>(vram + used); used = (used + n * sizeof(T) + 4095) & ~size_t(4095); };
-            take(X, P * E); take(QKV, std::max(P * 3 * E, P / 4 * row)); take(O, P * E); take(A, P * E); take(QQ, P * HD * HEADS); take(KK, P * HD * HEADS); take(VV, P * HD * HEADS); take(F, P * FF); take(STAGE, stage); take(BIAS, std::max({4 * E, FF, row})); take(NB, 2 * E); take(PW, 768 * E); take(ROPE, P * 72); };
+        const char *pw, *pb, *pt; uint64_t skip = 0;
+        if (kind == Qwen) { m0 = mat("mm.0", 4 * E, mid); m2 = mat("mm.2", mid, row); post = norm("v.post_ln"); pw = "v.patch_embd.weight"; pb = "v.patch_embd.bias"; pt = "v.position_embd.weight"; }
+        else if (kind == Ling) { m0 = mat("linear_proj.0", 4 * E, mid); m2 = mat("linear_proj.2", mid, row); post = norm("model.visual.merger.norm"); pw = "model.visual.patch_embed.proj.weight"; pb = "model.visual.patch_embed.proj.bias"; pt = "model.visual.pos_embed.weight"; }
+        else { const std::string s = "vit.perceive.proj."; auto f = floats(s + "0.weight", uint64_t(4) * E * mid); std::vector<float> o(f.size()); for (int n = 0; n < mid; n++) for (int c = 0; c < E; c++) for (int k = 0; k < 4; k++) o[(size_t(n) * 4 + k) * E + c] = f[(size_t(n) * E + c) * 4 + k];  // the file has the 4 patches of a value side by side
+            m0 = pack(o, vec(s + "0.bias", mid), 4 * E, mid); m2 = mat(s + "2", mid, row); post = {vec("vit.perceive.norm.weight", E), nullptr}; line = floats("vit.perceive.image_newline", row); pw = "vit.embeddings.patch_embedding.weight"; pb = "vit.embeddings.patch_embedding.bias"; pt = "vit.embeddings.position_embedding.weight"; skip = 1; }
+        if (kind == Ling) { auto f = floats(pw, 1536ull * E); patch.resize(768ull * E); for (int e = 0; e < E; e++) for (int c = 0; c < 3; c++) for (int i = 0; i < 256; i++) patch[(size_t(e) * 3 + c) * 256 + i] = f[((size_t(e) * 3 + c) * 2) * 256 + i] + f[((size_t(e) * 3 + c) * 2 + 1) * 256 + i]; }  // two equal frames
+        else { patch = floats(pw, 768ull * E); if (kind == Qwen) { auto second = floats("v.patch_embd.weight.1", 768ull * E); for (size_t i = 0; i < patch.size(); i++) patch[i] += second[i]; } } patch_bias = floats(pb, E);
+        const uint64_t np = g->at(pt).dims.at(1) - skip; side = int(std::lround(std::sqrt(double(np)))); if (uint64_t(side) * side != np) throw std::runtime_error("bad position table"); table = floats(pt, (np + skip) * E); table.erase(table.begin(), table.begin() + ptrdiff_t(skip * E));
+        const size_t P = (size_t(most) * 4 + 15) / 16 * 16, stage = std::max(size_t(4 * E) * mid, size_t(mid) * row); size_t used = 0; auto lay = [&](bool real) { used = 0; auto take = [&]<class T>(T*& p, size_t n) { if (real) p = reinterpret_cast<T*>(vram + used); used = (used + n * sizeof(T) + 4095) & ~size_t(4095); };
+            take(X, P * E); take(QKV, std::max(P * 3 * E, P / 4 * std::max(row, mid))); take(O, P * E); take(A, P * E); take(QQ, P * HD * HEADS); take(KK, P * HD * HEADS); take(VV, P * HD * HEADS); take(F, std::max(P * FF, P / 4 * mid)); take(STAGE, stage); take(BIAS, std::max({3 * E, mid, FF, row})); take(NB, 2 * E); take(PW, 768 * E); take(ROPE, P * 72); };
         lay(false); vram = sycl::malloc_device<uint8_t>(used, q); if (!vram) throw std::runtime_error("no VRAM for the vision encoder's work space"); vram_bytes = used; lay(true); q.memset(vram, 0, used);
         q.memcpy(PW, patch.data(), patch.size() * 4).wait_and_throw(); pin_x = keep<float>(std::max(P * E, P / 4 * row)); pin_rope = keep<float>(P * 72);
     }
+    Layer ling_layer(int l) { const std::string s = "model.visual.blocks." + std::to_string(l) + "."; return {mat(s + "attn.qkv", E, 3 * E), mat(s + "attn.proj", E, E), mat(s + "mlp.linear_fc1", E, FF), mat(s + "mlp.linear_fc2", FF, E), norm(s + "norm1"), norm(s + "norm2")}; }
+    Layer hy4_layer(int l) {
+        const std::string s = "vit.layers." + std::to_string(l) + ".", a = s + "self_attn."; std::vector<float> w; float* b = keep<float>(3 * E); int i = 0; for (const char* k : {"q_proj", "k_proj", "v_proj"}) { auto f = floats(a + k + ".weight", uint64_t(E) * E), z = floats(a + k + ".bias", E); w.insert(w.end(), f.begin(), f.end()); std::copy(z.begin(), z.end(), b + E * i++); }
+        return {pack(w, b, E, 3 * E), mat(a + "o_proj", E, E), mat(s + "mlp.dense_h_to_4h", E, FF), mat(s + "mlp.dense_4h_to_h", FF, E), norm(s + "input_layernorm"), norm(s + "post_attention_layernorm")}; }
     ~Vision() { try { q.wait(); } catch (...) {} for (void* p : host) sycl::free(p, q); if (vram) sycl::free(vram, q); }
 
     template <After F_> void mul(const Mat& m, const half* x, int T, void* y) { q.memcpy(STAGE, m.w, size_t(m.K) * m.N * 2); q.memcpy(BIAS, m.b, size_t(m.N) * 4); matmul<F_>(q, STAGE, BIAS, x, m.K, m.N, T, y); }
-    // out = layer norm of x, as fp16
+    // out = layer norm of x, as fp16. Without a bias: only its size is taken out, not its mean
     void ln(const Norm& n, const float* x, int T, half* out) {
-        q.memcpy(NB, n.w, size_t(E) * 4); q.memcpy(NB + E, n.b, size_t(E) * 4); const int E = this->E; const float e = eps; const float *w = NB, *b = NB + E;
-        q.parallel_for(sycl::nd_range<1>(size_t(T) * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] { auto sg = it.get_sub_group(); const int l = it.get_local_linear_id(); const size_t t = it.get_group_linear_id() * E; float m = 0, v = 0; for (int i = l; i < E; i += 16) m += x[t + i]; m = sycl::reduce_over_group(sg, m, sycl::plus<float>()) / E;
+        q.memcpy(NB, n.w, size_t(E) * 4); if (n.b) q.memcpy(NB + E, n.b, size_t(E) * 4); else q.memset(NB + E, 0, size_t(E) * 4); const bool centre = n.b != nullptr; const int E = this->E; const float e = eps; const float *w = NB, *b = NB + E;
+        q.parallel_for(sycl::nd_range<1>(size_t(T) * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] { auto sg = it.get_sub_group(); const int l = it.get_local_linear_id(); const size_t t = it.get_group_linear_id() * E; float m = 0, v = 0; for (int i = l; i < E; i += 16) m += x[t + i]; m = centre ? sycl::reduce_over_group(sg, m, sycl::plus<float>()) / E : 0.0f;
             for (int i = l; i < E; i += 16) { const float d = x[t + i] - m; v += d * d; } const float r = sycl::rsqrt(sycl::reduce_over_group(sg, v, sycl::plus<float>()) / E + e); for (int i = l; i < E; i += 16) out[t + i] = half((x[t + i] - m) * r * w[i] + b[i]); });
     }
     void add(float* x, const float* y, size_t n) { q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) { x[i] += y[i]; }); }
@@ -136,13 +155,13 @@ struct Vision {
         const int px = w / 16, py = h / 16, n = px * py, T = (n + 15) / 16 * 16, E = this->E; size_t i = 0; float* R = pin_rope; std::memset(R, 0, size_t(T) * 72 * 4);
         // Patches in groups of 2 x 2. Each is 3 planes of 16 x 16 values from -1 to 1.
         for (int ty = 0; ty < py; ty += 2) for (int tx = 0; tx < px; tx += 2) for (int dy = 0; dy < 2; dy++) for (int dx = 0; dx < 2; dx++, i++) { const int Y = ty + dy, Z = tx + dx; float* p = pin_x + i * 768;
-            for (int c = 0; c < 3; c++) for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) p[c * 256 + y * 16 + x] = rgb[(size_t(Y * 16 + y) * w + Z * 16 + x) * 3 + c] * (2.0f / 255.0f) - 1.0f;
-            for (int k = 0; k < 36; k++) { const double a = (k < 18 ? Y : Z) * std::pow(10000.0, -2.0 * (k % 18) / 36); R[i * 72 + k] = float(std::cos(a)); R[i * 72 + 36 + k] = float(std::sin(a)); } }
+            for (int c = 0; c < 3; c++) for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) p[c * 256 + y * 16 + x] = rgb[(size_t(Y * 16 + y) * w + Z * 16 + x) * 3 + c] * (1.0f / 255.0f / spread[c]) - mean[c] / spread[c];
+            for (int k = 0; k < 36; k++) { const double a = kind == Hy4 ? 0 : (k < 18 ? Y : Z) * std::pow(10000.0, -2.0 * (k % 18) / 36); R[i * 72 + k] = float(std::cos(a)); R[i * 72 + 36 + k] = float(std::sin(a)); } }
         std::memset(pin_x + size_t(n) * 768, 0, size_t(T - n) * 768 * 4); q.memcpy(QKV, pin_x, size_t(T) * 768 * 4); q.memcpy(ROPE, R, size_t(T) * 72 * 4);
         { const float *in = QKV, *pw = PW; float* x = X; q.parallel_for(sycl::nd_range<1>(size_t(T) * E * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] { auto sg = it.get_sub_group(); const size_t g = it.get_group_linear_id(), t = g / E, e = g % E; float a = 0; for (int k = it.get_local_linear_id(); k < 768; k += 16) a = sycl::mad(in[t * 768 + k], pw[e * 768 + k], a); a = sycl::reduce_over_group(sg, a, sycl::plus<float>()); if (sg.get_local_linear_id() == 0) x[g] = a; }).wait_and_throw(); }
-        // Learned positions, stretched from the table's square to the image's shape (corners aligned), plus the patch bias.
+        // Learned positions, stretched from the table's square to the image's shape (corners aligned, or for Hy4 as PyTorch does it for a scale of (n + 0.1) / side), plus the patch bias.
         i = 0; const double sx = px > 1 ? double(side - 1) / (px - 1) : 0, sy = py > 1 ? double(side - 1) / (py - 1) : 0;
-        for (int ty = 0; ty < py; ty += 2) for (int tx = 0; tx < px; tx += 2) for (int dy = 0; dy < 2; dy++) for (int dx = 0; dx < 2; dx++, i++) { const double fy = (ty + dy) * sy, fx = (tx + dx) * sx; const int y0 = std::min(int(fy), side - 1), x0 = std::min(int(fx), side - 1), y1 = std::min(y0 + 1, side - 1), x1 = std::min(x0 + 1, side - 1); const float by = float(fy - y0), bx = float(fx - x0);
+        for (int ty = 0; ty < py; ty += 2) for (int tx = 0; tx < px; tx += 2) for (int dy = 0; dy < 2; dy++) for (int dx = 0; dx < 2; dx++, i++) { const double fy = kind == Hy4 ? std::max(0.0, (ty + dy + 0.5) * side / (py + 0.1) - 0.5) : (ty + dy) * sy, fx = kind == Hy4 ? std::max(0.0, (tx + dx + 0.5) * side / (px + 0.1) - 0.5) : (tx + dx) * sx; const int y0 = std::min(int(fy), side - 1), x0 = std::min(int(fx), side - 1), y1 = std::min(y0 + 1, side - 1), x1 = std::min(x0 + 1, side - 1); const float by = float(fy - y0), bx = float(fx - x0);
             const float *a = &table[(size_t(y0) * side + x0) * E], *b = &table[(size_t(y0) * side + x1) * E], *c = &table[(size_t(y1) * side + x0) * E], *d = &table[(size_t(y1) * side + x1) * E]; float* o = pin_x + i * E; for (int e = 0; e < E; e++) o[e] = (a[e] * (1 - bx) + b[e] * bx) * (1 - by) + (c[e] * (1 - bx) + d[e] * bx) * by + patch_bias[e]; }
         std::memset(pin_x + size_t(n) * E, 0, size_t(T - n) * E * 4); q.memcpy(O, pin_x, size_t(T) * E * 4); add(X, O, size_t(T) * E);
         for (auto& l : L) {
@@ -153,7 +172,9 @@ struct Vision {
             attention(q, QQ, KK, VV, n, T, 1.0f / std::sqrt(72.0f), O); { const float* o = O; half* a = A; q.parallel_for(sycl::range<1>(size_t(T) * E), [=](sycl::id<1> i) { a[i] = half(o[i]); }); }
             mul<After::None>(l.out, A, T, O); add(X, O, size_t(T) * E); ln(l.b, X, T, A); mul<After::Gelu>(l.up, A, T, F); mul<After::None>(l.down, F, T, O); add(X, O, size_t(T) * E);
         }
-        const int rows = n / 4, TR = (rows + 15) / 16 * 16; q.memset(A, 0, size_t(TR) * 4 * E * 2); ln(post, X, n, A); mul<After::Gelu>(m0, A, TR, F); mul<After::None>(m2, F, TR, QKV); float* pin = pin_x; q.memcpy(pin, QKV, size_t(rows) * row * 4).wait_and_throw(); std::memcpy(out, pin, size_t(rows) * row * 4);
+        const int rows = n / 4, TR = (rows + 15) / 16 * 16; q.memset(A, 0, size_t(TR) * 4 * E * 2); ln(post, X, n, A); if (kind == Qwen) mul<After::Gelu>(m0, A, TR, F);
+        else { mul<After::None>(m0, A, TR, QKV); const float* y = QKV; half* f = F; q.parallel_for(sycl::range<1>(size_t(TR) * mid), [=](sycl::id<1> i) { const float v = y[i]; f[i] = half(0.5f * v * (1.0f + sycl::erf(v * 0.70710678f))); }); }  // these two use the exact function here
+        mul<After::None>(m2, F, TR, QKV); float* pin = pin_x; q.memcpy(pin, QKV, size_t(rows) * row * 4).wait_and_throw(); const int cols = w / 32; if (line.empty()) std::memcpy(out, pin, size_t(rows) * row * 4); else for (int y = 0; y < h / 32; y++) { float* o = out + size_t(y) * (cols + 1) * row; std::memcpy(o, pin + size_t(y) * cols * row, size_t(cols) * row * 4); std::copy(line.begin(), line.end(), o + size_t(cols) * row); }
     }
 };
 template <class Fn> int guard(char* err, int n, Fn&& f) { try { f(); return 0; } catch (std::exception& x) { if (err && n > 0) snprintf(err, size_t(n), "%s", x.what()); return 1; } }
@@ -161,7 +182,7 @@ template <class Fn> int guard(char* err, int n, Fn&& f) { try { f(); return 0; }
 
 struct B4aVision { Vision v; };
 static B4aVision* open(const char* p, int most, char* err, int n) { B4aVision* r = nullptr; guard(err, n, [&] { r = new B4aVision{{p, most}}; }); return r; }
-static void about(B4aVision* v, int* row, int* cell, uint64_t* vram) { *row = v->v.row; *cell = 32; *vram = v->v.vram_bytes; }
+static void about(B4aVision* v, int* row, int* cell, int* extra, uint64_t* vram) { *row = v->v.row; *cell = 32; *extra = !v->v.line.empty(); *vram = v->v.vram_bytes; }
 static int encode(B4aVision* v, const uint8_t* rgb, int w, int h, float* out, char* err, int n) { return guard(err, n, [&] { v->v.encode(rgb, w, h, out); }); }
 static void close(B4aVision* v) { delete v; }
 extern "C" B4A_EXPORT const B4aVisionModule* b4a_vision(void) { static const B4aVisionModule m = {B4A_VISION_VERSION, open, about, encode, close}; return &m; }

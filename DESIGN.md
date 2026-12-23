@@ -243,6 +243,31 @@ whole models without a GPU is the next use.
 90-150 us, and a handoff to the CPU about 50 us. With the profile only 3-16 such reads remain per token, so the gain is
 small for Qwen3.6 at short context. It matters more when a long context pushes thousands of experts out.
 
+## Hy4 Flash and Ling 3.2 Air (`.strata` files)
+
+Both are Strata's 96 GB packs: 512 experts in each of 40 or 41 layers, about 80 GB of them, in files of Strata's own format. `gguf.hpp` reads that format as if it were a GGUF: the header is JSON packed with Zstandard (`zstd.hpp`, `json.hpp`), and holds the tokenizer, the chat template and the configuration.
+
+- **Number formats:** S3_K to S8_K. 256 weights share a 16-bit scale, every 64 of them have a second one of a byte. They are packed for the matrix units like the formats of GGUF files (`mixed_format.hpp`).
+- **Shared base** (`engine_strata.hpp`): loading, working memory, running the experts, checkpoints, sessions. `engine_hy4.hpp` and `engine_ling.hpp` add what differs. Passes are not recorded, because every layer has to wait for its router's choice anyway.
+- **Hy4 Flash:** attention over compressed rows of 512 values, in most layers over a window; an index over blocks of the past for the others; 16 experts per token; an n-gram memory (`engram.hpp`) in a second file.
+- **Ling 3.2 Air:** 35 recurrent layers and every sixth one with attention over compressed rows. 8 experts per token, from the best 4 of 8 groups. Before and after the experts' narrow middle, values go through a Hadamard transform of 128.
+
+**Where the experts are** (`expert_store.hpp`), from fast to slow:
+
+1. The most used stay in VRAM. The file ranks them; a measured profile can replace the ranking.
+2. Guests: places in VRAM where an expert that was needed stays until others push it out.
+3. RAM that the card can read, up to what the driver bears (`most_shared()`).
+4. Ordinary RAM, as much as is free beyond the reserve. With 128 GB, no expert is left for the next step.
+5. The file. Windows keeps what was read lately.
+
+**An expert in RAM** either goes to the card or is computed on the CPU where it lies (`cpu_strata.hpp`, AVX2 or VNNI). Each layer splits them so that both end at the same time: the bus carries 9 GB/s, the CPU's rate is measured as it runs. The card gets those that the most tokens want, and among equals those wanted last, because they stay there as guests.
+
+**Attention over a long past** (Ling, `kernels_ling.hpp`): each stretch of the cache is read once for all 32 heads, scores and weights are laid out so that the next step loads a block at a time, and threads share the rows. A group that reserves shared local memory keeps others off its core, so groups of one thread reserve none: that alone made a step ten times faster.
+
+**The CPU rounds differently from the card.** Without the CPU's share (`B4A_CPU_EXPERTS=0`) both models repeat exactly; with it, the same request can give another text, as with Flash Next. Against the reference, Ling's KL is 0.007 without and 0.017 with it.
+
+**To measure without enough RAM:** `B4A_ROUTES_SAVE=file` records what the routers choose, `B4A_ROUTES=file` runs the same choices again, and `B4A_PRETEND_RAM=1` lets experts that are only in the file use the bytes of others that are in RAM. Work and memory traffic are then those of a PC with enough RAM; the text is nonsense.
+
 ## Decisions
 
 1. **SYCL on Level Zero, not Vulkan.** llama.cpp disables Vulkan matrix units on Alchemist under

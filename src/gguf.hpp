@@ -1,4 +1,4 @@
-// Minimal GGUF v2/v3 reader. Positional reads are thread-safe. Every tensor is bounds-checked against
+// Minimal GGUF v2/v3 reader. It also opens Strata's .strata files (parse_strata). Positional reads are thread-safe. Every tensor is bounds-checked against
 // the file size up front, so a partial download is rejected before anything reaches the GPU.
 #pragma once
 #include <algorithm>
@@ -11,6 +11,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "json.hpp"
+#include "zstd.hpp"
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -38,11 +40,15 @@ inline BlockInfo block_info(uint32_t t) {
         case 22: return {256, 82, "IQ2_S"}; case 23: return {256, 136, "IQ4_XS"}; case 29: return {256, 56, "IQ1_M"};
         case 30: return {1, 2, "BF16"};       case 39: return {32, 17, "MXFP4"};
         case 142: return {128, 34, "PQ2_0"}; case 143: return {128, 28, "PTQ1_0"}; case 146: return {128, 36, "PTQ1_S"};  // PrismML ternary
+        // Strata's S_K formats: 256 weights with an fp16 scale, 4 finer ones of 8 bits, and weights that are odd halves (S8_K: whole numbers). The numbers are ours.
+        case 1003: return {256, 102, "S3_K"}; case 1004: return {256, 134, "S4_K"}; case 1005: return {256, 166, "S5_K"}; case 1006: return {256, 198, "S6_K"}; case 1008: return {256, 262, "S8_K"};
         default: return {0, 0, "unsupported"};
     }
 }
 
 struct Tensor { uint32_t type = 0; std::vector<uint64_t> dims; uint64_t offset = 0, bytes = 0; };
+// An expert in a .strata file: its vector of scales, then gate and up in one matrix of format 1000 + gu, and from `down` on the last matrix, 1000 + dn.
+struct StrataExpert { uint16_t id = 0, flags = 0; uint8_t gu = 0, dn = 0; uint64_t offset = 0; uint32_t bytes = 0, down = 0; };
 
 class Gguf {
 public:
@@ -50,6 +56,8 @@ public:
     std::unordered_map<std::string, int64_t> ints; std::unordered_map<std::string, std::string> strs; std::unordered_map<std::string, float> floats;
     std::unordered_map<std::string, std::vector<std::string>> str_arrays; std::unordered_map<std::string, std::vector<int64_t>> int_arrays;  // tokenizer and Hadamard data only
     std::map<std::string, Tensor> tensors;
+    // Only .strata files: [layer of experts * 512 + rank], the most used first, and what else their header says.
+    std::vector<StrataExpert> strata_experts; uint64_t strata_bodies = 0; Json strata;
 
     // partial: accept an unfinished download (tests only); check complete() before reading a tensor.
     // other: the first 4 bytes of another format to accept; such a file is only opened, and `foreign` is set.
@@ -155,7 +163,28 @@ private:
             default: fail("unknown value type in " + key);
         }
     }
+    // Strata's container (its docs and strata_reader.hpp, MIT): magic, six sections, and a header in JSON packed with Zstandard. What the tokenizer and the engines
+    // ask for goes where a GGUF would have it; tensors keep their names, with the shape turned around as in a GGUF.
+    void parse_strata() {
+        std::vector<uint8_t> h(4096); if (file_size < h.size()) fail("header is truncated"); read(0, h.data(), h.size()); struct Section { uint64_t offset, bytes; uint8_t sha[32]; uint32_t id, flags; uint64_t rest; } s[6]; static_assert(sizeof(Section) == 64);
+        bool found = false; for (int at : {0x10, 0x20}) { std::memcpy(s, h.data() + at, sizeof s); bool ok = true; for (int i = 0; i < 6; i++) ok &= s[i].id == uint32_t(i) && s[i].offset <= file_size && s[i].bytes <= file_size - s[i].offset; if (ok) { found = true; break; } } if (!found || std::memcmp(h.data(), "STRATA\0\1", 8)) fail("not a .strata file this program can read, or an unfinished download");
+        strata_bodies = s[4].offset; if (s[0].bytes > 1u << 28) fail("implausible header"); std::vector<uint8_t> z(s[0].bytes); read(s[0].offset, z.data(), z.size()); if (z.size() > 4 && z[0] == 0x28 && z[1] == 0xB5) z = zstd::unpack(z.data(), z.size()); strata = Json::parse(reinterpret_cast<char*>(z.data()), reinterpret_cast<char*>(z.data() + z.size())); z.clear();
+        const Json* conf = strata.get("config"); if (conf && conf->get("text_config")) conf = conf->get("text_config"); const std::string arch = conf && conf->get("model_type") ? conf->at("model_type").s : ""; strs["general.architecture"] = arch; auto num = [&](const char* to, const char* k) { if (const Json* v = conf ? conf->get(k) : nullptr; v && v->kind == Json::Int) ints[arch + "." + to] = v->i; };
+        num("context_length", "max_position_embeddings"); num("block_count", "num_hidden_layers"); num("embedding_length", "hidden_size"); num("vocab_size", "vocab_size"); num("expert_used_count", "num_experts_per_tok"); num("expert_count", conf && conf->get("n_routed_experts") ? "n_routed_experts" : "num_experts");
+        auto type_of = [&](const std::string& f) -> uint32_t { static const std::pair<const char*, uint32_t> k[] = {{"F32", 0}, {"F16", 1}, {"BF16", 30}, {"I8", 24}, {"U16", 25}, {"S3_K", 1003}, {"S4_K", 1004}, {"S5_K", 1005}, {"S6_K", 1006}, {"S8_K", 1008}, {"Q8_ROW", 1009}}; for (auto& [n, t] : k) if (f == n) return t; return 9999; };
+        const Json* list = strata.get("trunk_tensors"); if (!list) list = strata.get("tensors"); if (list) for (auto& x : list->a) { Tensor t; const std::string n = x.at("name").s; t.type = type_of(x.get("format") ? x.at("format").s : x.at("dtype").s); if (t.type == 9999) continue; const auto& d = x.at("shape").a; uint64_t ne = 1; for (size_t i = d.size(); i--;) { t.dims.push_back(uint64_t(d[i].i)); ne *= t.dims.back(); } t.offset = s[1].offset + uint64_t(x.at("offset").i); t.bytes = uint64_t(x.at("bytes").i);
+            const auto b = block_info(t.type); const uint64_t want = t.type == 1009 ? t.dims.at(1) * (t.dims[0] + 4) : t.type == 24 ? ne : t.type == 25 ? ne * 2 : t.dims[0] % b.weights ? 0 : ne / b.weights * b.bytes; if (t.bytes != want || !complete(t)) fail("tensor " + n + " has an unexpected size"); tensors[n] = std::move(t); }
+        const Json *nl = strata.get("n_moe_layers"), *ne = strata.get("n_experts_per_layer"); if (nl && ne && nl->i > 0 && ne->i > 0) {
+            const uint64_t n = uint64_t(nl->i) * uint64_t(ne->i); if (n > 1 << 20 || n * 32 > s[3].bytes) fail("implausible list of experts"); std::vector<uint8_t> d(n * 32); read(s[3].offset, d.data(), d.size());
+            for (uint64_t i = 0; i < n; i++) { const uint8_t* p = &d[i * 32]; StrataExpert e; std::memcpy(&e.id, p, 2); e.gu = p[2]; e.dn = p[3]; std::memcpy(&e.flags, p + 6, 2); std::memcpy(&e.offset, p + 8, 8); std::memcpy(&e.bytes, p + 16, 4); std::memcpy(&e.down, p + 20, 4); if (e.id >= ne->i || e.down >= e.bytes || e.offset > s[4].bytes || e.bytes > s[4].bytes - e.offset) fail("damaged list of experts"); strata_experts.push_back(e); } }
+        if (const Json* t = strata.get("chat_template"); t && t->kind == Json::Text) strs["tokenizer.chat_template"] = t->s;
+        if (const Json* t = strata.get("tokenizer_json")) { Json own; if (t->kind == Json::Text) { own = Json::parse(t->s.data(), t->s.data() + t->s.size()); t = &own; } const Json& m = t->at("model"); auto &text = str_arrays["tokenizer.ggml.tokens"], &merges = str_arrays["tokenizer.ggml.merges"]; auto& kind = int_arrays["tokenizer.ggml.token_type"]; text.reserve(m.at("vocab").o.size() + 1024);
+            auto put = [&](size_t id, const std::string& x, int k) { if (id > 1 << 22) fail("implausible vocabulary"); if (text.size() <= id) { text.resize(id + 1); kind.resize(id + 1, 5); } text[id] = x; kind[id] = k; }; for (auto& [x, id] : m.at("vocab").o) put(size_t(id.i), x, 1); for (auto& x : m.at("merges").a) merges.push_back(x.kind == Json::Text ? x.s : x.a.at(0).s + " " + x.a.at(1).s);
+            if (const Json* a = t->get("added_tokens")) for (auto& x : a->a) put(size_t(x.at("id").i), x.at("content").s, x.at("special").i ? 3 : 4); strs["tokenizer.ggml.pre"] = arch; }
+        for (auto& [k, v] : strata.o) if (k == "tokenizer_json" || k == "trunk_tensors" || k == "tensors" || k == "chat_template") v = Json{};
+    }
     void parse() {
+        if (file_size > 8) { char m[8]; read(0, m, 8); if (!std::memcmp(m, "STRATA", 6)) return parse_strata(); }
         if (get<uint32_t>() != 0x46554747u) fail("not a GGUF file");
         auto ver = get<uint32_t>(); if (ver < 2 || ver > 3) fail("unsupported GGUF version");
         auto nt = get<uint64_t>(), nk = get<uint64_t>(); if (nt > 1000000 || nk > 1000000) fail("implausible header");

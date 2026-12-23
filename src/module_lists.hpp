@@ -9,6 +9,7 @@ template <int K_, int N_> struct TernK { static constexpr int K = K_, N = N_; };
 template <Fmt F_> struct FmtC { static constexpr Fmt F = F_; };
 template <MFmt F_> struct MFmtC { static constexpr MFmt F = F_; };
 template <wide::Down D_> struct DownC { static constexpr wide::Down D = D_; };
+template <int GU_, int DN_> struct PairC { static constexpr int GU = GU_, DN = DN_; };  // bits of an expert's two matrices, as in S4_K
 template <DFmt F_> struct DFmtC { static constexpr DFmt F = F_; };
 
 constexpr uint32_t ggml_type(DFmt f) { switch (f) { case DFmt::Q8_0: return 8; case DFmt::Q3_K: return 11; case DFmt::Q4_K: return 12; case DFmt::Q5_K: return 13; case DFmt::Q6_K: return 14; default: return 23; } }

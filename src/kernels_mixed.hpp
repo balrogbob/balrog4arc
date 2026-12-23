@@ -38,10 +38,19 @@ template <MFmt F> struct MHead {  // the head of a unit
 template <MFmt F, int W, bool LOCAL> B4A_ESIMD void m_unpack(const void* tab, MHead<F>& h, es::simd<uint32_t, W * 16> w, int j, const F16& d, const F16& dm, es::simd<uint32_t, 128>& v, F16& f0, F16& f1, F16& m0, F16& m1) {
     constexpr int SC = m_dd<F>(), MN = SC + MTr<F>::scale, HI = MN + MTr<F>::min; auto word = [&](int k) SYCL_ESIMD_FUNCTION -> U16 { return w.template select<16, 1>(k * 16); };
     auto put = [&](int k, U16 x) SYCL_ESIMD_FUNCTION { v.template select<8, 1>(k * 8) = x.template select<8, 1>(0); v.template select<8, 1>(64 + k * 8) = x.template select<8, 1>(8); };
-    if constexpr (F == MFmt::Q8_0) {
+    if constexpr (F == MFmt::Q8_0 || F == MFmt::S8_K) {
 #pragma unroll
         for (int k = 0; k < 8; k++) put(k, word(k));
-        f0 = h.half16(SC + j * 32);
+        if constexpr (F == MFmt::Q8_0) f0 = h.half16(SC + j * 32); else f0 = d * (1.0f / 255.0f) * es::convert<float>(h.bytes(SC + j / 2 * 16));
+    } else if constexpr (m_strata<F>()) {
+#pragma unroll
+        for (int k = 0; k < 4; k++) { U16 a, b;
+            if constexpr (F == MFmt::S3_K) { a = ((word(0) >> (2 * k)) & 0x03030303u) | (((word(2) >> k) & 0x01010101u) << 2); b = ((word(1) >> (2 * k)) & 0x03030303u) | (((word(2) >> (k + 4)) & 0x01010101u) << 2); }
+            else { a = word(k) & 0x0F0F0F0Fu; b = (word(k) >> 4) & 0x0F0F0F0Fu; }
+            if constexpr (F == MFmt::S5_K) { a |= ((word(4) >> k) & 0x01010101u) << 4; b |= ((word(4) >> (k + 4)) & 0x01010101u) << 4; }
+            if constexpr (F == MFmt::S6_K) { a |= ((word(4) >> (2 * k)) & 0x03030303u) << 4; b |= ((word(5) >> (2 * k)) & 0x03030303u) << 4; }
+            constexpr uint32_t top = 0x01010101u * ((1u << (MTr<F>::type - 1000)) - 1); a = (((a << 1) | 0x80808080u) - top) ^ 0x80808080u; b = (((b << 1) | 0x80808080u) - top) ^ 0x80808080u; put(k, a); put(k + 4, b); }  // 2 q - top
+        f0 = d * (1.0f / 510.0f) * es::convert<float>(h.bytes(SC + j / 2 * 16));
     } else if constexpr (F == MFmt::IQ4_XS) {
 #pragma unroll
         for (int k = 0; k < 8; k++) { U16 b = word(k >> 1) >> (16 * (k & 1)), lo = (b & 255) * 2, hi = ((b >> 8) & 255) * 2; es::simd<uint16_t, 16> x = m_look<uint16_t, LOCAL>(tab, lo), y = m_look<uint16_t, LOCAL>(tab, hi); put(k, es::convert<uint32_t>(x) | (es::convert<uint32_t>(y) << 16)); }

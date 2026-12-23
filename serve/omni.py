@@ -28,7 +28,7 @@ def tie(p):
     job, info = k.CreateJobObjectW(None, None), (ctypes.c_uint64 * 18)()  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, 144 bytes
     ctypes.cast(info, ctypes.POINTER(ctypes.c_uint32))[4] = 0x2000  # LimitFlags = KILL_ON_JOB_CLOSE
     if job and k.SetInformationJobObject(job, 9, info, ctypes.sizeof(info)) and k.AssignProcessToJobObject(job, int(p._handle)): return job
-    print("the omni model could not be tied to this server", file=sys.stderr, flush=True)
+    print("a helper program could not be tied to this server", file=sys.stderr, flush=True)
     if job: k.CloseHandle(job)
     return None
 

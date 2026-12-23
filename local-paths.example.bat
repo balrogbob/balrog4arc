@@ -39,3 +39,7 @@ rem Their drafter: python tools\pack_flash_mtp.py <folder with the MTP tensors o
 set "FLASH_MTP=C:\models\Qwen3.8-Flash-Next-MTP-IQ4.gguf"
 rem Optional: a copy of the n-gram table (part 2 of Flash Next or the Coder, the same in all three) on a drive that is fast at small reads.
 rem set "B4A_NGRAM=C:\models\Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf"
+set "HY4=C:\models\Hy4-Flash\Hy4-Flash-SQ-96.strata"
+set "LING=C:\models\Ling-3.2-Air\Ling-3.2-Air-SQ-96.strata"
+set "HY4_VISION=C:\models\Hy4-Flash\Hy4-Flash-Vision.strata"
+set "LING_VISION=C:\models\Ling-3.2-Air\Ling-3.2-Air-Vision.strata"

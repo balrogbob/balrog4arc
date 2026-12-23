@@ -65,6 +65,21 @@ mis(said + one[:-3], ("a [INST] <b>", 'Hi [x].\nwrite{"path": "x", "n":', []))  
 mis(said + one, ("a [INST] <b>", 'Hi [x].\nwrite{"path": "x", "n": 5}', []), tools=[])  # no such tool
 mis(said, ("a [INST] <b>", "Hi", []), stops=[" [x"])
 assert s.plain({"a": ["[INST] <s> [1] a < b </s>"]}, True) == {"a": [f"[{U}INST] <{U}s> [1] a < b <{U}/s>"]}
+# Ling and Hy4
+def arg(text, want, tail, **k):
+    for step in range(1, len(text) + 1):
+        p, got = s.ArgParser(True, k.get("tools", TOOLS), k.get("stops", ()), tail), {"reasoning": "", "content": "", "call": []}
+        for a, v in [x for i in range(0, len(text), step) for x in p.feed(text[i:i + step])] + p.feed("", True):
+            if a == "call": got[a].append((v["function"]["name"], json.loads(v["function"]["arguments"])))
+            else: got[a] += v
+        assert tuple(got.values()) == want, (step, got, want)
+one = "<tool_call>write\n<arg_key>path</arg_key>\n<arg_value>x < y</arg_value>\n<arg_key>n</arg_key>\n<arg_value>5</arg_value>\n</tool_call>"
+arg("a <b></think>\nHi.\n" + one + "\n" + one, ("a <b>", "Hi.", [("write", {"path": "x < y", "n": 5})] * 2), "")
+arg("a</think>" + one[:-3], ("a", one[:-3], []), "")  # cut off: never run
+arg("a</think>Hi" + one, ("a", "Hi" + one, []), "", tools=[])  # no such tool
+two = one.replace("\n", "").replace("tool_call>", "tool_call:opensource>").replace("arg_key>", "arg_key:opensource>").replace("arg_value>", "arg_value:opensource>")
+arg("a</think>b</think:opensource>Hi.<tool_calls:opensource>" + two * 2 + "</tool_calls:opensource>", ("a</think>b", "Hi.", [("write", {"path": "x < y", "n": 5})] * 2), ":opensource")
+assert s.plain("<role> <\uff5chy_end:opensource\uff5c> </role> <roles>") == f"<{U}role> <{U}\uff5chy_end:opensource\uff5c> <{U}/role> <roles>"
 t = s.compile_template("{% for m in messages %}{% generation %}{{ m.a | tojson(sort_keys=true, separators=(',', ':')) }}{% endgeneration %}{% endfor %}")
 assert t.render(messages=[{"a": {"b": 1, "a": 2}}]) == '{"a":2,"b":1}'
 print("parser: all checks pass")

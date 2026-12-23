@@ -150,7 +150,7 @@ class Server {
     // The rows of an image, from the encoder or from the last time it was seen.
     std::shared_ptr<std::vector<float>> look(const Picture& p) {
         for (auto i = seen.begin(); i != seen.end(); ++i) if (i->first == p.key) { auto r = *i; seen.erase(i); seen.push_back(r); return r.second; }
-        int row, cell; uint64_t vram; o.eyes->about(o.vision, &row, &cell, &vram); auto r = std::make_shared<std::vector<float>>(size_t(p.w / cell) * (p.h / cell) * row); must(o.eyes->encode(o.vision, p.rgb.data(), p.w, p.h, r->data(), err, sizeof err));
+        int row, cell, extra; uint64_t vram; o.eyes->about(o.vision, &row, &cell, &extra, &vram); auto r = std::make_shared<std::vector<float>>(size_t(p.w / cell + extra) * (p.h / cell) * row); must(o.eyes->encode(o.vision, p.rgb.data(), p.w, p.h, r->data(), err, sizeof err));
         seen.push_back({p.key, r}); size_t sum = 0; for (auto& s : seen) sum += s.second->size() * 4; while (seen.size() > 1 && sum > (512u << 20)) { sum -= seen.front().second->size() * 4; seen.pop_front(); } return r;
     }
 
@@ -159,10 +159,11 @@ class Server {
         // Each image marker becomes one entry per row. at: every token's three positions. base: the position the text has reached there.
         struct Shown { int from, n; const Picture* p; std::shared_ptr<std::vector<float>> rows; }; std::vector<Shown> shown; std::vector<int> at, base;
         if (!j.pictures.empty()) {
-            const int pad = tok.find("<|image_pad|>"); std::vector<int> all; int r = 0; size_t k = 0;
+            int pad = tok.find("<|image_pad|>"); if (pad < 0) pad = tok.find("<\xEF\xBD\x9Chy_image\xE2\x96\x81pad:opensource\xEF\xBD\x9C>"); const bool centred = tok.find("<|role_end|>") >= 0;  // Ling: an image takes one position of the text, and its pieces lie around it
+            int c0, c1, extra; uint64_t c2; o.eyes->about(o.vision, &c0, &c1, &extra, &c2); std::vector<int> all; int r = 0; size_t k = 0;
             for (int x : t) { if (x != pad || k == j.pictures.size()) { all.push_back(x); base.push_back(r); at.insert(at.end(), {r, r, r}); r++; continue; }
-                const Picture& p = j.pictures[k++]; const int nx = p.w / 32, n = nx * (p.h / 32); uint64_t h = 0xcbf29ce484222325ull; for (unsigned char c : p.key) h = (h ^ c) * 0x100000001b3ull; shown.push_back({int(all.size()), n, &p, nullptr});
-                for (int i = 0; i < n; i++) { uint64_t z = h + uint64_t(i) * 0x9e3779b97f4a7c15ull; z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull; z ^= z >> 27; all.push_back(ROW | int(z & (ROW - 1))); base.push_back(r); at.insert(at.end(), {r, r + i / nx, r + i % nx}); } r += std::max(nx, p.h / 32); }
+                const Picture& p = j.pictures[k++]; const int nx = p.w / 32 + extra, ny = p.h / 32, n = nx * ny, up = centred ? (ny - 1) / 2 : 0, left = centred ? (nx - 1) / 2 : 0; uint64_t h = 0xcbf29ce484222325ull; for (unsigned char c : p.key) h = (h ^ c) * 0x100000001b3ull; shown.push_back({int(all.size()), n, &p, nullptr});
+                for (int i = 0; i < n; i++) { uint64_t z = h + uint64_t(i) * 0x9e3779b97f4a7c15ull; z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull; z ^= z >> 27; all.push_back(ROW | int(z & (ROW - 1))); base.push_back(r); at.insert(at.end(), {r, r + i / nx - up, r + i % nx - left}); } r += centred ? 1 : std::max(nx, ny); }
             if (k != j.pictures.size() || (!all.empty() && all.back() >= ROW)) { say("{\"ev\":\"end\",\"id\":%lld,\"reason\":\"images\"}", j.id); return; } base.push_back(r); t = std::move(all);
         }
         const int P = int(t.size());
@@ -170,7 +171,7 @@ class Server {
         const int kept = rewind(t, j.cold); say("{\"ev\":\"start\",\"id\":%lld,\"prompt\":%d,\"cached\":%d,\"tokenize_ms\":%.1f}", j.id, P, kept, (t1 - t0) * 1e3);
         // Checkpoints belong where later prompts are likely to part from this one: where the first message after the system prompt starts,
         // and where the last message (the reply to come) starts, since the chat template rewrites the reply's thinking afterwards.
-        std::vector<int> cuts; const int turn = tok.find("<|im_start|>"); int nth = 0, last = -1; for (int i = 0; i < P; i++) if (t[i] == turn) { if (++nth == 2) cuts.push_back(i); last = i; } if (const int sys = tok.find("system"); turn >= 0 && sys >= 0) for (int i = 0; i + 1 < P; i++) if (t[i] == turn && t[i + 1] != sys) { if (std::find(cuts.begin(), cuts.end(), i) == cuts.end()) cuts.push_back(i); break; }  // the first message after the system ones: Qwen4's template adds a system message of its own
+        std::vector<int> cuts; int turn = -1; for (const char* s : {"<|im_start|>", "<role>", "<\xEF\xBD\x9Chy_start:opensource\xEF\xBD\x9C>"}) if (turn < 0) turn = tok.find(s); int nth = 0, last = -1; for (int i = 0; i < P; i++) if (t[i] == turn) { if (++nth == 2) cuts.push_back(i); last = i; } if (const int sys = tok.find(tok.find("<role>") >= 0 ? "SYSTEM" : "system"); turn >= 0 && sys >= 0) for (int i = 0; i + 1 < P; i++) if (t[i] == turn && t[i + 1] != sys) { if (std::find(cuts.begin(), cuts.end(), i) == cuts.end()) cuts.push_back(i); break; }  // the first message after the system ones: Qwen4's template adds a system message of its own
         std::sort(cuts.begin(), cuts.end()); if (last > 0 && (cuts.empty() || last > cuts.back())) cuts.push_back(last);
         if (int user = tok.find("<|message_user|>"); turn < 0 && (user >= 0 || (user = tok.find("[INST]")) >= 0)) { const int first = int(std::find(t.begin(), t.end(), user) - t.begin()); if (first > 0 && first < P - 1) cuts.push_back(first); cuts.push_back(P - 1); }  // Inkling, Mistral: the reply starts after the prompt
         double see_ms = 0; for (auto& s : shown) if (s.from + s.n > kept && !gone()) { const double a = now(); s.rows = look(*s.p); see_ms += (now() - a) * 1e3; say("{\"ev\":\"see\",\"id\":%lld,\"tokens\":%d,\"ms\":%.1f}", j.id, s.n, (now() - a) * 1e3); }

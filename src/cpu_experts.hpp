@@ -40,7 +40,8 @@ class Pool {
     bool ready() const { const uint64_t v = next.load(std::memory_order_acquire); return int(uint32_t(v)) < work[(v >> 32) & 7].jobs; }
     void live() { while (!stop) { if (ready()) { while (help()) {} } else if (up.load(std::memory_order_acquire)) for (int i = 0; i < 16; i++) _mm_pause(); else up.wait(0, std::memory_order_acquire); } }
 public:
-    explicit Pool(int n) { for (int i = 1; i < n; i++) t.emplace_back([this] { use_fast_cores(); live(); }); }
+    explicit Pool(int n) { if (!fast_cores().empty()) n = std::min(n, int(fast_cores().size()));  // more would wait for each other: they spin, on those cores only
+        for (int i = 1; i < n; i++) t.emplace_back([this] { use_fast_cores(); live(); }); }
     ~Pool() { stop = true; awake(true); for (auto& x : t) x.join(); }
     int size() const { return int(t.size()) + 1; }
     void awake(bool on) { up.store(on, std::memory_order_release); if (on) up.notify_all(); }

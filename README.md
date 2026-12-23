@@ -1,6 +1,6 @@
 # balrog4arc
 
-balrog4arc is an LLM inference engine written from scratch for the Intel Arc A770M and A770 (16 GB), using SYCL on Level Zero under Windows. It runs one purpose-built module per model quant, and it is experimental. Fifteen models run in it today, from 9 GB to 84 GB on disk, among them Qwen4-35B-A3B and Qwen3.8 Flash Next; they are listed in [Models](#models). Each has a start file that launches the server with its tested settings. The design and the open milestones are in [DESIGN.md](DESIGN.md).
+balrog4arc is an LLM inference engine written from scratch for the Intel Arc A770M and A770 (16 GB), using SYCL on Level Zero under Windows. It runs one purpose-built module per model quant, and it is experimental. Seventeen models run in it today, from 9 GB to 157 GB on disk, among them Qwen4-35B-A3B and Qwen3.8 Flash Next; they are listed in [Models](#models). Each has a start file that launches the server with its tested settings. The design and the open milestones are in [DESIGN.md](DESIGN.md).
 
 It comes with a chat page, a live monitor and an OpenAI-compatible API, so coding tools can use it.
 
@@ -158,8 +158,32 @@ Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat
 | `--mmproj F`, `--image-tokens N` | The model's vision encoder, and the most tokens one image may take (default 1,024, about a megapixel). |
 | `--no-think`, `--temp T` | Defaults for requests that do not say. |
 | `--port N`, `--host H`, `--api-key K` | Where to listen. Only this computer can connect, unless you set a host and a key. |
+| `--tunnel` | Makes the server reachable from the internet. See [Reach it from anywhere](#reach-it-from-anywhere). |
 
 **Why going back needs care:** 30 of Qwen3.6's 40 layers keep a running state that cannot be rewound. The server saves that state at the start of messages, about 80 MB each time, and goes back to the nearest one. In the coding session below, 97% of all prompt tokens were already in place.
+
+### Reach it from anywhere
+
+`--tunnel` opens a Cloudflare tunnel to the server, so no port has to be opened in your router. It needs Cloudflare's program [cloudflared](https://github.com/cloudflare/cloudflared/releases) (on the PATH, or named by `CLOUDFLARED`) and an API key of at least 16 characters.
+
+```
+set BALROG_API_KEY=your-long-secret-key
+start-all-models.bat --tunnel
+```
+
+| | Quick tunnel | Your own tunnel |
+|---|---|---|
+| Needs | Nothing more | A Cloudflare account and a domain there |
+| Address | Random, new at each start | Always the same |
+| Replies | Arrive whole, because Cloudflare does not stream them here. Long ones can time out | Appear as they are written |
+| Start | `--tunnel` | `--tunnel --tunnel-host chat.example.com`, with the tunnel's token in `CLOUDFLARE_TUNNEL_TOKEN` |
+
+- The address is printed in the server's window and shown on the monitor page, under "Connect a harness".
+- For your own tunnel, set its service to `http://localhost:8484` in Cloudflare's dashboard.
+- **Whoever has the address and the key can use the server**, read recent requests on the monitor page, and shut it down. Cloudflare can see what passes through.
+- Workspace tools do not work through the tunnel, so nobody can change files or run commands from outside.
+- After ten wrong keys an address has to wait a minute.
+- The address stays the same when you restart the server from the monitor page.
 
 ### Change a model's settings
 
@@ -404,6 +428,10 @@ Each model has its own module, built for that file's quant, and its own start fi
 | Swift Flash Next | `SWIFT_FLASH` | Strata's version, downloaded by Strata | `Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf` (and -00002-of-00002 beside it) |
 |  | `FLASH_MTP` (drafter for both) | made by `tools/pack_flash_mtp.py` | `Qwen3.8-Flash-Next-MTP-IQ4.gguf` |
 | Mistral 5 Nano Concise | `MISTRAL5` | detectivevoke / Mistral-5-Nano-Concise-GGUF | `Mistral-5-Nano-Concise-v2-Q4_K_M-00001-of-00002.gguf` (and -00002-of-00002 beside it); its MTP layer is inside |
+| Hy4 Flash (512 experts per layer) | `HY4` | Strata's version, downloaded by Strata | `Hy4-Flash-SQ-96.strata`, and beside it `Hy4-Flash-Engram-Q8.strata`: its n-gram memory |
+|  | `HY4_VISION` | Strata's version, downloaded by Strata | `Hy4-Flash-Vision.strata` |
+| Ling 3.2 Air (512 experts per layer) | `LING` | Strata's version, downloaded by Strata | `Ling-3.2-Air-SQ-96.strata` |
+|  | `LING_VISION` | Strata's version, downloaded by Strata | `Ling-3.2-Air-Vision.strata` |
 | Inkling-2-Mini | `INKLING` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` |
 |  | `INKLING_DSPARK` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `dspark-Inkling-2-Mini-Q8_0.gguf` |
 |  | `INKLING_TEMPLATE` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `chat_template.jinja` |
@@ -435,6 +463,8 @@ Writing speed after a short prompt, greedy, alone and with the drafter. Long con
 | Qwen3.8 Flash Next (GSQ-RCO IQ3_S) | its MTP layer, 3 drafts | 5.3-8.6 → 21-23 | 6.2-6.8 → 19-20 (story) | 18K at 203 tok/s | 20 of 20 ([results-flash-next](results-flash-next-a770m.txt)) |
 | Swift Flash Next (GSQ-RCO IQ3_S) | the MTP layer of Flash Next, 3 drafts | 10.2 → 20-25 | 8.9 → 18-19 (story) | 18K at 199 tok/s | 20 of 20 |
 | Mistral 5 Nano Concise (Q4_K_M) | its own MTP layer, 3 drafts | 7-8 → 15.8-17.4 | 7-8 → 10.1-11.5 | 46K at 397 tok/s | 18 of 20 |
+| Ling 3.2 Air (Strata, 96 GB pack) | none | 13 with all experts in RAM (estimated by a replay); 0.1 here, with 64 GB and a slow drive | not tested | not tested | not tested |
+| Hy4 Flash (Strata, 96 GB pack) | none | 5.3 with all experts in RAM (estimated by a replay); below 0.1 here | not tested | not tested | not tested |
 
 For each model, the start file sets the context so that the whole cache stays in VRAM.
 
@@ -443,6 +473,8 @@ For each model, the start file sets the context so that the whole cache stays in
 **Qwen3.8 Coder** has 23 GiB of experts, of which about 9 fit on the card. They change places as the text goes: those used most of late move into VRAM after each token, which took a story from 7.8 to 19 tok/s ([results-coder](results-coder-a770m.txt)). It needs about 30 GB of free system RAM. From a slow drive it loads for several minutes; the server gives a model 10 minutes, and `--load-timeout MINUTES` or `load_timeout` in `models.json` changes that.
 
 **Qwen3.8 Flash Next** and its fine-tune **Swift** have 47 GiB of experts, more than the card and the RAM it can read hold together. How that works: [47 GiB of experts on a 16 GB card](#-new-47-gib-of-experts-on-a-16-gb-card-at-up-to-27-toks). Have about 50 GB of RAM free: they use nearly all of it. The drafter is the MTP layer of the original checkpoint, which the GGUF files leave out; `tools/pack_flash_mtp.py` makes a 1.5 GB file of it (`FLASH_MTP`).
+
+**Hy4 Flash** (90 GB, plus 68 GB of n-gram memory that stays on the drive) and **Ling 3.2 Air** (87 GB) are Strata's packs for PCs with 128 GB of system RAM, and that is what they are meant for here, too: every expert then waits in RAM, and the card and the CPU share the work. They also run on 64 GB, but then more than half of the experts are only on the drive and nearly every token waits for it, so there they are for trying out, not for daily use. On this PC, with 64 GB and a USB drive that reads 66 MB/s, Ling wrote 0.1 tok/s. With all experts in RAM it would be about 13 tok/s, and Hy4 about 5: that is a replay of a recorded chat, not a run on such a PC ([results-hy4-ling](results-hy4-ling-a770m.txt)). Both read images. Their files need Python 3.14 or newer for the server and the build.
 
 **Qwen4** brings three things no other model here has: hyper-connections (four streams instead of one, mixed at every layer), sparse attention that picks the best 2,048 blocks of four positions for each token past 4K, and an n-gram memory: a 21 GB table that stays on disk and is read 64 rows at a time as tokens arrive (0.14 ms per token). Against llama.cpp's CPU build, KL is 0.025 to 0.056 and the perplexity matches (3.39 against 3.37 over 4,096 tokens). It falls short of the 60 tok/s DESIGN.md set as the goal: a pass of one token launches many small kernels. Details: [results-qwen4-a770m.txt](results-qwen4-a770m.txt).
 
@@ -536,7 +568,7 @@ How the batch size matters, on a 3,407-token prompt:
 
 ## Build and run
 
-Requirements, as the scripts show them: Intel oneAPI 2025.3 (`oneapi-vars.bat` under `C:\Program Files (x86)\Intel\oneAPI\2025.3`), Visual Studio 2022 Professional, and Python (`build_module.bat` runs `tools\make_module.py`). The build targets `dg2-g10`.
+Requirements, as the scripts show them: Intel oneAPI 2025.3 (`oneapi-vars.bat` under `C:\Program Files (x86)\Intel\oneAPI\2025.3`), Visual Studio 2022 Professional, and Python (`build_module.bat` runs `tools\make_module.py`; 3.14 or newer for `.strata` files). The build targets `dg2-g10`.
 
 Build a module from a model file, then run it. The commands come from the Modules section of [DESIGN.md](DESIGN.md):
 
@@ -606,8 +638,9 @@ All measurements were made on this one machine with these model files. The lodgi
 - Recovery from a lost GPU device has not been tested with a real failure.
 - The comparison of prompt reading with llama.cpp on this machine is not logged yet.
 - On the command line, MTP drafting is greedy only.
-- With experts computed on the CPU (Flash Next, Swift), the same request with the same seed can give another text: which side computes an expert depends on what came before, and the two round differently. `B4A_SPLIT=0` and `B4A_SWAPS=0` together make it repeatable, and slower. The other models repeat exactly.
+- With experts computed on the CPU (Flash Next, Swift, Hy4 Flash, Ling 3.2 Air), the same request with the same seed can give another text: which side computes an expert depends on what came before, and the two round differently. `B4A_SPLIT=0` and `B4A_SWAPS=0` together make it repeatable, and slower. For Hy4 Flash and Ling, `B4A_CPU_EXPERTS=0` does. The other models repeat exactly.
 - The server handles one request at a time.
+- Hy4 Flash and Ling 3.2 Air keep the whole cache in VRAM and have no drafter yet. They have only been run on a PC with 64 GB of RAM, not on the 128 GB they are meant for.
 - Mistral 5 Nano leaves about 8 GB of memory for everything else on a PC with 64 GB. Its speed was measured without a separate run without drafts; the figure for that is the engine's own clock.
 - Only one coding tool, opencode, has been tested with the server.
 - The desktop takes about 2 to 2.5 GiB of VRAM on this machine, so some experts live in system RAM.
@@ -619,6 +652,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - [llama-cpp-turboquant-SYCL](https://github.com/balrogbob/llama-cpp-turboquant-SYCL) by balrogbob (MIT): the design of the tq4, tq3 and tq2 cache formats. The method is TurboQuant, [arXiv 2504.19874](https://arxiv.org/abs/2504.19874).
 - [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) by Iwan Kawrakow (MIT): how the CPU kernels lay out and multiply the IQ formats, adapted here to the card's own layout.
 - [Strata](https://github.com/Niko1221/Strata) (MIT): the fp16 scale per 64 values in the int8 cache, the mixed int8/int4 format, keeping part of the cache in system RAM, and how the MTP layer is wired to the main model. Sharing the missing experts between the bus and the CPU follows it, too. The colours and type of the web page are Strata's, and so is the idea of a chat with a monitor beside it.
+- Strata also made the .strata files of Hy4 Flash and Ling 3.2 Air. How the files are laid out, their number formats, and the forward passes of both models follow its source.
 - [DFlash2](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2) by z-lab and Inco AI (Apache-2.0): the drafter's design. The file tested is troed's quant for the ASCII-Condensed model.
 - [Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups) by LoyalAI (Apache-2.0), and its [GGUF](https://huggingface.co/DogukanUrker/Pack-of-Pups-PTQ1_S-GGUF) by DogukanUrker: the PTQ1_S format and its multipliers.
 - [SenseNova-Loop-9B](https://huggingface.co/sensenova/SenseNova-Loop-9B) by SenseTime (Apache-2.0): the modelling code the forward pass follows. [GuideboardLabs' llama.cpp fork](https://github.com/GuideboardLabs/llama.cpp-sensenova-loop) (MIT): the GGUF layout. The closed form of its 20 Sinkhorn steps follows an idea by blueswhen. The files tested, with the drafter, are satellitedown's.

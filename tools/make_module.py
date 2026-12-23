@@ -1,6 +1,6 @@
 """Turns a GGUF header into a module: the list of kernels that one model quant needs, and nothing more.
 
-Usage: python make_module.py model.gguf module-name [mtp.gguf]
+Usage: python make_module.py model.gguf|model.strata module-name [mtp.gguf]
 Writes modules/<name>/config.hpp and prints the model's signature. Build it with build_module.bat <name>.
 """
 import os, re, struct, sys
@@ -41,6 +41,32 @@ def signature(tensors):
         t, d = tensors[n]
         for b in f'{n}|{t}|{"x".join(map(str, d))};'.encode(): h = (h ^ b) * 0x100000001b3 & 0xffffffffffffffff
     return f'{h:016x}'
+
+
+def read_strata(path):
+    """The header of a .strata file, as read_header gives it. Gguf::parse_strata() in gguf.hpp must match."""
+    try: from compression import zstd   # Python 3.14
+    except ImportError: sys.exit('.strata files need Python 3.14 or newer here')
+    import json
+    f = open(path, 'rb'); head = f.read(4096); s = None
+    for at in (0x10, 0x20):
+        t = [struct.unpack_from('<QQ32sIIQ', head, at + 64 * i) for i in range(6)]
+        if all(x[3] == i for i, x in enumerate(t)): s = t; break
+    if head[:8] != b'STRATA\0\1' or not s: sys.exit('not a .strata file')
+    f.seek(s[0][0]); m = f.read(s[0][1]); m = json.loads(zstd.decompress(m) if m[:4] == b'\x28\xb5\x2f\xfd' else m.rstrip(b'\0'))
+    code = {'F32': 0, 'F16': 1, 'BF16': 30, 'I8': 24, 'U16': 25, 'S3_K': 1003, 'S4_K': 1004, 'S5_K': 1005, 'S6_K': 1006, 'S8_K': 1008, 'Q8_ROW': 1009}
+    T = {t['name']: (code[t['format']], tuple(reversed(t['shape']))) for t in m['trunk_tensors'] if t['format'] in code}
+    n = m['n_moe_layers'] * m['n_experts_per_layer']; f.seek(s[3][0]); d = f.read(n * 32)
+    return m, T, sorted({(d[i * 32 + 2], d[i * 32 + 3]) for i in range(n)})
+
+
+def strata(path, name):
+    """Hy4 Flash and Ling 3.2 Air as made by Strata. Their engines are written for one size of model and check the shape themselves."""
+    m, T, pairs = read_strata(path); c = m['config'].get('text_config', m['config']); arch = c['model_type']
+    engine, skip = {'hy_v4_flash': ('engine_hy4.hpp', '.dfly'), 'bailing_hybrid': ('engine_ling.hpp', '.dfly')}.get(arch) or sys.exit(f'no engine for {arch}')
+    kinds = sorted({t for n, (t, d) in T.items() if 1003 <= t <= 1008 and skip not in n and 'embed' not in n and 'word_' not in n})
+    write(path, name, arch, signature(T), dict(VOCAB=c['vocab_size']), lambda k, d=0: c.get('rms_norm_eps', d) if 'epsilon' in k else d, ['    // Matrix formats, then the pairs the experts come in: gate and up, down.', '    using Mixed = List<' + ', '.join(f'MFmtC<MFmt::S{t - 1000}_K>' for t in kinds) + '>;', '    using Experts = List<' + ', '.join(f'PairC<{a}, {b}>' for a, b in pairs) + '>;'], window=1, engine=engine)
+    print(f'{name}: {len(kinds)} matrix formats, {len(pairs)} kinds of experts, signature {signature(T)}')
 
 
 def ternary(path, name, kv, T, g):
@@ -165,6 +191,7 @@ def write(path, name, arch, sig, dims, g, lists, window=None, engine=None, width
 def main():
     path, name = sys.argv[1:3]; mtp = sys.argv[3] if len(sys.argv) > 3 else None
     if not re.fullmatch(r'[a-z0-9][a-z0-9.-]*', name): sys.exit('module names use a-z, 0-9, dot and dash')
+    if path.endswith('.strata'): return strata(path, name)
     kv, T = read_header(path); arch = kv['general.architecture']; g = lambda k, d=None: kv.get(f'{arch}.{k}', d)
     if arch == 'qwen35' and kv.get('prism.hadamard.version') == 1: return ternary(path, name, kv, T, g)
     if arch == 'qwen35': return mixed(path, name, kv, T, g)
