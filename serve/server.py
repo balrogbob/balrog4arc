@@ -163,7 +163,7 @@ class Engine:
         self.info, self.status, self.live = {}, {}, {}
         self.ids, self.log = iter(range(1, 1 << 62)), collections.deque(maxlen=200)
         self.write_total, self.read_rate = 0, 0.0  # tokens written so far; speed of the latest batch read
-        self.started, self.template, self.ink, self.efforts, self.mistral, self.tags = 0.0, None, False, False, False, None
+        self.started, self.template, self.ink, self.efforts, self.mistral, self.tags, self.dsml = 0.0, None, False, False, False, None, False
         self.resume = 0.0  # load the conversations saved since this time when it starts next
         self.late = None  # a process that was stopped for loading too long
         self.paced = 0  # the pause it was told to make after every step, in ms
@@ -179,6 +179,7 @@ class Engine:
         if a.mmproj: c += ["--mmproj", a.mmproj, "--image-tokens", str(a.image_tokens)]
         if a.kv_in_vram: c += ["--kv-in-vram", str(a.kv_in_vram)]
         if a.allow_repeats: c += ["--allow-repeats"]
+        if a.no_save_profile: c += ["--no-save-profile"]
         if a.vram_gib: c += ["--vram-gib", str(a.vram_gib)]
         elif self.fitted and self.fitted_with == self.margin(): c += ["--vram-try", f"{self.fitted + 0.2:.2f}"]
         if a.keep_gib: c += ["--keep-dir", str(a.keep_dir), "--keep-gib", str(a.keep_gib)]
@@ -282,6 +283,7 @@ class Engine:
                 try:
                     if self.args.template: source = pathlib.Path(self.args.template).read_text("utf8")
                     self.template, self.ink, self.info, self.efforts, self.mistral, self.tags = compile_template(source), INK in source, m, "('xhigh', 'high', 'low', 'off')" in source, "[MODEL_SETTINGS]" in source, ":opensource" if "':opensource'" in source else "" if "<arg_key>" in source and "<|role_end|>" in source else None  # Hy4, Ling
+                    self.dsml = DsmlParser.D in source  # DeepSeek V4
                     with self.lock:
                         if self.state == "loading": self.state = "ready"
                 except jinja2.TemplateError as x:
@@ -559,7 +561,7 @@ def compile_template(source):
 def plain(v, mistral=False):
     """Control tokens inside a message must reach the model as ordinary text, or a file that mentions one would end the turn.
     U+F8FF marks them; the tokenizer removes it. Mistral's look like [INST], </s> or <SPECIAL_20>."""
-    if isinstance(v, str): return re.sub(r"\[(?=/?[A-Z])|<(?=/?[A-Za-z])", lambda m: m[0] + "\uf8ff", v.replace("\uf8ff", "")) if mistral else re.sub(r"<(?=[|\uff5c]|/?role>)", "<\uf8ff", v.replace("\uf8ff", ""))
+    if isinstance(v, str): return re.sub(r"\[(?=/?[A-Z])|<(?=/?[A-Za-z])", lambda m: m[0] + "\uf8ff", v.replace("\uf8ff", "")) if mistral else re.sub(r"<(?=[|\uff5c]|/?role>)", "<\uf8ff", v.replace("\uf8ff", "")).replace("\uff5cDSML", "\uff5c\uf8ffDSML")
     if isinstance(v, list): return [plain(x, mistral) for x in v]
     if isinstance(v, dict): return {plain(k, mistral): plain(x, mistral) for k, x in v.items()}
     return v
@@ -706,6 +708,12 @@ class Parser:
             self.begun = True
             out.append(("reasoning" if self.state == "think" else "content", text))
 
+    def leftover(self, raw): return raw  # what to show of a call that cannot be run
+
+    def strays(self): return []  # more tags to look for, and what each leads to
+
+    def turn(self, out, to): return to  # called where one part ends and the next, `to`, begins
+
     def feed(self, text, last=False):
         out = []
         self.buf += text
@@ -719,10 +727,11 @@ class Parser:
                 if call:
                     self.calls += 1
                     out.append(("call", call))
-                else: self.emit(out, raw)
+                else: self.emit(out, self.leftover(raw))
                 if not self.buf: break
                 continue
             tags = [(self.CLOSE, "text")] if self.state == "think" else [(s, "stop") for s in self.stops]
+            tags += self.strays()
             if self.schemas: tags.append((self.THINK_CALL if self.state == "think" else self.CALL, "call"))
             if self.schemas: tags += [(t, "drop") for t in self.DROP]
             hit = min(((i, -len(t), t, to) for t, to in tags if (i := self.buf.find(t)) >= 0), default=None)
@@ -732,7 +741,9 @@ class Parser:
                 self.buf = self.buf[i if to == "call" else i + len(tag):]
                 if to == "stop": self.stopped = True
                 elif to == "drop": continue
-                else: self.state, self.begun = to, False
+                else:
+                    self.begun = False
+                    self.state = self.turn(out, to)
                 continue
             if last:
                 self.emit(out, self.buf.rstrip() if self.state == "think" or self.schemas else self.buf)
@@ -773,6 +784,73 @@ class ArgParser(Parser):
         props = self.schemas.get(name, {})
         args = {k.strip(): typed(v, props.get(k.strip())) for k, v in self.ARG.findall(body)}
         return {"index": self.calls, "id": "call_" + uuid.uuid4().hex[:24], "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+
+
+class DsmlParser(Parser):
+    """The same for DeepSeek V4: <|DSML|invoke name="..">, then <|DSML|parameter name=".." string="true|false">..</|DSML|parameter> for each argument (with wide bars)."""
+    D = "\uff5cDSML\uff5c"
+    CALL = THINK_CALL = f'<{D}invoke name="'
+    END, DROP, BLOCK_END = re.compile(f"</{D}invoke>"), (f"<{D}tool_calls>",), f"</{D}tool_calls>"
+    LOOSE = [(f"</{D}invoke>", "drop"), (f"</{D}parameter>", "drop")]  # ends without a beginning
+    # It often closes its thinking twice: <think>..</think> a little more of it </think> and then the reply or a call. So the first HOLD characters after a
+    # close are kept back until it is clear what they are. A close that comes later than that is only left out.
+    HOLD = 400
+
+    def __init__(self, thinking, tools, stops):
+        super().__init__(thinking, tools, stops)
+        self.held = None  # text after a close that may still be thinking
+        self.over = False  # the block of calls is complete
+
+    # All calls of a turn stand in one block, and its end is the end of the turn. The model does not always stop there: it may open the same block again and again.
+    # So whatever follows a block, other than white space, ends the reply.
+    def strays(self): return [(self.BLOCK_END, "over" if self.calls else "drop")] + ([(f"<{self.D}tool_calls>", "again")] if self.over else []) + self.LOOSE + ([("<think>", "drop")] if self.state == "think" else [(self.CLOSE, "drop" if self.held is None else "closed again"), ("<think>", "think")])
+
+    def leftover(self, raw):
+        name = re.match(r'([^"\n]+)"', raw[len(self.CALL):])
+        return f"(The call of the tool{' ' + name[1] if name else ''} was not finished.)"
+
+    def emit(self, out, text):
+        if self.over:
+            if text.strip(): self.stopped = True
+            return
+        if self.state != "text" or self.held is None: return super().emit(out, text)
+        if not self.held: text = text.lstrip("\r\n")
+        self.held += text
+        if len(self.held) > self.HOLD: self.settle(out)
+
+    def settle(self, out, kind="content"):
+        if self.held:
+            self.begun = True
+            out.append((kind, self.held if kind == "content" else "\n\n" + self.held))
+        self.held = None
+
+    def turn(self, out, to):
+        if self.over: self.stopped = True
+        if self.over or to == "over":
+            self.over = True
+            return "text"
+        if to == "closed again":
+            if self.held is None:  # the text before it has just become too long to be thinking
+                self.begun = True
+                return "text"
+            self.settle(out, "reasoning")
+        else: self.settle(out)
+        if to in ("text", "closed again"): self.held, to = "", "text"
+        return to
+
+    def feed(self, text, last=False):
+        out = super().feed(text, last)
+        if last or self.stopped: self.settle(out)
+        return out
+
+    ARG = re.compile(rf'<{D}parameter name="([^"\n]+)" string="(true|false)">(.*?)</{D}parameter>\s*(?=<{D}parameter |</{D}invoke>)', re.S)
+
+    def call(self, raw, complete):
+        name = re.match(r'([^"\n]+)">', raw[len(self.CALL):])
+        if not complete or not name: return None  # cut off in the middle: never run half a command
+        props = self.schemas.get(name[1], {})
+        args = {k: v if text == "true" else typed(v, props.get(k)) for k, text, v in self.ARG.findall(raw)}
+        return {"index": self.calls, "id": "call_" + uuid.uuid4().hex[:24], "type": "function", "function": {"name": name[1], "arguments": json.dumps(args, ensure_ascii=False)}}
 
 
 class InkParser:
@@ -1201,6 +1279,7 @@ class App:
         if e.efforts and think and (much := {"low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh"}.get(str(b.get("reasoning_effort")))): more["reasoning_effort"] = much  # Qwen4
         if e.tags: more["reasoning_effort"] = "no_think" if not think else "max" if b.get("reasoning_effort") in ("xhigh", "max") else "high"  # Hy4
         if e.mistral: more |= {"bos_token": "<s>", "eos_token": "</s>", "reasoning_effort": {"minimal": "low", "low": "low", "xhigh": "max", "max": "max"}.get(str(b.get("reasoning_effort")), "high") if think else "low"}
+        if e.dsml: more["bos_token"] = "<\uff5cbegin\u2581of\u2581sentence\uff5c>"
         see = Media(e, self.omni, check)
         if isinstance(e, Guest):  # llama-server has the template. It wants the arguments of tool calls as text
             told = clean_messages(b.get("messages"), see)
@@ -1467,7 +1546,7 @@ class Handler(BaseHTTPRequestHandler):
         app.records.append(rec)
         base = {"id": rid, "object": "chat.completion.chunk" if chat and stream else "chat.completion" if chat else "text_completion", "created": int(time.time()), "model": e.name}
         guest = isinstance(e, Guest)
-        parse = lambda: Sorted() if guest else InkParser(tools, stops, not chat, chat and not think and not tools) if e.ink else MistralParser(tools, stops) if e.mistral else ArgParser(think, tools, stops, e.tags) if e.tags is not None else Parser(think, tools, stops)
+        parse = lambda: Sorted() if guest else InkParser(tools, stops, not chat, chat and not think and not tools) if e.ink else MistralParser(tools, stops) if e.mistral else ArgParser(think, tools, stops, e.tags) if e.tags is not None else DsmlParser(think, tools, stops) if e.dsml else Parser(think, tools, stops)
         parser, said = parse(), {"reasoning": [], "content": [], "call": []}
         opt, end, finish = b.get("stream_options") or {}, None, "stop"
 
@@ -1581,7 +1660,7 @@ def read_models(a):
         rows = listed["models"]
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.llama_server, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision", "server")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
-    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes"}
+    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
@@ -1646,6 +1725,7 @@ def main():
     o("--temp", type=float, help="default temperature (default: the model's own)")
     o("--open-think", action="store_true", help="the model thinks, but its chat template does not begin the thinking (VibeThinker)")
     o("--igpu", action="store_true", help="the model runs on the graphics unit inside the processor, so it may stay loaded beside one on the graphics card")
+    o("--no-save-profile", action="store_true", help="do not keep which experts are used. Otherwise that is counted, and the next load places the experts by it")
     o("--allow-repeats", action="store_true", help="let a reply repeat itself without end. Otherwise thinking that goes in circles is closed, and an answer that does is ended")
     o("--no-think", action="store_true", help="do not think unless a request asks for it")
     o("--open", action=argparse.BooleanOptionalAction, default=False, help="open the chat page in the browser")

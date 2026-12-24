@@ -53,16 +53,16 @@ struct Expert { const uint8_t *gate, *up, *down; size_t card_gu, card_dn; uint32
 struct Use { int expert, token; float share; };  // expert: an index into a list of Experts; the uses are in its order
 
 // y[token] += share * expert(x[token]) for all uses. K -> FF -> K with SiLU. y must be zeroed by the caller. False: a format without kernels.
-template <int K, int FF> class Experts {
+template <int K, int FF, bool CLAMP = false> class Experts {  // CLAMP: DeepSeek V4's limits, gate at most 10 and up within -10 .. 10, and rounding exactly as on the card, so that it matters less who computes an expert
     std::vector<float> g, u, h, d, s; std::vector<int8_t> q; static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 public:
     double spent[4] = {}; std::atomic<int64_t> busy{0};  // seconds: gate and up, activation, down; and the threads' own time in the first (ns)
     bool run(Pool& pool, const std::vector<Expert>& ex, const std::vector<Use>& uses, const Act* x, int T, float* y) {
-        const int N = int(uses.size()), M = int(ex.size()); if (!N) return true; constexpr int PART = 160, P = FF / PART; g.resize(size_t(N) * FF); u.resize(g.size()); h.resize(g.size()); q.resize(g.size()); d.resize(g.size() / 32); s.resize(d.size()); std::atomic<bool> ok{true}; double t = now(); auto lap = [&](int i) { const double n = now(); spent[i] += n - t; t = n; };
+        const int N = int(uses.size()), M = int(ex.size()); if (!N) return true; constexpr int PART = FF % 160 ? 128 : 160, P = FF / PART; g.resize(size_t(N) * FF); u.resize(g.size()); h.resize(g.size()); q.resize(g.size()); d.resize(g.size() / 32); s.resize(d.size()); std::atomic<bool> ok{true}; double t = now(); auto lap = [&](int i) { const double n = now(); spent[i] += n - t; t = n; };
         std::vector<int> first(M + 1, N); for (int i = N - 1; i >= 0; i--) first[uses[i].expert] = i; for (int e = M - 1; e >= 0; e--) if (first[e] == N) first[e] = first[e + 1];
         pool.run(M * 2 * P, [&](int j) { const double t1 = now(); const int e = j / (2 * P), side = j / P % 2, a = j % P * PART, n = first[e + 1] - first[e]; if (n <= 0) return; Act in[8]; float* to[8]; for (int i = 0; i < n; i++) { in[i] = x[uses[first[e] + i].token]; to[i] = (side ? &u[0] : &g[0]) + size_t(first[e] + i) * FF; } if (!gate_rows(ex[e].gu, side ? ex[e].up : ex[e].gate, ex[e].card_gu, K, a, a + PART, in, n, to)) ok = false; busy += int64_t((now() - t1) * 1e9); }); lap(0);
-        pool.run(N, [&](int i) { const size_t o = size_t(i) * FF; silu_mul(&g[o], &u[o], &h[o], FF); to_int8(&h[o], FF, 32, &q[o], &d[o / 32], &s[o / 32]); }); lap(1);
-        constexpr int ROWS = 320; pool.run(T * (K / ROWS), [&](int j) { const int t = j / (K / ROWS), a = j % (K / ROWS) * ROWS; alignas(32) float out[K]; for (int i = 0; i < N; i++) if (uses[i].token == t) { const size_t o = size_t(i) * FF; const Expert& e = ex[uses[i].expert]; if (!down_rows(e.dn, e.down, e.card_dn, FF, a, a + ROWS, Act{&q[o], &d[o / 32], &s[o / 32]}, out)) { ok = false; return; } add_scaled(out + a, uses[i].share, y + size_t(t) * K + a, ROWS); } }); lap(2);
+        pool.run(N, [&](int i) { const size_t o = size_t(i) * FF; if constexpr (CLAMP) for (int k = 0; k < FF; k++) { g[o + k] = std::min(g[o + k], 10.0f); u[o + k] = std::clamp(u[o + k], -10.0f, 10.0f); } silu_mul(&g[o], &u[o], &h[o], FF); to_int8(&h[o], FF, CLAMP ? 128 : 32, &q[o], &d[o / 32], &s[o / 32]); }); lap(1);
+        constexpr int ROWS = K % 320 ? 256 : 320; pool.run(T * (K / ROWS), [&](int j) { const int t = j / (K / ROWS), a = j % (K / ROWS) * ROWS; alignas(32) float out[K]; for (int i = 0; i < N; i++) if (uses[i].token == t) { const size_t o = size_t(i) * FF; const Expert& e = ex[uses[i].expert]; if (!down_rows(e.dn, e.down, e.card_dn, FF, a, a + ROWS, Act{&q[o], &d[o / 32], &s[o / 32]}, out)) { ok = false; return; } add_scaled(out + a, uses[i].share, y + size_t(t) * K + a, ROWS); } }); lap(2);
         return ok;
     }
 };

@@ -6,6 +6,7 @@
 #include "engine.hpp"
 #endif
 #include "module_api.h"
+#include "cancel.hpp"
 using namespace b4a;
 
 struct B4aEngine { std::unique_ptr<Engine<Config>> e; std::string text; };
@@ -71,6 +72,9 @@ extern "C" B4A_EXPORT void b4a_ahead(B4aEngine* e, const int* t, int n) { guard(
 // Guesses for the next draft() or propose(), from echo.hpp. Returns how many will be checked; g = NULL asks for the most (0: this engine cannot),
 // or with n = -1 for the tokens that a pass with guesses must bring to pay, in hundredths (0: not known).
 extern "C" B4A_EXPORT int b4a_hint(B4aEngine* e, const int* g, int n) { int r = 0; if (!g && n < 0) return []<class T>(T*) { if constexpr (requires { T::HINT_PAYS; }) return int(T::HINT_PAYS); else return 0; }(static_cast<EngineT*>(nullptr)); guard(nullptr, 0, [&] { [&](auto& x) { if constexpr (requires { x.hint(g, n); }) r = x.hint(g, n); }(*e->e); }); return r; }
+// asked: says whether the request at work was cancelled. Engines whose batches can be slow ask it between layers; read(), eval() or feed() then fail with
+// the message "cancelled", and the caller must go back to a checkpoint or reset.
+extern "C" B4A_EXPORT void b4a_cancel(bool (*asked)()) { cancel_asked = asked; }
 // How the experts that are not in VRAM are shared out, for tune.hpp. 0: this model has no such choice.
 extern "C" B4A_EXPORT int b4a_tune(B4aEngine* e, int split, int moves) { int r = 0; guard(nullptr, 0, [&] { [&](auto& x) { if constexpr (requires { x.tune(split, moves); }) r = x.tune(split, moves); }(*e->e); }); return r; }
 extern "C" B4A_EXPORT const B4aModule* b4a_module(void) { static const B4aModule m = {info, open, eval, reset, seek, draft, session, save, trace, stats, close, read, propose, accept, mark, bytes, rewind_to, unmark, status, pack, unpack, feed}; return &m; }

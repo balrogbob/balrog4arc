@@ -10,5 +10,5 @@ if not exist "%~dp0local-paths.bat" (
   exit /b 1
 )
 call "%~dp0local-paths.bat"
-python "%~dp0serve\server.py" "%MISTRAL5%" --mtp "%MISTRAL5%" --draft 3 -c 65536 --kv int8 --batch 2048 --park-gib 2 --open %*
+python "%~dp0serve\server.py" "%MISTRAL5%" --mtp "%MISTRAL5%" --draft 3 -c 131072 --kv tq4 --batch 2048 --park-gib 2 --open %*
 if errorlevel 1 pause

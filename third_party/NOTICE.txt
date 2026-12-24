@@ -96,6 +96,11 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       Q2_K_S-MIX quant by troed, from the Qwen3.8-27B-ASCII-Condensed repository. Matching the vocabularies by text and shifting
       the layers past Bonsai's loop are our own additions.
 
+  DeepSeek V4 Flash (src/engine_ds4.hpp, src/kernels_ds4.hpp)
+      The forward pass follows inference/model.py from deepseek-ai's DeepSeek-V4-Flash repository, MIT, and the tensor names and layout of
+      ds4 by antirez, https://github.com/antirez/ds4, and its fork by iamwavecut, https://github.com/iamwavecut/ds4 (144 experts), MIT.
+      The code is our own. The file we test with is the REAM144 quant by WaveCut.
+
 DATA
 
   src/unicode_ranges.hpp

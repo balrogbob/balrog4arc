@@ -54,6 +54,7 @@ In `src/balrog.cpp` (around lines 96 to 100), the host:
 
 ### Optional exports
 
+- `b4a_cancel(asked)` hands the module a function that says whether the request at work was cancelled. Engines whose batches can take long (experts from a slow drive) call `may_stop()` (`src/cancel.hpp`) between layers and between lots of experts. `read` then fails with the message "cancelled", and the server goes back to its last checkpoint, because the batch has left the recurrent states half changed. A new engine should call it at the top of its layer loop, but only in batches, never while the GPU waits for the CPU.
 - `b4a_hint(engine, guesses, n)` gives the engine guesses for its next `draft` or `propose`, instead of its drafter's. The server takes them from the conversation's text (`src/echo.hpp`). It returns how many will be checked. `guesses = NULL` asks for the most it can check, and with `n = -1` for how many hundredths of a single pass one with guesses costs (0: not known). An engine without `hint()` answers 0, and the server then leaves it alone.
 - `src/test_hint.cpp` checks an engine's side of this: right and wrong guesses must leave the same probabilities as one token at a time.
 
@@ -102,6 +103,7 @@ Then list the tensors and their type numbers. The type table is `FMT` in `make_m
 | `inkling2_loop` | `inkling()` | `engine_inkling.hpp` | Inkling 2 only. The script checks exact sizes. |
 | `sensenova_loop` | `sensenova()` | `engine.hpp` with `TWIN` on | SenseNova-Loop. Two streams, and middle layers that run twice. |
 | `nemochonk` | `nemochonk()` | `engine_nemo.hpp` | Mistral 5 Nano only. The script checks exact sizes. Give it the first of the two files. |
+| `deepseek4` | `deepseek4()` | `engine_ds4.hpp` | DeepSeek V4 Flash with 144 experts per layer (REAM144) only. The script checks exact sizes and formats. |
 | anything else | exits | none | "no engine for this architecture yet". |
 
 Then ask:
@@ -370,7 +372,20 @@ Keep all pinned host memory (`malloc_host`) of a process at or below about 40% o
 
 When a kernel follows pointers, as the expert kernels do, the driver cannot know which memory it will touch. So it keeps every pinned block at hand for that job. `diag_host` measured this on the A770M: up to 30 GiB worked, and at 32 GiB Windows reset the driver. An engine with 35 GiB pinned failed at its first kernel with error 39 or 40 (out of device memory, out of resources). A kernel that gets one plain pointer worked beside 40 GiB, so a test with such a kernel proves nothing.
 
-`engine_nemo.hpp` shows the way around it. All experts run from VRAM: the most used ones stay there, and the others are copied in when the router picks them. Copies from pinned RAM go by themselves. The less used experts wait in ordinary RAM, and the CPU moves them through a small pinned area.
+`engine_nemo.hpp` shows the way around it. All experts run from VRAM: the most used ones stay there, and the others are copied in when the router picks them. Copies from pinned RAM go by themselves. The less used experts wait in ordinary RAM.
+
+**Copies from ordinary RAM do not count against the limit.** `q.memcpy` takes the address of any memory of the process, pinned or not. `diag_import` had 24 GiB pinned and copied from 20 GiB of ordinary RAM beside it: no reset, every checked piece right, and kernels that follow pointers still ran. A kernel cannot read such memory, so this only helps experts that are copied into VRAM before they run.
+
+It is also faster than having threads carry the experts to a pinned area first (`bench_bring`, pieces of 1,900 KB, processor at 50 W):
+
+| At a time | Driver copies directly | Through a pinned area |
+|---|---|---|
+| 1 | 3.2-3.8 GB/s | 2.6-2.7 |
+| 4 | 5.8-6.0 | 3.7-3.9 |
+| 16 | 7.3-7.7 | 4.5-4.8 |
+| 96 | 8.9-9.3 | 4.9-5.1 |
+
+Pinned memory is still a little faster (10 to 11 GB/s) and leaves the processor alone; a direct copy keeps one thread busy for half of its time or more. So the most used experts stay pinned. Use the queue that runs the kernels, not a second one: a kernel can still see the old data after a copy on another queue. `B4A_DIRECT=0` brings back the old way, to compare.
 
 ### 4.12 Watch committed memory, not only free RAM
 
@@ -579,7 +594,7 @@ if errorlevel 1 pause
 
 Use the exact settings from the results file. Do not guess. Note the power setting in the file's comments if it matters.
 
-Before you recommend a model for agents, give it a long planning task with many moving parts, several times, at its own sampling settings. Count the replies that repeat themselves without end, and write the counts in the results file. Short questions do not show this: Qwen4 Compact got 69 of 72 of ours right and still got stuck in real agent work (results-compact-loops-a770m.txt).
+Before you recommend a model for agents, give it a long planning task with many moving parts, several times, at its own sampling settings. `python serve/test_planning.py http://127.0.0.1:8484 --seeds 4` does this against a running server. Count the replies that repeat themselves without end, and write the counts in the results file. Short questions do not show this: Qwen4 Compact got 69 of 72 of ours right and still got stuck in real agent work (results-compact-loops-a770m.txt).
 
 ### 7.5 `local-paths.example.bat` and `local-paths.bat`
 

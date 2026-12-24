@@ -1,0 +1,16 @@
+The tq4 cache for the large models, on an Arc A770M 16 GB, 64 GB of RAM, 50 W CPU limit, 2026-12-24
+Kernels: test_tq compares them with the usual ones on made-up numbers: 68 checks, 0 wrong.
+Recall: 20 numbers hidden in a text, asked for one by one. Speeds after that text; the drafters are on.
+
+  model             context   text read   at          recall     writes code   prose        before
+  Mistral 5 Nano    131,072   16,671      373 tok/s   20 of 20   16.5 tok/s    12.0 tok/s   65,536 int8
+  Inkling 2 Mini    131,072   61,571      540         20 of 20   44.9          19.4         90,112 int8 (with images)
+  DeepSeek V4 F.    131,072   13,359      118         20 of 20   10.9          -            the same context in int8, 70 places fewer for experts
+  Ling 3.2 Air      131,072   18,151      272         20 of 20   -             -            65,536 in 16-bit
+    Ling was read without the experts that do not fit in memory (results-pruning-a770m.txt), as the whole model would have taken hours here.
+Mistral and Inkling answered four short questions (a sum, planets, a function, the blue sky) sensibly.
+
+  Hy4 Flash, tq2    122,880   13,010       15         20 of 20    4.4           4.6         32,768 in 16-bit (tq2: Hy4 only)
+    Read while its experts were still being loaded, and without those that do not fit in memory, like Ling.
+  Hy4 Flash, tq4     65,536   13,010      142         20 of 20    5.6           4.4         32,768 in 16-bit
+    Without the experts that do not fit in memory; everything else was loaded.

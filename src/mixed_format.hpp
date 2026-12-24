@@ -74,7 +74,7 @@ template <MFmt F> void m_pack(const uint8_t* p, uint8_t* dst, int r) {
     else if constexpr (F == MFmt::Q2_K) {  // word h: columns 16 h + 4 q + b at bits 8 b + 2 q
         d[r] = rd16(p + 80); d[16 + r] = rd16(p + 82);
         for (int j = 0; j < 8; j++) { const uint8_t *c = p + 2 * j, *l = p + 16 + j / 4 * 32; sc[j * 16 + r] = uint8_t((c[0] & 15) | (c[1] & 15) << 4); mn[j * 16 + r] = uint8_t(c[0] >> 4 | (c[1] & 0xF0));
-            uint32_t w[2] = {}; for (int k = 0; k < 32; k++) w[k / 16] |= uint32_t(l[k] >> (2 * (j & 3)) & 3) << (8 * (k & 3) + 2 * (k / 4 & 3)); put(j, 0, w[0]); put(j, 1, w[1]); }
+            uint32_t w[2] = {}; for (int k = 0; k < 8; k++) w[k / 4] |= (rd32(l + 4 * k) >> (2 * (j & 3)) & 0x03030303u) << (2 * (k & 3)); put(j, 0, w[0]); put(j, 1, w[1]); }
     } else if constexpr (F == MFmt::Q3_K) { d[r] = rd16(p + 108);
         for (int j = 0; j < 8; j++) { uint32_t w[3] = {}; for (int k = 0; k < 32; k++) { w[k / 16] |= uint32_t(p[32 + j / 4 * 32 + k] >> (2 * (j & 3)) & 3) << (8 * (k & 3) + 2 * (k / 4 & 3)); w[2] |= uint32_t(p[k] >> j & 1) << (8 * (k & 3) + k / 4); }
             for (int k = 0; k < 3; k++) put(j, k, w[k]); for (int h = 0; h < 2; h++) sc[(j * 2 + h) * 16 + r] = uint8_t(int8_t(q3_scale(p + 96, 2 * j + h))); }

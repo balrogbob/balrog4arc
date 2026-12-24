@@ -3,6 +3,7 @@
 // experts straight from RAM. Prompts go in batches: there every expert that is needed is copied to VRAM once per layer.
 // The model's own MTP layer (blk.40) guesses up to 3 tokens. It works on pairs: a token, and the model's output for the one before it.
 #pragma once
+#include "cancel.hpp"
 #include "kernels_inkling.hpp"
 #include "kernels_nemo.hpp"
 #include "loader.hpp"
@@ -14,7 +15,7 @@
 namespace b4a {
 namespace ex = sycl::ext::oneapi::experimental;
 struct KvPair { const char* name; };
-inline const KvPair& find_kv(const std::string& n) { static const KvPair k{"int8"}; if (n != "int8") throw std::runtime_error("this model's cache is always int8, not " + n); return k; }
+inline const KvPair& find_kv(const std::string& n) { static const KvPair k[] = {{"int8"}, {"tq4"}}; for (auto& x : k) if (n == x.name) return x; throw std::runtime_error("this model's cache is int8 or tq4, not " + n); }
 
 template <class C> class Engine {
     static constexpr int E = nemo::E, LAYERS = 40, BLOCKS = LAYERS + 1, W = 4, MOST = 4096, SLICE = 64, LOT = 256, HALF = 32;  // LOT: jobs at a time. HALF: experts in each half of the staging area
@@ -22,7 +23,7 @@ template <class C> class Engine {
     struct Layer { bool gdp = false, moe = false, ffn = false; Mat q, k, v, gate, out, alpha, beta, iq, ik, proj, up, down, lat_down, lat_up; const half* router = nullptr;
         const float *norm = nullptr, *ffn_norm = nullptr, *pre_norm = nullptr, *routed_norm = nullptr, *conv = nullptr, *dt = nullptr, *a = nullptr, *close = nullptr, *iq_w = nullptr, *iq_b = nullptr, *ik_w = nullptr, *ik_b = nullptr, *bias = nullptr;
         std::array<float, 3> read{}, ffn_read{}, moe_read{}; nemo::Blend write{}, ffn_write{}; nemo::Cache c{}; float *past = nullptr, *states = nullptr; std::vector<uint8_t*> ptr, home; std::vector<uint8_t> hot; };  // ptr: where the GPU reads an expert. home: where one waits that the GPU cannot reach
-    sycl::queue q, cq; Gguf file; std::unique_ptr<Gguf> rest; VramArenas vram; int ctx, rows, cap; bool batched, mtp; std::vector<Layer> L; Mat head, joint; const float *out_norm = nullptr, *enorm = nullptr, *hnorm = nullptr, *mtp_norm = nullptr; std::array<float, 3> head_read{};
+    bool tq = false; sycl::queue q, cq; Gguf file; std::unique_ptr<Gguf> rest; VramArenas vram; int ctx, rows, cap; bool batched, mtp; std::vector<Layer> L; Mat head, joint; const float *out_norm = nullptr, *enorm = nullptr, *hnorm = nullptr, *mtp_norm = nullptr; std::array<float, 3> head_read{};
     std::vector<uint8_t> emb_store; uint32_t emb_type = 0; size_t emb_row = 0; uint64_t dense_bytes = 0, runtime_bytes = 0; int hot = 0, cold = 0, away = 0; std::vector<void*> pinned; std::vector<std::unique_ptr<uint8_t[]>> plain; std::map<uint32_t, const void*> tabs; uint8_t** table = nullptr; uint32_t* USES = nullptr;
 
     // ---- Loading. Everything is planned first; then the blocks are allocated and filled one after the other.
@@ -57,7 +58,7 @@ template <class C> class Engine {
                 floats(l.conv, b + "ssm_conv1d.weight", size_t(4) * CH, true); floats(l.dt, b + "ssm_dt.bias", H); floats(l.a, b + "ssm_a.weight", H); floats(l.close, b + "ssm_norm.weight", INNER); runtime(l.past, size_t(PAST) * CH); runtime(l.states, size_t(W) * STATE); }
             else { matrix(l.q, b + "attn_q.weight", QH * HD, E); matrix(l.k, b + "attn_k.weight", HD, E); matrix(l.v, b + "attn_v.weight", HD, E); matrix(l.out, b + "attn_output.weight", E, QH * HD); matrix(l.iq, b + "indexer.attn_q_b.weight", IH * ID, E); matrix(l.ik, b + "indexer.attn_k.weight", ID, E); matrix(l.proj, b + "indexer.proj.weight", IH, E);
                 floats(l.iq_w, b + "indexer.q_norm.weight", E); floats(l.iq_b, b + "indexer.q_norm.bias", E); floats(l.ik_w, b + "indexer.k_norm.weight", ID); floats(l.ik_b, b + "indexer.k_norm.bias", ID);
-                const size_t n = rows; runtime(l.c.k, n * HD); runtime(l.c.v, n * HD); runtime(l.c.i, n * ID); runtime(l.c.ks, n); runtime(l.c.vs, n); runtime(l.c.is, n); }
+                const size_t n = rows, part = tq ? 2 : 1; runtime(l.c.k, n * HD / part); runtime(l.c.v, n * HD / part); runtime(l.c.i, n * ID / part); runtime(l.c.ks, n); runtime(l.c.vs, n); runtime(l.c.is, n); }
             if (!l.ffn) continue; floats(l.ffn_norm, b + "ffn_norm.weight", E); if (trunk) { l.ffn_read = three(b + "hc_ffn_read.weight"); l.ffn_write = blend(b + "hc_ffn"); }
             if (!l.moe) { matrix(l.up, b + "ffn_up.weight", WIDE, E); matrix(l.down, b + "ffn_down.weight", E, WIDE); continue; }
             if (trunk) l.moe_read = three(b + "hc_moe_read.weight"); floats(l.pre_norm, b + "ffn_pre_exp_norm.weight", E); floats(l.routed_norm, b + "ffn_routed_norm.weight", LAT); floats(l.bias, b + "exp_probs_b.bias", EXPERTS); halves(l.router, b + "ffn_gate_inp.weight", EXPERTS, E);
@@ -128,9 +129,10 @@ template <class C> class Engine {
         const Source f = source(il); if (held[size_t(il) * EXPERTS + e]) { for (int side = 0; side < 2; side++) pack(maps.at(f.g[side]) + f.at[side] + e * FILE_MAT, side, to); return; }
         thread_local std::vector<uint8_t> in; in.resize(FILE_MAT); needed = secs(); for (int side = 0; side < 2; side++) { read_mats(*f.g[side], f.at[side], e, 1, in.data()); pack(in.data(), side, to); } needed = secs();
     }
+    bool batching = false;  // a batch of the prompt is at work: nothing of it waits on the GPU for the CPU, so it may be cut short
     void settle_in(int il, const std::vector<int>& all) {
         auto at = [&](int e) -> auto& { return state[size_t(il) * nemo::EXPERTS + e]; }; std::vector<int> miss; for (int e : all) if (at(e) != HERE) miss.push_back(e); if (miss.empty()) return; early += int(miss.size()); needed = secs();
-        for (size_t a = 0; a < miss.size();) { size_t b = a + 1; while (b < miss.size() && miss[b] - miss[b - 1] <= 4 && miss[b] - miss[a] < 64) b++; load_some(il, miss[a], miss[b - 1] - miss[a] + 1); needed = secs(); a = b; }
+        for (size_t a = 0; a < miss.size();) { if (batching) may_stop(); size_t b = a + 1; while (b < miss.size() && miss[b] - miss[b - 1] <= 4 && miss[b] - miss[a] < 64) b++; load_some(il, miss[a], miss[b - 1] - miss[a] + 1); needed = secs(); a = b; }
         std::unique_lock l(gate); for (int e : miss) { news.wait(l, [&] { return at(e) == HERE || !trouble.empty(); }); if (at(e) != HERE) throw std::runtime_error(trouble); }
     }
     void start_loading() {  // in the order of the file, in pieces: such a file is often on a slow disk, where many small reads at once would take several times as long
@@ -138,12 +140,13 @@ template <class C> class Engine {
             } catch (...) {} load_s = secs() - a; if (!stop) fprintf(stderr, "%s\n", trouble.empty() ? ("[loading] all experts are in RAM, after " + std::to_string(int(load_s)) + " s; " + std::to_string(held_n) + " of them as pages of the file" + (unlocked ? ", which Windows may take back" : "")).c_str() : ("[loading] stopped: " + trouble).c_str()); });
     }
     // The experts in ids are about to run: brings those that are not in VRAM. No kernel that uses experts may still be running.
+    bool direct = [] { const char* s = std::getenv("B4A_DIRECT"); return !s || *s != '0'; }(); bool staged_in(const Layer& l, int e) const { return l.hot[e] == 3 || (l.hot[e] == 2 && !direct); }  // see loader.hpp: ordinary RAM needs no pinned copy
     void invite(int il, const int* ids, int n) {
         if (static FILE* log = std::getenv("B4A_IDS") ? fopen(std::getenv("B4A_IDS"), "w") : nullptr; log) { fprintf(log, "%d", il); for (int i = 0; i < n; i++) fprintf(log, " %d", ids[i]); fputc('\n', log); fflush(log); }
         using namespace nemo; Layer& l = L[il]; int bring[USED * W], to[USED * W], k = 0; clock_++; asked += n; const double a = secs();
         for (int i = 0; i < n; i++) { const int e = ids[i], id = il * EXPERTS + e; if (e < 0 || e >= EXPERTS || l.ptr[e]) continue; if (guest_of[id] >= 0) { guests[guest_of[id]].used = clock_; continue; }
             int g = 0; for (int j = 1; j < int(guests.size()); j++) if (guests[j].used < guests[g].used) g = j; Guest& v = guests[g]; if (v.used == clock_) throw std::logic_error("too few places for guests"); if (v.id >= 0) guest_of[v.id] = -1; v.id = id; v.used = clock_; guest_of[id] = g; bring[k] = e; to[k++] = g; }
-        if (!k) return; std::vector<sycl::event> come; std::vector<int> plain_, wanted(bring, bring + k); std::sort(wanted.begin(), wanted.end()); settle_in(il, wanted); for (int i = 0; i < k; i++) { if (l.hot[bring[i]] >= 2) plain_.push_back(i); else come.push_back(cq.memcpy(guests[to[i]].at, l.home[bring[i]], BLOB)); }
+        if (!k) return; std::vector<sycl::event> come; std::vector<int> plain_, wanted(bring, bring + k); std::sort(wanted.begin(), wanted.end()); settle_in(il, wanted); for (int i = 0; i < k; i++) { if (staged_in(l, bring[i])) plain_.push_back(i); else come.push_back(cq.memcpy(guests[to[i]].at, l.home[bring[i]], BLOB)); }
         auto up = [&](int x) { const int i = plain_[x]; lift(il, bring[i], port + size_t(i) * BLOB); }; if (plain_.size() < 3) for (int x = 0; x < int(plain_.size()); x++) up(x); else parallel_for(int(plain_.size()), up, 4); for (int i : plain_) come.push_back(cq.memcpy(guests[to[i]].at, port + size_t(i) * BLOB, BLOB));
         q.ext_oneapi_submit_barrier({come.back()}); for (int i = 0; i < k; i++) { host_ptr[i] = guests[to[i]].at; q.memcpy(table + size_t(il) * EXPERTS + bring[i], host_ptr + i, 8); } fetched += k; fetch_s += secs() - a;
     }
@@ -184,11 +187,12 @@ template <class C> class Engine {
         using namespace nemo; mat(l.q, AX, n, QF); mat(l.k, AX, n, KF); mat(l.v, AX, n, VF); mat(l.gate, AX, n, GT); mat(l.alpha, AX, n, AL); mat(l.beta, AX, n, BE); lap("GDP matrices");
         conv(q, n, QF, KF, VF, l.conv, l.past, MX, WIN); if (n > 8) nemo::keep_past(q, n, QF, KF, VF, l.past, WIN); rates(q, n, AL, l.dt, l.a, KP, BE); lap("GDP convolution"); scan(q, n, MX, KP, BE, l.states, OS, WIN); lap("GDP state"); nemo::close(q, n, OS, GT, l.close, CA); mat(l.out, CA, n, U); lap("GDP output");
     }
-    void keys(const Layer& l, int n, const nemo::Win* w, bool side) { mat(l.k, AX, n, KH_); mat(l.v, AX, n, VH_); mat(l.ik, AX, n, IK); nemo::keep_kv(q, n, KH_, VH_, IK, l.ik_w, l.ik_b, l.c, w, side); lap("MQA keys"); }
-    void attend(const Layer& l, int n, const nemo::Win* w, bool side) {  // AX, XF -> U
+    void keys(const Layer& l, int n, const nemo::Win* w, bool side) { mat(l.k, AX, n, KH_); mat(l.v, AX, n, VH_); mat(l.ik, AX, n, IK); if (tq) nemo::keep_kv<true>(q, n, KH_, VH_, IK, l.ik_w, l.ik_b, l.c, w, side); else nemo::keep_kv(q, n, KH_, VH_, IK, l.ik_w, l.ik_b, l.c, w, side); lap("MQA keys"); }
+    void attend(const Layer& l, int n, const nemo::Win* w, bool side) { if (tq) attend_as<true>(l, n, w, side); else attend_as<false>(l, n, w, side); }
+    template <bool TQ> void attend_as(const Layer& l, int n, const nemo::Win* w, bool side) {  // AX, XF -> U
         using namespace nemo; keys(l, n, w, side); mat(l.q, AX, n, QH_); mat(l.proj, AX, n, PW); layer_norm(q, n, XF, l.iq_w, l.iq_b, NA); mat(l.iq, NA, n, IQ); lap("MQA questions");
-        for (int t = 0; t < n; t += SLICE) { const int m = std::min(SLICE, n - t); ask<ID, IH>(q, m, IQ + size_t(t) * IH * ID, PW + size_t(t) * IH, 0.044194173824159216f, XI, XS); score(q, m, rows, XI, XS, l.c, SC, w, t, side); lap("MQA index"); choose(q, m, rows, SC, CH_, w, t, side); lap("MQA choice");
-            ask<HD, QH>(q, m, QH_ + size_t(t) * QH * HD, nullptr, 1.0f / 16, QI, QS); weigh(q, m, QI, QS, CH_, l.c, WE); lap("MQA scores"); if (n <= 8) nemo::blend<16>(q, m, WE, CH_, l.c, AO + size_t(t) * QH * HD); else nemo::blend<4>(q, m, WE, CH_, l.c, AO + size_t(t) * QH * HD); lap("MQA values"); }
+        for (int t = 0; t < n; t += SLICE) { const int m = std::min(SLICE, n - t); ask<ID, IH, TQ>(q, m, IQ + size_t(t) * IH * ID, PW + size_t(t) * IH, 0.044194173824159216f, XI, XS); score<TQ>(q, m, rows, XI, XS, l.c, SC, w, t, side); lap("MQA index"); choose(q, m, rows, SC, CH_, w, t, side); lap("MQA choice");
+            ask<HD, QH, TQ>(q, m, QH_ + size_t(t) * QH * HD, nullptr, 1.0f / 16, QI, QS); weigh<TQ>(q, m, QI, QS, CH_, l.c, WE); lap("MQA scores"); if (n <= 8) nemo::blend<16, TQ>(q, m, WE, CH_, l.c, AO + size_t(t) * QH * HD); else nemo::blend<4, TQ>(q, m, WE, CH_, l.c, AO + size_t(t) * QH * HD); if constexpr (TQ) tq_unmix<HD / 16>(q, size_t(m) * QH, AO + size_t(t) * QH * HD); lap("MQA values"); }
         quant<QH * HD>(n, TA, AO, [](float v) { return v; }); mat(l.out, TA, n, U); lap("MQA output");
     }
     template <int T, int QU, int G, int QN> void jobs(nemo::Run r, const int8_t* x, const float* d, const float*, bool single) {
@@ -214,7 +218,7 @@ template <class C> class Engine {
         { std::vector<int> wanted; for (size_t i = local; i < lots.size(); i++) wanted.insert(wanted.end(), lots[i].bring.begin(), lots[i].bring.end()); settle_in(il, wanted); }
         for (size_t i = local; i < lots.size(); i++) for (size_t k = 0; k < lots[i].bring.size(); k++) host_now[lots[i].bring[k]] = STG + ((i - local) % 2 * HALF + k) * BLOB;
         q.memcpy(NOW, host_now, size_t(EXPERTS) * 8); q.memcpy(LIST, host_list, size_t(at) * 4); std::vector<sycl::event> here(lots.size()), used(lots.size());
-        auto bring = [&](size_t i) { if (i >= lots.size()) return; std::vector<sycl::event> after; if (i >= local + 2) after.push_back(used[i - 2]); auto& b = lots[i].bring; std::vector<const uint8_t*> src(b.size()); std::vector<int> away_; uint8_t* half_ = port + (i - local) % 2 * HALF * BLOB; for (size_t k = 0; k < b.size(); k++) { if (l.hot[b[k]] >= 2) { away_.push_back(int(k)); src[k] = half_ + k * BLOB; } else src[k] = l.home[b[k]]; }
+        auto bring = [&](size_t i) { if (i >= lots.size()) return; std::vector<sycl::event> after; if (i >= local + 2) after.push_back(used[i - 2]); auto& b = lots[i].bring; std::vector<const uint8_t*> src(b.size()); std::vector<int> away_; uint8_t* half_ = port + (i - local) % 2 * HALF * BLOB; for (size_t k = 0; k < b.size(); k++) { if (staged_in(l, b[k])) { away_.push_back(int(k)); src[k] = half_ + k * BLOB; } else src[k] = l.home[b[k]]; }
             if (!away_.empty()) { if (i >= local + 2) here[i - 2].wait(); parallel_for(int(away_.size()), [&](int x) { lift(il, b[away_[x]], half_ + away_[x] * BLOB); }, 6); }
             for (size_t k = 0; k < b.size(); k++) { size_t m = 1; while (k + m < b.size() && src[k + m] == src[k] + m * BLOB) m++; here[i] = cq.memcpy(host_now[b[k]], src[k], m * BLOB, after); after.clear(); k += m - 1; } copied_n += b.size(); };
         bring(local); if (!timing) bring(local + 1); lap("experts copied");
@@ -229,7 +233,7 @@ template <class C> class Engine {
     // HB: [the output for the token before this pass][this pass's outputs]. X is already in S[0].
     void body(int n, const std::function<void(int)>& after = nullptr) {
         using namespace nemo; float* hb = HB; const Win* w = WIN; q.parallel_for(sycl::range<1>(E), [=](sycl::id<1> i) { hb[i] = hb[size_t(1 + w->from) * E + i]; }); if (mtp) { Out e; e.a = JA; nemo::read<2 * E, 0>(q, n, one(S[0]), enorm, e); } q.memcpy(S[1], S[0], size_t(n) * E * 4); q.memcpy(S[2], S[0], size_t(n) * E * 4);
-        for (int il = 0; il < LAYERS; il++) { layer(il, n); if (after) after(il); } Out o; o.a = AX; o.f = HB + E; nemo::read(q, n, streams(head_read), out_norm, o); lap("streams");
+        for (int il = 0; il < LAYERS; il++) { if (batching) may_stop(); layer(il, n); if (after) after(il); } Out o; o.a = AX; o.f = HB + E; nemo::read(q, n, streams(head_read), out_norm, o); lap("streams");
     }
     void finish(int n) { mat(head, AX, n, LOGIT); for (int t = 0; t < n; t++) argmax(q, LOGIT + size_t(t) * C::VOCAB, C::VOCAB, TMP, NEXT + t); lap("head"); }
     // Gives the MTP layer the true pairs of this pass, so that its cache never rests on its own guesses. Runs after finish(): it reuses AX.
@@ -267,11 +271,11 @@ template <class C> class Engine {
     void bulk(const int* t, int n) {
         if (pos + n > ctx) throw std::runtime_error("the context is full"); const double a = secs();
         for (int i = 0; i < n;) { const int k = std::min(cap, n - i); q.wait_and_throw(); parallel_for(k, [&](int j) { embed(t[i + j], bulk_x + size_t(j) * E); }, 8); *host_win = {pos, from, pos - 1, {}}; q.memcpy(S[0], bulk_x, size_t(k) * E * 4); q.memcpy(WIN, host_win, sizeof(nemo::Win)); if (prof) { q.wait_and_throw(); lap_t = secs(); timing = true; }
-            body(k); if (mtp) show(k); q.memcpy(HB + E, HB + size_t(k) * E, size_t(E) * 4); q.wait_and_throw(); timing = false; from = 0; pos += k; i += k; } bulk_n += n; bulk_s += secs() - a;
+            { struct Batch { bool& b; ~Batch() { b = false; } } batch{batching = true}; body(k); } if (mtp) show(k); q.memcpy(HB + E, HB + size_t(k) * E, size_t(E) * 4); q.wait_and_throw(); timing = false; from = 0; pos += k; i += k; } bulk_n += n; bulk_s += secs() - a;
     }
 
 public:
-    Engine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int, double, const KvPair&, bool, int batch) : q(qq), cq(qq.get_context(), qq.get_device(), sycl::property::queue::in_order{}), file(path), vram(qq, o.reserve, o.limit), ctx((context + 15) / 16 * 16), rows((ctx + W + 1023) / 1024 * 1024), cap(std::clamp(batch / 32 * 32, W, MOST)), batched(batch >= 32), mtp(!o.mtp.empty()) {
+    Engine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int, double, const KvPair& kv, bool, int batch) : tq(std::string(kv.name) == "tq4"), q(qq), cq(qq.get_context(), qq.get_device(), sycl::property::queue::in_order{}), file(path), vram(qq, o.reserve, o.limit), ctx((context + 15) / 16 * 16), rows((ctx + W + 1023) / 1024 * 1024), cap(std::clamp(batch / 32 * 32, W, MOST)), batched(batch >= 32), mtp(!o.mtp.empty()) {
         if (file.signature() != C::signature) throw std::runtime_error(path + ": this module was built for a different file"); check_device(q.get_device());
         if (const size_t i = path.rfind("-00001-of-00002"); i != std::string::npos) rest = std::make_unique<Gguf>(path.substr(0, i) + "-00002-of-00002" + path.substr(i + 15));
         try { plan(); scratch(); } catch (FitError& x) { throw BudgetError(std::string(x.what()) + ". Use a smaller context or batch"); } place(o);
@@ -310,18 +314,18 @@ public:
     // before the conversation goes back, so only a whole one has them.
     struct MarkTop { int pos, last; bool whole; }; struct Mark : MarkTop { std::unique_ptr<uint8_t[]> data; size_t size = 0; };
     size_t mark_bytes(bool whole) const { return mark_bytes(whole, pos); }
-    size_t mark_bytes(bool whole, int p) const { size_t n = size_t(E) * 4; for (auto& l : L) if (l.gdp) n += size_t(nemo::STATE) * 4 + size_t(3) * nemo::CH * 4; else if (whole) n += size_t(p) * nemo::ROW_BYTES; return n; }
+    size_t mark_bytes(bool whole, int p) const { size_t n = size_t(E) * 4; for (auto& l : L) if (l.gdp) n += size_t(nemo::STATE) * 4 + size_t(3) * nemo::CH * 4; else if (whole) n += size_t(p) * nemo::row_bytes(tq); return n; }
     void move(uint8_t* at, bool out, int p, bool whole) {
         auto copy = [&](void* g, size_t n) { if (n) { if (out) q.memcpy(at, g, n); else q.memcpy(g, at, n); } at += n; }; const size_t n = size_t(p), row = out ? from : 0; copy(HB + (1 + row) * E, size_t(E) * 4);
         for (auto& l : L) if (l.gdp) { copy(l.states + row * nemo::STATE, size_t(nemo::STATE) * 4); for (int i = 3; i >= 1; i--) copy(l.past + size_t((p - i) & (nemo::PAST - 1)) * nemo::CH, size_t(nemo::CH) * 4); }
-            else if (whole) { copy(l.c.k, n * nemo::HD); copy(l.c.v, n * nemo::HD); copy(l.c.i, n * nemo::ID); copy(l.c.ks, n * 4); copy(l.c.vs, n * 4); copy(l.c.is, n * 4); } if (!out) from = 0; q.wait_and_throw();
+            else if (whole) { const size_t part = tq ? 2 : 1; copy(l.c.k, n * nemo::HD / part); copy(l.c.v, n * nemo::HD / part); copy(l.c.i, n * nemo::ID / part); copy(l.c.ks, n * 4); copy(l.c.vs, n * 4); copy(l.c.is, n * 4); } if (!out) from = 0; q.wait_and_throw();
     }
     Mark* mark(bool whole) { q.wait_and_throw(); auto k = std::make_unique<Mark>(Mark{{pos, last_next, whole}, std::make_unique_for_overwrite<uint8_t[]>(mark_bytes(whole)), mark_bytes(whole)}); move(k->data.get(), true, pos, whole); return k.release(); }
     Mark* unpack(const void* h, size_t hn, size_t size) {
         auto k = std::make_unique<Mark>(); if (hn != sizeof(MarkTop)) throw std::runtime_error("a checkpoint of another version"); std::memcpy(static_cast<MarkTop*>(k.get()), h, hn); if (k->pos < 0 || k->pos >= ctx || k->last < 0 || k->last >= C::VOCAB || size != mark_bytes(k->whole, k->pos)) throw std::runtime_error("a damaged checkpoint"); k->data = std::make_unique_for_overwrite<uint8_t[]>(size); k->size = size; return k.release(); }
     void rewind(Mark& k) { if (!k.whole && k.pos > pos) throw std::logic_error("cannot go forward to a checkpoint"); q.wait_and_throw(); move(k.data.get(), false, k.pos, k.whole); pos = k.pos; last_next = k.last; proposed = 0; }
     int session(const std::string& path, bool save) {
-        std::unique_ptr<FILE, int (*)(FILE*)> f(fopen(path.c_str(), save ? "wb" : "rb"), [](FILE* p) { return p ? fclose(p) : 0; }); if (!f) throw std::runtime_error("cannot open " + path); char magic[32] = {}; snprintf(magic, sizeof magic, "B4ANEM1 %s", C::signature); uint64_t size = 0; auto need = [&](bool ok) { if (!ok) throw std::runtime_error(path + (save ? ": could not write" : ": not a session of this model, or damaged")); };
+        std::unique_ptr<FILE, int (*)(FILE*)> f(fopen(path.c_str(), save ? "wb" : "rb"), [](FILE* p) { return p ? fclose(p) : 0; }); if (!f) throw std::runtime_error("cannot open " + path); char magic[32] = {}; snprintf(magic, sizeof magic, "%s %s", tq ? "B4ANEMT" : "B4ANEM1", C::signature); uint64_t size = 0; auto need = [&](bool ok) { if (!ok) throw std::runtime_error(path + (save ? ": could not write" : ": not a session of this model, or damaged")); };
         if (save) { std::unique_ptr<Mark> k(mark(true)); size = k->size; need(fwrite(magic, 32, 1, f.get()) == 1 && fwrite(static_cast<MarkTop*>(k.get()), sizeof(MarkTop), 1, f.get()) == 1 && fwrite(&size, 8, 1, f.get()) == 1 && fwrite(k->data.get(), 1, size, f.get()) == size); }
         else { char m[32]; MarkTop h{}; need(fread(m, 32, 1, f.get()) == 1 && !std::memcmp(m, magic, 32) && fread(&h, sizeof h, 1, f.get()) == 1 && fread(&size, 8, 1, f.get()) == 1 && h.whole); std::unique_ptr<Mark> k(unpack(&h, sizeof h, size)); need(fread(k->data.get(), 1, size, f.get()) == size); rewind(*k); } return last_next;
     }
@@ -334,7 +338,7 @@ public:
     std::pair<double, double> use() { std::vector<uint32_t> c(size_t(BLOCKS) * nemo::EXPERTS); q.memcpy(c.data(), USES, c.size() * 4).wait_and_throw(); double all = 0, ram = 0; for (int l = 0; l < BLOCKS; l++) if (L[l].moe) for (int e = 0; e < nemo::EXPERTS; e++) { const double u = c[size_t(l) * nemo::EXPERTS + e]; all += u; if (!L[l].ptr[e]) ram += u; } return {all, ram}; }
     Status status() { auto [a, r] = use(); return {pos, ctx, ctx, hot + cold, cold, 0, gib(vram.planned()), gib(runtime_bytes), gib(dense_bytes), gib((hot + guests.size()) * nemo::BLOB), gib(free_vram(q)), a, r, double(copied_n)}; }
     std::string stats() {
-        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (all in VRAM, KV int8) | VRAM " << gib(vram.planned()) << " GiB (runtime " << gib(runtime_bytes) << ", dense " << gib(dense_bytes) << ", experts " << gib((hot + guests.size()) * nemo::BLOB) << "), free " << gib(free_vram(q)) << " GiB | experts: " << hot << " stay in VRAM, " << guests.size() << " places for guests, " << cold << " in RAM (" << gib(uint64_t(cold) * nemo::BLOB) << " GiB, " << gib(uint64_t(cold - away) * nemo::BLOB) << " pinned, " << gib(uint64_t(in_file) * nemo::BLOB) << " as pages of the file)"; if (loaded < to_load) s << ", " << to_load - loaded << " still to be read from the disk"; if (early) s << ", " << early << " chosen before they were loaded"; if (asked) s << ", " << 100 - 100.0 * double(fetched) / double(asked) << "% of choices found in VRAM, " << (fetched ? fetch_s * 1000 / double(fetched) : 0) << " ms for each other"; s << " | recording " << record_s << " s";
+        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (all in VRAM, KV " << (tq ? "tq4" : "int8") << ") | VRAM " << gib(vram.planned()) << " GiB (runtime " << gib(runtime_bytes) << ", dense " << gib(dense_bytes) << ", experts " << gib((hot + guests.size()) * nemo::BLOB) << "), free " << gib(free_vram(q)) << " GiB | experts: " << hot << " stay in VRAM, " << guests.size() << " places for guests, " << cold << " in RAM (" << gib(uint64_t(cold) * nemo::BLOB) << " GiB, " << gib(uint64_t(cold - away) * nemo::BLOB) << " pinned, " << gib(uint64_t(in_file) * nemo::BLOB) << " as pages of the file)"; if (loaded < to_load) s << ", " << to_load - loaded << " still to be read from the disk"; if (early) s << ", " << early << " chosen before they were loaded"; if (asked) s << ", " << 100 - 100.0 * double(fetched) / double(asked) << "% of choices found in VRAM, " << (fetched ? fetch_s * 1000 / double(fetched) : 0) << " ms for each other"; s << " | recording " << record_s << " s";
         if (bulk_n) { s << " | " << bulk_n << " prompt tokens in batches of " << cap << " at " << double(bulk_n) / bulk_s << " tok/s"; for (auto& [k, t] : laps) s << "\n    " << k << ": " << t * 1e6 / double(bulk_n) << " us per token"; }
         int all = 0; for (int x : rounds) all += x; if (all) { s << " | drafts: " << all << " rounds, right"; for (int i = 0; i < W; i++) s << (i ? "/" : " ") << rounds[i]; s << " times for 0 to 3 tokens, " << guess_s * 1000 / all << " ms guessing + " << check_s * 1000 / all << " ms checking each, lately " << round_s * 1000 << " ms against " << single_s * 1000 << " ms for a single token"; }
         if (prof) for (int T : {1, W}) if (passes[T]) s << parts(T); return s.str();

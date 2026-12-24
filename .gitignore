@@ -19,3 +19,5 @@ relay-keys.json
 relay-keys.new
 # made by tune.bat for this computer
 tuning/
+# which experts were used on this computer
+learned/

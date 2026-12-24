@@ -14,14 +14,14 @@ inline void turn(const sycl::sub_group& sg, int ln, float* v, const float* w, co
 }
 inline float head_int8(const sycl::sub_group& sg, float* v) { float m = 0; _Pragma("unroll") for (int r = 0; r < 8; r++) m = sycl::fmax(m, sycl::fabs(v[r])); m = sycl::reduce_over_group(sg, m, sycl::maximum<float>()); const float inv = m > 0 ? 127.0f / m : 0.0f; _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] = sycl::rint(v[r] * inv); return m * (1.0f / 127.0f); }
 // Keys and values of n tokens, into a cache as keep_kv writes it.
-inline void keep_turned(sycl::queue& q, int n, const float* ki, const float* vi, const float* kw, const float* table, Cache c, const Win* win) {
+template <bool TQ = false> void keep_turned(sycl::queue& q, int n, const float* ki, const float* vi, const float* kw, const float* table, Cache c, const Win* win) {
     q.parallel_for(sycl::nd_range<1>(size_t(n) * 2 * KVH * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] { auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), g = it.get_group_linear_id(), t = g / (2 * KVH), h = g % KVH, p = win->pos + t; const bool isv = g % (2 * KVH) >= KVH; const float* in = (isv ? vi : ki) + size_t(t) * KV + h * D; float v[8]; _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] = blk1(sg, in + r * 16);
-        if (!isv) turn(sg, ln, v, kw, table, p); const float d = head_int8(sg, v); const size_t at = size_t(p & c.mask); if (ln == 0) (isv ? c.vs : c.ks)[at * KVH + h] = half(d);
+        if (!isv) turn(sg, ln, v, kw, table, p); const size_t at = size_t(p & c.mask); if constexpr (TQ) { tq_mix<8>(sg, v, false); keep_tq(sg, v, isv, at, h, c); return; } const float d = head_int8(sg, v); if (ln == 0) (isv ? c.vs : c.ks)[at * KVH + h] = half(d);
         _Pragma("unroll") for (int r = 0; r < 8; r++) { const int ch = r * 16 + ln; if (isv) c.v[((at / 16) * KVH + h) * 2048 + ch * 16 + at % 16] = int8_t(v[r]); else c.k[((at / 8) * KVH + h) * 1024 + (ch / 4) * 32 + (at % 8) * 4 + ch % 4] = int8_t(v[r]); } });
 }
-inline void ask_turned(sycl::queue& q, const float* qf, const float* qw, const float* table, int8_t* qo, float* qs, const Win* win) {
+template <bool TQ = false> void ask_turned(sycl::queue& q, const float* qf, const float* qw, const float* table, int8_t* qo, float* qs, const Win* win) {
     q.parallel_for(sycl::nd_range<1>(size_t(BLOCK) * H * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] { auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), g = it.get_group_linear_id(), t = g / H, h = g % H; float v[8]; _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] = blk1(sg, qf + size_t(g) * D + r * 16);
-        turn(sg, ln, v, qw, table, win->pos + t); const float d = head_int8(sg, v); if (ln == 0) qs[h * 8 + t] = d * 0.08838834764831845f; _Pragma("unroll") for (int r = 0; r < 8; r++) qo[size_t(h) * 1024 + r / 2 * 256 + t * 32 + r % 2 * 16 + ln] = int8_t(v[r]); });
+        turn(sg, ln, v, qw, table, win->pos + t); if constexpr (TQ) tq_mix<8>(sg, v, false); const float d = head_int8(sg, v); if (ln == 0) qs[h * 8 + t] = d * 0.08838834764831845f; _Pragma("unroll") for (int r = 0; r < 8; r++) qo[size_t(h) * 1024 + r / 2 * 256 + t * 32 + r % 2 * 16 + ln] = int8_t(v[r]); });
 }
 // The block's places see all of each other, later ones too: position_bias with 0 where a place may look, minus infinity elsewhere.
 inline std::vector<half> block_bias(bool window) {

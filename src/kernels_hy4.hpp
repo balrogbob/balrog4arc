@@ -5,6 +5,7 @@
 #pragma once
 #include "kernels_expert.hpp"
 #include "kernels_nemo.hpp"
+#include "kernels_tq.hpp"
 namespace b4a::hy4 {
 constexpr int E = 3072, STREAMS = 4, WIDE = E * STREAMS, LATENT = 512, ROPE = 64, ROW = LATENT + ROPE, HD = 256, NOPE = HD - ROPE, QR = 1024, SWA = 512;
 constexpr int IH = 16, ID = 128, TOPG = 511, GROUPS = 512, SWA_GROUPS = 132;  // rows are looked at in groups of 4: those of the index, and the token's own
@@ -55,9 +56,14 @@ inline float turned(float v, float other, int d, int p, float log_base) { const 
 // ---- Attention. A cache row is 512 compressed values and the turned 64 of the shared key, as 16-bit floats. Heads never see their keys: each one's question is
 // taken through the matrix that would have made them (its transpose), so that it can be compared with the rows as they are. Values likewise: the rows are blended first.
 // rows: how many the cache has. Windowed layers use it as a ring.
-inline void keep(sycl::queue& q, int n, int p0, int rows, const float* x, const float* norm, float log_base, At at, half* cache, float eps = EPS) {
+// BITS: 16, or 4, 3 or 2 for the 512 values, which are mixed first, while the 64 take 8 bits (kernels_tq.hpp: store_pieces). The matrices that make the questions and
+// the values must then be mixed as well: the engines do it while loading them.
+template <int BITS = 16> void keep(sycl::queue& q, int n, int p0, int rows, const float* x, const float* norm, float log_base, At at, half* cache, float eps = EPS) {
     q.parallel_for(sycl::nd_range<1>(size_t(n) * 64, 64), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] { auto sg = it.get_sub_group(); const int b = sg.get_group_linear_id(), ln = sg.get_local_linear_id(); const size_t t = it.get_group_linear_id(); const float* from = x + t * ROW; half* to = cache + size_t((p0 + int(t)) % rows) * ROW; float v[8], s = 0;
-        _Pragma("unroll") for (int r = 0; r < 8; r++) { v[r] = blk1(sg, from + b * 128 + r * 16); s += v[r] * v[r]; } const float f = sycl::rsqrt(sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>()) / LATENT + eps); _Pragma("unroll") for (int r = 0; r < 8; r++) put(sg, to + b * 128 + r * 16, half(v[r] * f * blk1(sg, norm + b * 128 + r * 16)));
+        _Pragma("unroll") for (int r = 0; r < 8; r++) { v[r] = blk1(sg, from + b * 128 + r * 16); s += v[r] * v[r]; } const float f = sycl::rsqrt(sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>()) / LATENT + eps);
+        if constexpr (BITS != 16) { uint8_t* row = reinterpret_cast<uint8_t*>(cache) + size_t((p0 + int(t)) % rows) * mla_bytes(BITS); half* scale = reinterpret_cast<half*>(row + 64 * BITS + 64); _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] *= f * blk1(sg, norm + b * 128 + r * 16); tq_mix<8>(sg, v, false); const float s4 = store_pieces<BITS>(sg, v, reinterpret_cast<uint32_t*>(row + b * 16 * BITS)); if (ln == 0) scale[b] = half(s4);
+            const int d = b * 16 + ln; const float y = turned(from[LATENT + d], from[LATENT + (d ^ 1)], d, at.of(p0 + int(t), d), log_base), m = float(half(sycl::reduce_over_group(it.get_group(), sycl::fabs(y), sycl::maximum<float>()) * (1.0f / 127.0f))); reinterpret_cast<int8_t*>(row + 64 * BITS)[d] = int8_t(sycl::clamp(m > 0 ? sycl::rint(y / m) : 0.0f, -127.0f, 127.0f)); if (d == 0) scale[4] = half(m); return; }
+        _Pragma("unroll") for (int r = 0; r < 8; r++) put(sg, to + b * 128 + r * 16, half(v[r] * f * blk1(sg, norm + b * 128 + r * 16)));
         const int d = b * 16 + ln; const float y = turned(from[LATENT + d], from[LATENT + (d ^ 1)], d, at.of(p0 + int(t), d), log_base); to[LATENT + d] = half(y); });
 }
 // Questions, x: [t][H][NP + 64]. nope: their first NP values for `question`, [t][H][NP]. scale: 1 / sqrt(NP + 64). ask: what the matrix unit compares with the rows,
@@ -97,10 +103,12 @@ inline void near_groups(sycl::queue& q, int n, int G, int p0, int window, int* l
     q.parallel_for(sycl::range<1>(size_t(n) * G), [=](sycl::id<1> i) { const int p = p0 + int(i / G), g = std::max(0, p - window + 1) / 4 + int(i % G); list[i] = g <= p / 4 ? g : -1; });
 }
 // question . row for the listed groups, G of them, a multiple of 4. s: [t][H][G * 4]. Z threads share the work of 8 heads.
-inline void weigh(sycl::queue& q, int n, int H, int G, int Z, int p0, int window, int rows, const half* ask, const int* list, const half* cache, float* s) {
+template <int BITS = 16> void weigh(sycl::queue& q, int n, int H, int G, int Z, int p0, int window, int rows, const half* ask, const int* list, const half* cache, float* s) {
     const int HG = H / 8, C = (G / 2 + Z - 1) / Z; q.parallel_for(sycl::nd_range<1>(size_t(n) * HG * Z, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { const size_t id = it.get_global_linear_id(), t = id / (HG * Z); const int z = int(id % Z), hg = int(id / Z % HG), p = p0 + int(t); const half* a = ask + (t * HG + hg) * ROW * 8; es::properties a4{es::alignment<4>};
         for (int c = z * C; c < std::min(G / 2, (z + 1) * C); c++) { es::simd<int, 2> g = es::block_load<int, 2>(list + t * G + c * 2, a4); es::simd<float, 64> acc = 0.0f; const int g0 = g[0], g1 = g[1];
-            if (g0 >= 0 || g1 >= 0) { const half *c0 = cache + size_t(std::max(g0, 0) * 4 % rows) * ROW, *c1 = cache + size_t(std::max(g1, 0) * 4 % rows) * ROW;
+            if constexpr (BITS != 16) { if (g0 >= 0 || g1 >= 0) { const uint8_t *c0 = reinterpret_cast<const uint8_t*>(cache) + size_t(std::max(g0, 0) * 4 % rows) * mla_bytes(BITS), *c1 = reinterpret_cast<const uint8_t*>(cache) + size_t(std::max(g1, 0) * 4 % rows) * mla_bytes(BITS);
+                eight_rows<BITS>([=](int r) SYCL_ESIMD_FUNCTION { return (r < 4 ? c0 : c1) + (r & 3) * mla_bytes(BITS); }, [&](int d, es::simd<uint32_t, 64> xv) SYCL_ESIMD_FUNCTION { { es::simd<uint32_t, 64> av = ld<64>(a + d * 128); acc = es::xmx::dpas<8, 8, float>(acc, es::simd<half, 128>(av.template bit_cast_view<half>()), es::simd<half, 128>(xv.template bit_cast_view<half>())); } }); } }
+            else if (g0 >= 0 || g1 >= 0) { const half *c0 = cache + size_t(std::max(g0, 0) * 4 % rows) * ROW, *c1 = cache + size_t(std::max(g1, 0) * 4 % rows) * ROW;
                 for (int d = 0; d < ROW / 32; d++) { es::simd<uint32_t, 128> aw, x; aw.template select<64, 1>(0) = ld<64>(a + d * 256); aw.template select<64, 1>(64) = ld<64>(a + d * 256 + 128);
 #pragma unroll
                     for (int r = 0; r < 8; r++) { es::simd<uint32_t, 16> v = ld<16>((r < 4 ? c0 : c1) + (r & 3) * ROW + d * 32); x.template select<8, 1>(r * 8) = v.template select<8, 1>(0); x.template select<8, 1>(64 + r * 8) = v.template select<8, 1>(8); }
@@ -119,11 +127,21 @@ inline void softmax(sycl::queue& q, int n, int H, int G, const float* s, const f
         for (int i = 0; i < G * 4; i += 16) { es::simd<float, 16> v = es::block_load<float, 16>(from + i, a4); es::simd<float, 16> e = es::exp(es::simd<float, 16>(es::max(es::simd<float, 16>(v - top), es::simd<float, 16>(-60.0f)))) * inv; e.merge(es::simd<float, 16>(0.0f), v < -1e29f); es::simd<half, 16> y = es::convert<half>(e); es::block_store<half, 16>(w + id * G * 4 + i, y, a4); } });
 }
 // The listed rows' compressed values, weighted: [t][H][512]. A thread takes 8 heads and C times 32 columns.
-template <int C> void blend(sycl::queue& q, int n, int H, int G, int rows, const half* w, const int* list, const half* cache, half* out) {
+template <int C, int BITS = 16> void blend(sycl::queue& q, int n, int H, int G, int rows, const half* w, const int* list, const half* cache, half* out) {
     constexpr int P = LATENT / 32 / C; const int HG = H / 8; q.parallel_for(sycl::nd_range<1>(size_t(n) * HG * P, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { const size_t id = it.get_global_linear_id(), t = id / (HG * P); const int hg = int(id / P % HG); es::properties a4{es::alignment<4>}; const half* wt = w + (t * H + hg * 8) * G * 4;
         for (int c = int(id % P) * C; c < int(id % P + 1) * C; c++) { es::simd<float, 256> acc = 0.0f;  // [8 columns][head][column]
             for (int g = 0; g < G; g += 4) { es::simd<int, 4> gs = es::block_load<int, 4>(list + t * G + g, a4); es::simd<half, 512> v;  // [8 columns][pair of rows][column][2]
                 if (int(gs[0]) < 0 && int(gs[1]) < 0 && int(gs[2]) < 0 && int(gs[3]) < 0) continue;
+                if constexpr (BITS != 16) {
+#pragma unroll
+                    for (int e = 0; e < 2; e++) { const uint8_t *c0 = reinterpret_cast<const uint8_t*>(cache) + size_t(std::max(int(gs[e * 2]), 0) * 4 % rows) * mla_bytes(BITS), *c1 = reinterpret_cast<const uint8_t*>(cache) + size_t(std::max(int(gs[e * 2 + 1]), 0) * 4 % rows) * mla_bytes(BITS); es::simd<uint32_t, 8 * BITS> raw; es::simd<float, 8> scale; one_piece<BITS>([=](int r) SYCL_ESIMD_FUNCTION { return (r < 4 ? c0 : c1) + (r & 3) * mla_bytes(BITS); }, c, raw, scale);
+#pragma unroll
+                        for (int j = 0; j < 2; j++) { es::simd<half, 128> x; if (j) x = open_piece<BITS, 1>(raw, scale); else x = open_piece<BITS, 0>(raw, scale);
+#pragma unroll
+                            for (int r = 0; r < 8; r++)
+#pragma unroll
+                                for (int k = 0; k < 2; k++) v.template select<8, 2>((j * 2 + k) * 128 + (e * 4 + r / 2) * 16 + r % 2) = x.template select<8, 1>(r * 16 + k * 8); } }
+                } else
 #pragma unroll
                 for (int r = 0; r < 16; r++) { const int gr = gs[r / 4]; es::simd<uint32_t, 16> xw = ld<16>(cache + size_t(std::max(gr, 0) * 4 % rows + r % 4) * ROW + c * 32); es::simd<half, 32> x = xw.template bit_cast_view<half>();
 #pragma unroll

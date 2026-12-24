@@ -4,7 +4,15 @@ the network must not be able to choose which files are opened or which program i
 import argparse, json, os, pathlib, struct, threading
 
 KV = {"int8": "int8 (most exact)", "int8/int4": "int8/int4", "int4": "int4 (half the size)", "tq4": "tq4 (TurboQuant, half the size)", "tq4/tq3": "tq4/tq3", "tq3": "tq3", "tq4/tq2": "tq4/tq2", "tq3/tq2": "tq3/tq2", "tq2": "tq2 (smallest, least exact)"}
-FIXED = ("nemochonk", "inkling", "hy_v4", "bailing")  # these engines keep the whole cache in VRAM, in one format
+ROWS16 = "16-bit floats (most exact)"
+# These engines keep the whole cache in VRAM. For each: the formats it has, and what the page says about them. "int8" is their usual one, whatever it is.
+FIXED = {
+    "nemochonk": ({"int8": KV["int8"], "tq4": KV["tq4"]}, "tq4 fits twice the context into the same video memory and is less exact."),
+    "inkling": ({"int8": KV["int8"], "tq4": KV["tq4"]}, "tq4 fits almost twice the context into the same video memory and is less exact. Layers that only see the last 1,024 tokens stay int8."),
+    "hy_v4": ({"int8": ROWS16, "tq4": "tq4 (about a third of the size)", "tq3": "tq3", "tq2": "tq2 (smallest, least exact)"}, "Smaller formats fit more context into video memory and are less exact. Layers that only see the last 512 tokens stay as they are."),
+    "bailing": ({"int8": ROWS16, "tq4": "tq4 (less than a third of the size)"}, "tq4 fits about three times the context into the same video memory and is less exact."),
+    "deepseek4": ({"int8": KV["int8"], "tq4": KV["tq4"]}, "For the compressed rows of older text; the latest 2,048 tokens are always int8. tq4 leaves more video memory to the experts, most of all with a long context."),
+}
 
 
 def strata(f):
@@ -68,7 +76,7 @@ class Options:
         if self.about is None:
             h, d = head(self.base.model), head(self.base.mtp) if self.base.mtp else {}
             arch = str(h.get("general.architecture", ""))
-            self.about = {"arch": arch, "trained": h.get(arch + ".context_length"), "spills": not self.base.guest and not any(x in arch.lower() for x in FIXED), "steps": arch == "qwen4exp" or "dflash" in str(d.get("general.architecture", "")) or self.base.draft == 7}
+            self.about = {"arch": arch, "trained": h.get(arch + ".context_length"), "spills": not self.base.guest and not any(x in arch.lower() for x in FIXED), "fixed": next((v for x, v in FIXED.items() if x in arch.lower()), None), "steps": arch == "qwen4exp" or "dflash" in str(d.get("general.architecture", "")) or self.base.draft == 7}
         return self.about
 
     def fields(self):
@@ -80,6 +88,7 @@ class Options:
         if own and f["spills"]:
             add("kv", "Context", "Cache format", "choice", "Smaller formats fit more context into video memory and are less exact.", choices=[[k, v] for k, v in KV.items()])
             add("kv_in_vram", "Context", "Tokens of cache in video memory", "number", "The rest goes to system RAM, which is slower to read.", min=256, max=1048576, step=1, whole=True, empty="As many as fit")
+        elif own and f["fixed"]: add("kv", "Context", "Cache format", "choice", f["fixed"][1], choices=[[k, v] for k, v in f["fixed"][0].items()])
         if own: add("batch", "Speed", "Tokens per step when reading", "choice", "2048 is best for most models. More only helps those with many experts in system RAM, and takes video memory from the rest.", choices=[[n, str(n)] for n in sorted({128, 256, 512, 1024, 2048, 3072, 4096, b.batch})])
         if b.mtp and own:
             add("use_drafter", "Speed", "Draft tokens ahead", "switch", "Guesses the next tokens and checks them together.")
@@ -125,11 +134,12 @@ class Options:
 
     def set(self, new):
         """new: settings to change; None goes back to the suggested value. All or none of them."""
-        there, now = {f["key"] for f in self.fields()}, dict(self.changes)
+        there, now = {f["key"]: f for f in self.fields()}, dict(self.changes)
         for k, v in new.items():
             if k not in there: raise ValueError(f"this model has no setting named {k}")
             now.pop(k, None)
             if v is not None and (v := self.check(k, v)) != self.suggested(k): now[k] = v
+            if k == "kv" and v is not None and v not in [c[0] for c in there[k]["choices"]]: raise ValueError(f"this model's cache cannot be {v}")
         self.store.put(self.name, now)
         self.changes = now
 

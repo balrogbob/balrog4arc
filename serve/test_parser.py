@@ -65,6 +65,33 @@ mis(said + one[:-3], ("a [INST] <b>", 'Hi [x].\nwrite{"path": "x", "n":', []))  
 mis(said + one, ("a [INST] <b>", 'Hi [x].\nwrite{"path": "x", "n": 5}', []), tools=[])  # no such tool
 mis(said, ("a [INST] <b>", "Hi", []), stops=[" [x"])
 assert s.plain({"a": ["[INST] <s> [1] a < b </s>"]}, True) == {"a": [f"[{U}INST] <{U}s> [1] a < b <{U}/s>"]}
+# DeepSeek V4
+D = "\uff5cDSML\uff5c"
+def dsml(text, want, **k):
+    for step in range(1, len(text) + 1):
+        p, got = s.DsmlParser(True, k.get("tools", TOOLS), k.get("stops", ())), {"reasoning": "", "content": "", "call": []}
+        for a, v in [x for i in range(0, len(text), step) for x in p.feed(text[i:i + step])] + p.feed("", True):
+            if a == "call": got[a].append((v["function"]["name"], json.loads(v["function"]["arguments"])))
+            else: got[a] += v
+        assert tuple(got.values()) == want, (step, got, want)
+one = f'<{D}invoke name="write">\n<{D}parameter name="path" string="true">12 </b>\n</{D}parameter>\n<{D}parameter name="n" string="false">5</{D}parameter>\n<{D}parameter name="l" string="false">[1, "x"]</{D}parameter>\n</{D}invoke>\n'
+got = ("write", {"path": "12 </b>\n", "n": 5, "l": [1, "x"]})
+dsml(f"a < b</think>Hi.\n\n<{D}tool_calls>\n{one}{one}</{D}tool_calls>", ("a < b", "Hi.", [got, got]))
+dsml(f"a</think><{D}tool_calls>\n<{D}invoke name=\"write\">\n</{D}invoke>\n</{D}tool_calls>", ("a", "", [("write", {})]))
+dsml(f"a</think>Hi <{D}tool_calls>\n{one[:-9]}", ("a", "Hi(The call of the tool write was not finished.)", []))  # cut off: never run
+dsml(f"a</think>b c.</think>\n\n<{D}tool_calls>\n{one}</{D}tool_calls>", ("a\n\nb c.", "", [got]))  # it often closes its thinking twice
+dsml("<think>a</think>b</think>c</think>Hi.", ("a\n\nb\n\nc", "Hi.", []))
+dsml("a</think>" + "word " * 100 + "</think>\nend", ("a", "word " * 99 + "word\nend", []))  # too late to have been thinking: only the tag goes
+dsml(f"a</think>Hi.</{D}parameter>\n</{D}invoke>", ("a", "Hi.", []))
+dsml("a</think>Hi <think>b</think>you", ("ab", "Hiyou", []), stops=["zz"])
+dsml("a</think>Hi zz you", ("a", "Hi ", []), stops=["zz"])
+dsml("a</think>Hi", ("a", "Hi", []), tools=[])
+block = f"<{D}tool_calls>\n{one}</{D}tool_calls>"
+dsml(f"a</think>Hi.\n\n{block}\n\n{block}\n\n{block}", ("a", "Hi.", [got]))  # the end of the block is the end of the turn
+dsml(f"a</think>{block}\n\nAnd more.", ("a", "", [got]))
+for after, stopped in (("\n", False), ("\n\n<" + D + "tool_calls>", True), (" more", True)):  # a turn that ends by itself is left to do so
+    p = s.DsmlParser(True, TOOLS, ()); p.feed("a</think>" + block + after); assert p.stopped == stopped, (after, p.stopped)
+assert D not in s.plain(f"<{D}invoke>") and s.plain(f"<{D}invoke>").replace(U, "") == f"<{D}invoke>"
 # Ling and Hy4
 def arg(text, want, tail, **k):
     for step in range(1, len(text) + 1):

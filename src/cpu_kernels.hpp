@@ -15,7 +15,7 @@ namespace b4a::cpu {
 struct Act { const int8_t* q; const float *d, *s; };
 inline int rows_together(uint32_t type) { return type == 18 || type == 21 || type == 22 || type == 20 ? 4 : 8; }
 inline int scale_span(uint32_t type) { return type == 20 || type == 42 || type == 2 || type == 8 ? 32 : 256; }
-inline size_t row_size(uint32_t type, int K) { switch (type) { case 18: return size_t(K) / 256 * 98; case 20: return size_t(K) / 32 * 18; case 21: return size_t(K) / 256 * 110; case 22: return size_t(K) / 256 * 82; case 23: return size_t(K) / 256 * 136; case 42: return size_t(K) / 64 * 18; case 2: return size_t(K) / 32 * 18; case 8: return size_t(K) / 32 * 34; case 12: return size_t(K) / 256 * 144; case 13: return size_t(K) / 256 * 176; case 14: return size_t(K) / 256 * 210; } return 0; }
+inline size_t row_size(uint32_t type, int K) { switch (type) { case 10: return size_t(K) / 256 * 84; case 16: return size_t(K) / 256 * 66; case 18: return size_t(K) / 256 * 98; case 20: return size_t(K) / 32 * 18; case 21: return size_t(K) / 256 * 110; case 22: return size_t(K) / 256 * 82; case 23: return size_t(K) / 256 * 136; case 42: return size_t(K) / 64 * 18; case 2: return size_t(K) / 32 * 18; case 8: return size_t(K) / 32 * 34; case 12: return size_t(K) / 256 * 144; case 13: return size_t(K) / 256 * 176; case 14: return size_t(K) / 256 * 210; } return 0; }
 // Bytes of a packed row. As in the file, but for Q4_K and Q5_K, whose scales are kept unpacked (3% more).
 inline size_t packed_row(uint32_t type, int K) { return type == 12 ? size_t(K) / 256 * 148 : type == 13 ? size_t(K) / 256 * 180 : row_size(type, K); }
 
@@ -35,7 +35,7 @@ inline void pack_plain(uint32_t type, const uint8_t* x, uint8_t* y, int k) {
 }
 // N rows from the file's layout into ours, packed_row(type, K) bytes a row. False: not a format of ours.
 inline bool pack(uint32_t type, const uint8_t* src, uint8_t* dst, int N, int K) {
-    const size_t rb = row_size(type, K); const int G = rows_together(type); if (!rb || N % G) return false;
+    const size_t rb = row_size(type, K); const int G = rows_together(type); if (!rb || N % G || type == 10 || type == 16) return false;  // Q2_K and IQ2_XXS: only in experts, gate_rows and down_rows
     if (type <= 14) { const int B = scale_span(type) == 32 ? K / 32 : K / 256; const size_t one = rb / B, mine = packed_row(type, K) / B * G; std::memset(dst, 0, packed_row(type, K) * N); for (int r = 0; r < N; r++) for (int b = 0; b < B; b++) pack_plain(type, src + size_t(r) * rb + size_t(b) * one, dst + size_t(r / G) * mine * B + size_t(b) * mine, r % G); return true; }
     for (int r = 0; r < N; r += G) for (int b = 0, B = type == 20 ? K / 32 : type == 42 ? K / 64 : K / 256; b < B; b++) { const size_t one = rb / B; uint8_t* y = dst + size_t(r) * rb + size_t(b) * one * G; std::memset(y, 0, one * G);
         for (int k = 0; k < G; k++) { const uint8_t* x = src + size_t(r + k) * rb + size_t(b) * one; std::memcpy(y + 2 * k, x, 2);

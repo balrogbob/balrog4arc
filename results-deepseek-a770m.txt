@@ -1,0 +1,50 @@
+DeepSeek V4 Flash, REAM144 (144 experts per layer), on an Arc A770M 16 GB, 64 GB of RAM, i7-12700H at a 50 W limit, 2026-12-23 and 24
+int8 cache. The model is on a USB drive that reads about 60 MB/s: ready after 150 s, every expert in RAM after about 11 minutes.
+
+Writing through the server, 131,072 tokens of context, no drafter (tok/s; three rounds)
+  code     7.8   7.9   7.9
+  story   14.0  13.0  10.9
+  an edit of a given file, drafted from the conversation: 10.8 (191 of the 500 tokens came from drafts)
+
+What the CPU should compute: part of the experts that are not in VRAM can cross the bus instead. A given text of 313 tokens, two runs of each setting, seconds:
+  0% over the bus  34.8 34.9     12%  35.2 35.2     25%  38.4 38.5     40%  39.5 39.6     60%  43.6 43.6
+  12% stays the default: it costs nothing measurable, and moves experts in use onto the card.
+
+Launching kernels directly instead of replaying recorded graphs
+  Recorded graphs became slower with every launch: a pass took 120 ms at first and 207 ms later. Launched directly: about 130 ms, steady.
+
+Merging small kernels (B4A_FUSE=0 turns it off), the same 313 tokens, seconds, two runs each
+  one token at a time    separate 31.8 30.1    merged 30.0 29.9
+  four at a time         separate 13.3 13.7    merged 13.6 13.7
+  No real gain. An average pass: 14.9 ms launching, 50.2 ms waiting for the card, 40.3 ms the CPU's experts. 68% of the choices were found in VRAM.
+
+Recall: 20 of 20 hidden numbers in 14,000 tokens. A follow-up in that conversation starts after 3.4 s instead of 102 s.
+
+Kernels: test_ds4 compares the merged ones with the separate ones on made-up numbers: 358 checks, 0 wrong.
+
+The same text again: does it get the same numbers? (313 tokens, one at a time, every token's score to four places)
+  Experts staying where they are, nothing over the bus: three runs, all 313 scores the same in each.
+  Experts moving as usual: no two runs the same, mean difference 0.07 to 0.11, largest 1.6 to 4.8. Card and CPU round differently, and which of them computes an expert depends on what came before.
+
+A pass by the card's own clock (40 passes, with the profiler's marks, which slow it): 165.5 ms, of which 26.5 ms the card waits for the CPU's experts.
+
+tq4 cache instead of int8, 131,072 tokens of context, 2026-12-24
+  VRAM: 192 experts stay and 768 places take turns (int8: 178 and 712).
+  Reading 13,359 tokens: 118 tok/s. Recall: 20 of 20 hidden numbers. Writing after that text: 10.9 tok/s (code).
+  Cancelled while reading 12,000 tokens: the next answer came 1.5 and 2.3 s later.
+
+As an agent uses it: three tools, six tasks, up to five rounds, 20 replies
+  Tags or control tokens in a reply or its thinking: 0.
+  In 6 replies the model went on after its block of calls, mostly with the same block again (up to 25 calls), until the limit of 1,200 tokens. The end of the block is the end of the turn in its format,
+  so the server now ends the reply there.
+
+How good is this file? Perplexity on the same two texts, lower is better
+                                   a page about tea (151 tokens)    English and Python (about 1,200)
+  Qwen4 35B (IQ3_XXS)                       4.7                              7.0
+  Qwen3.6 35B (APEX-I-Mini)                 5.0                              7.8
+  DeepSeek V4 Flash REAM144                11.2                             16.8 to 17.0
+  the same by the reference in NumPy       10.4                              -
+  So the engine computes what the file holds. The steps of the calculation were also compared with the plain CPU path of ds4: all the same, except that the model's
+  rounding of cached rows to 8 bits (and of the search keys to 4) is left out here.
+  This file has 44% of its experts merged away and the rest in about 2 bits. In short questions at temperature 0 without thinking it made 17 * 23 into 414 and once only repeated the question.
+  Not recommended for agents as it is; for 16 GB the Qwen models answer better and faster.

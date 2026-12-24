@@ -447,6 +447,20 @@ The weak side of the lower-bit formats:
 
 int8 is the default. It has the lowest mean KL of the nine formats (0.0092) and recalled 24 of 24 in the spread test at native context. It is also the largest, at 2.6 GiB at 262K.
 
+### The large models have small formats too
+
+Mistral 5, Inkling, Ling 3.2 Air, Hy4 Flash and DeepSeek V4 Flash each lay out their cache in their own way, so they have their own kernels for it ([src/kernels_tq.hpp](src/kernels_tq.hpp)) and fewer choices. For them the point is a longer context in the same VRAM, not speed.
+
+| Model | Formats | Cache in VRAM |
+|---|---|---|
+| Ling 3.2 Air | 16-bit, tq4 | 64K: 504 MiB in 16-bit. 128K: 294 MiB in tq4 |
+| Hy4 Flash | 16-bit, tq4, tq3, tq2 | 32K: 456 MiB in 16-bit. 64K: 300 MiB in tq4. 128K: 600 in tq4, 504 in tq3. 120K: 382 in tq2 |
+| Mistral 5 Nano | int8, tq4 | tq4 holds twice the context of int8 in the same space |
+| Inkling 2 Mini | int8, tq4 (the layers without a window) | 88K: about 1.6 GiB in int8, 0.8 in tq4 |
+| DeepSeek V4 Flash | int8, tq4 | nothing below 4 bits: its cache is already compressed 4 to 128 times |
+
+Hy4's layers with a window and its search keys stay in 16-bit. Recall and speeds: [results-tq-large-models](results-tq-large-models-a770m.txt). `src/test_tq.cpp` compares the kernels of each format with the usual ones on made-up numbers.
+
 ## MTP drafting
 
 MTP drafting uses the multi-token prediction layer in a GGUF file to propose tokens, then checks them with the main model. A draft is kept up to the first wrong token. Partly right drafts still help: if 2 of 3 drafts are right, the round produces 3 tokens.
@@ -578,6 +592,7 @@ Each model has its own module, built for that file's quant, and its own start fi
 | Swift Flash Next | `SWIFT_FLASH` | Strata's version, downloaded by Strata | `Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf` (and -00002-of-00002 beside it) |
 |  | `FLASH_MTP` (drafter for both) | made by `tools/pack_flash_mtp.py` | `Qwen3.8-Flash-Next-MTP-IQ4.gguf` |
 | Mistral 5 Nano Concise | `MISTRAL5` | detectivevoke / Mistral-5-Nano-Concise-GGUF | `Mistral-5-Nano-Concise-v2-Q4_K_M-00001-of-00002.gguf` (and -00002-of-00002 beside it); its MTP layer is inside |
+| DeepSeek V4 Flash (144 experts per layer) | `DEEPSEEK4` | WaveCut / DeepSeek-V4-Flash-0731-REAM144-163B-DS4-GGUF | `ream144.gguf` |
 | Hy4 Flash (512 experts per layer) | `HY4` | Strata's version, downloaded by Strata | `Hy4-Flash-SQ-96.strata`, and beside it `Hy4-Flash-Engram-Q8.strata`: its n-gram memory |
 |  | `HY4_VISION` | Strata's version, downloaded by Strata | `Hy4-Flash-Vision.strata` |
 | Ling 3.2 Air (512 experts per layer) | `LING` | Strata's version, downloaded by Strata | `Ling-3.2-Air-SQ-96.strata` |
@@ -617,6 +632,7 @@ Writing speed after a short prompt, greedy, alone and with the drafter. Long con
 | Qwen3.8 Flash Next (GSQ-RCO IQ3_S) | its MTP layer, 3 drafts | 5.3-8.6 → 21-23 | 6.2-6.8 → 19-20 (story) | 18K at 203 tok/s | 20 of 20 ([results-flash-next](results-flash-next-a770m.txt)) |
 | Swift Flash Next (GSQ-RCO IQ3_S) | the MTP layer of Flash Next, 3 drafts | 10.2 → 20-25 | 8.9 → 18-19 (story) | 18K at 199 tok/s | 20 of 20 |
 | Mistral 5 Nano Concise (Q4_K_M) | its own MTP layer, 3 drafts | 7-8 → 15.8-17.4 | 7-8 → 10.1-11.5 | 46K at 397 tok/s | 18 of 20 |
+| DeepSeek V4 Flash (REAM144) | none (drafts from the conversation's own text) | 7.8-7.9 | 10.9-14.0 (story) | 13K at 118 tok/s in tq4 | 20 of 20 ([results-deepseek](results-deepseek-a770m.txt)) |
 | Ling 3.2 Air (Strata, 96 GB pack) | none | 13 with all experts in RAM (estimated by a replay); 0.1 here, with 64 GB and a slow drive | not tested | not tested | not tested |
 | Hy4 Flash (Strata, 96 GB pack) | none | 5.3 with all experts in RAM (estimated by a replay); below 0.1 here | not tested | not tested | not tested |
 
@@ -629,6 +645,8 @@ For each model, the start file sets the context so that the whole cache stays in
 **Coder with a drafter (experimental):** `start-qwen3.8-coder-mtp.bat`, or `qwen3.8-coder-mtp` in the list. Coder is Flash Next with half of its experts pruned, so Flash Next's MTP layer (`FLASH_MTP`, 512 experts beside Coder's 256) can draft for it, although it was not made for it. With 3 drafts, about 2.5 were right per round on code and 1.2 on a story. New code came 21% faster and a refactoring 12%, but prose 8 to 12% slower: the layer also takes VRAM from Coder's own experts. So use it for code. With `--draft 1` prose was faster than with 3 drafts, and code slower. Coder checks every draft, but it computes several tokens at once with slightly different rounding, so an answer can be worded differently than without drafts.
 
 **Qwen3.8 Flash Next** and its fine-tune **Swift** have 47 GiB of experts, more than the card and the RAM it can read hold together. How that works: [47 GiB of experts on a 16 GB card](#-47-gib-of-experts-on-a-16-gb-card-at-up-to-27-toks). Have about 50 GB of RAM free: they use nearly all of it. The drafter is the MTP layer of the original checkpoint, which the GGUF files leave out; `tools/pack_flash_mtp.py` makes a 1.5 GB file of it (`FLASH_MTP`).
+
+**DeepSeek V4 Flash** runs from a pruned version with 144 instead of 256 experts per layer, merged by their use (REAM). With a tq4 cache, 192 experts stay in VRAM and 768 places there take turns, the other 6,000 wait in RAM, so close other large programs first. The processor computes most of those that are not on the card. Its cache is compressed by the model itself, so 131,072 tokens fit in VRAM. A slow drive makes the start long: from USB at 60 MB/s it was ready after 2.5 minutes and had every expert in RAM after 11 ([results-deepseek](results-deepseek-a770m.txt)). This strongly compressed file is an experiment more than a daily model: its perplexity on plain text is more than twice that of the Qwen 35B models here (11.2 against 4.7 and 5.0), and it easily repeats itself. The engine follows ds4, see [Credits](#credits).
 
 **Hy4 Flash** (90 GB, plus 68 GB of n-gram memory that stays on the drive) and **Ling 3.2 Air** (87 GB) are Strata's packs for PCs with 128 GB of system RAM, and that is what they are meant for here, too: every expert then waits in RAM, and the card and the CPU share the work. They also run on 64 GB, but then more than half of the experts are only on the drive and nearly every token waits for it, so there they are for trying out, not for daily use. On this PC, with 64 GB and a USB drive that reads 66 MB/s, Ling wrote 0.1 tok/s. With all experts in RAM it would be about 13 tok/s, and Hy4 about 5: that is a replay of a recorded chat, not a run on such a PC ([results-hy4-ling](results-hy4-ling-a770m.txt)). Both read images. Their files need Python 3.14 or newer for the server and the build.
 
@@ -700,7 +718,7 @@ Use its recommended sampling (temperature 1, top_p 0.95, top_k 20), which the se
 
 On the short tests above, Compact did better than Pack-of-Pups: it stays closer to the ordinary Qwen4 on every text tried and is a little faster. Pack-of-Pups keeps one advantage, its n-gram table of 4.5 GB instead of 21 ([results-compact](results-compact-a770m.txt)).
 
-**Inkling-2-Mini** writes in its own chat format, which the server turns into OpenAI messages and tool calls; its DSpark drafter guesses up to seven tokens. It sees pictures with its own encoder (`INKLING_VISION`), about 0.15 s for a small one and 0.4 s for one of 1,200 x 1,000 pixels. The encoder loads first and takes 0.12 GiB of video memory. The suggested context is 90,112 tokens with the encoder and 98,304 without it. Details: [results-inkling-a770m.txt](results-inkling-a770m.txt).
+**Inkling-2-Mini** writes in its own chat format, which the server turns into OpenAI messages and tool calls; its DSpark drafter guesses up to seven tokens. It sees pictures with its own encoder (`INKLING_VISION`), about 0.15 s for a small one and 0.4 s for one of 1,200 x 1,000 pixels. The encoder loads first and takes 0.12 GiB of video memory. The suggested context is 131,072 tokens with a tq4 cache. Details: [results-inkling-a770m.txt](results-inkling-a770m.txt).
 
 **Inkling with less video memory.** Its 3,072 experts take 8.9 GiB. Those that do not fit on the card wait in system RAM, and after every token the ones used most of late change places with the ones used least. The text stays exactly the same. This was measured on the 16 GB card with `--vram-gib`, not on a smaller card:
 
@@ -798,6 +816,7 @@ The main options from the usage text in [src/balrog.cpp](src/balrog.cpp):
 | `--temp T`, `--top-k K`, `--top-p P`, `--seed S` | Sampling. `--temp 0` is the default. |
 | `--profile F` | Place experts by a usage profile (default: `profiles/<module>.bin` if it exists). |
 | `--save-profile F` | Write which experts this run used. |
+| `--no-save-profile` | For the server: do not learn. Otherwise each model counts which experts your work uses and adds that to `learned/<module>.bin` (after requests, at most every two minutes, and when it closes), and its next load places the experts by it, before `profiles/<module>.bin`. The file holds counts only, no text, and stays on this computer. Delete it to start over. `"no_save_profile": true` does this for one model in `models.json`. |
 | `--vram-gib X` | Cap VRAM use. |
 | `--reserve-gib X` | VRAM to leave for the desktop (default 1). |
 | `--kv-in-vram N` | Keep the first N tokens of context in VRAM and the rest in system RAM (default: all in VRAM). |
@@ -860,6 +879,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - [Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups) by LoyalAI (Apache-2.0), and its [GGUF](https://huggingface.co/DogukanUrker/Pack-of-Pups-PTQ1_S-GGUF) by DogukanUrker: the PTQ1_S format and its multipliers.
 - [SenseNova-Loop-9B](https://huggingface.co/sensenova/SenseNova-Loop-9B) by SenseTime (Apache-2.0): the modelling code the forward pass follows. [GuideboardLabs' llama.cpp fork](https://github.com/GuideboardLabs/llama.cpp-sensenova-loop) (MIT): the GGUF layout. The closed form of its 20 Sinkhorn steps follows an idea by blueswhen. The files tested, with the drafter, are satellitedown's.
 - [Mistral5-NemoChonk-Preview](https://github.com/mistral/Mistral5-NemoChonk-Preview) by Mistral (Apache-2.0): a reference for Mistral 5 Nano's forward pass, beside llama.cpp's.
+- [ds4](https://github.com/antirez/ds4) by antirez, its [fork](https://github.com/iamwavecut/ds4) by iamwavecut (both MIT), and the model code of [DeepSeek-V4-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash) by deepseek-ai (MIT): references for DeepSeek V4 Flash.
 - PrismML: the ternary formats, and the build that produced Bonsai's reference outputs.
 - [Outfit](https://github.com/Outfitio/Outfit-Fonts) (SIL Open Font License 1.1): the font of the web page.
 

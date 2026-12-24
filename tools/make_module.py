@@ -153,6 +153,18 @@ def nemochonk(path, name, kv, T, g):
     print(f'{name}: {len(kinds)} matrix formats, signature {signature(T)}')
 
 
+def deepseek4(path, name, kv, T, g):
+    """DeepSeek V4 Flash with 144 experts. Its engine is written for this one size and these formats, so this only checks them."""
+    want = dict(block_count=43, embedding_length=4096, expert_count=144, expert_used_count=6, expert_feed_forward_length=2048, vocab_size=129280, hash_layer_count=3)
+    want.update({'attention.head_count': 64, 'attention.key_length': 512, 'attention.q_lora_rank': 1024, 'attention.output_lora_rank': 1024, 'attention.output_group_count': 8, 'attention.sliding_window': 128, 'attention.indexer.head_count': 64, 'attention.indexer.key_length': 128, 'attention.indexer.top_k': 512, 'hyper_connection.count': 4, 'hyper_connection.sinkhorn_iterations': 20})
+    problems = [f'{k} is {g(k)}, not {v}' for k, v in want.items() if g(k) != v]
+    for n, (t, d) in T.items():
+        if n.endswith('_exps.weight') and t != (10 if 'down' in n else 16): problems.append(f'{n}: {FMT.get(t, t)}, not {"Q2_K" if "down" in n else "IQ2_XXS"}')
+    if problems: sys.exit('No kernels for:\n  ' + '\n  '.join(problems[:20]))
+    write(path, name, 'deepseek4', signature(T), dict(VOCAB=129280), g, [], window=4, engine='engine_ds4.hpp')
+    print(f'{name}: signature {signature(T)}')
+
+
 def qwen4(path, name, kv, T, g, mtp):
     first = T  # the signature is that of the first part
     if '-00001-of-' in path:
@@ -224,9 +236,10 @@ def main():
     if arch == 'sensenova_loop': return sensenova(path, name, kv, T, g)
     if arch == 'inkling2_loop': return inkling(path, name, kv, T, g)
     if arch == 'nemochonk': return nemochonk(path, name, kv, T, g)
+    if arch == 'deepseek4': return deepseek4(path, name, kv, T, g)
     if arch == 'qwen4exp': return qwen4(path, name, kv, T, g, mtp)
     if arch == 'qwen2': return small(path, name, kv, T, g)
-    if arch != 'qwen35moe': sys.exit(f'{arch}: no engine for this architecture yet (only qwen2, qwen35, qwen35moe, qwen4exp, sensenova_loop, inkling2_loop and nemochonk)')
+    if arch != 'qwen35moe': sys.exit(f'{arch}: no engine for this architecture yet (only qwen2, qwen35, qwen35moe, qwen4exp, sensenova_loop, inkling2_loop, nemochonk and deepseek4)')
     layers = g('block_count') - g('nextn_predict_layers', 0)
     dense, gu, dn, problems = set(), set(), set(), []
     block = lambda n: int(n.split('.')[1]) if n.startswith('blk.') else -1

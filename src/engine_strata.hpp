@@ -3,6 +3,7 @@
 // are fetched. A pass is one token, or up to `cap` of them; the matrix kernels then work on multiples of 16, and the rows filled up are ignored.
 #pragma once
 #include "expert_store.hpp"
+#include "prune.hpp"
 #include "cpu_strata.hpp"  // after loader.hpp: it brings in windows.h
 #include "kernels_hy4.hpp"
 #include "kernels_inkling.hpp"
@@ -12,8 +13,8 @@
 #include <sstream>
 
 namespace b4a {
-struct KvPair { const char* name; };
-inline const KvPair& find_kv(const std::string& n) { static const KvPair k{"fp16"}; if (n != "int8" && n != "fp16") throw std::runtime_error("this model keeps its compressed cache in 16-bit floats, not " + n); return k; }
+struct KvPair { const char* name; int bits; };  // of the 512 compressed values of a row, in the layers that see everything
+inline const KvPair& find_kv(const std::string& n) { static const KvPair k[] = {{"fp16", 16}, {"tq4", 4}, {"tq3", 3}, {"tq2", 2}}; if (n == "int8") return k[0]; for (auto& x : k) if (n == x.name) return x; throw std::runtime_error("this model's cache is fp16 (the same as int8 here), tq4, tq3 or tq2, not " + n); }
 
 template <class C> class StrataEngine {
 public:
@@ -42,9 +43,10 @@ protected:
     void halves(const half*& p, const std::string& s, int N, int K) {
         const size_t n = ink::half_size(N, K); want(n * 2, s, dense_bytes, [&p](uint8_t* a) { p = reinterpret_cast<half*>(a); }, [this, &p, s, N, K, n] { std::vector<half> o(n); auto v = floats(s); if (v.size() != size_t(N) * K) throw std::runtime_error(s + ": unexpected shape"); for (int r = 0; r < N; r++) ink::half_pack(&v[size_t(r) * K], r, K, o.data()); send(const_cast<half*>(p), o.data(), n * 2); }); }
     // What makes keys and values from a compressed row, [heads * (NP + V)][512], as 16-bit floats: the part for the keys turned around, for the questions, and the one for the values.
-    void unfold(const half*& kq, const half*& kv, const std::string& s, int heads, int NP, int V) {
+    // mixed: for a cache of 4 bits or less, whose rows are mixed (kernels_tq.hpp).
+    void unfold(const half*& kq, const half*& kv, const std::string& s, int heads, int NP, int V, bool mixed) {
         using hy4::LATENT; const size_t a = size_t(heads) * LATENT * NP, b = size_t(heads) * V * LATENT; want(a * 2, s, dense_bytes, [&kq](uint8_t* p) { kq = reinterpret_cast<half*>(p); });
-        want(b * 2, s, dense_bytes, [&kv](uint8_t* p) { kv = reinterpret_cast<half*>(p); }, [=, this, &kq, &kv] { auto v = floats(s); const int R = NP + V; if (v.size() != size_t(heads) * R * LATENT) throw std::runtime_error(s + ": unexpected shape"); std::vector<half> x(a), y(b);
+        want(b * 2, s, dense_bytes, [&kv](uint8_t* p) { kv = reinterpret_cast<half*>(p); }, [=, this, &kq, &kv] { auto v = floats(s); const int R = NP + V; if (v.size() != size_t(heads) * R * LATENT) throw std::runtime_error(s + ": unexpected shape"); if (mixed) parallel_for(heads, [&](int h) { tq_mix_host(&v[size_t(h) * R * LATENT], size_t(R) * LATENT); }, 8); std::vector<half> x(a), y(b);
             parallel_for(heads, [&](int h) { const float* m = &v[size_t(h) * R * LATENT]; std::vector<float> row(NP); for (int r = 0; r < LATENT; r++) { for (int i = 0; i < NP; i++) row[i] = m[size_t(i) * LATENT + r]; ink::half_pack(row.data(), r, NP, &x[size_t(h) * LATENT * NP]); } for (int r = 0; r < V; r++) ink::half_pack(m + size_t(NP + r) * LATENT, r, LATENT, &y[size_t(h) * V * LATENT]); }, 8);
             send(const_cast<half*>(kq), x.data(), a * 2); send(const_cast<half*>(kv), y.data(), b * 2); }); }
     void matrix(Mat& m, const std::string& n, int N, int K) {
@@ -123,10 +125,18 @@ protected:
     void ask(const int* t, int m) { drop(); from = pos; before[0] = past[0]; before[1] = past[1]; hold(); struct Rest { int& r; ~Rest() { r = 1; } } rest{tops}; tops = m; pass(t, m, true); std::copy(t, t + m, said); asked = m; pos = from; past[0] = before[0]; past[1] = before[1]; }
     void settle(int k) { if (k < asked) redo(k); asked = 0; pos = from + k; past[0] = k > 1 ? said[k - 2] : before[1]; past[1] = said[k - 1]; }
 
-    StrataEngine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int batch, Shape s) : S(s), q(qq), file(path), vram(qq, o.reserve, o.limit), ctx((context + 15) / 16 * 16), cap(std::clamp(batch / 32 * 32, 32, MOST)),
-        conf(file.strata.at("config").get("text_config") ? &file.strata.at("config").at("text_config") : &file.strata.at("config")), store(q, file, vram, {2 * s.lat, s.in, s.out, s.lat, s.lat * 2}) {
+    int bits;
+    StrataEngine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int batch, Shape s, int bits_) : S(s), q(qq), file(path), vram(qq, o.reserve, o.limit), ctx((context + 15) / 16 * 16), cap(std::clamp(batch / 32 * 32, 32, MOST)),
+        conf(file.strata.at("config").get("text_config") ? &file.strata.at("config").at("text_config") : &file.strata.at("config")), store(q, file, vram, {2 * s.lat, s.in, s.out, s.lat, s.lat * 2}), bits(bits_) {
         if (file.signature() != C::signature) throw std::runtime_error(path + ": this module was built for a different file"); check_device(q.get_device()); if (store.per != s.experts) throw std::runtime_error(path + ": an unexpected number of experts"); }
     virtual ~StrataEngine() { if (const char* f = std::getenv("B4A_SAVE_PROFILE")) try { store.save_profile(f); fprintf(stderr, "%s\n", stats().c_str()); } catch (...) {} try { q.wait(); } catch (...) {} for (void* p : pinned) sycl::free(p, q); }
+
+    // biases: of the layers with experts, in order.
+    void leave_out(const std::string& profile, const std::vector<const float*>& biases, int group) {
+        const char* w = drop_wish(); if (!w) return; const int per = store.per; const size_t all = size_t(store.layers) * per; std::vector<uint8_t> out; if (biases.size() != size_t(store.layers)) throw std::logic_error("leave_out: layers");
+        if (std::string(w) == "file") { const auto away = store.only_in_file(); out = drop_in_order(away, away.size(), all, group, group / 4); fprintf(stderr, "[experiment] %zu of %zu experts are left out; %zu were only in the file\n", size_t(std::count(out.begin(), out.end(), 1)), all, away.size()); } else out = drop_least_used(profile, all, 0, group, group / 4);
+        for (int l = 0; l < store.layers; l++) { std::vector<float> b(per); q.memcpy(b.data(), biases[l], b.size() * 4).wait_and_throw(); for (int e = 0; e < per; e++) if (out[size_t(l) * per + e]) b[e] = -1e9f; q.memcpy(const_cast<float*>(biases[l]), b.data(), b.size() * 4).wait_and_throw(); }
+    }
 
 public:
     void reset() { q.wait_and_throw(); asked = 0; pos = last_next = shift = 0; past[0] = past[1] = -1; clear(); q.wait_and_throw(); }
@@ -147,7 +157,7 @@ public:
     Mark* unpack(const void* h, size_t hn, size_t size) { auto k = std::make_unique<Mark>(); if (hn != sizeof(MarkTop)) throw std::runtime_error("a checkpoint of another version"); std::memcpy(static_cast<MarkTop*>(k.get()), h, hn); if (k->pos < 0 || k->pos >= ctx || k->last < 0 || k->last >= C::VOCAB || size != state_bytes(k->whole, k->pos)) throw std::runtime_error("a damaged checkpoint"); k->data = std::make_unique_for_overwrite<uint8_t[]>(size); k->size = size; return k.release(); }
     void rewind(Mark& k) { if (!k.whole && k.pos > pos) throw std::logic_error("cannot go forward to a checkpoint"); q.wait_and_throw(); asked = 0; copy_state(k.data.get(), false, k.pos, k.whole); q.wait_and_throw(); pos = k.pos; shift = k.shift; for (int i = 0; i < 12; i++) if (const int j = pos * 3 - 12 + i; j >= 0) own_at[j] = k.tail[i]; const int first = std::max(0, pos - 4); if (pos) q.memcpy(AT + size_t(first) * 3, &own_at[size_t(first) * 3], size_t(pos - first) * 12).wait_and_throw(); last_next = k.last; past[0] = k.past[0]; past[1] = k.past[1]; }
     int session(const std::string& path, bool save) {
-        std::unique_ptr<FILE, int (*)(FILE*)> f(fopen(path.c_str(), save ? "wb" : "rb"), [](FILE* p) { return p ? fclose(p) : 0; }); if (!f) throw std::runtime_error("cannot open " + path); char magic[32] = {}; snprintf(magic, sizeof magic, "B4ASTR2 %s", C::signature); uint64_t size = 0; auto need = [&](bool ok) { if (!ok) throw std::runtime_error(path + (save ? ": could not write" : ": not a session of this model, or damaged")); };
+        std::unique_ptr<FILE, int (*)(FILE*)> f(fopen(path.c_str(), save ? "wb" : "rb"), [](FILE* p) { return p ? fclose(p) : 0; }); if (!f) throw std::runtime_error("cannot open " + path); char magic[32] = {}; snprintf(magic, sizeof magic, "B4AST%s %s", bits == 16 ? "R2" : bits == 4 ? "Q4" : bits == 3 ? "Q3" : "Q2", C::signature); uint64_t size = 0; auto need = [&](bool ok) { if (!ok) throw std::runtime_error(path + (save ? ": could not write" : ": not a session of this model, or damaged")); };
         if (save) { std::unique_ptr<Mark> k(mark(true)); size = k->size; need(fwrite(magic, 32, 1, f.get()) == 1 && fwrite(static_cast<MarkTop*>(k.get()), sizeof(MarkTop), 1, f.get()) == 1 && fwrite(&size, 8, 1, f.get()) == 1 && fwrite(k->data.get(), 1, size, f.get()) == size); }
         else { char m[32]; MarkTop h{}; need(fread(m, 32, 1, f.get()) == 1 && !std::memcmp(m, magic, 32) && fread(&h, sizeof h, 1, f.get()) == 1 && fread(&size, 8, 1, f.get()) == 1 && h.whole); std::unique_ptr<Mark> k(unpack(&h, sizeof h, size)); need(fread(k->data.get(), 1, size, f.get()) == size); rewind(*k); } return last_next;
     }
@@ -160,7 +170,7 @@ public:
     void save_profile(const std::string& path) { store.save_profile(path); }
     Status status() { const int all = store.layers * store.per; return {pos, ctx, ctx, all, all - store.hot, 0, gib(vram.planned()), gib(runtime_bytes), gib(dense_bytes), gib(store.in_vram()), gib(free_vram(q)), double(store.asked), double(store.asked - store.found), double(store.from_ram + store.from_file)}; }
     std::string stats() {
-        std::ostringstream s; s.precision(2); const int all = store.layers * store.per; s << std::fixed << "context " << ctx << " (all in VRAM, compressed rows in fp16) | VRAM " << gib(vram.planned()) << " GiB (runtime " << gib(runtime_bytes) << ", dense " << gib(dense_bytes) << ", experts " << gib(store.in_vram()) << "), free " << gib(free_vram(q)) << " GiB | experts: " << store.hot << " stay in VRAM, " << store.places() << " places for guests, " << store.pinned_n << " in RAM (" << gib(store.in_ram()) << " GiB, " << gib(store.in_shared()) << " of it for the card to read), " << all - store.hot - store.pinned_n << " only in the file"; if (store.waiting() > 0) s << ", " << store.waiting() << " still to be read from the disk";
+        std::ostringstream s; s.precision(2); const int all = store.layers * store.per; s << std::fixed << "context " << ctx << " (all in VRAM, compressed rows in " << (bits == 16 ? "fp16" : bits == 4 ? "tq4" : bits == 3 ? "tq3" : "tq2") << ") | VRAM " << gib(vram.planned()) << " GiB (runtime " << gib(runtime_bytes) << ", dense " << gib(dense_bytes) << ", experts " << gib(store.in_vram()) << "), free " << gib(free_vram(q)) << " GiB | experts: " << store.hot << " stay in VRAM, " << store.places() << " places for guests, " << store.pinned_n << " in RAM (" << gib(store.in_ram()) << " GiB, " << gib(store.in_shared()) << " of it for the card to read), " << all - store.hot - store.pinned_n << " only in the file"; if (store.waiting() > 0) s << ", " << store.waiting() << " still to be read from the disk";
         if (store.asked) s << ", " << 100.0 * double(store.found) / double(store.asked) << "% of choices found in VRAM, " << store.from_ram << " brought from RAM, " << store.from_file << " from the file, " << store.on_cpu << " computed on the CPU at " << store.cpu_rate * 1e-9 << " GB/s, " << store.file_s << " s waiting for the drive" << more(); if (bulk_n) s << " | " << bulk_n << " tokens in batches of up to " << cap << " at " << double(bulk_n) / bulk_s << " tok/s"; if (single_n) s << " | " << single_n << " single tokens at " << double(single_n) / single_s << " tok/s";
         for (int k = 0; k < 2; k++) for (auto& [name, t] : laps[k]) s << "\n    " << (k ? "single, " : "batch, ") << name << ": " << t * 1e3 / double(std::max<uint64_t>(1, k ? single_n : bulk_n)) << " ms per token"; return s.str();
     }

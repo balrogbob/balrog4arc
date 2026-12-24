@@ -4,6 +4,7 @@
 // it may be. The others are read from the file each time; Windows keeps those read lately in whatever RAM is free. An expert that waits in RAM either comes to
 // the card or is computed on the CPU where it lies; both go on at the same time and are given as much as lets them end together.
 #pragma once
+#include "cancel.hpp"
 #include "kernels_expert.hpp"
 #include "loader.hpp"
 #include <condition_variable>
@@ -57,11 +58,13 @@ private:
     }
     std::vector<std::vector<uint8_t>> samples; const uint8_t* sample(int k) { if (samples.empty()) { samples.resize(kinds.size()); for (size_t i = all.size(); i--;) if (auto& s = samples[all[i].kind]; s.empty()) { s.resize(kinds[all[i].kind].bytes); file.read(all[i].at, s.data(), s.size()); } } return samples[k].data(); }
     void at_home(int id) { if (state[id] == HERE) return; needed = secs(); load_some(&id, 1); needed = secs(); std::unique_lock l(gate); news.wait(l, [&] { return state[id] == HERE || !trouble.empty(); }); if (state[id] != HERE) throw std::runtime_error(trouble); }
-    // Sends n experts, whose bytes the card can read at from[], to places in VRAM.
+    // Those in ordinary RAM are copied from there by the driver, without a stop in pinned RAM (see loader.hpp). B4A_DIRECT=0: with one.
+    bool straight = [] { const char* s = std::getenv("B4A_DIRECT"); return !s || *s != '0'; }(); bool is_plain(int id, const uint8_t* from) const { return straight && !all[id].shared && all[id].home && from == all[id].home; }
+    // Sends n experts to places in VRAM. from[]: where their bytes are, in pinned RAM or at home in ordinary RAM.
     void take_in(const int* ids, uint8_t* const* from, uint8_t* const* to, int n) {
-        const int s = turn++ % 4; sent[s].wait(); uint8_t** l = lists + s * 6 * LOT; std::vector<int> by(n); std::iota(by.begin(), by.end(), 0); std::stable_sort(by.begin(), by.end(), [&](int a, int b) { return all[ids[a]].kind < all[ids[b]].kind; });
+        const int s = turn++ % 4; sent[s].wait(); uint8_t** l = lists + s * 6 * LOT; std::vector<int> by(n); std::iota(by.begin(), by.end(), 0); std::stable_sort(by.begin(), by.end(), [&](int a, int b) { return all[ids[a]].kind != all[ids[b]].kind ? all[ids[a]].kind < all[ids[b]].kind : is_plain(ids[a], from[a]) < is_plain(ids[b], from[b]); });
         for (int i = 0; i < n; i++) { l[i] = from[by[i]]; l[2 * LOT + i] = raw + i * biggest; l[4 * LOT + i] = to[by[i]]; } uint8_t **a = src + s * 6 * LOT, **b = a + 2 * LOT, **c = a + 4 * LOT; q.memcpy(a, l, 6 * LOT * sizeof(void*));
-        for (int i = 0; i < n;) { int k = i + 1; while (k < n && all[ids[by[k]]].kind == all[ids[by[i]]].kind) k++; const Kind& d = kind(ids[by[i]]); sent[s] = experts_in(q, k - i, a + i, b + i, size(ids[by[i]]));
+        for (int i = 0; i < n;) { int k = i + 1; while (k < n && all[ids[by[k]]].kind == all[ids[by[i]]].kind) k++; const Kind& d = kind(ids[by[i]]); int m = i; while (m < k && !is_plain(ids[by[m]], from[by[m]])) m++; if (m > i) sent[s] = experts_in(q, m - i, a + i, b + i, size(ids[by[i]])); for (; m < k; m++) sent[s] = q.memcpy(raw + m * biggest, from[by[m]], d.bytes);
             const int scales = shape.scales; q.parallel_for(sycl::range<1>(size_t(k - i) * (scales / 4)), [=](sycl::id<1> x) { const size_t e = x / (scales / 4), w = x % (scales / 4); reinterpret_cast<uint32_t*>(c[i + e])[w] = reinterpret_cast<const uint32_t*>(b[i + e])[w]; });
             with_mfmt(1000 + d.gu, [&]<MFmt F> { if constexpr (m_strata<F>()) expert_pack<F>(q, k - i, b + i, c + i, scales, shape.gu_rows, shape.gu_cols); }); with_mfmt(1000 + d.dn, [&]<MFmt F> { if constexpr (m_strata<F>()) expert_pack<F>(q, k - i, b + i, c + i, d.down, shape.dn_rows, shape.dn_cols); }); i = k; }
     }
@@ -115,14 +118,15 @@ public:
     }
 private:
     template <class Fn> void fetch(int layer, const std::vector<int>& miss, Fn&& run) {
-        for (size_t a = 0; a < miss.size(); a += LOT) { const int n = int(std::min<size_t>(LOT, miss.size() - a)), h = turn % 4; sent[h].wait(); clock_++; uint8_t *from[LOT], *to[LOT]; std::vector<Come> lot; std::vector<int> read, copy;
-            for (int k = 0; k < n; k++) { const int id = miss[a + k]; One& x = all[id]; from[k] = x.home && x.shared ? x.home : port + (size_t(h) * LOT + k) * biggest; if (x.home) { from_ram++; if (state[id] != HERE) read.push_back(k); if (!x.shared) copy.push_back(k); } else { read.push_back(k); from_file++; }
+        for (size_t a = 0; a < miss.size(); a += LOT) { may_stop(); const int n = int(std::min<size_t>(LOT, miss.size() - a)), h = turn % 4; sent[h].wait(); clock_++; uint8_t *from[LOT], *to[LOT]; std::vector<Come> lot; std::vector<int> read, copy;
+            for (int k = 0; k < n; k++) { const int id = miss[a + k]; One& x = all[id]; from[k] = x.home && (x.shared || straight) ? x.home : port + (size_t(h) * LOT + k) * biggest; if (x.home) { from_ram++; if (state[id] != HERE) read.push_back(k); if (!x.shared && !straight) copy.push_back(k); } else { read.push_back(k); from_file++; }
                 auto& gs = guests[x.kind]; int g = 0; for (int j = 1; j < int(gs.size()); j++) if (gs[j].used < gs[g].used) g = j; Guest& v = gs[g]; if (v.used == clock_) throw std::logic_error("too few places for guests"); if (v.id >= 0) all[v.id].guest = -1; v.id = id; v.used = clock_; x.guest = g; to[k] = v.at; lot.push_back({id - layer * per, v.at}); }
             if (!read.empty()) { const double t = secs(); needed = t; if (waiting_for_drive) waiting_for_drive(true); struct Over { ExpertStore& s; ~Over() { if (s.waiting_for_drive) s.waiting_for_drive(false); } } over{*this}; try { parallel_for(int(read.size()), [&](int i) { const int k = read[i], id = miss[a + k]; if (all[id].home) at_home(id); else file.read(all[id].at, from[k], kind(id).bytes); }, 4); } catch (...) { forget(); throw; } needed = secs(); file_s += needed - t; }
             if (!copy.empty()) parallel_for(int(copy.size()), [&](int i) { const int k = copy[i], id = miss[a + k]; std::memcpy(from[k], all[id].home, kind(id).bytes); }, 4);
             take_in(&miss[a], from, to, n); run(lot); }
     }
 public:
+    std::vector<int> only_in_file() const { std::vector<int> r; for (size_t i = order.size(); i--;) if (!all[order[i]].vram && !all[order[i]].home) r.push_back(order[i]); return r; }  // least used first
     void forget() { for (auto& gs : guests) for (auto& g : gs) { if (g.id >= 0) all[g.id].guest = -1; g.id = -1; g.used = 0; } }
     const Kind& kind_of(int layer, int e) const { return kinds[all[size_t(layer) * per + e].kind]; }
     uint64_t in_vram() const { return vram_bytes; }

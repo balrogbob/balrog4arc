@@ -89,9 +89,15 @@ inline void collect(sycl::queue& q, int n, const float* y, const int* where, con
 // ---- Attention over every row up to the token's own, for all 32 heads at once: each stretch of the cache is read once for them. hy4:: has the steps before and after.
 // R: rows looked at, a multiple of 16. Scores: [t][8 heads][8 rows][head][row]; weights: [t][8 heads][16 rows][head][row]; so that a block is one load.
 constexpr int HG = H / 8;
-inline void weigh(sycl::queue& q, int n, int R, int Z, int p0, const half* ask, const half* cache, float* s) {  // Z threads share the rows
+template <int BITS = 16> void weigh(sycl::queue& q, int n, int R, int Z, int p0, const half* ask, const half* cache, float* s) {  // Z threads share the rows
     const int B = R / 8, C = (B + Z - 1) / Z; q.parallel_for(sycl::nd_range<1>(size_t(n) * Z, 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { const size_t id = it.get_global_linear_id(), t = id / Z; const int z = int(id % Z), p = p0 + int(t); const half* a = ask + t * HG * ROW * 8; float* to = s + t * H * R; es::properties a4{es::alignment<4>};
-        for (int b = z * C; b < std::min(B, (z + 1) * C); b++) { const half* from = cache + size_t(b) * 8 * ROW; es::simd<float, 64 * HG> acc = 0.0f; if (b * 8 <= p) for (int d = 0; d < ROW / 32; d++) { es::simd<uint32_t, 128> x;
+        for (int b = z * C; b < std::min(B, (z + 1) * C); b++) { const half* from = cache + size_t(b) * 8 * ROW; es::simd<float, 64 * HG> acc = 0.0f;
+            if constexpr (BITS != 16) { const uint8_t* rows = reinterpret_cast<const uint8_t*>(cache) + size_t(b) * 8 * mla_bytes(BITS); if (b * 8 <= p) eight_rows<BITS>([=](int r) SYCL_ESIMD_FUNCTION { return rows + r * mla_bytes(BITS); }, [&](int d, es::simd<uint32_t, 64> xv) SYCL_ESIMD_FUNCTION {
+#pragma unroll
+                for (int g = 0; g < HG; g++) { es::simd<float, 64> y = acc.template select<64, 1>(g * 64);
+                    { es::simd<uint32_t, 64> aw = ld<64>(a + size_t(g) * ROW * 8 + d * 128); y = es::xmx::dpas<8, 8, float>(y, es::simd<half, 128>(aw.template bit_cast_view<half>()), es::simd<half, 128>(xv.template bit_cast_view<half>())); }
+                    acc.template select<64, 1>(g * 64) = y; } }); }
+            else if (b * 8 <= p) for (int d = 0; d < ROW / 32; d++) { es::simd<uint32_t, 128> x;
 #pragma unroll
                 for (int r = 0; r < 8; r++) { es::simd<uint32_t, 16> v = ld<16>(from + r * ROW + d * 32); x.template select<8, 1>(r * 8) = v.template select<8, 1>(0); x.template select<8, 1>(64 + r * 8) = v.template select<8, 1>(8); }
 #pragma unroll
@@ -130,9 +136,17 @@ template <int MOST> void softmax(sycl::queue& q, int n, int R, int W, const floa
             es::block_store<uint32_t, 64>(reinterpret_cast<uint32_t*>(to + size_t(b) * 128), es::simd<uint32_t, 64>(o.template bit_cast_view<uint32_t>()), a4); } });
 }
 // The rows' values, weighted: [t][H][LATENT]. A group does 16 columns; its W threads share the rows.
-template <int MOST> void blend(sycl::queue& q, int n, int R, int W, const half* w, const half* cache, half* out) {
+template <int MOST, int BITS = 16> void blend(sycl::queue& q, int n, int R, int W, const half* w, const half* cache, half* out) {
     constexpr int P = LATENT / 16; const int B = R / 16, C = (B + W - 1) / W; q.parallel_for(sycl::nd_range<1>(size_t(n) * P * W, W), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { if constexpr (MOST > 1) es::slm_init<MOST * 2048>(); const size_t id = it.get_group_linear_id(), t = id / P; const int c = int(id % P) * 16, me = int(it.get_local_linear_id()); const half* wt = w + t * H * R; es::simd<float, 128 * HG> acc = 0.0f; es::properties a4{es::alignment<4>};
         for (int b = me * C; b < std::min(B, (me + 1) * C); b++) { const half* from = cache + size_t(b) * 16 * ROW + c; es::simd<half, 256> v;  // [8 columns][pair of rows][column][2]
+            if constexpr (BITS != 16) {
+#pragma unroll
+                for (int e = 0; e < 2; e++) { const uint8_t* rows = reinterpret_cast<const uint8_t*>(cache) + (size_t(b) * 16 + e * 8) * mla_bytes(BITS); es::simd<uint32_t, 8 * BITS> raw; es::simd<float, 8> scale; one_piece<BITS>([=](int r) SYCL_ESIMD_FUNCTION { return rows + r * mla_bytes(BITS); }, c / 32, raw, scale); es::simd<half, 128> x; if (c & 16) x = open_piece<BITS, 1>(raw, scale); else x = open_piece<BITS, 0>(raw, scale);
+#pragma unroll
+                    for (int r = 0; r < 8; r++)
+#pragma unroll
+                        for (int k = 0; k < 2; k++) v.template select<8, 2>(k * 128 + (e * 4 + r / 2) * 16 + r % 2) = x.template select<8, 1>(r * 16 + k * 8); }
+            } else
 #pragma unroll
             for (int r = 0; r < 16; r++) { es::simd<uint32_t, 8> xw = ld<8>(from + r * ROW); es::simd<half, 16> x = xw.template bit_cast_view<half>();
 #pragma unroll
