@@ -1,5 +1,6 @@
 @echo off
 rem Qwen4-35B-A3B Compact, as made by Strata: experts of about 2 bits a weight
+rem It can repeat itself endlessly in long thinking. For agents, start-qwen4.bat is the better choice.
 rem   131,072 tokens of context, int8. Drafts with the MTP layer of the ordinary Qwen4 file (QWEN4), 3 drafts; without that file it runs alone.
 rem   Its tokenizer comes from QWEN4 too, or from COMPACT_TOKENIZER (a tokenizer.json) if that is set. Images, if QWEN4_VISION is set.
 rem   Its n-gram table (21 GB) stays on disk: keep Qwen4-35B-A3B-PLE-Q8_0.gguf in the same folder, on an SSD.

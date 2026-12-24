@@ -7,6 +7,7 @@
 #include "tokenizer.hpp"
 #include "keep.hpp"
 #include "echo.hpp"
+#include "repeat.hpp"
 #include "vision_api.h"
 #include <atomic>
 #include <chrono>
@@ -25,7 +26,7 @@
 namespace b4a {
 inline int (*hint_module)(B4aEngine*, const int*, int) = nullptr;  // a module's b4a_hint, if it has one
 inline void (*tell_ahead)(B4aEngine*, const int*, int) = nullptr;  // a module's b4a_ahead, if it has one
-struct ServeOptions { int draft = 1, batch = 1024, marks = 16; double park_gib = 8, keep_gib = 0, resume = 0; std::string keep_dir, key; const B4aVisionModule* eyes = nullptr; B4aVision* vision = nullptr; int image_tokens = 0; };
+struct ServeOptions { int draft = 1, batch = 1024, marks = 16; double park_gib = 8, keep_gib = 0, resume = 0; std::string keep_dir, key; const B4aVisionModule* eyes = nullptr; B4aVision* vision = nullptr; int image_tokens = 0; bool circles = false; /* circles: let a reply repeat itself without end */ };
 
 class Server {
     struct Picture { std::string key; int w = 0, h = 0; std::vector<uint8_t> rgb; };
@@ -195,6 +196,9 @@ class Server {
         // The prompt's last token is fed by the first step below, which also yields the first new one.
         const double t2 = now(); double t3 = t2; int made = 0; const char* why = "cancel"; Sampler s(j); std::vector<float> own; long long rounds = 0, right = 0; int next = t[P - 1]; const bool greedy = s.greedy(); bool go = !stop;
         const int hints = echoes() ? std::min(hint_module(e, nullptr, 0), 7) : 0; if (hints > 0) { const int pays = hint_module(e, nullptr, -1); echo.bar = pays > 0 ? pays / 100.0 : 1.6; echo.begin(hints, std::min(drafts(), 7)); }
+        // A reply that goes in circles is stopped. If that happens while the model thinks, its thinking is closed first, once, so that it can still answer.
+        Circles turns; int open = -1, close = -1, closed = 0; bool thinking = false; for (auto& [a, b] : {std::pair{"<think>", "</think>"}, {"<think:opensource>", "</think:opensource>"}, {"[THINK]", "[/THINK]"}}) if (open < 0 || close < 0) { open = tok.find(a); close = tok.find(b); }
+        if (open >= 0 && close >= 0) for (int i = P; i-- > 0;) if (t[i] == open || t[i] == close) { thinking = t[i] == open; break; }
         while (go) {
             int got[8], n = 0, k = 0, own_n = 0; const int size = std::min(drafts(), 7);
             if (int(have.size()) + 1 > st.context) { why = "length"; break; }
@@ -206,7 +210,15 @@ class Server {
             if (hints > 0) echo.learn(n); rounds++; right += k; if (!made) t3 = now(); breathe(); std::string out; int sent = 0;
             for (int i = 0; i < n && go; i++) { if (tok.is_end(got[i])) { why = "stop"; go = false; break; } out += tok.decode_marked(got[i]); sent++; if (++made >= j.max) { why = "length"; go = false; } }
             if (sent) say("{\"ev\":\"text\",\"id\":%lld,\"n\":%d,\"hex\":\"%s\"}", j.id, sent, hex(out).c_str()); next = got[n - 1]; if (go && gone()) { why = "cancel"; go = false; }
+            if (o.circles || !go) continue; for (int i = 0; i < n; i++) { if (got[i] == open || got[i] == close) { thinking = got[i] == open; turns.clear(); } turns.add(got[i]); }
+            if (!turns.stuck(thinking ? Circles::THINKING : Circles::REPLY)) continue;
+            std::vector<int> last; if (thinking && !closed) { last = tok.encode("\n\nI am going in circles, so I stop thinking here and go on with what I have.\n"); last.push_back(close); for (int x : tok.encode("\n\n")) last.push_back(x); }
+            if (last.empty() || int(have.size() + last.size()) + 1 > st.context || made + int(last.size()) >= j.max) { why = "circles"; break; }
+            closed++; std::vector<int> in{next}; in.insert(in.end(), last.begin(), last.end() - 1); for (size_t i = 0; i < in.size(); i += 4) { int x; const int k = int(std::min<size_t>(4, in.size() - i)); must(M->eval(e, in.data() + i, k, &x, nullptr, err, sizeof err)); have.insert(have.end(), in.begin() + i, in.begin() + i + k); }
+            std::string told; for (int x : last) { told += tok.decode_marked(x); s.seen[x]++; } made += int(last.size()); next = last.back(); thinking = false; turns.clear();
+            say("{\"ev\":\"text\",\"id\":%lld,\"n\":%d,\"hex\":\"%s\"}", j.id, int(last.size()), hex(told).c_str()); fprintf(stderr, "a reply went in circles while thinking: closed its thinking after %d tokens\n", made);
         }
+        if (!std::strcmp(why, "circles")) fprintf(stderr, "a reply went in circles: ended it after %d tokens\n", made);
         // Drafted tokens past the end of the reply can be in the context too. rewind() compares tokens, so that is harmless.
         const double t4 = now(); say("{\"ev\":\"end\",\"id\":%lld,\"reason\":\"%s\",\"prompt\":%d,\"cached\":%d,\"made\":%d,\"read_ms\":%.1f,\"first_ms\":%.1f,\"write_ms\":%.1f,\"rounds\":%lld,\"drafted\":%lld,\"see_ms\":%.1f}", j.id, why, P, kept, made, (t2 - t1) * 1e3 - see_ms, (t3 - t0) * 1e3, (t4 - t3) * 1e3, rounds, right, see_ms); status();
     }

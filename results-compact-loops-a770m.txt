@@ -1,0 +1,49 @@
+Qwen4 Compact going in circles while it thinks
+2026-12-23, balrog4arc server, Arc A770M, default sampling (temperature 1, top_p 0.95, top_k 20)
+
+1. Seen in real use
+   An agent tool worked with the models for a day. Counts come from the server's log; "stuck" comes from the saved
+   conversations: at least 95% of the last 1,500 tokens were 12-token runs that had already come three times or more.
+
+   Model                             replies   median   longest replies, tokens
+   Qwen4 Compact (11.5 GB)                63      594   87,065  78,978  33,573  25,585  11,084
+   Qwen4 IQ3_XXS with loop adapter        58      891   24,462   8,327   7,440   5,458   5,401
+
+   Confirmed as stuck: Compact's replies of 87,065, 33,573 and 25,585 tokens. The first repeated the same 333 tokens
+   for its last 80,658. The conversation of the 78,978-token reply was no longer saved, so it could not be checked.
+   Before the 33,573-token reply, the end of its prompt was already repetitive by the same measure.
+   The user reports no loop with IQ3_XXS that did not end by itself, and that Compact also loops in Strata, another
+   engine, on an RTX 3060.
+
+   The user's observation: the harder the request, the likelier the loop. Compact failed as the orchestrator of several
+   agents, where it had to plan a long chain with many moving parts. IQ3_XXS did that job with four SmolSwarm agents.
+   The log fits this (half of Compact's replies were under 600 tokens, seven were over 9,000), but difficulty was not measured.
+
+   What this does not show: the two models did not do the same tasks, and context length and cache format may have
+   differed between them. The Strata report has not been measured here.
+
+2. Two of those prompts replayed on three setups
+   Four seeds each, at most 8,000 tokens, with 3 MTP drafts. Counts: went in circles / finished / reached the limit while
+   answering / reached the limit while still thinking. "Went in circles" means that the server's loop guard stepped in
+   (95% of the last 1,500 thinking tokens were repeats); whether such a reply would have recovered is tested in part 3.
+
+                                          prompt of 61,805 tokens   prompt of 72,033 tokens, repetitive at its end
+   Compact, 512K context, tq4/tq3        1 / 1 / 0 / 2             4 / 0 / 0 / 0
+   Compact, 131K context, int8           0 / 0 / 0 / 4             4 / 0 / 0 / 0
+   Qwen4 IQ3_XXS, 131K context, int8     1 / 1 / 2 / 0             3 / 1 / 0 / 0
+
+   The compressed cache is not the main cause: Compact did about the same with int8. Compact had more trouble finishing
+   its thinking. The ordinary Qwen4 went in circles on these prompts too, so they do not settle whether the pack is to
+   blame. Eight tries a setup is a small number.
+
+3. Does the ordinary Qwen4 recover without the guard?
+   IQ3_XXS again, two seeds of each prompt, the same seeds as in part 2, at most 16,000 tokens.
+
+                         Guard off                           Guard on
+   61,805, seed 1        still thinking at 16,000            thinking closed by the guard, finished at 5,521
+   61,805, seed 2        finished at 9,326                   guard not triggered, finished at 9,326
+   72,033, seed 1        still thinking at 16,000            thinking closed by the guard, finished at 2,611
+   72,033, seed 2        still thinking at 16,000            thinking closed by the guard, finished at 2,985
+
+   So none of the three replies that the guard stopped had recovered by itself 16,000 tokens in, and the reply that did
+   finish was left alone. Whether the answers after a closed thinking are as good as others was not judged.

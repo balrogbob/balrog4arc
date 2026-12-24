@@ -178,6 +178,7 @@ class Engine:
         if a.loop: c += ["--loop", a.loop, "--loop-passes", str(a.loop_passes)]
         if a.mmproj: c += ["--mmproj", a.mmproj, "--image-tokens", str(a.image_tokens)]
         if a.kv_in_vram: c += ["--kv-in-vram", str(a.kv_in_vram)]
+        if a.allow_repeats: c += ["--allow-repeats"]
         if a.vram_gib: c += ["--vram-gib", str(a.vram_gib)]
         elif self.fitted and self.fitted_with == self.margin(): c += ["--vram-try", f"{self.fitted + 0.2:.2f}"]
         if a.keep_gib: c += ["--keep-dir", str(a.keep_dir), "--keep-gib", str(a.keep_gib)]
@@ -1510,7 +1511,7 @@ class Handler(BaseHTTPRequestHandler):
                 if end is None or end["reason"] == "cancel":
                     rec["state"], self.close_connection = "cancelled", True
                     return
-                if end["reason"] == "length": finish = "length"
+                if end["reason"] in ("length", "circles"): finish = "length"
             if said["call"] and finish != "length": finish = "tool_calls"
             m, prompt, cached = end or {}, rec["prompt"], rec["cached"]
             made, read = m.get("made", rec.get("made", 0)), prompt - cached
@@ -1580,7 +1581,7 @@ def read_models(a):
         rows = listed["models"]
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.llama_server, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision", "server")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
-    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes"}
+    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
@@ -1645,6 +1646,7 @@ def main():
     o("--temp", type=float, help="default temperature (default: the model's own)")
     o("--open-think", action="store_true", help="the model thinks, but its chat template does not begin the thinking (VibeThinker)")
     o("--igpu", action="store_true", help="the model runs on the graphics unit inside the processor, so it may stay loaded beside one on the graphics card")
+    o("--allow-repeats", action="store_true", help="let a reply repeat itself without end. Otherwise thinking that goes in circles is closed, and an answer that does is ended")
     o("--no-think", action="store_true", help="do not think unless a request asks for it")
     o("--open", action=argparse.BooleanOptionalAction, default=False, help="open the chat page in the browser")
     o("--name", help="model name to report (default: the file name)")

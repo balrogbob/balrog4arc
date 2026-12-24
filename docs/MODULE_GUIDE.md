@@ -579,6 +579,8 @@ if errorlevel 1 pause
 
 Use the exact settings from the results file. Do not guess. Note the power setting in the file's comments if it matters.
 
+Before you recommend a model for agents, give it a long planning task with many moving parts, several times, at its own sampling settings. Count the replies that repeat themselves without end, and write the counts in the results file. Short questions do not show this: Qwen4 Compact got 69 of 72 of ours right and still got stuck in real agent work (results-compact-loops-a770m.txt).
+
 ### 7.5 `local-paths.example.bat` and `local-paths.bat`
 
 Add one `set "NAME=C:\models\..."` line for each file your entry uses. Put the same names in `local-paths.example.bat`, which is committed. Do not commit your own `local-paths.bat`, which is git-ignored and holds your paths.

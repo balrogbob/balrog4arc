@@ -514,6 +514,14 @@ Measured with VibeThinker-3B on the Iris Xe, greedy. The text was the same with 
 - **Qwen3.8 Coder's figures are rough:** experts were still being read from the drive during the first runs. Mistral 5 Nano gained nothing measurable, for the same reason and because its own drafter was already right most of the time.
 - `B4A_ECHO=0` turns it off.
 
+### Replies that go in circles
+
+A model can fall into repeating the same thoughts until its context is full. The server watches for that. When at least 95% of the last 1,500 tokens of thinking are passages that already came three times before, it closes the thinking with a short note, once, so that the model still gives its answer. If the answer itself repeats that way for 4,000 tokens, or the thinking does it again, the reply ends, with `length` as the reason.
+
+We replayed two agent prompts on the ordinary Qwen4, two seeds each. In three of the four replies the guard stepped in, and all three then finished within 5,600 tokens. Without the guard the same three were still thinking at 16,000. The fourth finished by itself, and the guard left it alone ([results-compact-loops](results-compact-loops-a770m.txt)). We have not judged whether an answer after a closed thinking is as good as any other.
+
+`--allow-repeats` turns the guard off, as does `"allow_repeats": true` for one model in `models.json`.
+
 ## Bonsai Loop4 and DFlash2
 
 [Ternary-Bonsai-2.5-27B-Loop4](https://huggingface.co/AtomicChat/Ternary-Bonsai-2.5-27B-Loop4-GGUF) stores each weight as -1, 0 or +1. We keep them in 2 bits, which the Arc's matrix units take directly. DFlash2 is a 5-layer drafter that proposes a block of tokens at once from what it hears inside the main model.
@@ -688,7 +696,9 @@ Use its recommended sampling (temperature 1, top_p 0.95, top_k 20), which the se
 | Reading 8.3K tokens | 1,246 tok/s | 992 tok/s | not run here |
 | Recall | 20 of 20 | 20 of 20 | not run here |
 
-Of the two small ones, Compact is the better default: it stays closer to the ordinary Qwen4 on every text tried and is a little faster. Pack-of-Pups keeps one advantage, its n-gram table of 4.5 GB instead of 21 ([results-compact](results-compact-a770m.txt)).
+**Compact can get stuck while it thinks.** In a day of agent work, 3 of its 63 replies were confirmed to repeat themselves without end, one of them for 80,000 tokens. The ordinary Qwen4 (IQ3_XXS) had no endless reply in 58, though on other tasks. Compact is also reported to loop in Strata on an RTX 3060, so the pack is suspected, but replays of two of the prompts did not settle it: the ordinary Qwen4 also went in circles on them. For agents and long thinking, the ordinary Qwen4 has worked better in practice ([results-compact-loops](results-compact-loops-a770m.txt)).
+
+On the short tests above, Compact did better than Pack-of-Pups: it stays closer to the ordinary Qwen4 on every text tried and is a little faster. Pack-of-Pups keeps one advantage, its n-gram table of 4.5 GB instead of 21 ([results-compact](results-compact-a770m.txt)).
 
 **Inkling-2-Mini** writes in its own chat format, which the server turns into OpenAI messages and tool calls; its DSpark drafter guesses up to seven tokens. It sees pictures with its own encoder (`INKLING_VISION`), about 0.15 s for a small one and 0.4 s for one of 1,200 x 1,000 pixels. The encoder loads first and takes 0.12 GiB of video memory. The suggested context is 90,112 tokens with the encoder and 98,304 without it. Details: [results-inkling-a770m.txt](results-inkling-a770m.txt).
 
@@ -824,6 +834,7 @@ All measurements were made on this one machine with these model files. The lodgi
 
 - Qwen4-35B-A3B writes at 43-44 tok/s alone (58-77 with its MTP layer), short of DESIGN.md's goal of 60 alone. Its n-gram table must sit on a fast SSD beside the model.
 - Qwen4 differs more between reading in batches and in short passes (KL about 0.05) than the other models. In the API test, a follow-up on a live conversation gave the same answer as a cold read but in other formatting (bold or not). Its facts were the same.
+- Qwen4 Compact can repeat itself endlessly while thinking: 3 of 63 replies in a day of agent work. The ordinary Qwen4 did not in 58.
 - Long contexts were tested by recall, not against a reference engine. The longest context really filled with text for that test was 35,544 tokens. The full native window (262K) has only been tested with gaps.
 - Bonsai Loop4 reads long texts more slowly than Qwen3.6: 114,046 tokens took 8.5 minutes. It has not been tried in a coding tool yet.
 - Only the A770M has been tested. The desktop A770 should run the same binary, but this is not measured.
