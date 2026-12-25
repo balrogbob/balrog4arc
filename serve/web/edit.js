@@ -30,5 +30,5 @@ const Start = (() => {
   by("p-choose").onclick = () => file.click(); file.onchange = () => { if (file.files[0]) take(file.files[0]); };
   by("p-unmark").onclick = clear; by("p-drop").onclick = () => { from = null; drop(); by("p-choose").focus(); }; much.oninput = () => { own = true; say(); };
   box.ondragover = e => { e.preventDefault(); box.classList.add("over"); }; box.ondragleave = () => box.classList.remove("over"); box.ondrop = e => { e.preventDefault(); box.classList.remove("over"); if (e.dataTransfer.files[0]) take(e.dataTransfer.files[0]); };
-  return { take, request: () => image ? { size: undefined, image, strength: Number(much.value), ...(marked ? { mask: mask() } : {}) } : {} };
+  return { take, image: () => image, request: () => image ? { size: undefined, image, strength: Number(much.value), ...(marked ? { mask: mask() } : {}) } : {} };
 })();

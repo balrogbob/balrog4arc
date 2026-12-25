@@ -139,9 +139,9 @@ public:
     size_t vram() const { return mem_.used; }
 protected:
     struct Conv { half* w = nullptr; float* b = nullptr; int in = 0, out = 0, side = 0; }; struct Norm { std::vector<float> w, b; float *mul = nullptr, *add = nullptr; }; struct Res { Norm n1, n2; Conv c1, c2, skip; };
-    Coder(sycl::queue q, const std::string& path, const std::string& side) : q_(std::move(q)), mem_(q_), f_(path) {
+    Coder(sycl::queue q, const std::string& path, const std::string& side, bool flux = true) : q_(std::move(q)), mem_(q_), f_(path) {
         flux_names(f_); if (!f_.find(side + ".conv_in.weight")) throw std::runtime_error(path + " has no image " + side);
-        mean_ = f_.floats("bn.running_mean"); auto var = f_.floats("bn.running_var"); if (mean_.size() != 128 || var.size() != 128) throw std::runtime_error(path + " is not FLUX.2's VAE"); for (float v : var) dev_.push_back(std::sqrt(v + 1e-4f));
+        if (flux) { mean_ = f_.floats("bn.running_mean"); auto var = f_.floats("bn.running_var"); if (mean_.size() != 128 || var.size() != 128) throw std::runtime_error(path + " is not FLUX.2's VAE"); for (float v : var) dev_.push_back(std::sqrt(v + 1e-4f)); }
         in_ = conv(side + ".conv_in"); mid_[0] = res(side + ".mid.block_1"); mid_[1] = res(side + ".mid.block_2"); an_ = norm(side + ".mid.attn_1.norm"); const char* names[] = {"q", "k", "v", "proj_out"};
         for (int i = 0; i < 4; i++) { const std::string n = side + ".mid.attn_1." + names[i]; auto w = f_.floats(n + ".weight"); if (w.size() != 512 * 512) throw std::runtime_error(n + " has an unexpected size"); aw_[i] = mem_.put<half>(pack_half(w.data(), 512, 512, false)); ab_[i] = mem_.put<float>(f_.floats(n + ".bias")); }
         on_ = norm(side + ".norm_out"); out_ = conv(side + ".conv_out");
@@ -149,7 +149,11 @@ protected:
     // Three pictures of this many numbers, and room for the norms' sums.
     void room(Memory& m, size_t most, int H, half* (&p)[3]) { for (auto& x : p) x = m.dev<half>(most); stats_ = m.dev<float>(size_t(32) * 32 * H); tops_ = m.dev<float>(size_t(32) * H); tmp_ = p[1]; other_ = p[2]; top = 0; }
     std::vector<sycl::half> fetch(const Picture& o) { std::vector<sycl::half> v(o.size()); q_.memcpy(v.data(), o.p, v.size() * 2).wait_and_throw(); q_.throw_asynchronous(); return v; }
-    Conv conv(const std::string& n) { const auto d = f_.at(n + ".weight").dims; auto w = f_.floats(n + ".weight"), b = f_.floats(n + ".bias"); if (d.size() != 4 || d[2] != d[3] || (d[2] != 1 && d[2] != 3) || b.size() != d[0]) throw std::runtime_error(n + " has an unexpected size");
+    // Convolutions over time, too, are added up over it: that is what they do to a single picture. rows: only these outputs of the convolution.
+    Conv conv(const std::string& n, const std::vector<int>& rows = {}) { auto d = f_.at(n + ".weight").dims; auto w = f_.floats(n + ".weight"), b = f_.floats(n + ".bias");
+        if (d.size() == 5) { const size_t T = d[2], S = d[3] * d[4]; std::vector<float> sum(d[0] * d[1] * S, 0.0f); for (size_t i = 0; i < d[0] * d[1]; i++) for (size_t t = 0; t < T; t++) for (size_t s = 0; s < S; s++) sum[i * S + s] += w[(i * T + t) * S + s]; w = std::move(sum); d.erase(d.begin() + 2); }
+        if (!rows.empty()) { const size_t L = w.size() / d[0]; std::vector<float> v, c; for (int r : rows) { if (size_t(r) >= d[0]) throw std::runtime_error(n + " has an unexpected size"); v.insert(v.end(), w.begin() + r * L, w.begin() + (r + 1) * L); c.push_back(b[r]); } w = std::move(v); b = std::move(c); d[0] = rows.size(); }
+        if (d.size() != 4 || d[2] != d[3] || (d[2] != 1 && d[2] != 3) || b.size() != d[0]) throw std::runtime_error(n + " has an unexpected size");
         Conv c; c.in = int(d[1] + 15) / 16 * 16; c.side = int(d[2]); c.out = int(d[0] + 15) / 16 * 16; const size_t S = size_t(c.side) * c.side, K = size_t(c.in), N = size_t(c.out); b.resize(N, 0.0f); std::vector<uint16_t> o(N * K * S, 0);
         for (size_t r = 0; r < d[0]; r++) for (size_t k = 0; k < d[1]; k++) for (size_t s = 0; s < S; s++) { const sycl::half h = w[(r * d[1] + k) * S + s]; std::memcpy(&o[((r / 8 * S + s) * (K / 16) + k / 16) * 128 + k % 16 / 2 * 16 + r % 8 * 2 + k % 2], &h, 2); }
         c.w = mem_.put<half>(o); c.b = mem_.put<float>(b); return c; }

@@ -122,6 +122,11 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       How a marked place is filled: the kept part goes back in before every step, and a small reference picture with its own positions, passed through the
       layers once at time 0, is looked at in every step (engine_moss.hpp, pipeline_moss.hpp, serve/edits.py). Written anew after its code.
       License: LICENSE-moss-anypaint.txt.
+  SeedVR2, Apache-2.0    https://github.com/ByteDance-Seed/SeedVR
+      Copyright (c) 2025 Bytedance Ltd. and/or its affiliates; its VAE is partly Copyright (c) 2023 The HuggingFace Team, Apache-2.0.
+      The forward pass, the windows and the positions (engine_seedvr.hpp, vae_seedvr.hpp, tests/seedvr_reference.py) follow its model code. The code is our own.
+      Tiles, their blending and the color correction (upscale_seedvr.hpp) are our own. The files we test with are Comfy-Org's int8 and fp16 versions of the
+      weights; the models keep their own licences. ComfyUI's code (GPL-3.0) was not read or copied for this.
   ER-SDE, arXiv 2309.06169
       The er_sde sampler (sample_moss.hpp), written from the paper's formulas.
   PyTorch, BSD-3-Clause

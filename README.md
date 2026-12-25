@@ -24,6 +24,20 @@ Both pictures are from one chat with Muse-Glimmer-1.5-30B on an A770M laptop chi
 
 It all runs on your own computer, without an online service. How to set it up: [Make pictures](#make-pictures). Measurements: [results-moss-a770m.txt](results-moss-a770m.txt).
 
+## 🔍 New: pictures at 4096 x 4096, with detail down to the fibers
+
+**A 1024 x 1024 picture becomes 4096 x 4096 in about 26 seconds, on a laptop's 16 GB card.** [SeedVR2-7B](https://github.com/ByteDance-Seed/SeedVR) keeps the picture and adds the fine detail that a plain enlargement cannot have.
+
+![Left: a wooden boat on a mountain lake. Middle: a part of it, enlarged the usual way, soft. Right: the same part from SeedVR2, with single fibers of the rope](docs/images/seedvr2.jpg)
+
+*The whole picture, a part of it enlarged the usual way, and the same part from SeedVR2, pixel for pixel.*
+
+- **While making pictures:** set **Enhance** to 2 x or 4 x, or press **Enhance** on a finished card.
+- **For your own pictures:** drop one on the **Pictures** tab and choose **Enlarge this picture**. "Same size, cleaner" sharpens it without enlarging it.
+- **In a chat:** ask for the picture in high resolution, and the chat model can have it enlarged.
+
+Best for realistic pictures. It invents plausible detail, so it cannot show what a blurred plate or face really looked like. How to set it up: [Make pictures larger](#make-pictures-larger). Measurements: [results-seedvr2-a770m.txt](results-seedvr2-a770m.txt).
+
 ## 🛟 New: a computer dies in the middle of a reply, and another one finishes the sentence
 
 **Put several computers behind one address, and a reply survives the one that was writing it.** The relay knows the exact text the model has written so far. When a computer fails, another one with the same model reads the conversation and goes on from that spot: no text lost, none repeated, and the person sees a short message about the delay. It works in the middle of thinking and before a tool call, too.
@@ -386,6 +400,25 @@ Build the encoders once with `build_vision.bat` and give the server the model's 
 - **Sizes:** both sides in multiples of 64, from 256, up to about 1.18 megapixels together.
 
 Measurements: [results-moss-a770m.txt](results-moss-a770m.txt).
+
+#### Make pictures larger
+
+[SeedVR2-7B](https://github.com/ByteDance-Seed/SeedVR) is part of the same program (`build.bat moss`). It needs two files made for ComfyUI: the model in int8 (`seedvr2_7b_int8_convrot.safetensors`, 8.3 GB) and its VAE (`seedvr2_ema_vae_fp16.safetensors`, 0.5 GB). Name them on the page under **Image model**, or as `SEEDVR2` and `SEEDVR2_VAE` in `local-paths.bat`. `start-moss-image.bat` and `start-all-models.bat` then offer it beside MOSS-Image, and `start-seedvr2.bat` runs it alone.
+
+| A770M, model loaded | Time |
+|---|---|
+| 1024 x 1024 to 4096 x 4096 | 26 s |
+| 1024 x 1024 to 2048 x 2048 | 6.4 s |
+| 1024 x 1024, same size, cleaner | 1.7 s |
+| Loading it | 10 to 15 s |
+
+- **Memory:** 8.25 GiB of VRAM for the model, and up to about 3 GB more while it works. It and MOSS-Image take turns on the card, so the first picture after a change also costs the loading. With several pictures at once, all are made first and then enlarged.
+- **Sizes:** up to 22 megapixels. A larger wish is reduced to what fits.
+- **Colors** stay those of the original.
+- **Only on the Arc card**, not on the Iris Xe or the processor.
+- **API:** `POST /v1/images/upscale` with `image` (a data URL), `scale` (1 to 8, default 4) and `seed`. `/v1/images/generations` takes `enhance` (1 to 8) to enlarge what it makes. Without the server: `build.bat upscale`, then `run.bat upscale --model FILE --vae FILE --in a.ppm --out b.ppm --scale 4`.
+
+Measurements: [results-seedvr2-a770m.txt](results-seedvr2-a770m.txt).
 
 **Without the graphics card:** the same pictures can be made by the Iris Xe in the processor or by the processor alone, while a chat model stays on the card. Choose it under **Image model** as "Runs on", or with `--image-device xe` or `cpu`. The Xe has a program of its own, built with `build_xe.bat moss`. Both need about 12 GiB of system RAM, and their usual size is 512 x 512.
 
@@ -978,6 +1011,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - [ds4](https://github.com/antirez/ds4) by antirez, its [fork](https://github.com/iamwavecut/ds4) by iamwavecut (both MIT), and the model code of [DeepSeek-V4-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash) by deepseek-ai (MIT): references for DeepSeek V4 Flash.
 - [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) by OpenMOSS (Apache-2.0): the model code the forward pass follows. Its text encoder follows Hugging Face transformers (Apache-2.0), its decoder is FLUX.2's by Black Forest Labs, and the er_sde sampler comes from [ER-SDE](https://arxiv.org/abs/2309.06169). The chat model's instructions for prompts follow its prompt guide.
 - [MOSS AnyPaint](https://huggingface.co/yijunwang2/moss-anypaint) by yijunwang2 and RealRebelAI, after [krea2-anypaint](https://github.com/alexw5702-afk/krea2-anypaint) by alexw5702-afk (code MIT, LoRA Apache-2.0): how marked places are filled so that they fit the rest.
+- [SeedVR2](https://github.com/ByteDance-Seed/SeedVR) by ByteDance Seed (Apache-2.0): the model code the upscaler follows. The int8 files are Comfy-Org's.
 - PrismML: the ternary formats, and the build that produced Bonsai's reference outputs.
 - [Outfit](https://github.com/Outfitio/Outfit-Fonts) (SIL Open Font License 1.1): the font of the web page.
 

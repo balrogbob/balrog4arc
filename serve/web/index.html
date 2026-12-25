@@ -79,6 +79,7 @@
             <label><span>How much changes: <span id="p-much-now"></span></span><input type="range" id="p-much" min="0.05" max="1" step="0.05" value="0.7"></label>
           </div>
           <div class="row"><button class="btn small" id="p-unmark" type="button">Clear marks</button><button class="btn small" id="p-drop" type="button">Remove picture</button></div>
+          <div class="row" id="p-larger" hidden><button class="btn small" id="p-up" type="button">Enlarge this picture</button><label>To<select class="btn" id="p-scale" title="SeedVR2 keeps the picture and adds the detail"><option value="1">same size, cleaner</option><option value="2">2 × the size</option><option value="4" selected>4 × the size</option></select></label></div>
         </div>
       </div>
       <div class="row">
@@ -95,6 +96,7 @@
         <label class="check"><input type="checkbox" id="p-fast4"> 4 steps</label>
         <span class="muted small" id="p-way"></span>
       </fieldset>
+      <label id="p-enhance-box" title="SeedVR2 makes the finished picture larger and adds the detail. Best for realistic pictures." hidden>Enhance<select class="btn" id="p-enhance"><option value="">Off</option><option value="2">2 × the size, with more detail</option><option value="4">4 × the size, with more detail</option></select></label>
       <fieldset class="loras" id="p-lora-box"><legend>LoRAs</legend><div id="p-loras"></div></fieldset>
       <details><summary>More settings</summary>
         <label id="p-no-box">What to avoid<textarea id="p-no" rows="2" placeholder="Nothing"></textarea></label>

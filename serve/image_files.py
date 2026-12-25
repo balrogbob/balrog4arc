@@ -4,7 +4,9 @@ import json, os, pathlib, struct, threading
 
 # (key, label, whether it is needed). The keys are the names of server.py's options. FOLDERS: the ones whose files are chosen anew for every picture.
 PARTS = (("model", "Folder with image models (unet)", True), ("image_vae", "Folder with VAEs", True), ("loras", "Folder with LoRAs", False), ("image_encoder", "Text encoder", True),
-         ("image_tokenizer", "Tokenizer folder of the text encoder", True), ("fast_lora", "LoRA for 8 steps", False), ("fast4_lora", "LoRA for 4 steps", False), ("mask_lora", "LoRA for marked places (AnyPaint)", False))
+         ("image_tokenizer", "Tokenizer folder of the text encoder", True), ("fast_lora", "LoRA for 8 steps", False), ("fast4_lora", "LoRA for 4 steps", False), ("mask_lora", "LoRA for marked places (AnyPaint)", False),
+         ("upscaler", "Upscaler (SeedVR2-7B)", False), ("upscaler_vae", "VAE of the upscaler", False))
+LARGER = ("upscaler", "upscaler_vae")  # SeedVR2 makes pictures larger. It works with or without an image model
 FOLDERS = {"model": "model", "image_vae": "image_vae", "loras": "lora"}
 SLOTS = 5  # LoRAs to choose on the page
 KINDS = {"moss-image": "MOSS-Image"}  # what the engine can run
@@ -27,6 +29,10 @@ def role(h):
     """(part, kind, what is wrong with it or None) of a header. part: model, image_encoder, image_vae or lora; None if it is none that is known."""
     ends = lambda s: next((h[k] for k in h if k.endswith(s)), None)
     if any(".lora_" in k or ".lora_A." in k for k in h): return "lora", "moss-image" if any("ffn_up_gate" in k for k in h) else None, None
+    if ends("blocks.0.attn.proj_qkv.vid.weight"):
+        w = ends("blocks.35.mlp.txt.proj_out.weight")
+        if not w or w[1] != (3072, 12288) or ends("blocks.36.ada.vid.attn_gate"): return "upscaler", "seedvr2", "this SeedVR2 has another size: the engine needs SeedVR2-7B"
+        return "upscaler", "seedvr2", None if w[0] == "I8" and ends("blocks.35.mlp.txt.proj_out.weight_scale") and ends("positive_conditioning") else "this SeedVR2 is not in int8: the engine needs the int8 convrot file"
     if ends("shared_block_modulation.weight"):
         w, last = ends("layers.41.proj.qkv.weight"), ends("layers.42.proj.qkv.weight")
         if not w or last: return "model", "moss-image", "this version of MOSS-Image has other layers than the one that is supported"
@@ -35,12 +41,13 @@ def role(h):
         if e[1] != (248320, 4096) or not ends("layers.31.mlp.up_proj.weight"): return "image_encoder", None, "MOSS-Image needs Qwen3.5-9B as its text encoder, and this is another language model"
         return "image_encoder", "moss-image", None if e[0] == "I8" and ends("layers.31.mlp.up_proj.weight_scale") else "this Qwen3.5-9B is not in int8: the engine needs the int8 convrot file"
     if c := ends("decoder.conv_in.weight"):
+        if len(c[1]) == 5 and c[1][1] == 16 and ends("decoder.up_blocks.0.upsamplers.0.upscale_conv.weight"): return "upscaler_vae", "seedvr2", None
         ok = c[1][1:2] == (32,) and ends("bn.running_var")
         return "image_vae", "moss-image" if ok else None, None if ok else "this VAE belongs to another image model: MOSS-Image needs FLUX.2's"
     return None, None, None
 
 
-NAMES = {"model": "an image model", "image_encoder": "a text encoder", "image_vae": "a VAE", "lora": "a LoRA"}
+NAMES = {"model": "an image model", "image_encoder": "a text encoder", "image_vae": "a VAE", "lora": "a LoRA", "upscaler": "an upscaler", "upscaler_vae": "an upscaler's VAE"}
 
 
 def wrong(key, path, kind="moss-image"):
@@ -59,7 +66,7 @@ def wrong(key, path, kind="moss-image"):
     want = "lora" if key in ("fast_lora", "fast4_lora", "mask_lora") else key
     if part is None: return f"this file is not {NAMES[want]} that is known here"
     if part != want: return f"this file is {NAMES[part]}, not {NAMES[want]}"
-    return why or (None if of == kind else f"this file does not belong to {KINDS[kind]}")
+    return why or (None if of == kind or key in LARGER else f"this file does not belong to {KINDS[kind]}")
 
 
 class Shelf:

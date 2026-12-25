@@ -153,12 +153,16 @@ The prompt describes the whole picture as it should look afterwards, not the cha
     areas: { type: "array", items: { type: "array", items: { type: "number" } }, description: "What to paint anew: boxes [left, top, right, bottom] from 0 to 1000" },
     amount: { type: "number", description: "From 0.1 to 1. Without areas: 0.4 retouches, 0.7 (default) keeps the composition, 0.9 keeps little. With areas the default is 1: something new; lower keeps some of what was there" },
     seed: { type: "integer", description: "A number. Default: random" } }, required: ["picture", "prompt"] } } };
-const PAINTS = ["make_picture", "edit_picture"], isBox = b => Array.isArray(b) && b.length === 4 && b.every(n => Number.isFinite(Number(n)));
+const ENHANCE = { type: "function", function: { name: "enhance_picture", description: `Makes a finished picture larger, with fine detail that belongs there: one you made, or one the user attached. 1024 x 1024 becomes 4096 x 4096. It changes nothing in the picture and takes half a minute or more, so use it only when the user asks for a large, sharp, detailed or high-resolution picture, or to clean up a poor one, and only on the final version. Best for realistic pictures. You show the result the same way as others.`,
+  parameters: { type: "object", properties: {
+    picture: { type: "string", description: 'The number of a picture made in this chat, such as "2", or "user 1" for the first picture the user attached' },
+    scale: { type: "number", enum: [1, 2, 4], description: "How many times as large. 1 only cleans the picture. Default: 4" } }, required: ["picture"] } } };
+const PAINTS = ["make_picture", "edit_picture", "enhance_picture"], isBox = b => Array.isArray(b) && b.length === 4 && b.every(n => Number.isFinite(Number(n)));
 async function original(c, which) {  // the picture an edit starts from, as a data URL
   const s = String(which ?? ""), n = Number(s.match(/\d+/)?.[0]); if (/user|attach/i.test(s)) return c.msgs.flatMap(m => m.role === "user" && m.images || [])[(n || 1) - 1];
   const p = inChat(c).find(x => x.n === n), v = p && await Art.get(p.id); return v && "data:image/png;base64," + await base64(v.png);
 }
-const canDraw = () => settings.draw !== false && !!state && !state.relay && !!state.models?.some(m => m.paints);
+const canDraw = () => settings.draw !== false && !!state && !state.relay && !!state.models?.some(m => m.makes ?? m.paints), canEnlarge = () => canDraw() && !!state.models.some(m => m.enlarges);
 $("draw").checked = settings.draw !== false; $("draw").onchange = () => { settings.draw = $("draw").checked; store.set("settings", settings); };
 const inChat = c => c.msgs.flatMap(m => m.calls || []).map(k => k.picture).filter(Boolean), REF = /!?\[[^\]]*\]\(<?picture[:/_ -]?(\d+)[^)]*\)/g;
 const homeOf = m => chat?.msgs.includes(m) ? chat : chats.find(c => c.msgs.includes(m)) || chat;
@@ -174,7 +178,9 @@ async function draw1(c, m, k, stop) {
   const a = k.args || {}, redraw = () => { if (c === chat) fill(m, true); }, end = (state, text, picture) => { delete k.note; k.state = state; k.output = text; c.msgs.push({ role: "tool", id: k.id, content: text, ...(picture ? { picture } : {}) }); if (c === chat) fill(m); if (chats.includes(c)) save(); };
   const now = c.msgs.findLastIndex(x => x.role === "user"), tries = c.msgs.slice(now + 1).filter(x => x.picture).length; let list = a.elements;
   try { if (typeof list === "string") list = JSON.parse(list || "[]"); } catch { list = null; }
-  if (typeof a.prompt !== "string" || !a.prompt.trim()) return end("failed", "Error: the prompt is missing. Describe the picture.");
+  const larger = k.name === "enhance_picture", source = larger && await original(c, a.picture), old = larger && !/user|attach/i.test(a.picture) && inChat(c).find(p => p.n === Number(String(a.picture).match(/\d+/)?.[0]));
+  if (larger && !source) return end("failed", `Error: there is no picture "${a.picture}". Pictures made in this chat: ${inChat(c).map(p => p.n).join(", ") || "none"}.`);
+  if (!larger && (typeof a.prompt !== "string" || !a.prompt.trim())) return end("failed", "Error: the prompt is missing. Describe the picture.");
   const edits = k.name === "edit_picture"; let areas = a.areas, amount = Number(a.amount) || 0, base = null;
   if (edits) {
     try { if (typeof areas === "string") areas = JSON.parse(areas || "null"); } catch { areas = 0; } if (isBox(areas)) areas = [areas]; if (Array.isArray(areas) && !areas.length) areas = null;
@@ -187,11 +193,11 @@ async function draw1(c, m, k, stop) {
   const began = performance.now(); let words = "waiting for its turn", timer = 0;
   try {
     if (!paint) await painting(); if (!paint) throw new Error("The image model is not available.");
-    const [w, h] = sizeFor(a.shape), prompt = a.prompt.trim(), body = edits ? { ...order(prompt), size: undefined, image: base, ...(areas ? { areas } : {}), strength: Math.min(1, Math.max(0.05, amount || (areas ? 1 : 0.7))) } : { ...order(list?.length ? laidOut(prompt, list, w, h) : prompt), size: w + "x" + h }; if (Number.isInteger(a.seed) && a.seed >= 0) body.seed = a.seed % 4294967296;
+    const [w, h] = sizeFor(a.shape), prompt = larger ? (old?.prompt || "An attached picture") : a.prompt.trim(), body = larger ? { image: source, scale: [1, 2, 4].includes(Number(a.scale)) ? Number(a.scale) : 4, stream: true } : edits ? { ...order(prompt), size: undefined, image: base, ...(areas ? { areas } : {}), strength: Math.min(1, Math.max(0.05, amount || (areas ? 1 : 0.7))) } : { ...order(list?.length ? laidOut(prompt, list, w, h) : prompt), size: w + "x" + h }; if (Number.isInteger(a.seed) && a.seed >= 0) body.seed = a.seed % 4294967296;
     const tick = () => { k.note = (state?.state === "loading" ? "loading the model" : words) + ", " + secs((performance.now() - began) / 1000); redraw(); }; timer = setInterval(tick, 500); tick();
-    let got = null; await paintNow(body, stop.signal, v => { words = `step ${v.step} of ${v.steps}`; }, v => { got = pictured(v, body, prompt); }); if (!got) throw new Error("No picture came back.");
+    let got = null; await paintNow(body, stop.signal, v => { words = larger ? `${v.step}%` : `step ${v.step} of ${v.steps}`; }, v => { got = pictured(v, body, prompt); }, larger ? "upscale" : "generations"); if (!got) throw new Error("No picture came back.");
     const n = Math.max(0, ...inChat(c).map(p => p.n)) + 1, id = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8), { blob, src, ...rest } = got; URL.revokeObjectURL(src); await Art.put(id, { png: blob, seen: await picture(blob) }); k.picture = { ...rest, n, id };
-    end("done", `Picture ${n} is ready: ${got.w} x ${got.h}, seed ${got.seed}${edits ? ", made from picture " + a.picture : ""}. The user has not seen it. ` + (sees() ? "It is attached: compare it with what was asked for (subject, numbers of things, words, hands and faces). If it is right, " : "You cannot see pictures, so trust it, and ") + `show it by writing ![short description](picture:${n}) on a line of its own in your reply.` + (sees() ? " If something that matters is wrong, put it right with edit_picture, or make a new one with a better prompt." : ""), id);
+    end("done", `Picture ${n} is ready: ${got.w} x ${got.h}, seed ${got.seed}${edits || larger ? ", made from picture " + a.picture : ""}. The user has not seen it. ` + (sees() ? "It is attached: compare it with what was asked for (subject, numbers of things, words, hands and faces). If it is right, " : "You cannot see pictures, so trust it, and ") + `show it by writing ![short description](picture:${n}) on a line of its own in your reply.` + (sees() ? " If something that matters is wrong, put it right with edit_picture, or make a new one with a better prompt." : ""), id);
   } catch (e) { if (e.name === "AbortError") throw e; end("failed", "Error: no picture was made. " + (e instanceof TypeError ? "The server cannot be reached." : e.message)); }
   finally { clearInterval(timer); delete k.note; }
 }
@@ -207,7 +213,7 @@ function hang(m, place) {  // ![..](picture:1) in a reply becomes the picture
 }
 function drawBox(k, m) {
   const box = el("div", "tool"), d = el("details"), a = k.args || {}, p = k.picture, c = homeOf(m), off = p && !busy && c && !posted(c).includes(p); d.open = !!k.open; d.ontoggle = () => { if (d.isConnected) k.open = d.open; };
-  d.append(el("summary", "", p ? (k.name === "edit_picture" ? `Made picture ${p.n} from picture ${a.picture}` : `Made picture ${p.n}`) + (off ? ", not shown in the reply" : "") : k.state === "failed" ? "No picture was made" : (k.name === "edit_picture" ? "Changing a picture" : "Making a picture") + (k.note ? ": " + k.note : "…")), el("pre", "", String(a.prompt || ""))); if (p) { const i = pictureNode(m, "draft", p, () => [p]); i.classList.add("draft"); d.append(i, el("p", "muted small", [p.facts, p.made].filter(Boolean).join(" · "))); } else if (k.output !== undefined) d.append(el("pre", "", k.output)); box.append(d); return box;
+  d.append(el("summary", "", p ? (k.name !== "make_picture" ? `Made picture ${p.n} from picture ${a.picture}` : `Made picture ${p.n}`) + (off ? ", not shown in the reply" : "") : k.state === "failed" ? "No picture was made" : (k.name === "edit_picture" ? "Changing a picture" : k.name === "enhance_picture" ? "Enhancing a picture" : "Making a picture") + (k.note ? ": " + k.note : "…")), el("pre", "", String(a.prompt || p?.prompt || ""))); if (p) { const i = pictureNode(m, "draft", p, () => [p]); i.classList.add("draft"); d.append(i, el("p", "muted small", [p.facts, p.made].filter(Boolean).join(" · "))); } else if (k.output !== undefined) d.append(el("pre", "", k.output)); box.append(d); return box;
 }
 
 // ---------------------------------------------------------------- sending
@@ -313,7 +319,7 @@ async function turn(c, stop, back) {  // back: a message whose reply went on wit
   const messages = [...(system ? [{ role: "system", content: system }] : []), ...c.msgs.filter(x => !x.error || x.content || x.calls).map(x => x.role === "tool" ? { role: "tool", tool_call_id: x.id, content: views.has(x.picture) ? [{ type: "text", text: x.content }, { type: "image_url", image_url: { url: views.get(x.picture) } }] : x.content } : ({ role: x.role, ...(x.calls ? { reasoning_content: x.think || "", tool_calls: x.calls.map(k => ({ id: k.id, type: "function", function: { name: k.name, arguments: JSON.stringify(k.args) } })) } : {}), content: x.images ? [...x.images.map(url => ({ type: "image_url", image_url: { url } })), ...(x.content ? [{ type: "text", text: x.content }] : [])] : x.content }))];
   const body = { model: wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think } };
   if (settings.temp !== "") body.temperature = Number(settings.temp); if (settings.max !== "") body.max_tokens = Number(settings.max);
-  if (work || draws) body.tools = [...(work ? space.tools : []), ...(draws ? [DRAW, EDIT] : [])];
+  if (work || draws) body.tools = [...(work ? space.tools : []), ...(draws ? [DRAW, EDIT, ...(canEnlarge() ? [ENHANCE] : [])] : [])];
   if (back) { m.content = m.think = ""; delete m.error; delete m.calls; } else { c.msgs.push(m); if (c === chat) $("log").append(message(m)); } m.note = "Waiting…";
   const scroll = $("scroll"), show = () => { if (!dirty) return; dirty = false; const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m, true); if (end) scroll.scrollTop = scroll.scrollHeight; };
   timer = setInterval(show, 100); show(); scroll.scrollTop = scroll.scrollHeight;
@@ -533,10 +539,10 @@ async function stuBrowse(key) {  // the window opens on the computer, which is w
 }
 function stuNotes() {
   const v = stu, n = Object.keys(stuEdits()).length, on = v.state === "ready" || v.state === "loading", busy = v.state === "unloading";
-  $("i-sub").textContent = !v.set_up ? "Not set up yet: name the files below, then the Pictures tab appears." : { ready: "Loaded.", loading: "Loading…", unloading: "Unloading…", failed: "Stopped by an error.", stopped: "Not loaded. It loads by itself when a picture is asked for." }[v.state];
+  $("i-sub").textContent = !v.set_up && !v.enlarges ? "Not set up yet: name the files below, then the Pictures tab appears." : { ready: "Loaded.", loading: "Loading…", unloading: "Unloading…", failed: "Stopped by an error.", stopped: "Not loaded. It loads by itself when a picture is asked for." }[v.state];
   $("i-error").hidden = v.state !== "failed" || !v.error; $("i-error").textContent = v.error;
   $("i-device-note").textContent = { arc: "Fastest. The chat model leaves the card while pictures are made.", xe: "Much slower. The chat model can stay on the card; about 13 GB of system RAM are used.", cpu: "Slowest, up to 1024 × 1024. The chat model can stay on the card; about 13 GB of system RAM are used." }[$("i-device").value];
-  $("i-save").disabled = !n; $("i-load").textContent = on ? "Reload" : "Load"; $("i-load").disabled = !v.set_up || busy || !!n || (on && !v.pending); $("i-unload").disabled = v.state !== "ready";
+  $("i-save").disabled = !n; $("i-load").textContent = on ? "Reload" : "Load"; $("i-load").disabled = !v.set_up && !v.enlarges || busy || !!n || (on && !v.pending); $("i-unload").disabled = v.state !== "ready";
   $("i-note").textContent = n ? n + (n > 1 ? " changes" : " change") + " not saved yet." : v.pending ? "Saved, but the model still runs with the earlier settings. Reload it to use these." : "";
 }
 async function stuSend(body) { for (const id of ["i-save", "i-load", "i-unload"]) $(id).disabled = true; try { const v = await api("/api/image-model", body); stuAsk++; stuDraw(v, {}); $("i-note").textContent ||= body.options ? "Saved." : ""; poll(); } catch (e) { stuNotes(); $("i-error").hidden = false; $("i-error").textContent = e.message; } }
@@ -552,6 +558,7 @@ async function painting() {  // what the server offers, read when the tab is ope
   const kept = store.get("paint", {}), first = !$("p-size").options.length, fill = (id, names, want) => { $(id).replaceChildren(...names.map(n => pick(n, id === "p-size" ? n.replace("x", " × ") : plainName(n)))); if (names.includes(want)) $(id).value = want; };
   fill("p-model", paint.models, kept.model || paint.used.model); fill("p-vae", paint.vaes, kept.vae || paint.used.vae); fill("p-size", paint.sizes, kept.device === paint.device && kept.size || paint.size);
   const slots = first ? kept.loras || [] : lorasNow(true);
+  $("p-larger").hidden = $("p-enhance-box").hidden = !paint.enlarges; $("p-go").disabled = !paint.makes; $("p-go").title = paint.makes ? "" : "No image model is set up. Pictures can still be enlarged."; if (first) $("p-enhance").value = kept.enhance || "";
   $("p-lora-box").hidden = !paint.loras.length;
   $("p-loras").replaceChildren(...Array.from({ length: paint.slots }, (_, i) => {
     const row = el("div", "row"), s = el("select", "btn"), n = el("input"), old = slots[i]; s.setAttribute("aria-label", "LoRA " + (i + 1)); n.setAttribute("aria-label", "Strength of LoRA " + (i + 1));
@@ -564,22 +571,24 @@ async function painting() {  // what the server offers, read when the tab is ope
   if (first) usual(); else wayNote();
 }
 const lorasNow = all => [...$("p-loras").children].map(r => ({ name: r.children[0].value, strength: Number(r.children[1].value) })).filter(l => all || l.name);
-function paintKeep() { store.set("paint", { model: $("p-model").value, vae: $("p-vae").value, size: $("p-size").value, device: paint?.device, fast: fastNow(), loras: lorasNow(true) }); }
-for (const id of ["p-model", "p-vae", "p-size"]) $(id).onchange = paintKeep;
+function paintKeep() { store.set("paint", { model: $("p-model").value, vae: $("p-vae").value, size: $("p-size").value, device: paint?.device, fast: fastNow(), enhance: $("p-enhance").value, loras: lorasNow(true) }); }
+for (const id of ["p-model", "p-vae", "p-size", "p-enhance"]) $(id).onchange = paintKeep;
 function wayNote() { const f = fastNow(), off = [!paint.fast && "8", !paint.fast4 && "4"].filter(Boolean); $("p-way").textContent = (f === 4 ? "Quickest, and plainer." : f === 8 ? "" : `Full quality, ${paint.full.steps} steps.`) + (off.length ? ` ${off.join(" and ")} steps: set the LoRA under Image model first.` : ""); }
 function usual() { const f = fastNow(), d = f === 8 ? paint.fast : f === 4 ? paint.fast4 : paint.full; $("p-steps").value = d.steps; $("p-cfg").value = d.cfg; $("p-sampler").value = d.sampler; wayNote(); }
 for (const [id, other] of [["p-fast8", "p-fast4"], ["p-fast4", "p-fast8"]]) $(id).onchange = () => { if ($(id).checked) $(other).checked = false; usual(); paintKeep(); };
 const shots = [];  // the newest first, like the cards
 const bytesOf = b64 => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
 function pictured(v, body, prompt) {  // what the server sent, as gallery.js wants it
-  const t = v.timings, [w, h] = v.size.split("x").map(Number), blob = new Blob([bytesOf(v.b64_json)], { type: "image/png" }), loras = body.loras.map(l => `${plainName(l.name)} (${l.strength})`);
-  return { blob, src: URL.createObjectURL(blob), w, h, seed: v.seed, time: Date.now(), name: "picture-" + v.seed + ".png", prompt, made: [plainName(body.checkpoint || ""), plainName(body.vae || ""), ...loras].filter(Boolean).join(" · "),
-    facts: [v.size.replace("x", " × "), body.steps && body.steps + (body.steps === 1 ? " step" : " steps"), body.image && (body.mask || body.areas ? "a part changed" : Math.round(body.strength * 100) + "% changed"), "seed " + v.seed, secs(t.load_s + t.loras_s + t.prompt_s + (t.encode_s || 0) + t.steps_s + t.decode_s)].filter(Boolean).join(" · ") };
+  const t = v.timings, [w, h] = v.size.split("x").map(Number), blob = new Blob([bytesOf(v.b64_json)], { type: "image/png" }), up = body.scale || body.enhance, loras = (body.loras || []).map(l => `${plainName(l.name)} (${l.strength})`);
+  return { blob, src: URL.createObjectURL(blob), w, h, alone: !!body.scale, seed: v.seed, time: Date.now(), name: "picture-" + v.seed + ".png", prompt, made: [up && "SeedVR2", plainName(body.checkpoint || ""), plainName(body.vae || ""), ...loras].filter(Boolean).join(" · "),
+    facts: [v.size.replace("x", " × "), body.steps && body.steps + (body.steps === 1 ? " step" : " steps"), up && (up === 1 ? "cleaned" : up + " × enlarged"), body.image && !body.scale && (body.mask || body.areas ? "a part changed" : Math.round(body.strength * 100) + "% changed"), "seed " + v.seed, secs(t.load_s + t.loras_s + t.prompt_s + (t.encode_s || 0) + t.steps_s + t.decode_s + (t.enhance_s || 0))].filter(Boolean).join(" · ") };
 }
 function addShot(s) {
   const again = el("button", "btn small", "Use this seed"); again.type = "button"; again.onclick = () => { $("p-seed").value = s.seed; };
-  const edit = el("button", "btn small", "Edit"); edit.type = "button"; edit.title = "Start the next picture from this one"; edit.onclick = async () => { await Start.take(s.blob); $("p-prompt").value = s.prompt; $("p-start").scrollIntoView({ block: "center" }); $("p-prompt").focus({ preventScroll: true }); };
-  shots.unshift(s); $("p-out").prepend(Gallery.card(s, shots, [edit, again])); Gallery.added(shots); $("p-tools").hidden = false; $("p-count").textContent = shots.length + (shots.length === 1 ? " picture" : " pictures");
+  const more = [], edit = el("button", "btn small", "Edit"); edit.type = "button"; edit.title = "Start the next picture from this one"; edit.onclick = async () => { await Start.take(s.blob); $("p-prompt").value = s.prompt; $("p-start").scrollIntoView({ block: "center" }); $("p-prompt").focus({ preventScroll: true }); };
+  if (paint?.makes) more.push(edit, ...(s.alone ? [] : [again]));
+  const up = el("button", "btn small", "Enhance"); up.type = "button"; up.title = "Four times as large, with more detail"; up.onclick = () => enlarge(s.blob, 4, s.prompt); if (paint?.enlarges && s.w * s.h < 6e6) more.unshift(up);
+  shots.unshift(s); $("p-out").prepend(Gallery.card(s, shots, more)); Gallery.added(shots); $("p-tools").hidden = false; $("p-count").textContent = shots.length + (shots.length === 1 ? " picture" : " pictures");
   $("p-none").textContent = "Pictures are not stored anywhere: download the ones you want to keep before you close this page.";
 }
 $("p-catalog").onclick = async () => {
@@ -591,8 +600,8 @@ function order(prompt) {  // a request with what is chosen on the page
   const body = { prompt, negative_prompt: $("p-no").value.trim(), size: $("p-size").value, n: 1, fast: fastNow() || false, sampler: $("p-sampler").value, stream: true, checkpoint: $("p-model").value, vae: $("p-vae").value, loras: lorasNow() };
   for (const [id, k] of [["p-steps", "steps"], ["p-cfg", "cfg"]]) if ($(id).value !== "") body[k] = Number($(id).value); return body;
 }
-async function paintNow(body, signal, step, got) {
-  const r = await fetch("/v1/images/generations", { method: "POST", headers: headers(), body: JSON.stringify(body), signal });
+async function paintNow(body, signal, step, got, what = "generations") {
+  const r = await fetch("/v1/images/" + what, { method: "POST", headers: headers(), body: JSON.stringify(body), signal });
   if (!r.ok) { const v = await r.json().catch(() => ({})); throw new Error(r.status === 401 ? "This server needs an API key. Enter it under Settings on the Chat tab." : v.error?.message || "HTTP " + r.status); }
   const reader = r.body.pipeThrough(new TextDecoderStream()).getReader(); let buf = "";
   while (true) {
@@ -603,17 +612,26 @@ async function paintNow(body, signal, step, got) {
     }
   }
 }
-$("p-form").onsubmit = async e => {
-  e.preventDefault(); if (drawing) return drawing.abort(); if (!paint) return;
-  const prompt = $("p-prompt").value.trim(), bar = $("p-bar"), note = $("p-note"), error = $("p-error"), n = Number($("p-n").value) || 1; error.hidden = true;
-  if (!prompt) { error.textContent = "Describe the picture first."; error.hidden = false; $("p-prompt").focus(); return; }
-  const body = { ...order(prompt), ...Start.request(), n }; if ($("p-seed").value !== "") body.seed = Number($("p-seed").value);
-  const stop = drawing = new AbortController(), begun = performance.now(); $("p-go").textContent = "Stop"; bar.hidden = false; bar.firstElementChild.style.width = "0%"; let made = 0, words = "Waiting for its turn";
-  const tick = setInterval(() => { note.textContent = (state?.state === "loading" && !made ? "Loading the model" : words) + ", " + secs((performance.now() - begun) / 1000); }, 200);
+async function work(body, prompt, n, what) {  // sends a request, shows how far it is, and puts what comes back on cards
+  const bar = $("p-bar"), note = $("p-note"), error = $("p-error"), up = body.enhance ? 1 : 0, all = n * (1 + up); error.hidden = true;
+  const stop = drawing = new AbortController(), begun = performance.now(), go = $("p-go"), was = go.disabled; go.textContent = "Stop"; go.disabled = false; bar.hidden = false; bar.firstElementChild.style.width = "0%"; let made = 0, started = false, words = "Waiting for its turn";
+  const tick = setInterval(() => { note.textContent = (state?.state === "loading" && !started ? "Loading the model" : words) + ", " + secs((performance.now() - begun) / 1000); }, 200);
   try {
-    await paintNow(body, stop.signal, v => { words = (n > 1 ? `Picture ${v.index + 1} of ${n}, step ` : "Step ") + v.step + " of " + v.steps; bar.firstElementChild.style.width = (v.index + v.step / v.steps) / n * 100 + "%"; }, v => { made++; addShot(pictured(v, body, prompt)); });
+    await paintNow(body, stop.signal, v => { const late = v.stage === "enhance"; started = true; words = (late ? (n > 1 ? `Enhancing picture ${v.index + 1} of ${n}, ` : "Enhancing, ") + v.step + "%" : (n > 1 ? `Picture ${v.index + 1} of ${n}, step ` : "Step ") + v.step + " of " + v.steps); bar.firstElementChild.style.width = ((late && up ? n : 0) + v.index + v.step / v.steps) / all * 100 + "%"; }, v => { made++; addShot(pictured(v, body, prompt)); }, what);
   } catch (e) { if (e.name !== "AbortError") { error.textContent = e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message; error.hidden = false; } }
-  clearInterval(tick); drawing = null; bar.hidden = true; $("p-go").textContent = "Make picture"; note.textContent = stop.signal.aborted ? "Stopped" : made ? "Done in " + secs((performance.now() - begun) / 1000) : "";
+  clearInterval(tick); drawing = null; bar.hidden = true; go.textContent = "Make picture"; go.disabled = was; note.textContent = stop.signal.aborted ? "Stopped" : made ? "Done in " + secs((performance.now() - begun) / 1000) : "";
+}
+async function enlarge(from, scale, prompt) {  // from: a blob or a data URL
+  if (drawing) return toast("Another picture is being made. Try again when it is done.");
+  $("p-go").scrollIntoView({ block: "nearest" }); await work({ image: typeof from === "string" ? from : "data:" + (from.type || "image/png") + ";base64," + await base64(from), scale, stream: true }, prompt, 1, "upscale");
+}
+$("p-up").onclick = () => { const i = Start.image(); if (i) enlarge(i, Number($("p-scale").value), $("p-prompt").value.trim() || "Enlarged picture"); };
+$("p-form").onsubmit = e => {
+  e.preventDefault(); if (drawing) return drawing.abort(); if (!paint?.makes) return;
+  const prompt = $("p-prompt").value.trim(), error = $("p-error"), n = Number($("p-n").value) || 1;
+  if (!prompt) { error.textContent = "Describe the picture first."; error.hidden = false; $("p-prompt").focus(); return; }
+  const body = { ...order(prompt), ...Start.request(), n }; if ($("p-seed").value !== "") body.seed = Number($("p-seed").value); if (paint.enlarges && $("p-enhance").value) body.enhance = Number($("p-enhance").value);
+  work(body, prompt, n);
 };
 
 let pollTimer = 0, polling = false;
@@ -622,8 +640,8 @@ async function poll() {
   try {
     const s = await api("/api/state?since=" + (last ? last.toFixed(2) : 0)); if (state && s.now < last) samples = []; const met = !state; state = s; if (met && chat && !chat.msgs.length) draw(); samples.push(...s.samples); if (samples.length > 900) samples = samples.slice(-900); if (samples.length) last = samples[samples.length - 1].t;
     if (pageError.startsWith("Cannot reach") || pageError.startsWith("This server needs")) pageError = "";
-    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints); $("draw-box").hidden = $("tab-images").hidden; $("tab-studio").hidden = !!s.relay;
-    $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && r.path === "/v1/images/generations" ? "Making a picture" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) + " tok/s" : r.state === "remembering" ? "Taking notes" : "Writing, " + one(now.write) + " tok/s") : "Ready";
+    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints); $("draw-box").hidden = s.relay || !s.models?.some(m => m.makes ?? m.paints); $("tab-studio").hidden = !!s.relay;
+    $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && r.path.startsWith("/v1/images/") ? (r.path.endsWith("upscale") ? "Enlarging a picture" : "Making a picture") : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) + " tok/s" : r.state === "remembering" ? "Taking notes" : "Writing, " + one(now.write) + " tok/s") : "Ready";
     $("revive").checked = s.auto_restart; $("revive").disabled = false; $("spare").disabled = false; if (document.activeElement !== $("spare")) $("spare").value = s.reserve_ram ?? ""; $("margin").disabled = false; if (document.activeElement !== $("margin")) $("margin").value = s.reserve_vram ?? ""; $("cool").checked = s.max_temp > 0; $("cool").disabled = $("coolat").disabled = false; if (s.max_temp > 0 && document.activeElement !== $("coolat")) $("coolat").value = s.max_temp; { const w = s.samples.at(-1)?.pause_ms; $("cooling").textContent = w ? ` It is cooling now: ${w} ms after every step.` : ""; } $("again").disabled = $("off").disabled = s.leaving || s.state === "loading" || s.state === "unloading";
     showNotice(); if (chat) meter(); if (s.relay) { machines(); $("pill-text").textContent = s.state === "ready" ? "Ready" : "No computer"; } else if (!$("monitor").hidden) monitor(); if (!s.relay && !$("options").hidden) options(); if (!s.relay && !$("studio").hidden) studioState();
   } catch (e) { $("pill").dataset.state = "failed"; $("pill-text").textContent = "No connection"; notice(e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message); }

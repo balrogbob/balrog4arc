@@ -13,6 +13,33 @@ FULL = {"steps": 25, "cfg": 2.5, "sampler": "er_sde"}
 class BadRequest(Exception): pass
 
 
+LARGEST = 87040 * 256  # pixels the upscaler can make at once, counted in blocks of 64 x 64
+
+
+def larger(w, h, scale):
+    """The size of a picture of w x h made `scale` times as large, or as large as the upscaler can."""
+    fits = lambda s: math.ceil(max(64, round(w * s)) / 64) * math.ceil(max(64, round(h * s)) / 64) * 4096 <= LARGEST
+    if not fits(1): raise BadRequest(f"the picture is too large: the upscaler makes at most {LARGEST / 1e6:.0f} megapixels")
+    while not fits(scale): scale = max(1, scale - 0.01)
+    return max(64, round(w * scale)), max(64, round(h * scale))
+
+
+def upscale(b):
+    """Checks a request to make a picture larger: image, a data URL; scale, 1 to 8 (1: the same size, only cleaner); seed."""
+    try: im = edits.read(b.get("image"), "image")
+    except pictures.BadImage as x: raise BadRequest(str(x))
+    if min(im.size) < 16 or max(im.size) > 16384: raise BadRequest("the picture's sides must be from 16 to 16384 pixels")
+    w, h = larger(*im.size, number(b, "scale", 4.0, 1, 8))
+    return {"picture": (im.tobytes(), *im.size), "width": w, "height": h, "steps": 1, "seed": number(b, "seed", 0, 0, (1 << 32) - 1, True), "ignored": [], "n": 1}
+
+
+def enlarge_line(i, picture, size, seed, files):
+    """The same as moss.exe reads it. picture: (bytes, width, height). files: SeedVR2 and its VAE."""
+    rgb, w, h = picture
+    m, v = (str(f).encode("utf8") for f in files)
+    return b"enlarge %d %d %d %d %d %d %d %d\n" % (i, w, h, *size, seed, len(m), len(v)) + m + v + rgb
+
+
 def png(rgb, w, h):
     """An RGB picture as a PNG file. Rows are stored as the difference from the row above, which suits photographs well enough."""
     row, out, last = w * 3, bytearray(), bytes(w * 3)
@@ -39,6 +66,7 @@ def request(b, shelves, fast, fast4=None, device="arc", masks=None):
     """Checks a request and fills in what it leaves out. shelves: the models, VAEs and LoRAs there are, by the names "model", "image_vae" and "loras" (image_files.Shelf).
     fast, fast4: the LoRA files for 8 and 4 steps, or None. "fast": true or 8, 4, or false. Without that, steps, cfg and sampler, a request gets 8 steps if it can.
     image: a data URL of a picture to start from; strength: how much of it is made anew, 0.05 to 1; mask (white: may change) or areas: only there. masks: AnyPaint's LoRA or None, used with every mask unless "anypaint" is false.
+    enhance: a number from 1 to 8 (true: 4): SeedVR2 then makes the finished picture that many times as large.
     "ignored": the LoRAs that were left out because "fast" is the way to use them."""
     text, no = b.get("prompt"), b.get("negative_prompt") or ""
     if not isinstance(text, str) or not text.strip() or len(text) > 32000: raise BadRequest("prompt must be a text of up to 32,000 characters")
@@ -60,6 +88,8 @@ def request(b, shelves, fast, fast4=None, device="arc", masks=None):
     if quick not in (True, False, 4, 8): raise BadRequest("fast can be true, false, 8 or 4")
     quick = 0 if not quick else 4 if quick == 4 and quick is not True else 8
     if quick and not (fast if quick == 8 else fast4): raise BadRequest(f"the LoRA for {quick} steps is not set up on this server")
+    enhance = b.get("enhance") or None
+    if enhance: enhance = 4.0 if enhance is True else number(b, "enhance", None, 1, 8)
     base = {0: FULL, 4: FAST4, 8: FAST}[quick]
     sampler = b.get("sampler") or base["sampler"]
     if sampler not in ("euler", "er_sde"): raise BadRequest("sampler can be euler or er_sde")
@@ -88,7 +118,7 @@ def request(b, shelves, fast, fast4=None, device="arc", masks=None):
         if name and name not in there[part]: raise BadRequest(f"there is no {what} named {name}")
         files[part] = str(there[part][name or shelves[part].usual(there[part])])
     return {"prompt": text, "negative": no, "width": w, "height": h, "steps": number(b, "steps", base["steps"], 1, 100, True), "cfg": number(b, "cfg", base["cfg"], 0, 30), "sampler": sampler,
-            "seed": number(b, "seed", random.randrange(1 << 32), 0, (1 << 32) - 1, True), "edit": edit, "strength": number(b, "strength", 1.0 if edit and edit.mask else 0.7, 0.05, 1), "loras": chosen, "ignored": ignored, **files, "n": number(b, "n", 1, 1, 8, True)}
+            "seed": number(b, "seed", random.randrange(1 << 32), 0, (1 << 32) - 1, True), "edit": edit, "strength": number(b, "strength", 1.0 if edit and edit.mask else 0.7, 0.05, 1), "loras": chosen, "ignored": ignored, "enhance": enhance, **files, "n": number(b, "n", 1, 1, 8, True)}
 
 
 def line(i, r, seed):

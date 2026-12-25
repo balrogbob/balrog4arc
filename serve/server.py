@@ -556,6 +556,7 @@ class Painter(Engine):
 
     def __init__(self, args):
         super().__init__(args)
+        self.later = False  # start without the image model: the first request does not need it
         self.on = None  # its two programs know their device
         self.arrange()
 
@@ -565,13 +566,25 @@ class Painter(Engine):
         old = getattr(self, "shelves", {})
         self.shelves = {k: image_files.Shelf(getattr(a, k), part) for k, part in image_files.FOLDERS.items()}
         for k in old: self.shelves[k].last = old[k].last
-        self.set_up = self.options.complete()
+        self.set_up, self.enlarges = self.options.complete(), self.options.enlarges()
 
     def pending(self): return any(getattr(self.args, k) != getattr(self.options.args(), k) for k in self.KEYS)
+
+    def larger(self, b):
+        """A request to make a picture larger, with everything filled in."""
+        if not self.enlarges: raise images.BadRequest(self.NO_UPSCALER)
+        r = images.upscale(b)
+        if self.state in ("stopped", "failed"): self.later = True
+        return r
+
+    NO_UPSCALER = "pictures cannot be made larger here: that needs SeedVR2-7B and its VAE, set under Image model on the page, and the graphics card as the device"
 
     def order(self, b):
         """A request with everything filled in. Names are looked up in the folders as they are now."""
         a = self.options.args()
+        if not self.set_up: raise images.BadRequest("no image model is set up, so this server can only make pictures larger: name its files on the page, under Image model")
+        if b.get("enhance") and not self.enlarges: raise images.BadRequest(self.NO_UPSCALER)
+        self.later = False
         r = images.request(b, self.shelves, *(p if p and pathlib.Path(p).is_file() else None for p in (a.fast_lora, a.fast4_lora)), a.image_device, a.mask_lora if a.mask_lora and pathlib.Path(a.mask_lora).is_file() else None)
         for k in ("model", "image_vae"): self.shelves[k].last = next((n for n, p in self.shelves[k].files().items() if str(p) == r[k]), None)
         return r
@@ -580,7 +593,8 @@ class Painter(Engine):
         a = self.args
         self.began_with = self.margin()
         model, vae = ((f := self.shelves[k].files()).get(self.shelves[k].usual(f), "") for k in ("model", "image_vae"))
-        return [str(ROOT / "bin" / ("moss_xe.exe" if a.image_device == "xe" else "moss.exe")), "--serve", "--device", a.image_device, "--model", str(model), "--encoder", a.image_encoder, "--vae", str(vae), "--tokenizer", a.image_tokenizer]
+        later, self.later = self.later or not self.set_up, False
+        return [str(ROOT / "bin" / ("moss_xe.exe" if a.image_device == "xe" else "moss.exe")), "--serve", *(["--later"] if later else []), "--device", a.image_device, "--model", str(model), "--encoder", a.image_encoder or "", "--vae", str(vae), "--tokenizer", a.image_tokenizer or ""]
 
     def listen(self, p):
         why = ""
@@ -603,43 +617,67 @@ class Painter(Engine):
     def count(self, text): raise ApiError(400, "this model makes pictures and has no use for tokens")
 
     def generate(self, r, p, more, gone, rec):
-        """Yields {"ev": "step"} for each step and {"ev": "image", "rgb"} for each picture. r: from images.request()."""
-        for k in range(r["n"]):
-            i, q, sent, done, beat, seed = next(self.ids), queue.Queue(), False, False, time.time(), (r["seed"] + k) % (1 << 32)
-            try:
-                if self.state != "ready": raise self.down()
-                rec["state"], self.live[i] = "reading", q
-                rec.setdefault("begun", time.time())
-                try: self.send(images.line(i, r, seed))
-                except OSError: raise ApiError(503, "the engine stopped")
-                sent = True
-                while not done:
-                    try: m = q.get(timeout=0.25)
-                    except queue.Empty: m = None
-                    if gone(): return
-                    if m is None:
-                        if time.time() - beat > 8:
-                            beat = time.time()
-                            yield {"ev": "beat"}
-                        continue
-                    beat, ev = time.time(), m["ev"]
-                    if ev == "step": rec["state"] = "writing"
-                    else: done = True
-                    if ev == "fatal": raise ApiError(500, "the engine failed: " + self.error if self.error else "the engine was unloaded", "engine_failed")
-                    if ev == "failed": raise ApiError(400, bytes.fromhex(m["hex"]).decode("utf8", "replace"))
-                    if ev == "stopped": return
-                    if ev == "image" and r["edit"]: m["rgb"] = r["edit"].finish(m["rgb"])
-                    yield m | {"picture": k, "seed": seed}
-            finally:
-                if sent and not done:  # make sure the engine is idle before the next request gets its turn
-                    try:
-                        self.send(b"stop %d\n" % i)
-                        while self.state == "ready":
-                            try: m = q.get(timeout=1)
-                            except queue.Empty: continue
-                            if m["ev"] in ("image", "stopped", "failed", "fatal"): break
-                    except OSError: pass
-                self.live.pop(i, None)
+        """Yields {"ev": "step"} for each step and {"ev": "image", "rgb"} for each picture. r: from images.request() or images.upscale(). All pictures are made before
+        the first is made larger: the upscaler and the image model take turns in video memory."""
+        raw = [] if "picture" not in r else [({}, r["picture"])]
+        files = [getattr(self.options.args(), k) for k in image_files.LARGER]
+        for k in range(r["n"]) if not raw else ():
+            seed, got = (r["seed"] + k) % (1 << 32), None
+            with contextlib.closing(self.one(lambda i: images.line(i, r, seed), gone, rec)) as run:
+                for m in run:
+                    if m["ev"] != "image": yield m | {"picture": k}
+                    else: got = m
+            if not got: return
+            if r["edit"]: got["rgb"] = r["edit"].finish(got["rgb"])
+            if r["enhance"]: raw.append((got, (got["rgb"], got["width"], got["height"])))
+            else: yield got | {"picture": k, "seed": seed}
+        for k, (first, picture) in enumerate(raw):
+            seed, got = (r["seed"] + k) % (1 << 32), None
+            size = (r["width"], r["height"]) if "picture" in r else images.larger(*picture[1:], r["enhance"])
+            with contextlib.closing(self.one(lambda i: images.enlarge_line(i, picture, size, seed, files), gone, rec)) as run:
+                for m in run:
+                    if m["ev"] != "image": yield m | {"picture": k, "stage": "enhance"}
+                    else: got = m
+            if not got: return
+            times = {t: got[t] for t in got if t.endswith("_s")}
+            yield got | ({**{t: first[t] for t in times}, "enhance_s": sum(times.values())} if first else {}) | {"picture": k, "seed": seed}
+
+    def one(self, line, gone, rec):
+        """One job of the engine: its events, up to the picture. line(id): what the engine reads. Ends without a picture if the request is over."""
+        i, q, sent, done, beat = next(self.ids), queue.Queue(), False, False, time.time()
+        try:
+            if self.state != "ready": raise self.down()
+            rec["state"], self.live[i] = "reading", q
+            rec.setdefault("begun", time.time())
+            try: self.send(line(i))
+            except OSError: raise ApiError(503, "the engine stopped")
+            sent = True
+            while not done:
+                try: m = q.get(timeout=0.25)
+                except queue.Empty: m = None
+                if gone(): return
+                if m is None:
+                    if time.time() - beat > 8:
+                        beat = time.time()
+                        yield {"ev": "beat"}
+                    continue
+                beat, ev = time.time(), m["ev"]
+                if ev == "step": rec["state"] = "writing"
+                else: done = True
+                if ev == "fatal": raise ApiError(500, "the engine failed: " + self.error if self.error else "the engine was unloaded", "engine_failed")
+                if ev == "failed": raise ApiError(400, bytes.fromhex(m["hex"]).decode("utf8", "replace"))
+                if ev == "stopped": return
+                yield m
+        finally:
+            if sent and not done:  # make sure the engine is idle before the next request gets its turn
+                try:
+                    self.send(b"stop %d\n" % i)
+                    while self.state == "ready":
+                        try: m = q.get(timeout=1)
+                        except queue.Empty: continue
+                        if m["ev"] in ("image", "stopped", "failed", "fatal"): break
+                except OSError: pass
+            self.live.pop(i, None)
 
 
 class Sorted:
@@ -1205,7 +1243,7 @@ class App:
     @property
     def engines(self):
         """The models that can be used. An image model whose files are not all there is left out, until they are set on the page."""
-        return [e for e in self.all if not isinstance(e, Painter) or e.set_up or e.state in ("loading", "ready", "unloading")]
+        return [e for e in self.all if not isinstance(e, Painter) or e.set_up or e.enlarges or e.state in ("loading", "ready", "unloading")]
 
     def studio(self): return next(e for e in self.all if isinstance(e, Painter))
 
@@ -1733,7 +1771,7 @@ class Handler(BaseHTTPRequestHandler):
             quick = lambda base, f: base | {"lora": next((n for n, q in there["loras"].items() if os.path.normcase(os.path.abspath(q)) == os.path.normcase(os.path.abspath(f))), None)} if f and pathlib.Path(f).is_file() else None
             return self.reply(200, {"engine": p.name, "family": "moss-image", "state": p.state, "device": a.image_device, "models": list(there["model"]), "vaes": list(there["image_vae"]), "loras": list(there["loras"]), "slots": image_files.SLOTS,
                                     "used": {"model": p.shelves["model"].usual(there["model"]), "vae": p.shelves["image_vae"].usual(there["image_vae"])}, "fast": quick(images.FAST, a.fast_lora), "fast4": quick(images.FAST4, a.fast4_lora), "mask": quick({}, a.mask_lora), "full": images.FULL,
-                                    "sizes": [f"{w}x{h}" for w, h in images.SIZES if w * h <= images.MOST[a.image_device]], "size": images.USUAL[a.image_device]})
+                                    "sizes": [f"{w}x{h}" for w, h in images.SIZES if w * h <= images.MOST[a.image_device]], "size": images.USUAL[a.image_device], "makes": p.set_up, "enlarges": p.enlarges})
         if path == "/api/image-model": return self.reply(200, self.about_studio())
         if path == "/api/memory": return self.reply(200, app.memory.about() if app.memory else {"conversations": 0, "bytes": 0, "kb": 0})
         if path == "/api/tools": return self.reply(200, self.app.space.about() if self.app.space and not self.outside else {"folder": None, "tools": [], "system": ""})
@@ -1743,7 +1781,7 @@ class Handler(BaseHTTPRequestHandler):
             since = float(m[1]) if m and m[1].count(".") < 2 and m[1] != "." else 0
             rows = [{k: v for k, v in r.items() if k not in ("input", "output")} for r in reversed(list(app.records))]
             return self.reply(200, {"now": time.time(), "model": e.name, "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
-                                    "kv": "–" if isinstance(e, Painter) else "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "paints": isinstance(o, Painter), "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.space.root) if app.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
+                                    "kv": "–" if isinstance(e, Painter) else "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "paints": isinstance(o, Painter), "makes": isinstance(o, Painter) and o.set_up, "enlarges": isinstance(o, Painter) and o.enlarges, "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.space.root) if app.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
         if path.startswith("/api/replies/"): return self.replay(path)
         if path.startswith("/api/requests/"):
             for r in list(app.records):
@@ -1765,7 +1803,7 @@ class Handler(BaseHTTPRequestHandler):
     def about_studio(self):
         """The image model's settings, for the tab of that name."""
         e = self.app.studio()
-        return {"families": [{"id": k, "name": v} for k, v in image_files.KINDS.items()], "family": "moss-image", "engine": e.name, "state": e.state, "error": e.error, "set_up": e.set_up, "here": self.at_home(), "parts": e.options.parts(),
+        return {"families": [{"id": k, "name": v} for k, v in image_files.KINDS.items()], "family": "moss-image", "engine": e.name, "state": e.state, "error": e.error, "set_up": e.set_up, "enlarges": e.enlarges, "here": self.at_home(), "parts": e.options.parts(),
                 "device": e.options.args().image_device, "devices": [[k, v] for k, v in e.options.DEVICES.items() if k != "xe" or (ROOT / "bin" / "moss_xe.exe").is_file()], "load_timeout": e.options.values()["load_timeout"], "pending": e.state in ("loading", "ready") and e.pending()}
 
     choosing = threading.Lock()  # one window at a time
@@ -1811,7 +1849,7 @@ class Handler(BaseHTTPRequestHandler):
             e.settle()
         do = b.get("do")
         if do in ("load", "reload"):
-            if not e.set_up: raise ApiError(400, "some of its files are still missing")
+            if not e.set_up and not e.enlarges: raise ApiError(400, "some of its files are still missing")
             self.app.reload_engine(e)
         elif do == "unload": e.stop(hold=True)
         elif do is not None: raise ApiError(400, "do can be load, reload or unload")
@@ -1908,10 +1946,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"state": path[5:]})
         if path == "/api/image-model": return self.set_studio(b)
         if path == "/api/image-model/browse": return self.browse(b)
-        e = self.app.painter(b.get("model")) if path == "/v1/images/generations" else self.app.pick(b.get("model"))
+        e = self.app.painter(b.get("model")) if path in ("/v1/images/generations", "/v1/images/upscale") else self.app.pick(b.get("model"))
         if path in ("/v1/chat/completions", "/chat/completions"): return self.complete(path, b, True)
         if path in ("/v1/completions", "/completions"): return self.complete(path, b, False)
-        if path == "/v1/images/generations": return self.paint(path, b)
+        if path in ("/v1/images/generations", "/v1/images/upscale"): return self.paint(path, b)
         if path == "/api/model":
             new = b.get("options", {})
             if not isinstance(new, dict): raise ApiError(400, "options must be an object")
@@ -1996,7 +2034,7 @@ class Handler(BaseHTTPRequestHandler):
         app, stream = self.app, bool(b.get("stream"))
         e = app.painter(b.get("model"))
         if b.get("response_format") not in (None, "b64_json"): raise ApiError(400, "response_format can only be b64_json: this server keeps no pictures")
-        try: r = e.order(b)
+        try: r = e.larger(b) if path == "/v1/images/upscale" else e.order(b)
         except images.BadRequest as x: raise ApiError(400, str(x))
         rid, done, m = "img-" + uuid.uuid4().hex[:24], [], None
         rec = {"id": rid, "t": time.time(), "path": path, "state": "queued", "model": e.name, "stream": stream, "tools": 0, "input": json.dumps(pictures.shorten(b), ensure_ascii=False, indent=1)[:400000], "output": ""}
@@ -2006,9 +2044,9 @@ class Handler(BaseHTTPRequestHandler):
             for m in run:
                 if stream and not self.streaming: self.begin_stream()
                 if m["ev"] == "beat" and stream: self.chunk(": working\n\n")
-                elif m["ev"] == "step" and stream: self.event({"type": "image_generation.progress", "index": m["picture"], "step": m["at"], "steps": m["of"]})
+                elif m["ev"] == "step" and stream: self.event({"type": "image_generation.progress", "index": m["picture"], "step": m["at"], "steps": m["of"], "stage": m.get("stage", "make")})
                 elif m["ev"] == "image" and m["picture"] == len(done):  # after a crash the first ones may come again
-                    t = {k: m[k] for k in ("load_s", "loras_s", "prompt_s", "encode_s", "steps_s", "decode_s")}
+                    t = {k: m[k] for k in ("load_s", "loras_s", "prompt_s", "encode_s", "steps_s", "decode_s", "enhance_s") if k in m}
                     done.append({"b64_json": base64.b64encode(images.png(m["rgb"], m["width"], m["height"])).decode(), "seed": m["seed"], "timings": t})
                     rec["output"] += f"{m['width']} x {m['height']}, seed {m['seed']}, {r['steps']} steps: " + ", ".join(f"{k[:-2]} {v:.2f} s" for k, v in t.items()) + "\n"
                     if stream: self.event({"type": "image_generation.completed", "index": m["picture"], "size": f"{m['width']}x{m['height']}", "output_format": "png"} | done[-1])
@@ -2017,7 +2055,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             rec["state"] = "completed"
             if stream: self.finish_stream()
-            else: self.reply(200, {"created": int(time.time()), "data": done, "size": f"{r['width']}x{r['height']}", "output_format": "png"} | ({"ignored": r["ignored"]} if r["ignored"] else {}))
+            else: self.reply(200, {"created": int(time.time()), "data": done, "size": f"{m['width']}x{m['height']}", "output_format": "png"} | ({"ignored": r["ignored"]} if r["ignored"] else {}))
         except ApiError as x:
             rec.update(state="failed", error=x.message)
             raise
@@ -2176,16 +2214,16 @@ def read_models(a):
         rows = listed["models"]
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
-    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "image_device": "image_device"}
+    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
         m = argparse.Namespace(**vars(a))
-        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "loras", "fast_lora", "fast4_lora", "mask_lora") else v)
+        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "loras", "fast_lora", "fast4_lora", "mask_lora", "upscaler", "upscaler_vae") else v)
         if "llama_server" in r:
             m.guest, m.vram_gib = m.guest or "llama-server.exe", m.vram_gib or 3  # beside another model only if there is room for it
             m.kv, m.mtp = "llama.cpp", None
-        m.paints = "image_encoder" in r
+        m.paints = "image_encoder" in r or "upscaler" in r
         if m.paints and m.name:  # its files can also be set on the page, so it stays without them
             for k, _, _ in image_files.PARTS:
                 if (f := getattr(m, k)) and not pathlib.Path(f).exists():
@@ -2234,6 +2272,8 @@ def main():
     o("--fast-lora", metavar="FILE", help="with --image-encoder: the LoRA for pictures in 8 steps")
     o("--fast4-lora", metavar="FILE", help="with --image-encoder: the LoRA for pictures in 4 steps")
     o("--mask-lora", metavar="FILE", help="with --image-encoder: AnyPaint's LoRA, used when only marked places of a picture change")
+    o("--upscaler", metavar="FILE", help="SeedVR2-7B in int8 (.safetensors), which makes pictures larger and adds the detail. Alone, without a model, the server only does that")
+    o("--upscaler-vae", metavar="FILE", help="with --upscaler: its VAE (.safetensors)")
     o("--image-device", choices=("arc", "xe", "cpu"), help="what makes the pictures: the graphics card (default), the Iris Xe in the processor, or the processor. On the last two a chat model can stay on the card")
     o("--omni", help="GGUF of LFM3-Omni: describes images for models without a vision encoder, hears, speaks and watches videos")
     o("--omni-mmproj", help="its mmproj file")
@@ -2276,15 +2316,15 @@ def main():
     relay_key = os.environ.pop("BALROG_RELAY_KEY", "").strip()  # not handed on to the engines
     try: target = link.check(a.relay, relay_key, a.relay_ca) if a.relay else None
     except link.LinkError as x: sys.exit(str(x))
-    if bool(a.model) == bool(a.models): sys.exit("give one model file, or --models with a list")
+    if bool(a.model) == bool(a.models) and not (a.upscaler and not a.model and not a.models): sys.exit("give one model file, or --models with a list")
     if a.keep_gib is None: a.keep_gib = 8
-    a.paints = bool(a.image_encoder)
+    a.paints = bool(a.image_encoder or a.upscaler)
     listed = read_models(a) if a.models else [a]
     for m in listed:
         if m.reserve_vram is not None and not (isinstance(m.reserve_vram, (int, float)) and VRAM_MARGIN[0] <= m.reserve_vram <= VRAM_MARGIN[1]): sys.exit("the video memory to leave free must be {} to {} MiB".format(*VRAM_MARGIN))
     for m in listed:
         if not m.paints: continue
-        for k in ("fast_lora", "fast4_lora", "mask_lora"):
+        for k in ("fast_lora", "fast4_lora", "mask_lora", "upscaler", "upscaler_vae"):
             if (f := getattr(m, k)) and not pathlib.Path(f).is_file():
                 print(f"{m.name}: cannot find {f}", file=sys.stderr, flush=True)
                 setattr(m, k, None)

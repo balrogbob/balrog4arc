@@ -7,7 +7,10 @@ I, S, B = "I8", "F32", "BF16"
 MOSS = {"shared_block_modulation.weight": (B, [18432, 3072]), "layers.41.proj.qkv.weight": (I, [9216, 3072]), "layers.41.proj.qkv.weight_scale": (S, [9216, 1])}
 TEXT = {"model.language_model.embed_tokens.weight": (I, [248320, 4096]), "model.language_model.layers.31.mlp.up_proj.weight": (I, [12288, 4096]), "model.language_model.layers.31.mlp.up_proj.weight_scale": (S, [12288, 1])}
 VAE = {"decoder.conv_in.weight": (S, [512, 32, 3, 3]), "bn.running_var": (S, [128])}
-CASES = [("model", MOSS, None), ("image_encoder", TEXT, None), ("image_vae", VAE, None), ("fast_lora", {"layers.0.proj.ffn_up_gate.lora_A.weight": (B, [16, 3072])}, None),
+SEED = {"blocks.0.attn.proj_qkv.vid.weight": (I, [9216, 3072]), "blocks.35.mlp.txt.proj_out.weight": (I, [3072, 12288]), "blocks.35.mlp.txt.proj_out.weight_scale": (S, [3072, 1]), "positive_conditioning": (B, [58, 5120])}
+SEED_VAE = {"decoder.conv_in.weight": (S, [512, 16, 3, 3, 3]), "decoder.up_blocks.0.upsamplers.0.upscale_conv.weight": (S, [4096, 512, 1, 1, 1])}
+CASES = [("upscaler", SEED, None), ("upscaler_vae", SEED_VAE, None), ("upscaler", {**SEED, "blocks.35.mlp.txt.proj_out.weight": (B, [3072, 12288])}, "not in int8"), ("upscaler", {k: v for k, v in SEED.items() if "35" not in k}, "another size"), ("upscaler", MOSS, "is an image model, not an upscaler"), ("image_vae", SEED_VAE, "not a VAE"),
+         ("model", MOSS, None), ("image_encoder", TEXT, None), ("image_vae", VAE, None), ("fast_lora", {"layers.0.proj.ffn_up_gate.lora_A.weight": (B, [16, 3072])}, None),
          ("model", {**MOSS, "layers.41.proj.qkv.weight": (B, [9216, 3072])}, "not in int8"), ("model", {**MOSS, "layers.42.proj.qkv.weight": (I, [9216, 3072])}, "other layers"), ("model", VAE, "is a VAE, not an image model"),
          ("image_vae", {"decoder.conv_in.weight": (S, [512, 4, 3, 3])}, "another image model"), ("image_encoder", {"model.embed_tokens.weight": (B, [32000, 4096])}, "another language model"),
          ("fast_lora", {"unet.down.lora_down.weight": (B, [16, 320])}, "does not belong"), ("model", {"x": (B, [1])}, "not an image model that is known")]

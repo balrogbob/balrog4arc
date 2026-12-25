@@ -189,6 +189,11 @@ class PictureOptions(Options):
 
     def complete(self): return not any(p["needed"] and p["wrong"] for p in self.parts())
 
+    def enlarges(self):
+        """Whether pictures can be made larger: SeedVR2's two files are there, and it runs on the graphics card."""
+        a = self.args()
+        return a.image_device == "arc" and all(getattr(a, k) and not image_files.wrong(k, str(getattr(a, k))) for k in image_files.LARGER)
+
     def place(self, new):
         """new: paths to change; None or an empty one goes back to what the start file says. All or none of them."""
         labels, now = {k: label for k, label, _ in image_files.PARTS}, dict(self.places)

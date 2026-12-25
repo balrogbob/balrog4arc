@@ -1,0 +1,27 @@
+SeedVR2-7B on the Arc A770M (16 GB), 2026-12-25
+Model: seedvr2_7b_int8_convrot, VAE: seedvr2_ema_vae_fp16. 8.25 GiB of video memory. One step, no prompt. Loading: 9.6 s with three parts read ahead, 13.5 to 15 s before.
+
+ENLARGING, model loaded
+                                       encoding   step     decoding   together
+  1024 x 1024 to 4096 x 4096           5.4 s      10.4 s   10.5 s     26.3 s
+  1024 x 1024 to 2048 x 2048           1.28 s     2.71 s   2.39 s     6.4 s
+  1024 x 1024, same size               0.31 s     0.80 s   0.56 s     1.7 s
+  333 x 250 to 1332 x 1000             0.42 s     1.03 s   0.84 s     2.3 s
+  The same picture and seed twice: the same result, bit for bit.
+
+THROUGH THE SERVER
+  4096 x 4096 as PNG: 22 to 24 MB, 1.6 s to pack. From the page, 1024 to 4096: 30 s until it is shown.
+  Made by MOSS-Image at 1024 x 1024 (8 steps) and enlarged 4 times in one request: 99.6 s from a cold start with both models loaded once. Of this, painting
+    10.8 s and enlarging 40 s with its loading.
+  MOSS-Image after an enlargement: 24.7 s to load again. Stopping half way works, and the next picture is right.
+  Highest temperature: the card reached 80 C once and slowed itself down. No driver resets.
+
+AGAINST A 32-BIT REFERENCE ON THE CPU (tests/seedvr_reference.py, test_seedvr), 640 x 512
+  Encoder: rms error 0.34 %. Decoder: 0.03 %.
+  Transformer: cosine 0.998558, rms error 5.37 %. Rounding the inputs of the matrices to 8 bits in the reference alone gives 4.95 %.
+  Largest value inside the VAE 13,568; half precision ends at 65,504.
+  MOSS-Image, which shares the kernels, gives the same numbers as before: cosine 0.998712, rms error 5.08 %, decoder rms 0.29 of 255.
+
+COLORS
+  Large pictures go through the VAE in overlapping tiles, and each tile shifted the colors by 2 to 4 of 255. Taking the broad colors from the original
+  leaves a shift of 0.3.
