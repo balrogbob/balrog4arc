@@ -22,6 +22,15 @@ AGAINST 32-BIT REFERENCES ON THE CPU
   Image decoder, 256 x 256: rms 0.29 of 255, largest difference 0.7.
   Samplers, noise and tokenizer: the same as the reference (differences of 1e-6 at most).
 
+WITHOUT A GRAPHICS CARD: i7-12700H, 20 threads, VNNI (moss --device cpu; test_moss_cpu), 2026-12-25
+  Loading 14.8 s, 12.3 GiB of system RAM for the weights.
+  512 x 512, 8 steps, 8-step LoRA: LoRA 5.6 s, prompt 0.8 s, steps 84.6 s (10.6 each), decoding 6.8 s, together 97.8 s. The card needs 5.7 s for the same.
+    Same seed on both: the same picture, but for small details; mean difference 5.6 of 255.
+  One step without a LoRA, 64 tokens of prompt: 512 x 512 7.9 s (int8 matrices 5.9 s, attention 1.6 s); 1024 x 1024 47 s (22 s and 23 s).
+  Threads, 512 x 512: 20 7.9 s, 14 9.6 s, 6 10.7 s.
+  Image model against the 32-bit reference: cosine 0.998715, rms error 5.07 %. Text encoder: cosine 0.99973. Decoder: the rounding to whole numbers only.
+  So the CPU's pictures are 512 x 512 unless asked otherwise, and at most 1024 x 1024.
+
 NOT TESTED YET
   A whole picture against a 32-bit one. Left for later: the same seed and the time in ComfyUI. Other LoRAs than the 8-step one; other sizes than
   1024 x 1024 and 512 x 512; the base model; long prompts.

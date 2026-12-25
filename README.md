@@ -351,6 +351,8 @@ Build the encoder once with `build_vision.bat` and give the server the model's `
 
 Measurements: [results-moss-a770m.txt](results-moss-a770m.txt).
 
+**Without the graphics card:** `run.bat moss --device cpu ...` makes the same pictures on the processor alone (AVX2, faster with VNNI) and needs about 12.3 GiB of system RAM for the models. On an i7-12700H, 512 x 512 in 8 steps with the 8-step LoRA takes 98 s. That size is the default there, and 1024 x 1024 is the most. The server makes pictures only on the card so far.
+
 ### Hearing, speaking, video, and images for models without vision
 
 A small second model, LFM3-Omni-2B, gives these to every model. It runs in llama.cpp's server (b13368 or newer) as a process of its own. Put the three paths in `local-paths.bat`, and have `ffmpeg` in the PATH.
