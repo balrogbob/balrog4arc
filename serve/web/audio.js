@@ -138,5 +138,5 @@ You cannot hear the result. The user sees it with a player right away, with the 
     const box = el("div", "tool"), d = el("details"); d.open = !!k.open; d.ontoggle = () => { if (d.isConnected) k.open = d.open; };
     d.append(el("summary", "", k.state === "failed" ? "No song was made" : "Making a song" + (k.note ? ": " + k.note : "…")), el("pre", "", [a.title, a.description, a.lyrics].filter(Boolean).join("\n\n"))); if (k.output !== undefined) d.append(el("pre", "", k.output)); box.append(d); return box;
   }
-  return { show, TOOL, sing, songBox, songs };
+  return { show, TOOL, sing, songBox };
 })();

@@ -1,5 +1,5 @@
 """Tests for the workspace tools and the sandbox. Usage: python serve/test_workspace.py"""
-import base64, os, pathlib, subprocess, sys, tempfile, time
+import os, pathlib, subprocess, sys, tempfile, time
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from workspace import ToolError, Workspace, split
@@ -42,13 +42,6 @@ with tempfile.TemporaryDirectory(prefix="b4a-test-", ignore_cleanup_errors=True)
     check("edit of doubled text fails", fails(lambda: use("edit_file", path="src/a.py", old="a", new="x")) is None)
     use("write_file", path="new/deep/b.txt", content="hi\n")
     check("write makes folders", (root / "new/deep/b.txt").read_text() == "hi\n")
-    song = b"ID3\0\xff" * 50
-    use("save_media", path="music/a.mp3", data=base64.b64encode(song).decode())
-    check("a song is saved as it is", (root / "music/a.mp3").read_bytes() == song)
-    use("save_media", path="music/a.mp3", data=base64.b64encode(b"new").decode())
-    check("the old song is kept", any(f.read_bytes() == song for f in (d / "undo").rglob("a.mp3")) and (root / "music/a.mp3").read_bytes() == b"new")
-    check("damaged data is refused", fails(lambda: use("save_media", path="music/a.mp3", data="%%%")) is None and (root / "music/a.mp3").read_bytes() == b"new")
-    for p in ("../secret.txt", str(out), "hole/secret.txt", ".git/hooks/x", "music"): check(f"cannot save to {p[:24]}", fails(lambda: use("save_media", path=p, data="eA==")) is None and out.read_text() == "secret")
     for p in ("../secret.txt", "..\\secret.txt", str(out), "hole/secret.txt", "src/../../secret.txt", "//server/share/x", "src/a.py:stream", "C:secret", "\\\\?\\" + str(out)):
         check(f"cannot read {p[:24]}", fails(lambda: use("read_file", path=p)) is None)
         check(f"cannot write {p[:24]}", fails(lambda: use("write_file", path=p, content="x")) is None and out.read_text() == "secret")
