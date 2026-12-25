@@ -66,6 +66,8 @@ A `jit.txt` in the module's folder (`make_module.py` writes it for the Qwen2 arc
 
 A vision encoder is a separate DLL, `bin\vision_qwen.dll`. It is built from `src/vision_qwen.cpp` by `build_vision.bat`. It exports `b4a_vision()`, which returns a `B4aVisionModule` (see `src/vision_api.h`). Section 6 covers it.
 
+`bin\media_lfm.dll` (from `src/media_lfm.cpp`, the same batch file) does this for LFM3. It also exports `b4a_sound()`: recordings to rows, and rows from the model's hidden states to speech. The host picks it when the `mmproj` file's projector is `lfm3vl` or `lfm3a`. Its kernels use no XMX and are compiled by the graphics driver, so it runs on the card and on the Iris Xe.
+
 ---
 
 ## 2. Step by step: a model that fits an existing path
@@ -506,7 +508,7 @@ A vision encoder turns pixels into rows that replace token embeddings. Its file 
 - Positions use M-RoPE. An image's rows share one time and differ in row and column (`fill_step` with `axis[]` in `engine.hpp`).
 - Each row gets an id from the image's content. That lets matching, checkpoints and saved files work unchanged.
 
-For a model with no vision encoder, the omni helper (`serve/omni.py`, LFM3-Omni-2B through llama.cpp's server) describes images for it. The main model sees only the omni model's words.
+For a model with no vision encoder, the omni helper (`serve/omni.py`, LFM3-Omni-2B in a second process of this engine) describes images for it. The main model sees only the omni model's words.
 
 Muse-Glimmer's encoder (projector `muse-glimmer-1.5`) has heads of 96 numbers and looks at windows of 32 x 32 cells in most layers; its cells are put in window order at the start and back at the end.
 

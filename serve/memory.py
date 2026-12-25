@@ -314,9 +314,10 @@ class Memory:
             text += "\nThe user's request you are working on:\n" + (asked if len(asked) <= 6000 else asked[:4000] + "\n[...]\n" + asked[-2000:])
         return text
 
-    def prepare(self, b, size, write, room):
+    def prepare(self, b, size, write, room, goal=None):
         """A generator: yields now and then while it works, and returns (messages, what was done). size(messages): their tokens. write(messages, question):
-        a generator that returns the model's answer. room: how many tokens the prompt may have."""
+        a generator that returns the model's answer. room: how many tokens the prompt may have. goal: write notes from this many tokens on, if that is less
+        than room: for doing it ahead, while nobody waits."""
         messages = b.get("messages")
         done = {"dropped": 0, "facts": 0, "recalled": 0, "stored": 0}
         if not isinstance(messages, list) or len(messages) < 2 or not all(isinstance(m, dict) for m in messages): return messages, done
@@ -325,7 +326,7 @@ class Memory:
         n, changed = head(messages), False
         while True:
             now = self.view(s, messages, hashes)
-            if size(now) <= room: break
+            if size(now) <= (goal or room): break
             past = s.past(hashes)
             low = past[-1]["at"] if past else n
             where = [i for i in cuts(messages, low) if i < len(messages)]

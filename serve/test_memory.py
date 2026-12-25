@@ -21,8 +21,8 @@ def write(messages, question):
     return "\n".join(out)
 
 
-def run(mem, messages, room=ROOM):
-    g = mem.prepare({"messages": copy.deepcopy(messages)}, size, write, room)
+def run(mem, messages, room=ROOM, goal=None):
+    g = mem.prepare({"messages": copy.deepcopy(messages)}, size, write, room, goal)
     while True:
         try: next(g)
         except StopIteration as x: return x.value
@@ -67,6 +67,17 @@ def main():
         assert "Another way" in str(asked[-1]) or "Another way" in str(out3) or any("Another way" in str(a) for a in asked), "a branch gets notes of its own"
         other = [talk[0], {"role": "user", "content": "What is the staging port of svc-auth?"}]
         assert run(mem, other)[0] == other, "another conversation sees nothing"
+
+        # Written ahead: at three quarters of the room, after a reply; the next request then finds its notes and asks for none
+        early = [{"role": "user", "content": "Begin.\nFACT The kiln in hall 4 runs at 1180 degrees"}]
+        while size(early) < 0.8 * ROOM: early += [{"role": "assistant", "content": filler(rnd, 60)}, {"role": "user", "content": filler(rnd, 60)}]
+        early += [{"role": "assistant", "content": "Done."}]
+        assert not run(mem, early[:-1])[1]["dropped"], "it still fits"
+        ready, did = run(mem, early, goal=int(0.75 * ROOM))
+        assert did["dropped"] and did["facts"] and size(ready) <= 0.75 * ROOM, did
+        n = len(asked)
+        out, did = run(mem, early + [{"role": "user", "content": "How hot is the kiln in hall 4?"}])
+        assert len(asked) == n and out[:len(ready)] == ready and "1180" in str(out), "the next request goes on from what was made ready"
 
         # An agent: one request, then only tool work
         job = [{"role": "user", "content": "Move the parser to C++.\nFACT Never touch legacy.py"}]

@@ -1,10 +1,9 @@
 """Eyes, ears and a voice for every model: a small omni model (LFM3-Omni-2B) beside the main one.
 
-It runs in llama.cpp's server as a process of its own, started when it is first needed: on the graphics card if there is room, otherwise on the graphics unit
-inside the processor ("igpu"), otherwise on the CPU.
+It runs in an engine process of its own, started when it is first needed: on the graphics card if there is room, otherwise on the graphics unit inside the processor ("igpu").
 What it sees and hears goes to the main model as text, in the place of the image, recording or video.
 """
-import base64, collections, ctypes, hashlib, json, pathlib, re, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+import base64, collections, ctypes, hashlib, io, json, pathlib, re, shutil, subprocess, sys, tempfile, threading, time, wave
 
 import pictures
 
@@ -76,74 +75,46 @@ def ffmpeg(*a, timeout=120):
 
 
 class Omni:
-    def __init__(self, server, model, mmproj, device="auto", vram_gib=3.0, threads=6, free=lambda: 0, load_minutes=10):
-        self.load_s = load_minutes * 60 or float("inf")
-        self.server, self.model, self.mmproj, self.device, self.vram_gib, self.threads, self.free = server, model, mmproj, device, vram_gib, threads, free
-        self.proc, self.port, self.where, self.lock = None, 0, "", threading.RLock()
-        self.no_inside = False  # the graphics unit inside the processor failed once: "auto" leaves it alone
-        self.notes, self.tail = collections.OrderedDict(), collections.deque(maxlen=40)  # notes: what was seen and heard, so that a later turn gets the same words
+    NEEDS = 4.0  # GiB, with its image and sound networks
+
+    def __init__(self, engine, device, free, plain):
+        self.engine, self.device, self.free, self.plain, self.where, self.lock = engine, device, free, plain, "", threading.RLock()
+        self.notes = collections.OrderedDict()  # what was seen and heard, so that a later turn gets the same words
         self.timings = collections.deque(maxlen=50)
 
-    def running(self): return self.proc is not None and self.proc.poll() is None
+    def running(self): return self.engine.state == "ready"
 
     def start(self):
         with self.lock:
             if self.running(): return
-            seen = devices(self.server)
-            where = self.device if self.device != "auto" else "gpu" if self.free() >= self.vram_gib + 1 else "igpu" if seen and seen[1] and not self.no_inside else "cpu"
-            if where == "igpu" and not (seen and seen[1]): raise OmniError("llama.cpp finds no graphics unit inside the processor: it may be switched off, or this llama.cpp cannot use it")
-            with socket.socket() as s:
-                s.bind(("127.0.0.1", 0))
-                self.port = s.getsockname()[1]
-            c = [self.server, "-m", self.model, "-mm", self.mmproj, "--host", "127.0.0.1", "--port", str(self.port), "-np", "1", "-c", "8192", "-t", str(self.threads), "--reasoning", "off", "--image-max-tokens", "512", "--no-webui"]
-            c += on_card(self.server) if where == "gpu" else ["--device", seen[1], "-ngl", "99"] if where == "igpu" else ["--device", "none", "-ngl", "0", "--no-mmproj-offload"]
-            self.tail.clear()
-            self.where, t0 = where, time.time()
-            try: self.proc = subprocess.Popen(c, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=HIDDEN | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
-            except OSError as x: raise OmniError(f"the omni model's server does not start: {x}")
-            self.job = tie(self.proc)  # an earlier job has no process left
-            threading.Thread(target=self.listen, args=(self.proc,), daemon=True).start()
-            while self.running() and time.time() - t0 < self.load_s:
-                try:
-                    urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=2).close()
-                    print(f"omni model ready on the {self.where} in {time.time() - t0:.1f} s", file=sys.stderr, flush=True)
-                    return
-                except OSError: time.sleep(0.2)
-            self.stop()
-            if where == "igpu" and self.device == "auto":
-                print("the omni model does not start on the graphics unit inside the processor; using the CPU", file=sys.stderr, flush=True)
-                self.no_inside = True
-                return self.start()
-            raise OmniError("the omni model did not start: " + " / ".join([s for s in self.tail if "error" in s.lower()][-2:] or list(self.tail)[-2:]))
-
-    def listen(self, p):
-        for raw in p.stdout: self.tail.append(raw.decode("utf8", "replace").rstrip()[:300])
+            self.where, t0 = self.device if self.device != "auto" else "gpu" if self.free() >= self.NEEDS + 1 else "igpu", time.time()
+            self.engine.on = "arc" if self.where == "gpu" else "xe"
+            self.engine.start()
+            while self.engine.state == "loading": time.sleep(0.05)
+            if not self.running(): raise OmniError("the omni model did not start: " + (self.engine.error or self.engine.state))
+            print(f"omni model ready on the {self.where} in {time.time() - t0:.1f} s", file=sys.stderr, flush=True)
 
     def stop(self):
-        with self.lock:
-            if self.running():
-                self.proc.kill()
-                self.proc.wait(30)
-            self.proc = None
+        with self.lock: self.engine.stop()
 
-    def post(self, path, body, kind):
+    def timed(self, kind, work):
         with self.lock:
             self.start()
             t0 = time.time()
-            r = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", json.dumps(body).encode(), {"Content-Type": "application/json"})
-            try:
-                with urllib.request.urlopen(r, timeout=600) as x: out = x.read()
-            except urllib.error.HTTPError as x:
-                try: why = json.loads(x.read())["error"]["message"]
-                except (ValueError, KeyError, TypeError): why = f"HTTP {x.code}"
-                raise OmniError(f"the omni model could not do this: {why}")
-            except OSError as x: raise OmniError(f"the omni model stopped: {x}")
+            try: out = work(self.engine)
+            except Exception as x:
+                if not hasattr(x, "message"): raise
+                raise OmniError(f"the omni model could not do this: {x.message}")
             self.timings.append({"t": time.time(), "kind": kind, "on": self.where, "s": round(time.time() - t0, 2)})
             return out
 
-    def ask(self, parts, most, kind):
-        out = json.loads(self.post("/v1/chat/completions", {"messages": [{"role": "user", "content": parts}], "temperature": 0, "max_tokens": most}, kind))
-        return (out["choices"][0]["message"].get("content") or "").strip()
+    def ask(self, parts, files, most, kind):
+        """parts: what the template gets. files: the pictures and recordings among them, in order, as the engine takes them."""
+        def work(e):
+            text = e.template.render(messages=[{"role": "user", "content": self.plain(parts)}], add_generation_prompt=True, enable_thinking=False, bos_token=e.bos)
+            how = {"max": most, "temperature": 0, "top_k": 1, "top_p": 1, "min_p": 0, "presence": 0, "frequency": 0, "seed": 1, "cold": True}
+            return "".join(m["text"] for m in e.generate(text, how, files, lambda: False, {}) if "text" in m)
+        return self.timed(kind, work).replace("\uf8ff", "").strip()
 
     def note(self, kind, data, hint, make):
         key = (kind, hashlib.sha256(data).hexdigest(), hint)
@@ -161,23 +132,20 @@ class Omni:
         hint = hint.strip()[:500]
 
         def make():
-            try: png = pictures.png(url, 512)
+            try: im = pictures.load(url, 512)
             except pictures.BadImage as x: raise OmniError(str(x))
             ask = LOOK + (f"\nAlso answer this, as far as the picture shows it: {hint}" if hint else "")
-            return self.ask([{"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}}, {"type": "text", "text": ask}], 500, "see")
+            return self.ask([{"type": "image"}, {"type": "text", "text": ask}], [im], 500, "see")
         return self.note("see", raw, hint, make)
 
     def hear(self, raw):
         """The words in a recording, in pieces of 30 seconds."""
         def make():
-            with tempfile.TemporaryDirectory(prefix="b4a-") as d:
-                src = pathlib.Path(d) / "in"
-                src.write_bytes(raw)
-                r = ffmpeg("-protocol_whitelist", "file,pipe", "-t", "3600", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-f", "segment", "-segment_time", "30", "-c:a", "pcm_s16le", str(pathlib.Path(d) / "p%04d.wav"))
-                parts = sorted(pathlib.Path(d).glob("p*.wav"))
-                if r.returncode or not parts: raise OmniError("the recording cannot be read")
-                out = [self.ask([{"type": "input_audio", "input_audio": {"data": base64.b64encode(p.read_bytes()).decode(), "format": "wav"}}, {"type": "text", "text": HEAR}], 400, "hear") for p in parts if p.stat().st_size > 8000]
-                return " ".join(x for x in out if x)
+            pcm, piece, out = convert(raw, ["-vn", "-t", "3600", "-ac", "1", "-ar", "16000", "-f", "f32le"]), 30 * 16000 * 4, []
+            for i in range(0, len(pcm), piece):
+                p = pcm[i:i + piece]
+                if len(p) >= 16000: out.append(self.ask([{"type": "audio"}, {"type": "text", "text": HEAR}], [(hashlib.sha256(p).hexdigest()[:32], len(p) // 4, 0, p[:len(p) // 4 * 4])], 400, "hear"))  # shorter than a quarter of a second: nothing
+            return " ".join(x for x in out if x)
         return self.note("hear", raw, "", make)
 
     def frames(self, raw, frames):
@@ -208,8 +176,8 @@ class Omni:
 
         def make():
             shots, said, length = self.frames(raw, frames)
-            parts = [x for at, url in shots for x in ({"type": "text", "text": f"At {at:.0f} s:"}, {"type": "image_url", "image_url": {"url": url}})]
-            told = self.ask([*parts, {"type": "text", "text": f"These are pictures from a video of {length:.0f} seconds. " + WATCH + (f" Also answer this, as far as they show it: {hint}" if hint else "")}], 600, "watch")
+            parts = [x for at, url in shots for x in ({"type": "text", "text": f"At {at:.0f} s:"}, {"type": "image"})]
+            told = self.ask([*parts, {"type": "text", "text": f"These are pictures from a video of {length:.0f} seconds. " + WATCH + (f" Also answer this, as far as they show it: {hint}" if hint else "")}], [pictures.load(url, 512) for _, url in shots], 600, "watch")
             return told + (f"\nWhat is said in the video: {said}" if said else "")
         return self.note("watch", raw, hint, make)
 
@@ -222,8 +190,14 @@ class Omni:
             now = (now + " " + s).strip()
         if now: pieces.append(now)
         if not pieces: raise OmniError("there is nothing to say")
-        waves = [self.post("/tts", {"input": p, "voice": voice, "seed": 1}, "speak") for p in pieces]
-        return join(waves)
+        pcm = b"".join(self.timed("speak", lambda e, p=p: e.speak(p, voice)) for p in pieces)
+        out = io.BytesIO()
+        with wave.open(out, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(24000)
+            w.writeframes(pcm)
+        return out.getvalue()
 
 
 def join(waves):
@@ -244,7 +218,7 @@ def convert(wav, to):
     with tempfile.TemporaryDirectory(prefix="b4a-") as d:
         src = pathlib.Path(d) / "in.wav"
         src.write_bytes(wav)
-        r = ffmpeg("-i", str(src), *to, "-")
+        r = ffmpeg("-protocol_whitelist", "file,pipe", "-i", str(src), *to, "-")
     if r.returncode or not r.stdout: raise OmniError("converting the sound failed")
     return r.stdout
 

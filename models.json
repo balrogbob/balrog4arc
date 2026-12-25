@@ -25,9 +25,9 @@
   {"id": "swift-flash-next", "file": "%SWIFT_FLASH%", "drafter": "%FLASH_MTP%", "draft": 3, "context": 65536, "kv": "int8", "batch": 3072, "park_gib": 1, "load_timeout": 20},
   {"id": "qwen3.8-flash-next", "file": "%QWEN38_FLASH%", "drafter": "%FLASH_MTP%", "draft": 3, "context": 65536, "kv": "int8", "batch": 2048, "park_gib": 1, "load_timeout": 30},
   {"id": "vibethinker-3b", "file": "%VIBETHINKER%", "open_think": true, "igpu": true, "context": 32768, "kv": "int8", "batch": 512, "park_gib": 1},
-  {"id": "lfm3-omni-2b", "file": "%OMNI%", "vision": "%OMNI_VISION%", "llama_server": "%LLAMA_SERVER%", "takes": ["image", "audio"], "context": 32768},
-  {"id": "lfm3-audio-2b", "file": "%LFM_AUDIO%", "vision": "%LFM_AUDIO_ENCODER%", "llama_server": "%LLAMA_SERVER%", "takes": ["audio"], "context": 32768},
-  {"id": "lfm3-vl-2b", "file": "%LFM_VL%", "vision": "%LFM_VL_VISION%", "llama_server": "%LLAMA_SERVER%", "takes": ["image"], "context": 32768}
+  {"id": "lfm3-omni-2b", "file": "%OMNI%", "vision": "%OMNI_VISION%", "takes": ["image", "audio"], "context": 32768, "kv": "int8", "batch": 512, "park_gib": 1},
+  {"id": "lfm3-audio-2b", "file": "%LFM_AUDIO%", "vision": "%LFM_AUDIO_ENCODER%", "takes": ["audio"], "no_think": true, "context": 32768, "kv": "int8", "batch": 512, "park_gib": 1},
+  {"id": "lfm3-vl-2b", "file": "%LFM_VL%", "vision": "%LFM_VL_VISION%", "takes": ["image"], "context": 32768, "kv": "int8", "batch": 512, "park_gib": 1}
  ],
- "omni": {"file": "%OMNI%", "vision": "%OMNI_VISION%", "server": "%LLAMA_SERVER%", "device": "auto"}
+ "omni": {"file": "%OMNI%", "vision": "%OMNI_VISION%", "device": "auto"}
 }

@@ -30,7 +30,9 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
 
       YaRN position scaling (engine.hpp) follows its formula, which comes from https://github.com/jquesnelle/yarn, MIT,
       (c) 2023 Jeffrey Quesnelle and Bowen Peng.
-      Its llama-server program, installed separately, runs the omni model (serve/omni.py). None of it is included here.
+      Its llama-server program, installed separately, can run models that have no module here (--in-llama). None of it is included here.
+      LFM3's image encoder, sound encoder and speech output (media_lfm.cpp) follow tools/mtmd (its LFM3 models, audio
+      preprocessing and the speech decoder). The code is our own; its CPU build produced the outputs we tested against.
       The vision encoder (vision_qwen.cpp) follows tools/mtmd/models/qwen3vl.cpp, and the image sizes (serve/pictures.py) its
       mtmd-image.cpp, which in turn follows the Qwen processor in Hugging Face transformers, Apache-2.0.
       The Q2_K, Q4_0, IQ1_S, IQ1_M and IQ4_NL block layouts and their decoding (iq_formats.hpp, mixed_format.hpp).

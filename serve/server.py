@@ -4,7 +4,7 @@ Each model runs as a separate process (balrog.exe --serve), so a GPU failure nev
 offers several. A request for one that is not loaded waits for the running reply, then the models swap. Conversations go to files meanwhile.
 Needs Python 3.10+ and jinja2, and Pillow to read images. Nothing here talks to any other machine.
 """
-import argparse, base64, codecs, collections, contextlib, ctypes, datetime, email.parser, email.policy, hmac, html, http.client, json, os, pathlib, queue, random, re, select, signal, socket, subprocess, sys, threading, time, types, uuid, webbrowser
+import argparse, base64, codecs, collections, contextlib, ctypes, datetime, email.parser, email.policy, hashlib, hmac, html, http.client, json, os, pathlib, queue, random, re, select, signal, socket, subprocess, sys, threading, time, types, uuid, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -163,11 +163,14 @@ class Engine:
         self.info, self.status, self.live = {}, {}, {}
         self.ids, self.log = iter(range(1, 1 << 62)), collections.deque(maxlen=200)
         self.write_total, self.read_rate = 0, 0.0  # tokens written so far; speed of the latest batch read
-        self.started, self.template, self.ink, self.efforts, self.mistral, self.tags, self.dsml, self.muse = 0.0, None, False, False, False, None, False, False
+        self.started, self.template, self.ink, self.efforts, self.mistral, self.tags, self.dsml, self.muse, self.lfm, self.tts, self.bos = 0.0, None, False, False, False, None, False, False, False, None, ""
         self.resume = 0.0  # load the conversations saved since this time when it starts next
         self.late = None  # a process that was stopped for loading too long
         self.paced = 0  # the pause it was told to make after every step, in ms
-        self.takes = {"image"} if self.args.mmproj else set()  # what it understands without the omni model's help
+        self.takes = self.media()  # what it understands without the omni model's help
+        self.on = "xe" if self.args.igpu else None  # the graphics unit that a model of either kind has to use: xe, arc, or None for its own choice
+
+    def media(self): return set(self.args.takes) if self.args.takes else {"image"} if self.args.mmproj else set()
 
     def command(self):
         a = self.args
@@ -192,11 +195,12 @@ class Engine:
         return self.args.reserve_vram if self.args.reserve_vram is not None else shared["reserve_vram"]
 
     def environment(self):
-        env = dict(os.environ, ZES_ENABLE_SYSMAN="1", UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS="1")
+        env = dict({"SYCL_CACHE_PERSISTENT": "1", "SYCL_CACHE_DIR": str(ROOT / "cache" / "kernels")} | dict(os.environ), ZES_ENABLE_SYSMAN="1", UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS="1")  # the small models' kernels are compiled at the first start, and kept
         base = pathlib.Path(os.environ.get("ONEAPI_ROOT", r"C:\Program Files (x86)\Intel\oneAPI"))
         libs = [base / p for p in ("compiler/2025.3/bin", "2025.3/bin", "umf/latest/bin", "tcm/latest/bin", "tbb/latest/bin")]
         env["PATH"] = os.pathsep.join([str(p) for p in libs if p.is_dir()] + [env.get("PATH", "")])
         if self.args.tokenizer: env["B4A_TOKENIZER"] = self.args.tokenizer
+        if self.on: env["B4A_DEVICE"] = self.on
         return env
 
     def settle(self):
@@ -206,7 +210,7 @@ class Engine:
             new = self.options.args()
             if new == self.args: return
             self.args, self.fitted = new, 0.0  # with other settings, another use of VRAM is right
-            if not new.guest: self.takes = {"image"} if new.mmproj else set()
+            if not new.guest: self.takes = self.media()
 
     def start(self):
         with self.lock:
@@ -280,10 +284,12 @@ class Engine:
             ev = m["ev"]
             if ev == "ready":
                 m["name"], source = bytes.fromhex(m["name"]).decode("utf8", "replace"), bytes.fromhex(m.pop("template")).decode("utf8")
+                self.bos, tts = (bytes.fromhex(m.pop(k, "")).decode("utf8", "replace").replace("\uf8ff", "") for k in ("bos", "tts"))
                 try:
                     if self.args.template: source = pathlib.Path(self.args.template).read_text("utf8")
                     self.template, self.ink, self.info, self.efforts, self.mistral, self.tags = compile_template(source), INK in source, m, "('xhigh', 'high', 'low', 'off')" in source, "[MODEL_SETTINGS]" in source, ":opensource" if "':opensource'" in source else "" if "<arg_key>" in source and "<|role_end|>" in source else None  # Hy4, Ling
                     self.dsml, self.muse = DsmlParser.D in source, MuseParser.CALLS in source  # DeepSeek V4, Muse-Glimmer
+                    self.lfm, self.tts = "<|audio_out|>" in source or '"<|audio|>"' in source, compile_template(tts) if tts and m.get("can", 0) & 4 else None  # LFM3
                     with self.lock:
                         if self.state == "loading": self.state = "ready"
                 except jinja2.TemplateError as x:
@@ -324,6 +330,25 @@ class Engine:
         finally: self.live.pop(i, None)
         if m["ev"] != "count": raise self.down()
         return m["n"]
+
+    def speak(self, text, voice="female", language="en", temperature=-1.0, seed=1, most=2000):
+        """The text as sound: 16-bit samples, 24,000 a second. For models with a template for speech. most: steps of 80 ms."""
+        if self.state != "ready": raise self.down()
+        if not self.tts: raise ApiError(400, "this model does not speak")
+        b = self.tts.render(messages=[{"role": "user", "content": plain(text)}], voice=voice, language=language, bos_token=self.bos).encode("utf8", "replace")
+        i, q, out = next(self.ids), queue.Queue(), []
+        self.live[i] = q
+        try:
+            self.send(b"speak %d %d %g %d %d\n" % (i, most, temperature, seed, len(b)) + b)
+            while True:
+                m = q.get(timeout=300)
+                if m["ev"] == "sound": out.append(bytes.fromhex(m["hex"]))
+                elif m["ev"] == "fatal": raise ApiError(500, "the engine failed while speaking", "engine_failed")
+                elif m["ev"] == "end":
+                    if m["reason"] in ("mute", "empty", "too_long"): raise ApiError(400, "this text cannot be said: " + m["reason"])
+                    return b"".join(out)
+        except (OSError, queue.Empty): raise ApiError(503, "the engine is busy")
+        finally: self.live.pop(i, None)
 
     def generate(self, prompt, p, images, gone, rec):
         """Yields the engine's events for one reply. gone(): has the client left? App.generate makes requests take turns."""
@@ -594,6 +619,11 @@ class Media:
         if not self.hears: self.need("audio")
         raw = omni.media(v, "input_audio")
         if self.check: return []
+        if self.hears and not self.guest:
+            pcm = omni.convert(raw, ["-ac", "1", "-ar", "16000", "-f", "f32le"])
+            if len(pcm) > 4 * 16000 * 320: raise ApiError(400, "a recording can be up to 320 seconds long here: /v1/audio/transcriptions takes longer ones")
+            self.images.append((hashlib.sha256(b"sound" + pcm).hexdigest()[:32], len(pcm) // 4, 0, pcm[:len(pcm) // 4 * 4]))
+            return [{"type": "audio"}]
         if self.hears:
             wav = omni.join([omni.convert(raw, ["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav"])])
             return [{"type": "input_audio", "input_audio": {"data": base64.b64encode(wav).decode(), "format": "wav"}}]
@@ -1037,9 +1067,16 @@ class Tape:
     def gone(self): return self.stopped or (self.heard < 1 and time.time() - self.left > self.AWAY)
 
 
+def helper_args(a):
+    """The omni model's options: a small context, and nothing kept, since every question to it stands alone."""
+    m = argparse.Namespace(**vars(a))
+    vars(m).update(name="omni-helper", model=a.omni, mmproj=a.omni_mmproj, takes=["image", "audio"], context=8192, kv="int8", batch=512, image_tokens=512, checkpoints=2, park_gib=0, keep_gib=0, mtp=None, loop=None, template=None, tokenizer=None, guest=None, igpu=False, open_think=False, kv_in_vram=0, vram_gib=0, no_think=True)
+    return m
+
+
 class App:
     def __init__(self, args, models):
-        self.tapes = {}
+        self.tapes, self.days = {}, {}
         shared["store"] = options.Store(pathlib.Path(args.keep_dir) / "model-options.json")
         self.args, self.engines, self.records, self.sensors = args, [Guest(m) if m.guest else Engine(m) for m in models], collections.deque(maxlen=100), Sensors()
         self.leaving = None  # "restart" or "shutdown", once asked for
@@ -1064,7 +1101,7 @@ class App:
             shared[key] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and low <= v <= high else None
         self.space = workspace.Workspace(args.workspace, pathlib.Path(args.keep_dir or HERE.parent / "cache") / "undo", args.skills) if args.workspace else None
         self.memory = memory.Memory(str(pathlib.Path(args.keep_dir) / "memory"), args.memory_kb) if args.memory else None
-        self.omni = omni.Omni(args.llama_server, args.omni, args.omni_mmproj, args.omni_device, free=self.sensors.free_gib, load_minutes=args.load_timeout) if args.omni else None
+        self.omni = omni.Omni(Engine(helper_args(args)), args.omni_device, self.sensors.free_gib, plain) if args.omni else None
         threading.Thread(target=self.sample, daemon=True).start()
 
     def pick(self, name):
@@ -1264,16 +1301,47 @@ class App:
             journal(e.name, "request ends:", " ".join(f"{k} {rec[k]}" for k in ("state", "prompt", "cached", "made") if k in rec))
             self.leave(me)
 
-    def remember(self, b, e, gone, rec):
-        """Lets a conversation that no longer fits go on: see memory.py. Changes b's messages; the requests of the client stay as they are."""
+    def room(self, b, e):
+        """How many tokens a prompt may have, so that a reply still fits."""
+        most = self.sampling(b, e)["max"]
+        return e.args.context - (min(most, max(2048, e.args.context // 8)) if most < e.args.context else max(2048, e.args.context // 8)) - 1024
+
+    AHEAD, CALM = 0.75, 3  # notes are written ahead from this share of the room on, when no request has come for so many seconds
+
+    def think_ahead(self, b, e, rec):
+        """After a reply: if the conversation will soon outgrow the context, the notes on its older half are written now, while nobody waits, and the
+        new, shorter prompt is read. A request that arrives meanwhile goes first, and then finds things as they were."""
+        if rec["prompt"] + rec.get("made", 0) < self.AHEAD * self.room(b, e): return
+
+        def work():
+            end = time.time() + self.CALM
+            while time.time() < end:
+                if self.waiting or self.leaving: return  # the next request sees to it
+                time.sleep(0.1)
+            try:
+                with self.line():
+                    gone, did, began = lambda: len(self.waiting) > 1 or bool(self.leaving), {}, time.time()
+                    if e.state != "ready": return
+                    for _ in self.remember(b, e, gone, did, self.AHEAD):
+                        if gone(): return journal(e.name, "memory: notes put off, a request came")
+                    if gone() or not did["memory"]["dropped"]: return
+                    text, _, _, images = self.prompt(b, e)
+                    for _ in e.generate(text, self.sampling(b, e) | {"max": 1, "cold": False}, images, gone, {}): pass
+                    journal(e.name, "memory: ready ahead of the next request after", round(time.time() - began, 1), "s")
+            except ApiError as x: journal(e.name, "memory: not ahead,", x.message)
+        threading.Thread(target=work, daemon=True).start()
+
+    def remember(self, b, e, gone, rec, ahead=None):
+        """Lets a conversation that no longer fits go on: see memory.py. Changes b's messages; the requests of the client stay as they are.
+        ahead: begin at this share of the room, not only when it is full."""
         p = self.sampling(b, e)
-        reply = min(p["max"], max(2048, e.args.context // 8)) if p["max"] < e.args.context else max(2048, e.args.context // 8)
-        room = e.args.context - reply - 1024
+        room = self.room(b, e)
+        goal = int(ahead * room) if ahead else room
 
         def size(messages):
             text, _, _, images = self.prompt(dict(b, messages=messages), e)
             most = len(text.encode("utf8", "replace")) + len(images) * e.args.image_tokens
-            return most if most <= room else len(images) * e.args.image_tokens + e.count(text)
+            return most if most <= goal else len(images) * e.args.image_tokens + e.count(text)
 
         def write(messages, question):
             """The model's own notes. The prompt starts as the last one did, so most of it is still in the engine's cache."""
@@ -1297,10 +1365,11 @@ class App:
                 if e.state != "ready": raise
                 journal(e.name, "memory: no notes,", x.message)
             rec["state"] = was
+            if gone(): yield  # half a note is none: the caller ends this here
             journal(e.name, "memory: notes in", round(time.time() - began, 1), "s, prompt", did.get("prompt"), "cached", did.get("cached"), "written", did.get("made", 0))
             return said.rsplit("</think>", 1)[-1]
 
-        b["messages"], rec["memory"] = yield from self.memory.prepare(b, size, write, room)
+        b["messages"], rec["memory"] = yield from self.memory.prepare(b, size, write, room, goal)
         if rec["memory"]["dropped"]: journal(e.name, "memory:", json.dumps(rec["memory"]))
 
     def bring(self, e, rec, asked):
@@ -1405,6 +1474,15 @@ class App:
         if not isinstance(s, list) or not all(isinstance(x, str) for x in s) or len(s) > 16: raise ApiError(400, "stop must be text, or up to 16 texts")
         return s
 
+    def began(self, told):
+        """When a conversation began, for templates that name the date at the top of the prompt: a new day must not make the engine read all of it again."""
+        first = next((i for i, m in enumerate(told) if m.get("role") == "user"), len(told) - 1)
+        key, now = hashlib.sha256(json.dumps(told[:first + 1], sort_keys=True, default=str).encode("utf8", "replace")).digest(), time.time()
+        for k in [k for k, (_, used) in list(self.days.items()) if now - used > 6 * 3600]: self.days.pop(k, None)
+        t = self.days[key][0] if key in self.days and any(m.get("role") == "assistant" for m in told) else datetime.datetime.now()
+        self.days[key] = t, now
+        return t
+
     def prompt(self, b, e, check=False):
         if e.template is None: raise e.down()
         tools = b.get("tools") or []
@@ -1421,6 +1499,7 @@ class App:
         if e.muse: more["bos_token"], more["reasoning_effort"] = "<|begin_of_text|>", "low" if not think else {"minimal": "low", "low": "low", "medium": "medium", "high": "high"}.get(str(b.get("reasoning_effort")), "xhigh")
         if e.mistral: more |= {"bos_token": "<s>", "eos_token": "</s>", "reasoning_effort": {"minimal": "low", "low": "low", "xhigh": "max", "max": "max"}.get(str(b.get("reasoning_effort")), "high") if think else "low"}
         if e.dsml: more["bos_token"] = "<\uff5cbegin\u2581of\u2581sentence\uff5c>"
+        if e.lfm: more["bos_token"] = e.bos
         see = Media(e, self.omni, check)
         if isinstance(e, Guest):  # llama-server has the template. It wants the arguments of tool calls as text
             told = clean_messages(b.get("messages"), see)
@@ -1428,7 +1507,10 @@ class App:
                 for c in m.get("tool_calls", ()): c["type"], c["function"]["arguments"] = "function", json.dumps(c["function"]["arguments"], ensure_ascii=False)
             if e.takes == {"audio"} and len(told) == 1 and isinstance(told[0]["content"], list) and [x["type"] for x in told[0]["content"]] == ["input_audio"]: told.insert(0, {"role": "system", "content": "Perform ASR."})  # LFM3-Audio: a recording and nothing else
             return {"messages": told, "stop": self.stops(b), "chat_template_kwargs": {"enable_thinking": bool(think)}} | ({"tools": tools} if tools else {}), bool(think), tools, []
-        try: text = e.template.render(messages=plain(clean_messages(b.get("messages"), see), e.mistral), tools=plain(tools, e.mistral) or None, add_generation_prompt=True, enable_thinking=bool(think), **more)
+        told = clean_messages(b.get("messages"), see)
+        if e.takes == {"audio"} and len(told) == 1 and isinstance(told[0]["content"], list) and [x["type"] for x in told[0]["content"]] == ["audio"]: told.insert(0, {"role": "system", "content": "Perform ASR."})  # LFM3-Audio: a recording and nothing else
+        day = self.began(told)
+        try: text = e.template.render(strftime_now=day.strftime, messages=plain(told, e.mistral), tools=plain(tools, e.mistral) or None, add_generation_prompt=True, enable_thinking=bool(think), **more)
         except jinja2.TemplateError as x: raise ApiError(400, f"the chat template rejected these messages: {x}")
         if e.tags == "": text = text.replace("<|image_pad|><|vision_end|>", "<|image_pad|><|vision_end|>\n")  # Ling's own processor does this
         if e.ink and not think and not tools: text += InkParser.OPEN  # it thinks even at effort 0, unless its text has already begun
@@ -1771,7 +1853,7 @@ class Handler(BaseHTTPRequestHandler):
             if e.mistral and not chat and not text.startswith("<s>"): text = "<s>" + text
             return {"prompt": text, "stop": stops} if guest and not chat else text, app.sampling(b, e), images
 
-        recall = None
+        recall, whole = None, b.get("messages")
         if chat and app.memory and not guest and not go and not aloud and b.get("memory") is not False and not needs_helper(b.get("messages"), e): text, recall = None, lambda: app.remember(b, e, self.gone, rec)
         if stream and b.get("resumable") is True and not self.relayed:
             for k in [k for k, t in list(app.tapes.items()) if t.done and time.time() - t.left > t.KEPT]: app.tapes.pop(k, None)
@@ -1811,6 +1893,7 @@ class Handler(BaseHTTPRequestHandler):
             timings = {"cache_n": cached, "prompt_n": read, "prompt_ms": m.get("read_ms"), "prompt_per_second": per(read, m.get("read_ms")), "predicted_n": made, "predicted_ms": m.get("write_ms"), "predicted_per_second": per(made - 1, m.get("write_ms")),
                        "first_token_ms": m.get("first_ms"), "draft_rounds": m.get("rounds", 0) if e.args.mtp or m.get("drafted") else 0, "draft_n_accepted": m.get("drafted", 0), "draft_size": e.args.draft if e.args.mtp else 0} | ({"image_n": len(images), "image_ms": m.get("see_ms")} if images else {}) | ({"memory": rec["memory"]} if rec.get("memory", {}).get("dropped") else {})
             rec.update(state="completed", finish=finish, timings=timings, made=made)
+            if recall: app.think_ahead(dict(b, messages=whole + [{"role": "assistant", "content": "".join(said["content"])} | ({"tool_calls": [{k: v for k, v in c.items() if k != "index"} for c in said["call"]]} if said["call"] else {})]), e, rec)
             sound = None
             if aloud and (words := omni.sayable("".join(said["content"]))):
                 try:
@@ -1871,7 +1954,7 @@ def read_models(a):
     try:
         listed = json.loads(pathlib.Path(a.models).read_text("utf8"))
         rows = listed["models"]
-        if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.llama_server, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision", "server")), h.get("device", "auto")
+        if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
     known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes"}
     out = []
@@ -1918,10 +2001,9 @@ def main():
     o("--skills", help="a folder of skills (name/SKILL.md), besides the ones in skills/ and in the workspace's .balrog/skills")
     o("--omni", help="GGUF of LFM3-Omni: describes images for models without a vision encoder, hears, speaks and watches videos")
     o("--omni-mmproj", help="its mmproj file")
-    o("--llama-server", help="llama.cpp's llama-server program, which runs the omni model")
-    o("--in-llama", dest="guest", metavar="LLAMA_SERVER", help="run the model in this llama-server program instead of balrog4arc's engine, for the small LFM3 models")
-    o("--takes", type=lambda s: s.split(","), default=None, help="with --in-llama: what the model understands besides text: image, audio or image,audio")
-    o("--omni-device", choices=("auto", "gpu", "igpu", "cpu"), default="auto", help="auto: on the graphics card if 4 GiB of VRAM are free when it is needed, otherwise on the graphics unit inside the processor, otherwise the CPU (default). gpu: always the card, loaded before the main model, which gets 3 GiB less. igpu: always the unit inside the processor")
+    o("--in-llama", dest="guest", metavar="LLAMA_SERVER", help="run the model in this llama-server program of llama.cpp instead of balrog4arc's engine, for a model that has no module here")
+    o("--takes", type=lambda s: s.split(","), default=None, help="what the model understands besides text, if not what --mmproj suggests: image, audio or image,audio")
+    o("--omni-device", choices=("auto", "gpu", "igpu"), default="auto", help="auto: on the graphics card if 5 GiB of VRAM are free when it is needed, otherwise on the graphics unit inside the processor (default). gpu: always the card, loaded before the main model, which gets 4 GiB less. igpu: always the unit inside the processor")
     o("--batch", type=int, default=1024, help="tokens per pass when reading (default 1024)")
     o("--kv", default="int8", help="cache format (default int8)")
     o("--kv-in-vram", type=int, default=0, help="tokens of cache to keep in VRAM (default: all)")
@@ -1974,8 +2056,8 @@ def main():
             if k in c: del c[c.index(k):c.index(k) + 2]
         print(f"tuning {e.name}: this takes some minutes, best with nothing else running", flush=True)
         sys.exit(subprocess.call(c, env=e.environment()))
-    if a.omni and (lost := [f for f in (a.omni, a.omni_mmproj, a.llama_server) if not f or not pathlib.Path(f).is_file()]):
-        print(f"no omni model: cannot find {lost[0] or 'one of its three files'}", file=sys.stderr, flush=True)
+    if a.omni and (lost := [f for f in (a.omni, a.omni_mmproj) if not f or not pathlib.Path(f).is_file()]):
+        print(f"no omni model: cannot find {lost[0] or 'one of its two files'}", file=sys.stderr, flush=True)
         a.omni = None
     back = ROOT / "cache" / f"restart-{a.port}.json"  # left by a server that restarts: which model it ran last, and since when conversations were saved
     try: again = json.loads(back.read_text("utf8"))

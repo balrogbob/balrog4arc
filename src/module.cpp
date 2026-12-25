@@ -19,7 +19,13 @@ static B4aEngine* open(const char* gguf, const B4aOptions* o, char* err, int n, 
     if (refused) *refused = 0;
     try {
         sycl::device dev; bool found = false;
-#ifdef B4A_XE  // for the graphics unit inside a processor, which has no XMX
+#ifdef B4A_ANY  // for the card or the graphics unit inside the processor: B4A_DEVICE says which, or else the card if there is room
+        const char* wish = std::getenv("B4A_DEVICE"); const std::string on = wish ? wish : "auto"; if (on != "auto" && on != "arc" && on != "xe") throw std::runtime_error("B4A_DEVICE must be auto, arc or xe");
+        for (const bool card : {true, false}) for (auto& p : sycl::platform::get_platforms()) if (p.get_backend() == sycl::backend::ext_oneapi_level_zero) for (auto& d : p.get_devices()) {
+            if (found || !d.is_gpu() || d.has(sycl::aspect::ext_intel_matrix) != card || on == (card ? "xe" : "arc")) continue;
+            if (card && on == "auto" && free_vram(sycl::queue(d)) < Gguf(gguf).file_size + 3 * GiB) continue; dev = d; found = true; }
+        if (!found) throw std::runtime_error("no Intel graphics unit with room for this model found");
+#elif defined(B4A_XE)  // for the graphics unit inside a processor, which has no XMX
         for (auto& p : sycl::platform::get_platforms()) if (p.get_backend() == sycl::backend::ext_oneapi_level_zero) for (auto& d : p.get_devices()) if (!found && d.is_gpu() && !d.has(sycl::aspect::ext_intel_matrix)) { dev = d; found = true; }
         if (!found) throw std::runtime_error("no Intel graphics unit inside the processor found; it may be disabled in the BIOS or have no driver");
 #else
@@ -75,6 +81,8 @@ extern "C" B4A_EXPORT int b4a_hint(B4aEngine* e, const int* g, int n) { int r = 
 // asked: says whether the request at work was cancelled. Engines whose batches can be slow ask it between layers; read(), eval() or feed() then fail with
 // the message "cancelled", and the caller must go back to a checkpoint or reset.
 extern "C" B4A_EXPORT void b4a_cancel(bool (*asked)()) { cancel_asked = asked; }
+// Only small models that speak have it: feeds a token, or if row is given that row in its place, and gives the state after the last norm. 0 = ok, 1 = failed, 2 = this engine cannot.
+extern "C" B4A_EXPORT int b4a_state(B4aEngine* e, int token, const float* row, float* out, char* err, int en) { int able = 0; const int r = guard(err, en, [&] { [&](auto& x) { if constexpr (requires { x.state(token, row, out); }) { able = 1; x.state(token, row, out); } }(*e->e); }); return able ? r : 2; }
 // How the experts that are not in VRAM are shared out, for tune.hpp. 0: this model has no such choice.
 extern "C" B4A_EXPORT int b4a_tune(B4aEngine* e, int split, int moves) { int r = 0; guard(nullptr, 0, [&] { [&](auto& x) { if constexpr (requires { x.tune(split, moves); }) r = x.tune(split, moves); }(*e->e); }); return r; }
 extern "C" B4A_EXPORT const B4aModule* b4a_module(void) { static const B4aModule m = {info, open, eval, reset, seek, draft, session, save, trace, stats, close, read, propose, accept, mark, bytes, rewind_to, unmark, status, pack, unpack, feed}; return &m; }

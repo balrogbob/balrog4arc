@@ -14,3 +14,8 @@ Mistral and Inkling answered four short questions (a sum, planets, a function, t
     Read while its experts were still being loaded, and without those that do not fit in memory, like Ling.
   Hy4 Flash, tq4     65,536   13,010      142         20 of 20    5.6           4.4         32,768 in 16-bit
     Without the experts that do not fit in memory; everything else was loaded.
+
+  Hy4 Flash, tq3     98,304   13,010       49         20 of 20    4.1          10.3         32,768 in 16-bit (tq3: Hy4 only)
+    2026-12-25. Without the experts that do not fit in memory. The prose speed was a lucky stretch: 224 of its 300 tokens came from drafts.
+  Inkling 2 Mini    131,072   61,571      512         20 of 20   44.3          19.2         now with its image encoder loaded, 2.7 GiB left free
+    2026-12-25. A table of numbers, a follow-up question on it, a large chart and two pictures in one question were all answered rightly.

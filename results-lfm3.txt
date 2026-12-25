@@ -1,0 +1,33 @@
+LFM3 Omni, Audio and VL (2B) in balrog4arc's own engine, 2026-12-24
+Arc A770M 16 GB, and the Iris Xe of an i7-12700H. CPU power cap 50 W. The kernels use no XMX, so the same files run on both.
+
+Language model against llama.cpp's scores, 2 x 1,024 tokens
+                                 mean KL    same top token   perplexity llama.cpp / ours
+  Omni (Q6_K), Arc and Xe        0.0014     97.75%           22.94 / 23.01
+  Audio (Q4_K_M), Arc and Xe     0.0010     97.46%           19.31 / 19.31
+  Arc: writing 71 tok/s. Xe: writing 21.5 tok/s, reading 525 tok/s.
+
+Pictures, sound and speech against llama.cpp on the CPU, both with 32-bit weights as the reference (the same on Arc and Xe)
+                                                 relative error   lowest cosine   Arc       Xe
+  Omni, picture, 300 rows                        0.40%            0.99978         75 ms     560 ms
+  Omni, picture, 768 rows                        0.15%            0.99986         298 ms    2.5 s
+  VL, picture, 300 rows                          0.22%            0.99988         81 ms     -
+  VL, picture, 768 rows                          0.13%            0.99933         305 ms    -
+  recording, 16 s                                0.017%           1.00000         20 ms     60 ms
+  recording, 25 s                                0.025%           1.00000         26 ms     95 ms
+  speech codes, 24 frames, the same dice         24 of 24 the same
+  sound from the codes                           0.000%           1.00000         3.4 ms    4.2 ms for 80 ms of sound
+  With the 16-bit weights as they come, llama.cpp itself is 1 to 2% away from this, because it rounds its activations too.
+
+Through the server, on the Xe
+  A sentence of 6 s said aloud and written down again: every word the same.
+  Recordings: 95 s in 9.1 s, 302 s in 28.1 s, written down to the end. The long one had at least one word missing near its end; the rest was not compared word for word.
+  A picture asked about twice: 359 of 376 tokens came from the cache. Tool calls, two pictures, picture and recording together: right.
+  API checks (serve/test_api.py): four checks failed: thinking kept apart (it used up its 1,500 tokens), stop text,
+  plain completion, and the answers to five requests at once. These judge what the model says; the others passed.
+
+Bug found on the way: guesses taken from the conversation's own text could run into the rows of a picture ("At 3 s:" before a picture, then again in the reply).
+  The engine then stopped with "token ... is outside the vocabulary". Guesses now end there. It concerned every model that sees pictures and drafts this way.
+
+Seen, and the model's own: "Say hello to Ingrid in one short sentence" is repeated instead of followed (llama.cpp: worse). "Write one short sentence that greets Ingrid" works.
+Not built: speech and text mixed in one reply of the model itself. Not measured: the VL's and Audio's quality beyond these checks.

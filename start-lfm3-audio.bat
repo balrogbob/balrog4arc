@@ -1,6 +1,6 @@
 @echo off
-rem LFM3-Audio-2B in llama.cpp's llama-server (LLAMA_SERVER, b13368 or newer), behind this server's chat page and API.
-rem   It understands text and recordings. A recording sent alone is written down.
+rem LFM3-Audio-2B (Q4_K_M) in our own engine: on the graphics card if 5 GB of its memory are free, otherwise on the unit inside the processor (--igpu: always there)
+rem   It writes down recordings and answers text.
 rem The model paths come from local-paths.bat. Extra options can follow, for example: start-lfm3-audio.bat --port 9000 --no-open
 setlocal
 if not exist "%~dp0local-paths.bat" (
@@ -9,5 +9,5 @@ if not exist "%~dp0local-paths.bat" (
   exit /b 1
 )
 call "%~dp0local-paths.bat"
-python "%~dp0serve\server.py" "%LFM_AUDIO%" --in-llama "%LLAMA_SERVER%" --mmproj "%LFM_AUDIO_ENCODER%" --takes audio -c 32768 --open %*
+python "%~dp0serve\server.py" "%LFM_AUDIO%" --mmproj "%LFM_AUDIO_ENCODER%" --takes audio -c 32768 --batch 512 --park-gib 1 --no-think --open %*
 if errorlevel 1 pause
