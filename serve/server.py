@@ -2139,7 +2139,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif m["ev"] == "step" and stream: self.event({"type": "music.progress", "part": m["part"], "at": m["at"], "of": m["of"]})
                 elif m["ev"] == "song":
                     t = {k: m[k] for k in ("plan_s", "prompt_s", "steps_s", "decode_s")}
-                    info = {"seed": r["seed"], "duration": m["seconds"], "bpm": m["bpm"] or None, "key": m["key"] or None, "time_signature": m["beats"] or None, "language": m["language"] or None, "caption": m["caption"], "timings": t}
+                    info = {"seed": r["seed"], "duration": m["seconds"], "bpm": m["bpm"] or None, "key": m["key"] or None, "time_signature": m["beats"] or None, "language": m["language"] if m["language"] != "unknown" else None, "caption": m["caption"], "timings": t}
                     song = {"id": rid, "info": info, "wav": music.wav(m["pcm"], m["rate"])}
                     app.keep_song(song)
                     rec["output"] = json.dumps(info, ensure_ascii=False, indent=1)
@@ -2372,7 +2372,7 @@ def main():
     o("--music-encoder", metavar="PATH", help="the model is ACE-Step 1.5 (its folder), which makes songs: the folder of its text encoder, Qwen3-Embedding-0.6B")
     o("--music-vae", metavar="PATH", help="with --music-encoder: the folder of its sound decoder")
     o("--music-planner", metavar="PATH", help="with --music-encoder: the folder of its song planner with 1.7B, which chooses tempo and key and sketches the song")
-    o("--music-device", choices=("arc",), help="what makes the songs: the graphics card (default)")
+    o("--music-device", choices=("arc", "xe", "cpu"), help="what makes the songs: the graphics card (default), the Iris Xe graphics unit or the processor")
     o("--omni", help="GGUF of LFM3-Omni: describes images for models without a vision encoder, hears, speaks and watches videos")
     o("--omni-mmproj", help="its mmproj file")
     o("--in-llama", dest="guest", metavar="LLAMA_SERVER", help="run the model in this llama-server program of llama.cpp instead of balrog4arc's engine, for a model that has no module here")

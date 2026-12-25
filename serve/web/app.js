@@ -556,7 +556,7 @@ const imageStudio = Studio("i", "/api/image-model", "paints", {
   devices: { arc: "Fastest. The chat model leaves the card while pictures are made.", xe: "Much slower. The chat model can stay on the card; about 13 GB of system RAM are used.", cpu: "Slowest, up to 1024 × 1024. The chat model can stay on the card; about 13 GB of system RAM are used." } });
 const audioStudio = Studio("u", "/api/audio-model", "sings", {
   files: "Each is a folder of ACE-Step 1.5, or the .safetensors file in it. Without the planner, songs are made sooner, but you choose tempo and key.", empty: "Not set up yet: name the folders below, then the Audio tab can make songs.", asleep: "Not loaded. It loads by itself when a song is asked for.",
-  devices: { arc: "The chat model leaves the card while a song is made." } });
+  devices: { arc: "Fastest. The chat model leaves the card while a song is made.", xe: "Much slower. The chat model can stay on the card; about 10 GB of system RAM are used.", cpu: "Slowest. The chat model can stay on the card; about 10 GB of system RAM are used." } });
 
 // ---------------------------------------------------------------- pictures
 let paint = null, drawing = null;

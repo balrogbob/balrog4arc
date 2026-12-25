@@ -130,14 +130,14 @@
       <form class="ask-picture" id="m-form">
         <label>What the music sounds like<textarea id="m-prompt" rows="3" maxlength="4000" placeholder="Upbeat indie pop with bright guitars, driving drums and a warm female voice"></textarea></label>
         <label class="check"><input type="checkbox" id="m-quiet"> Instrumental, without a voice</label>
-        <label id="m-lyrics-box">Lyrics<textarea id="m-lyrics" rows="9" maxlength="8000" placeholder="[Verse]&#10;First line&#10;Second line&#10;&#10;[Chorus]&#10;…"></textarea></label>
-        <div class="row">
+        <label id="m-lyrics-box">Lyrics<textarea id="m-lyrics" rows="7" maxlength="8000" placeholder="[Verse]&#10;First line&#10;Second line&#10;&#10;[Chorus]&#10;…"></textarea></label>
+        <div class="fields">
           <label>Length, seconds<input id="m-seconds" type="number" min="10" max="600" step="1" placeholder="Automatic"></label>
           <label>Beats per minute<input id="m-bpm" type="number" min="30" max="300" step="1" placeholder="Automatic"></label>
         </div>
-        <div class="row">
+        <div class="fields">
           <label>Key<select class="btn" id="m-key"></select></label>
-          <label>Beats to the bar<select class="btn" id="m-beats"></select></label>
+          <label>Beats per bar<select class="btn" id="m-beats"></select></label>
           <label>Language<select class="btn" id="m-language"></select></label>
         </div>
         <label class="check" id="m-plan-box"><input type="checkbox" id="m-plan" checked> Plan the song first</label>

@@ -396,6 +396,27 @@ Measurements: [results-moss-a770m.txt](results-moss-a770m.txt).
 
 At 1024 x 1024 the Xe takes 17 s per step. The processor makes at most that size.
 
+### Make songs
+
+[ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) makes songs, with or without singing, from a description and lyrics. It runs in this engine, in 16 bits through the card's XMX units. Build it once with `build.bat music`, then name its folders on the page, under **Audio model**, or in `local-paths.bat` for `start-ace-step.bat`. The page then has an **Audio** tab. In `start-all-models.bat` it takes turns with the chat models.
+
+| Song on the A770M | With the song planner | Without |
+|---|---|---|
+| 1 minute | 12 s | 1.9 s |
+| 3 minutes | 26 s | 4.5 s |
+| 10 minutes | 75 s | 15 s |
+
+- **Describe it:** style, instruments, mood and voice in your own words, and the lyrics with marks such as `[Verse]` and `[Chorus]`. Without lyrics it is an instrumental.
+- **If you like, set** the length (10 seconds to 10 minutes), tempo, key, beats per bar, the language of the lyrics and the seed. The same settings and seed give the same song again on the same device.
+- **The song planner** is a language model of its own (1.7 billion parameters). It chooses what you left open, may add to your description, and sketches the melody before the music model fills it in. Switch it off for speed.
+- **Listen and keep:** every song gets a card with a player, its settings and a download. The server keeps the last six songs in memory until it stops, and no files.
+- **Files:** four folders of ACE-Step 1.5: `acestep-v15-turbo`, `Qwen3-Embedding-0.6B`, `vae` and, for the planner, `acestep-5Hz-lm-1.7B`. These paths can only be changed in a browser on the computer itself.
+- **Memory:** 9.6 GiB of VRAM at most, with the planner and 10 minutes of music. Loading takes about 30 s.
+- **API:** `/v1/audio/music` with `prompt`, `lyrics`, `duration`, `bpm`, `key`, `time_signature` (2, 3, 4 or 6), `language`, `seed`, `planner`, `enhance` (whether the planner may add to the description) and `response_format`: `wav`, `b64_json`, or `mp3`, `flac` and `opus` with ffmpeg installed. With `stream` it reports its progress and ends with the song's address.
+- **Not yet:** the base model, the 4B planner, covers, changing a part of a song, reference recordings and LoRAs.
+
+Measurements: [results-ace-step-a770m.txt](results-ace-step-a770m.txt).
+
 ### Hearing, speaking, video, and images for models without vision
 
 A small second model, LFM3-Omni-2B, gives these to every model. It runs in this engine, as a process of its own. Put its two paths (`OMNI`, `OMNI_VISION`) in `local-paths.bat`, build it once (`build_module.bat lfm3-2b` and `build_vision.bat`), and have `ffmpeg` in the PATH.
@@ -978,6 +999,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - [ds4](https://github.com/antirez/ds4) by antirez, its [fork](https://github.com/iamwavecut/ds4) by iamwavecut (both MIT), and the model code of [DeepSeek-V4-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash) by deepseek-ai (MIT): references for DeepSeek V4 Flash.
 - [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) by OpenMOSS (Apache-2.0): the model code the forward pass follows. Its text encoder follows Hugging Face transformers (Apache-2.0), its decoder is FLUX.2's by Black Forest Labs, and the er_sde sampler comes from [ER-SDE](https://arxiv.org/abs/2309.06169). The chat model's instructions for prompts follow its prompt guide.
 - [MOSS AnyPaint](https://huggingface.co/yijunwang2/moss-anypaint) by yijunwang2 and RealRebelAI, after [krea2-anypaint](https://github.com/alexw5702-afk/krea2-anypaint) by alexw5702-afk (code MIT, LoRA Apache-2.0): how marked places are filled so that they fit the rest.
+- [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) by the ACE-Step team (code and models MIT): the model code, prompts and planner rules the songs follow. Its sound decoder has the Oobleck design by Stability AI, as Hugging Face diffusers describes it (Apache-2.0). Its text reader is Qwen3-Embedding-0.6B by Alibaba's Qwen team.
 - PrismML: the ternary formats, and the build that produced Bonsai's reference outputs.
 - [Outfit](https://github.com/Outfitio/Outfit-Fonts) (SIL Open Font License 1.1): the font of the web page.
 

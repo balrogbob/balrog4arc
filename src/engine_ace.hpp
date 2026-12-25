@@ -8,15 +8,14 @@
 #include <memory>
 #include "carry_ace.hpp"
 #include "engine_moss.hpp"
+#include "host_ace.hpp"
 #include "kernels_ace.hpp"
 
 namespace b4a::ace {
-constexpr int CH = 64, WIDE = 2048, DEEP = 6144, LAYERS = 24;
 inline int pad(int n) { return (n + PAD - 1) / PAD * PAD; }
 struct Big { void* w = nullptr; float* s = nullptr; int N = 0, K = 0; };  // s: the rows' scales, which only int8 has
 struct Fp16 { half* w = nullptr; float* b = nullptr; int N = 0, K = 0; };
 
-inline std::vector<float> checked(const SafeTensors& f, const std::string& n, size_t size) { auto v = f.floats(n); if (v.size() != size) throw std::runtime_error(n + " has an unexpected size"); return v; }
 // Several matrices with the same input as one, in fp16 or with each row turned and rounded. pairs: hidden rows, then as many gates.
 inline Big big_matrix(Memory& mem, const SafeTensors& f, const std::vector<std::pair<std::string, size_t>>& parts, size_t K, bool wide, bool pairs = false) {
     if (wide) { std::vector<float> w; for (auto& [name, rows] : parts) { const auto v = checked(f, name + ".weight", rows * K); w.insert(w.end(), v.begin(), v.end()); } const size_t R = (w.size() / K + 255) / 256 * 256; w.resize(R * K, 0.0f); return {mem.put<half>(pack_half(w.data(), R, K, pairs)), nullptr, int(R), int(K)}; }
@@ -29,11 +28,6 @@ inline Big big_matrix(Memory& mem, const SafeTensors& f, const std::vector<std::
 }
 inline Fp16 half_matrix(Memory& mem, const std::vector<float>& w, const std::vector<float>& bias, size_t N, size_t K) { if (w.size() != N * K) throw std::runtime_error("a matrix has an unexpected size"); return {mem.put<half>(pack_half(w.data(), N, K, false)), bias.empty() ? nullptr : mem.put<float>(bias), int(N), int(K)}; }
 inline Fp16 half_matrix(Memory& mem, const SafeTensors& f, const std::string& n, size_t N, size_t K, bool bias = true) { return half_matrix(mem, checked(f, n + ".weight", N * K), bias ? checked(f, n + ".bias", N) : std::vector<float>{}, N, K); }
-// The positions' angles, [token][cos of 64, sin of 64]. wrap: the count starts again after so many tokens.
-inline std::vector<float> rope(int T, int wrap = 1 << 30, int first = 0) {
-    std::vector<float> r(size_t(T) * HD); double f[64]; for (int i = 0; i < 64; i++) f[i] = std::pow(1e6, -i / 64.0);
-    for (int t = 0; t < T; t++) for (int i = 0; i < 64; i++) { const double a = (first + t) % wrap * f[i]; r[size_t(t) * HD + i] = float(std::cos(a)); r[size_t(t) * HD + 64 + i] = float(std::sin(a)); } return r;
-}
 struct Heads { float *q = nullptr, *k = nullptr; };
 inline Heads head_norms(Memory& mem, const SafeTensors& f, const std::string& p) { auto a = checked(f, p + "q_norm.weight", HD), b = checked(f, p + "k_norm.weight", HD); for (auto& v : a) v *= 0.08838834764831845f; return {mem.put<float>(a), mem.put<float>(b)}; }
 
@@ -76,48 +70,43 @@ private:
 // Qwen3-Embedding-0.6B: one row of 1024 per token of a text. The lyrics take only its table of words.
 class Reader {
 public:
-    Reader(sycl::queue& q, const std::string& path) : mem_(q), f_(path) { f_.prefix = f_.find("embed_tokens.weight") ? "" : "model."; auto* t = f_.find("embed_tokens.weight"); if (!t || t->dims.size() != 2 || t->dims[1] != 1024 || !f_.find("layers.27.mlp.up_proj.weight")) throw std::runtime_error(path + " is not Qwen3-Embedding-0.6B"); vocab_ = int(t->dims[0]); type_ = t->type; if (type_ != "BF16" && type_ != "F16") throw std::runtime_error(path + " is neither bf16 nor fp16"); stack_ = std::make_unique<Stack<1024, 3072>>(mem_, f_, "", 28, true); }
+    Reader(sycl::queue& q, const std::string& path) : mem_(q), f_(path), table_(f_, path, 1024, 28) { stack_ = std::make_unique<Stack<1024, 3072>>(mem_, f_, "", 28, true); }
     size_t vram() const { return mem_.used; }
-    std::vector<float> words(const std::vector<int>& ids) const { std::vector<float> o(ids.size() * 1024); std::vector<uint16_t> h(1024); auto& t = f_.at("embed_tokens.weight");
-        for (size_t i = 0; i < ids.size(); i++) { if (ids[i] < 0 || ids[i] >= vocab_) throw std::runtime_error("a token beyond the vocabulary"); f_.read(t, h.data(), uint64_t(ids[i]) * 2048, 2048); for (int k = 0; k < 1024; k++) { const uint32_t u = uint32_t(h[k]) << 16; if (type_ == "BF16") std::memcpy(&o[i * 1024 + k], &u, 4); else o[i * 1024 + k] = half_value(h[k]); } } return o; }
+    std::vector<float> words(const std::vector<int>& ids) const { return table_.rows(ids); }
     std::vector<float> run(Room& R, const std::vector<int>& ids) const { const int n = int(ids.size()), T = pad(n); if (n < 1 || T > R.most) throw std::runtime_error("the description is empty or too long"); auto x = words(ids); x.resize(size_t(T) * 1024, 0.0f); R.way.up(x.data(), R.x, x.size() * 4);
         Memory m(R.q); stack_->run(R, n, R.way.put<float>(m, rope(T)), See::Past, See::Past); stack_->finish(R, T, R.y); return R.read(R.y, size_t(n) * 1024); }
 private:
-    Memory mem_; SafeTensors f_; int vocab_; std::string type_; std::unique_ptr<Stack<1024, 3072>> stack_;
+    Memory mem_; SafeTensors f_; Table table_; std::unique_ptr<Stack<1024, 3072>> stack_;
 };
 
 // What a song is made from: the condition's keys and values for every layer of the large model.
 struct Song { int n = 0; std::unique_ptr<Memory> mem; std::vector<half*> k; std::vector<bf16*> v; };
 
 class Engine {
-    struct Layer { std::vector<float> n1, n2, table; float* nc; Big qkv, o, cq, ckv, co, up, down; Heads h, ch; };
+    struct Layer { float* nc; Big qkv, o, cq, ckv, co, up, down; Heads h, ch; };
 public:
-    Engine(sycl::queue& q, const std::string& path) : q_(q), mem_(q), way_(q), f_(path) {
-        if (!f_.find("decoder.layers.23.mlp.up_proj.weight") || f_.find("decoder.layers.24.mlp.up_proj.weight") || f_.at("decoder.proj_in.1.weight").dims != std::vector<uint64_t>{WIDE, 192, 2}) throw std::runtime_error(path + " is not an ACE-Step 1.5 music model");
-        for (int i = 0; i < LAYERS; i++) { const std::string p = "decoder.layers." + std::to_string(i) + ".", a = p + "self_attn.", c = p + "cross_attn."; Layer l; l.n1 = checked(f_, p + "self_attn_norm.weight", WIDE); l.n2 = checked(f_, p + "mlp_norm.weight", WIDE); l.table = checked(f_, p + "scale_shift_table", 6 * WIDE); l.nc = mem_.put<float>(checked(f_, p + "cross_attn_norm.weight", WIDE));
+    Engine(sycl::queue& q, const std::string& path) : q_(q), mem_(q), way_(q), f_(path), clock_(f_, path), codebook_(f_) {
+        for (int i = 0; i < LAYERS; i++) { const std::string p = "decoder.layers." + std::to_string(i) + ".", a = p + "self_attn.", c = p + "cross_attn."; Layer l; l.nc = mem_.put<float>(checked(f_, p + "cross_attn_norm.weight", WIDE));
             l.qkv = big_matrix(mem_, f_, {{a + "q_proj", QW}, {a + "k_proj", VW}, {a + "v_proj", VW}}, WIDE, true); l.o = big_matrix(mem_, f_, {{a + "o_proj", WIDE}}, QW, true); l.cq = big_matrix(mem_, f_, {{c + "q_proj", QW}}, WIDE, true); l.ckv = big_matrix(mem_, f_, {{c + "k_proj", VW}, {c + "v_proj", VW}}, WIDE, true); l.co = big_matrix(mem_, f_, {{c + "o_proj", WIDE}}, QW, true);
             l.up = big_matrix(mem_, f_, {{p + "mlp.up_proj", DEEP}, {p + "mlp.gate_proj", DEEP}}, WIDE, true, true); l.down = big_matrix(mem_, f_, {{p + "mlp.down_proj", WIDE}}, DEEP, true); l.h = head_norms(mem_, f_, a); l.ch = head_norms(mem_, f_, c); layers_.push_back(std::move(l)); }
-        // The way in is a matrix over two rows at once, the way out one that makes two.
-        { auto w = checked(f_, "decoder.proj_in.1.weight", size_t(WIDE) * 384); std::vector<float> m(w.size()); for (size_t n = 0; n < WIDE; n++) for (size_t c = 0; c < 192; c++) for (size_t j = 0; j < 2; j++) m[n * 384 + j * 192 + c] = w[(n * 192 + c) * 2 + j]; in_ = half_matrix(mem_, m, checked(f_, "decoder.proj_in.1.bias", WIDE), WIDE, 384); }
-        { auto w = checked(f_, "decoder.proj_out.1.weight", size_t(WIDE) * 128), b = checked(f_, "decoder.proj_out.1.bias", CH); std::vector<float> m(w.size()); for (size_t k = 0; k < WIDE; k++) for (size_t c = 0; c < CH; c++) for (size_t j = 0; j < 2; j++) m[(j * CH + c) * WIDE + k] = w[(k * CH + c) * 2 + j]; b.insert(b.end(), b.begin(), b.begin() + CH); out_ = half_matrix(mem_, m, b, 128, WIDE); }
-        cond_ = half_matrix(mem_, f_, "decoder.condition_embedder", WIDE, WIDE); out_norm_ = checked(f_, "decoder.norm_out.weight", WIDE); out_table_ = checked(f_, "decoder.scale_shift_table", 2 * WIDE);
+        in_ = half_matrix(mem_, way_in(f_), checked(f_, "decoder.proj_in.1.bias", WIDE), WIDE, 384); { std::vector<float> b; const auto m = way_out(f_, b); out_ = half_matrix(mem_, m, b, 128, WIDE); }
+        cond_ = half_matrix(mem_, f_, "decoder.condition_embedder", WIDE, WIDE);
         text_ = half_matrix(mem_, f_, "encoder.text_projector", WIDE, 1024, false); lyric_ = half_matrix(mem_, f_, "encoder.lyric_encoder.embed_tokens", WIDE, 1024); timbre_ = half_matrix(mem_, f_, "encoder.timbre_encoder.embed_tokens", WIDE, CH);
         lyrics_ = std::make_unique<Wide>(mem_, f_, "encoder.lyric_encoder.", 8, true); timbres_ = std::make_unique<Wide>(mem_, f_, "encoder.timbre_encoder.", 4, true);
-        code_in_ = half_matrix(mem_, f_, "detokenizer.embed_tokens", WIDE, WIDE); code_out_ = half_matrix(mem_, f_, "detokenizer.proj_out", CH, WIDE); codes_ = std::make_unique<Wide>(mem_, f_, "detokenizer.", 2, true); fives_ = checked(f_, "detokenizer.special_tokens", 5 * WIDE); fsq_ = checked(f_, "tokenizer.quantizer.project_out.weight", size_t(WIDE) * 6); fsq_bias_ = checked(f_, "tokenizer.quantizer.project_out.bias", WIDE);
+        code_in_ = half_matrix(mem_, f_, "detokenizer.embed_tokens", WIDE, WIDE); code_out_ = half_matrix(mem_, f_, "detokenizer.proj_out", CH, WIDE); codes_ = std::make_unique<Wide>(mem_, f_, "detokenizer.", 2, true); fives_ = checked(f_, "detokenizer.special_tokens", 5 * WIDE);
         q_.wait_and_throw();
     }
     size_t vram() const { return mem_.used; }
+    void spell(int code, float* to) const { codebook_.spell(code, to); }
     // The planner's codes as rows of music, five for each, [5 n][64].
     std::vector<float> decode(Room& R, const std::vector<int>& codes) const {
         std::vector<float> out; const int most = R.most / 5 / 128 * 128;
-        for (size_t at = 0; at < codes.size(); at += most) { const int n = int(std::min<size_t>(most, codes.size() - at)), T = pad(5 * n); std::vector<float> x(size_t(pad(n)) * WIDE, 0.0f); for (int i = 0; i < n; i++) spell(codes[at + i], &x[size_t(i) * WIDE]);
+        for (size_t at = 0; at < codes.size(); at += most) { const int n = int(std::min<size_t>(most, codes.size() - at)), T = pad(5 * n); std::vector<float> x(size_t(pad(n)) * WIDE, 0.0f); for (int i = 0; i < n; i++) codebook_.spell(codes[at + i], &x[size_t(i) * WIDE]);
             R.rows(x.data(), n, pad(n), WIDE, R.a); dense<Out::Float>(q_, code_in_.w, code_in_.b, R.a, WIDE, WIDE, pad(n), R.x); std::vector<float> y(size_t(n) * WIDE), z(size_t(T) * WIDE, 0.0f); R.way.down(R.x, y.data(), y.size() * 4);
             for (int i = 0; i < n; i++) for (int j = 0; j < 5; j++) for (int k = 0; k < WIDE; k++) z[(size_t(i) * 5 + j) * WIDE + k] = y[size_t(i) * WIDE + k] + fives_[j * WIDE + k];
             R.way.up(z.data(), R.x, z.size() * 4); Memory m(q_); codes_->run(R, 5 * n, R.way.put<float>(m, rope(T, 5)), See::Five, See::Five); codes_->finish(R, T, R.a); dense<Out::Half>(q_, code_out_.w, code_out_.b, R.a, WIDE, CH, T, R.y); auto o = R.read(R.y, size_t(5 * n) * CH); out.insert(out.end(), o.begin(), o.end()); }
         return out;
     }
-    // One code as the quantizer's six numbers (8, 8, 8, 5, 5 and 5 levels from -1 to 1) and through its matrix.
-    void spell(int code, float* to) const { if (code < 0 || code >= 64000) throw std::runtime_error("a code beyond 64000"); constexpr int L[6] = {8, 8, 8, 5, 5, 5}; float v[6]; for (int i = 0; i < 6; i++) { v[i] = float(code % L[i]) * 2 / float(L[i] - 1) - 1; code /= L[i]; } for (int k = 0; k < WIDE; k++) { float s = fsq_bias_[k]; for (int i = 0; i < 6; i++) s += fsq_[size_t(k) * 6 + i] * v[i]; to[k] = s; } }
     // The condition's rows, [n][2048]: lyrics, one row for the timbre of a recording of 30 seconds (750 rows of 64), and the description.
     std::vector<float> condition(Room& R, const std::vector<float>& text, const std::vector<float>& lyric, const std::vector<float>& recording) const {
         auto part = [&](const Fp16& in, const Wide& s, const std::vector<float>& v, int K, int keep) { const int n = int(v.size() / K), T = pad(n); if (T > R.most) throw std::runtime_error("the lyrics are too long"); R.rows(v.data(), n, T, K, R.a); dense<Out::Float>(q_, in.w, in.b, R.a, K, WIDE, T, R.x); Memory m(q_); s.run(R, n, R.way.put<float>(m, rope(T)), See::Near, See::All); s.finish(R, T, R.a); return R.read(R.a, size_t(keep ? keep : n) * WIDE); };
@@ -128,19 +117,12 @@ public:
         for (auto& l : layers_) { multiply<WIDE, Tail::Store>(R, l.ckv, T, R.y); s.k.push_back(s.mem->dev<half>(size_t(T) * VW)); s.v.push_back(s.mem->dev<bf16>(size_t(T) * VW)); keys(q_, R.y, 2 * VW, l.ch.k, nullptr, T, T, s.k.back(), s.v.back()); }
         q_.wait_and_throw(); return s;
     }
-    // The shifts, scales and gates for the times (0 .. 1) of all steps to come, [step][layer][6 rows], then the two of the way out.
-    void times(const std::vector<float>& t) {
-        const auto a = embed("decoder.time_embed", t), b = embed("decoder.time_embed_r", std::vector<float>(t.size(), 0.0f)); std::vector<float> o(t.size() * STEP);
-        spread(t.size(), [&](size_t s) { float* p = &o[s * STEP]; const float *e = &a[s * 7 * WIDE], *r = &b[s * 7 * WIDE];
-            for (auto& l : layers_) { auto m = [&](int i, int k) { return l.table[i * WIDE + k] + e[(i + 1) * WIDE + k] + r[(i + 1) * WIDE + k]; }; for (int k = 0; k < WIDE; k++) { p[k] = l.n1[k] * (1 + m(1, k)); p[WIDE + k] = m(0, k); p[2 * WIDE + k] = m(2, k); p[3 * WIDE + k] = l.n2[k] * (1 + m(4, k)); p[4 * WIDE + k] = m(3, k); p[5 * WIDE + k] = m(5, k) * BACK; } p += 6 * WIDE; }
-            for (int k = 0; k < WIDE; k++) { const float v = e[k] + r[k]; p[k] = out_norm_[k] * (1 + out_table_[WIDE + k] + v); p[WIDE + k] = out_table_[k] + v; } });
-        turns_ = std::make_unique<Memory>(q_); turn_ = way_.put<float>(*turns_, o); steps_ = t.size();
-    }
+    void times(const std::vector<float>& t) { const auto o = clock_.turns(f_, t, BACK); turns_ = std::make_unique<Memory>(q_); turn_ = way_.put<float>(*turns_, o); steps_ = t.size(); }  // for all steps to come
     void length(int rows) { place_ = std::make_unique<Memory>(q_); rope_ = way_.put<float>(*place_, rope(pad((rows + 1) / 2))); rows_ = rows; }
     // context: [rows][128], the sketch and the mask. x, out: [rows][64].
     void step(Room& R, const std::vector<float>& context, const std::vector<float>& x, const Song& s, size_t which, std::vector<float>& out) const {
         const int n = (rows_ + 1) / 2, T = pad(n); if (T > R.most || which >= steps_) throw std::runtime_error("the song is longer than there is room for"); std::vector<sycl::half> in(size_t(T) * 384, sycl::half(0.0f)); for (int r = 0; r < rows_; r++) { auto* p = &in[size_t(r) * 192]; for (int k = 0; k < 128; k++) p[k] = context[size_t(r) * 128 + k]; for (int k = 0; k < CH; k++) p[128 + k] = x[size_t(r) * CH + k]; }
-        R.way.up(in.data(), R.a, in.size() * 2); dense<Out::Float>(q_, in_.w, in_.b, R.a, 384, WIDE, T, R.x); const float* m = turn_ + which * STEP;
+        R.way.up(in.data(), R.a, in.size() * 2); dense<Out::Float>(q_, in_.w, in_.b, R.a, 384, WIDE, T, R.x); const float* m = turn_ + which * Clock::STEP;
         for (int i = 0; i < LAYERS; i++, m += 6 * WIDE) { auto& l = layers_[i];
             feed<WIDE, true, float>(R, true, R.x, m, m + WIDE, T); multiply<WIDE, Tail::Store>(R, l.qkv, T, R.y); queries(q_, R.y, QW + 2 * VW, l.h.q, rope_, T, R.qs); keys(q_, R.y + QW, QW + 2 * VW, l.h.k, rope_, T, T, R.ks, R.vs);
             attention(q_, R.qs, T, R.ks, R.vs, n, T, i % 2 ? See::All : See::Near, R.a); feed<QW, false, half>(R, true, R.a, nullptr, nullptr, T); multiply<QW, Tail::Add>(R, l.o, T, R.x, m + 2 * WIDE);
@@ -150,16 +132,7 @@ public:
         for (size_t i = 0; i < out.size(); i += 61) if (!std::isfinite(out[i])) throw std::runtime_error("the music model met a value that is not a number");
     }
 private:
-    using Wide = Stack<WIDE, DEEP>; static constexpr size_t STEP = size_t(LAYERS) * 6 * WIDE + 2 * WIDE;
-    // [time][7 rows]: the time's own row, then the six for the layers.
-    std::vector<float> embed(const std::string& p, const std::vector<float>& t) const {
-        const auto w1 = checked(f_, p + ".linear_1.weight", size_t(WIDE) * 256), b1 = checked(f_, p + ".linear_1.bias", WIDE), w2 = checked(f_, p + ".linear_2.weight", size_t(WIDE) * WIDE), b2 = checked(f_, p + ".linear_2.bias", WIDE), w3 = checked(f_, p + ".time_proj.weight", size_t(6 * WIDE) * WIDE), b3 = checked(f_, p + ".time_proj.bias", 6 * WIDE); std::vector<float> o(t.size() * 7 * WIDE);
-        auto mul = [](const std::vector<float>& w, const std::vector<float>& b, const float* x, size_t N, size_t K, float* y) { for (size_t n = 0; n < N; n++) {
-#pragma clang fp reassociate(on) contract(fast)
-                float s = 0; const float* r = &w[n * K]; for (size_t k = 0; k < K; k++) s += r[k] * x[k]; y[n] = s + b[n]; } }; auto swish = [](float v) { return v / (1 + std::exp(-v)); };
-        spread(t.size(), [&](size_t i) { std::vector<float> f(256), y(WIDE); float* e = &o[i * 7 * WIDE]; for (int j = 0; j < 128; j++) { const double a = double(t[i]) * 1000.0 * std::pow(10000.0, -j / 128.0); f[j] = float(std::cos(a)); f[128 + j] = float(std::sin(a)); } mul(w1, b1, f.data(), WIDE, 256, y.data()); for (auto& v : y) v = swish(v); mul(w2, b2, y.data(), WIDE, WIDE, e); for (int k = 0; k < WIDE; k++) y[k] = swish(e[k]); mul(w3, b3, y.data(), 6 * WIDE, WIDE, e + WIDE); });
-        return o;
-    }
-    sycl::queue& q_; Memory mem_; Carrier way_; SafeTensors f_; std::vector<Layer> layers_; Fp16 in_, out_, cond_, text_, lyric_, timbre_, code_in_, code_out_; std::vector<float> out_norm_, out_table_, fives_, fsq_, fsq_bias_; std::unique_ptr<Wide> lyrics_, timbres_, codes_; std::unique_ptr<Memory> turns_, place_; float *turn_ = nullptr, *rope_ = nullptr; size_t steps_ = 0; int rows_ = 0;
+    using Wide = Stack<WIDE, DEEP>;
+    sycl::queue& q_; Memory mem_; Carrier way_; SafeTensors f_; Clock clock_; Codebook codebook_; std::vector<Layer> layers_; Fp16 in_, out_, cond_, text_, lyric_, timbre_, code_in_, code_out_; std::vector<float> fives_; std::unique_ptr<Wide> lyrics_, timbres_, codes_; std::unique_ptr<Memory> turns_, place_; float *turn_ = nullptr, *rope_ = nullptr; size_t steps_ = 0; int rows_ = 0;
 };
 } // namespace b4a::ace

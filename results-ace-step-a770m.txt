@@ -1,0 +1,29 @@
+ACE-Step 1.5 on the Arc A770M (16 GB), 2026-12-25
+Files: acestep-v15-turbo, acestep-5Hz-lm-1.7B (planner), Qwen3-Embedding-0.6B, vae. All weights in 16 bits. Program: music.exe. Loading with everything: 28 s.
+Video memory: 8.6 GiB of weights with the planner; 9.6 GiB at most, with a song of 10 minutes.
+
+SONGS, "Upbeat indie pop with bright guitars, driving drums and a warm female voice" with lyrics, 8 steps, seed 7, seconds
+  length    planner   planning   prompt   all steps   decoding   together
+   30 s     no           0        0.27      0.57        0.40        1.2
+   60 s     no           0        0.29      0.80        0.78        1.9
+  180 s     no           0        0.39      2.11        1.91        4.5
+  600 s     no           0        0.37      7.84        6.23       14.6
+   30 s     yes          6.32     0.34      0.55        0.40        7.7
+   60 s     yes          9.70     0.33      0.79        0.77       11.6
+  180 s     yes         21.34     0.35      2.10        1.89       25.7
+  600 s     yes         60.85     0.52      7.73        6.13       75.3
+  The planner writes 5 codes for each second of music, about 16 ms per code, after a description of 4 to 5 s.
+  With another model still in video memory a song of 60 s took 12.9 s instead of 1.9 s: the server makes the chat model leave first.
+  Highest temperature 68 C, highest power about 90 W, no driver resets.
+  The same request 30 times with other songs in between (tests/ace_repeat.py, 15 with and 15 without the planner): the same sound, byte for byte.
+
+AGAINST 32-BIT REFERENCES ON THE CPU (tests/ace_reference.py, src/test_ace.cpp); rms error, the authors' own model code or, for the language models, transformers
+  Text reader, 79 tokens                              0.21 %
+  Planner's codes as rows of music                    0.03 %
+  Condition (lyrics, timbre, description)             0.03 %
+  One step at the start / near the end                1.39 % / 0.22 %
+  Rows of a finished song of 40 s, 8 steps            2.00 %, cosine 0.999801
+  Sound decoder, 8 s, whole and in pieces             0.08 %
+  Planner, scores after the prompt / of 12 codes      0.29 % / 0.04 %; the best code is the same in 12 of 12; the chances differ by 0.0000 nats
+  In int8 the music model was too coarse (one step 16 % off, in the authors' code as well), and the planner's chances drifted by 0.086 nats (limit 0.05).
+    So both stay in 16 bits. The planner in int8 would be 1.6 times as fast.

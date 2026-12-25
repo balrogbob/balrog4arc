@@ -8,10 +8,9 @@
 namespace b4a::ace {
 class Planner {
 public:
-    static constexpr int SLOTS = 64, LAYERS = 28, FIRST_CODE = 151669, CODES = 64000, WORDS = 151669;  // the vocabulary: words and signs, then the codes
-    Planner(sycl::queue& q, const std::string& path, bool wide = true) : q_(q), mem_(q), f_(path), wide_(wide) {
-        f_.prefix = f_.find("embed_tokens.weight") ? "" : "model."; auto* t = f_.find("embed_tokens.weight"); if (!t || t->type != "BF16" || t->dims.size() != 2 || t->dims[1] != WIDE || t->dims[0] < FIRST_CODE + CODES || !f_.find("layers.27.mlp.up_proj.weight") || f_.find("layers.28.mlp.up_proj.weight")) throw std::runtime_error(path + " is not ACE-Step's planner of 1.7B");
-        vocab_ = int(t->dims[0]); stack_ = std::make_unique<Stack<WIDE, DEEP>>(mem_, f_, "", LAYERS, wide); head_ = big_matrix(mem_, f_, {{"embed_tokens", size_t(vocab_)}}, WIDE, wide); one_ = mem_.put<float>(std::vector<float>(WIDE, 1.0f)); back_ = mem_.put<float>(std::vector<float>(WIDE, BACK));
+    static constexpr int SLOTS = 64, LAYERS = 28, FIRST_CODE = ace::FIRST_CODE, CODES = ace::CODES, WORDS = FIRST_CODE;
+    Planner(sycl::queue& q, const std::string& path, bool wide = true) : q_(q), mem_(q), f_(path), table_(f_, path, WIDE, LAYERS), wide_(wide) {
+        if (table_.count() < FIRST_CODE + CODES) throw std::runtime_error(path + " is not ACE-Step's planner"); stack_ = std::make_unique<Stack<WIDE, DEEP>>(mem_, f_, "", LAYERS, wide); head_ = big_matrix(mem_, f_, {{"embed_tokens", size_t(table_.count())}}, WIDE, wide); one_ = mem_.put<float>(std::vector<float>(WIDE, 1.0f)); back_ = mem_.put<float>(std::vector<float>(WIDE, BACK));
         x_ = mem_.dev<float>(2 * WIDE); z_ = mem_.dev<int8_t>(8 * DEEP * 2); s_ = mem_.dev<float>(8); y_ = mem_.dev<half>(2 * DEEP); a_ = mem_.dev<half>(2 * QW); score_ = mem_.dev<float>(2 * size_t(head_.N)); in_ = sycl::aligned_alloc_host<float>(4096, SLOTS * 2 * WIDE, q_); seen_ = sycl::aligned_alloc_host<float>(4096, 2 * size_t(head_.N), q_); if (!in_ || !seen_) throw std::runtime_error("no pinned system RAM");
     }
     ~Planner() { sycl::free(in_, q_); sycl::free(seen_, q_); }
@@ -53,7 +52,7 @@ public:
 private:
     template <int K, bool NORM, class In> void feed2(const In* x, const float* mul) { if (wide_) prepare<K, NORM, true, In>(q_, x, mul, z_, s_); else prepare<K, NORM, false, In>(q_, x, mul, z_, s_); }
     template <int K, Tail F> void multiply2(const Big& m, void* out, const float* gate = nullptr) { if (wide_) few<K, F, true>(q_, m.w, nullptr, m.N, z_, nullptr, out, gate); else few<K, F, false>(q_, m.w, m.s, m.N, z_, s_, out, gate); }
-    void word(int id, float* to) const { if (id < 0 || id >= vocab_) throw std::runtime_error("a token beyond the vocabulary"); uint16_t h[WIDE]; f_.read(f_.at("embed_tokens.weight"), h, uint64_t(id) * WIDE * 2, WIDE * 2); for (int k = 0; k < WIDE; k++) { const uint32_t u = uint32_t(h[k]) << 16; std::memcpy(to + k, &u, 4); } }
-    sycl::queue& q_; Memory mem_; std::unique_ptr<Memory> past_; SafeTensors f_; bool wide_; int room_ = 0, vocab_ = 0, n_[2] = {0, 0}; std::unique_ptr<Stack<WIDE, DEEP>> stack_; Big head_; float *turn_ = nullptr, *one_, *back_, *x_, *s_, *score_; float *in_ = nullptr, *seen_ = nullptr; int slot_ = 0; int8_t* z_; half *y_, *a_; std::vector<half*> k_[2]; std::vector<bf16*> v_[2];
+    void word(int id, float* to) const { table_.row(id, to); }
+    sycl::queue& q_; Memory mem_; std::unique_ptr<Memory> past_; SafeTensors f_; Table table_; bool wide_; int room_ = 0, n_[2] = {0, 0}; std::unique_ptr<Stack<WIDE, DEEP>> stack_; Big head_; float *turn_ = nullptr, *one_, *back_, *x_, *s_, *score_; float *in_ = nullptr, *seen_ = nullptr; int slot_ = 0; int8_t* z_; half *y_, *a_; std::vector<half*> k_[2]; std::vector<bf16*> v_[2];
 };
 } // namespace b4a::ace

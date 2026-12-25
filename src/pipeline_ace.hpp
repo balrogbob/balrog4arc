@@ -6,6 +6,7 @@
 #include <fstream>
 #include <random>
 #include <sstream>
+#include "engine_ace_cpu.hpp"
 #include "planner_ace.hpp"
 #include "sample_moss.hpp"
 #include "token_files.hpp"
@@ -52,15 +53,23 @@ class Pipeline {
 public:
     // What is going on, and how far: part "plan" (words), "sketch" (codes), "step", "decode" (percent). May return false to stop; the song is then empty.
     using Progress = std::function<bool(const char* part, int at, int of)>;
-    Pipeline(const Files& f, std::function<void(const std::string&)> say) : say_(say ? say : [](const std::string&) {}), q_(open_unit()), words_(moss::TokenFiles(f.encoder.substr(0, f.encoder.find_last_of("/\\")))) {
-        silence_ = read_silence(f.silence); say_("loading the text reader"); reader_ = std::make_unique<Reader>(q_, f.encoder); say_("loading the music model"); engine_ = std::make_unique<Engine>(q_, f.model); say_("loading the sound decoder"); decoder_ = std::make_unique<SoundDecoder>(q_, f.vae);
+    virtual ~Pipeline() = default;
+    virtual size_t vram() const = 0;  // bytes of the weights and working memory: on the CPU, of system RAM and without the working memory
+    virtual std::vector<float> make(const Request& r, const Progress& progress, Times* times = nullptr) = 0;  // [n][2], 48,000 per second
+    Plan plan; std::vector<int> codes; std::vector<float> latent;  // of the last song
+};
+struct OnCard { using Device = sycl::queue; using Room = ace::Room; using Reader = ace::Reader; using Engine = ace::Engine; using Planner = ace::Planner; using Sound = SoundDecoder; static Device open() { return open_unit(); } };
+struct OnCpu { using Device = cpu::Threads; using Room = cpu::Room; using Reader = cpu::Reader; using Engine = cpu::Engine; using Planner = cpu::Planner; using Sound = cpu::SoundDecoder; static Device open() { return Device(); } };
+
+template <class On> class PipelineOn : public Pipeline {
+    using Room = typename On::Room; using Reader = typename On::Reader; using Engine = typename On::Engine; using Planner = typename On::Planner; using Sound = typename On::Sound;
+public:
+    PipelineOn(const Files& f, std::function<void(const std::string&)> say) : say_(say ? say : [](const std::string&) {}), words_(moss::TokenFiles(f.encoder.substr(0, f.encoder.find_last_of("/\\")))) {
+        silence_ = read_silence(f.silence); say_("loading the text reader"); reader_ = std::make_unique<Reader>(q_, f.encoder); say_("loading the music model"); engine_ = std::make_unique<Engine>(q_, f.model); say_("loading the sound decoder"); decoder_ = std::make_unique<Sound>(q_, f.vae);
         if (!f.planner.empty()) { say_("loading the song planner"); planner_ = std::make_unique<Planner>(q_, f.planner); plan_words_ = std::make_unique<Tokenizer>(moss::TokenFiles(f.planner.substr(0, f.planner.find_last_of("/\\")))); if (plan_words_->find("<|audio_code_0|>") != Planner::FIRST_CODE) throw std::runtime_error("the planner's vocabulary is not the expected one"); }
     }
-    size_t vram() const { return reader_->vram() + engine_->vram() + decoder_->vram() + (planner_ ? planner_->vram() : 0) + (room_ ? room_->mem.used : 0); }
-    bool plans() const { return planner_ != nullptr; }
-    Plan plan; std::vector<int> codes; std::vector<float> latent;  // of the last song
-    // [n][2], 48,000 per second
-    std::vector<float> make(const Request& r, const Progress& progress, Times* times = nullptr) {
+    size_t vram() const override { return reader_->vram() + engine_->vram() + decoder_->vram() + (planner_ ? planner_->vram() : 0) + (room_ ? room_->mem.used : 0); }
+    std::vector<float> make(const Request& r, const Progress& progress, Times* times) override {
         plan = r.plan; plan.caption = trim(plan.caption); codes.clear(); std::string lyrics = trim(r.lyrics); if (lyrics.empty()) lyrics = "[Instrumental]"; if (plan.caption.empty()) throw std::runtime_error("a description of the music is needed");
         if ((plan.seconds && (plan.seconds < 10 || plan.seconds > 600)) || (plan.bpm && (plan.bpm < 30 || plan.bpm > 300)) || (plan.beats && plan.beats != 2 && plan.beats != 3 && plan.beats != 4 && plan.beats != 6)) throw std::runtime_error("a song has 10 to 600 seconds, 30 to 300 beats per minute and 2, 3, 4 or 6 beats to the bar");
         for (auto& [v, l] : {std::pair(&plan.key, &song_keys()), std::pair(&plan.language, &languages())}) if (!v->empty() && std::find(l->begin(), l->end(), *v) == l->end()) throw std::runtime_error("unknown key or language: " + *v); if (r.shift < 1 || r.shift > 3) throw std::runtime_error("the shift is 1, 2 or 3");
@@ -69,7 +78,7 @@ public:
         const int rows = plan.seconds * 25; auto or_na = [](int v) { return v ? std::to_string(v) : std::string("N/A"); };
         auto ids = words_.encode("# Instruction\nFill the audio semantic mask based on the given conditions:\n\n# Caption\n" + plan.caption + "\n\n# Metas\n- bpm: " + or_na(plan.bpm) + "\n- timesignature: " + or_na(plan.beats) + "\n- keyscale: " + (plan.key.empty() ? "N/A" : plan.key) + "\n- duration: " + std::to_string(plan.seconds) + " seconds\n<|endoftext|>\n"); if (ids.size() > 256) ids.resize(256);
         auto lids = words_.encode("# Languages\n" + (plan.language.empty() ? "unknown" : plan.language) + "\n\n# Lyric\n" + lyrics + "<|endoftext|>"); if (lids.size() > 2048) throw std::runtime_error("the lyrics are too long: " + std::to_string(lids.size()) + " tokens, at most 2048 are possible");
-        Room& R = room(std::max(rows / 2 + 1, int(lids.size() + ids.size()) + 1)); const auto cond = engine_->condition(R, reader_->run(R, ids), reader_->words(lids), {silence_.begin(), silence_.begin() + 750 * CH}); const Song song = engine_->song(R, cond);
+        Room& R = room(std::max(rows / 2 + 1, int(lids.size() + ids.size()) + 1)); const auto cond = engine_->condition(R, reader_->run(R, ids), reader_->words(lids), {silence_.begin(), silence_.begin() + 750 * CH}); const auto song = engine_->song(R, cond);
         std::vector<float> sketch(silence_.begin(), silence_.begin() + size_t(rows) * CH), context(size_t(rows) * 2 * CH, 1.0f); if (!codes.empty()) { const auto h = engine_->decode(R, codes); std::copy_n(h.begin(), std::min(h.size(), sketch.size()), sketch.begin()); } for (int i = 0; i < rows; i++) std::copy_n(&sketch[size_t(i) * CH], CH, &context[size_t(i) * 2 * CH]);
         std::vector<float> s; for (int i = 0; i < 8; i++) { const double u = 1 - i / 8.0; s.push_back(float(r.shift * u / (1 + (r.shift - 1) * u))); } engine_->times(s); engine_->length(rows); s.push_back(0.0f); lap(t.read);
         std::vector<float> x(size_t(rows) * CH), v; moss::Noise(r.seed).fill(x); for (int i = 0; i < 8; i++) { if (!progress("step", i, 8)) return {}; engine_->step(R, context, x, song, size_t(i), v); const float d = s[i] - s[i + 1]; for (size_t k = 0; k < x.size(); k++) x[k] -= v[k] * d; } latent = x; lap(t.steps);
@@ -103,6 +112,10 @@ private:
         if (!go) return false; const int n = plan.seconds * 5; { std::vector<int> p[2] = {T.encode(ask(user, "<think>\n" + trim(plan_text(plan)) + "\n</think>\n\n<|im_end|>\n")), T.encode(ask(user, "<think>\n\n</think>\n\n<|im_end|>\n"))}; P.begin(room(int(std::max(p[0].size(), p[1].size()))), p, n + 8); }
         for (int i = 0; i < n; i++) { if (i % 25 == 0 && !progress("sketch", i, n)) return false; P.scores(Planner::FIRST_CODE, Planner::CODES, s); codes.push_back(chance.pick(s)); if (i + 1 < n) P.step(Planner::FIRST_CODE + codes.back()); } return progress("sketch", n, n);
     }
-    std::function<void(const std::string&)> say_; sycl::queue q_; Tokenizer words_; std::vector<float> silence_; std::unique_ptr<Reader> reader_; std::unique_ptr<Engine> engine_; std::unique_ptr<SoundDecoder> decoder_; std::unique_ptr<Planner> planner_; std::unique_ptr<Tokenizer> plan_words_; std::unique_ptr<Room> room_;
+    std::function<void(const std::string&)> say_; typename On::Device q_ = On::open(); Tokenizer words_; std::vector<float> silence_; std::unique_ptr<Reader> reader_; std::unique_ptr<Engine> engine_; std::unique_ptr<Sound> decoder_; std::unique_ptr<Planner> planner_; std::unique_ptr<Tokenizer> plan_words_; std::unique_ptr<Room> room_;
 };
+// f.device: "arc" (the graphics card), "xe" (a graphics unit without XMX, only in music_xe.exe, which has no "arc") or "cpu".
+inline std::unique_ptr<Pipeline> open_pipeline(const Files& f, std::function<void(const std::string&)> say = {}) {
+    if (f.device == "cpu") return std::make_unique<PipelineOn<OnCpu>>(f, say); if (f.device == (XMX ? "arc" : "xe")) return std::make_unique<PipelineOn<OnCard>>(f, say); throw std::runtime_error(f.device == "xe" ? "for the Iris Xe there is a program of its own, music_xe.exe" : "the device can be " + std::string(XMX ? "arc" : "xe") + " or cpu, not " + f.device);
+}
 } // namespace b4a::ace

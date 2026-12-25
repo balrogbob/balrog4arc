@@ -122,6 +122,14 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       How a marked place is filled: the kept part goes back in before every step, and a small reference picture with its own positions, passed through the
       layers once at time 0, is looked at in every step (engine_moss.hpp, pipeline_moss.hpp, serve/edits.py). Written anew after its code.
       License: LICENSE-moss-anypaint.txt.
+  ACE-Step 1.5, MIT (code and models)    https://github.com/ace-step/ACE-Step-1.5
+      Copyright (c) 2026 ACEStep
+      The forward pass (host_ace.hpp, engine_ace.hpp, engine_ace_cpu.hpp, kernels_ace.hpp, planner_ace.hpp) follows modeling_acestep_v15_turbo.py; the prompts,
+      the planner's rules and the sampler's times (pipeline_ace.hpp) follow llm_inference.py, constrained_logits_processor.py and handler.py. Written anew.
+      Its planner and its text reader (Qwen3-Embedding-0.6B) are Qwen3 language models by Alibaba's Qwen team.
+      Its sound decoder has the Oobleck design by Stability AI, after autoencoder_oobleck.py in Hugging Face diffusers, Apache-2.0 (vae_oobleck.hpp).
+      tests/ace_reference.py runs ACE-Step's own model code to compare results; that code is not part of this repository.
+      License: LICENSE-ace-step.txt.
   ER-SDE, arXiv 2309.06169
       The er_sde sampler (sample_moss.hpp), written from the paper's formulas.
   PyTorch, BSD-3-Clause

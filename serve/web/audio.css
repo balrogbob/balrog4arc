@@ -6,7 +6,9 @@
 #audio label.check { flex-direction: row; align-items: center; gap: 8px; font-size: var(--st-fs-md); }
 #audio label.check input { width: 18px; height: 18px; }
 #audio label[hidden] { display: none; }
-#audio input[type="number"] { width: 150px; }
+#audio .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: var(--st-s-2); align-items: end; }
+#audio .fields > * { min-width: 0; }
+#audio .fields input, #audio .fields select { width: 100%; min-width: 0; }
 #audio p { margin: 0; }
 .tracks { display: flex; flex-direction: column; gap: var(--st-s-3); }
 .track { display: flex; flex-direction: column; gap: 8px; padding: var(--st-s-4); background: var(--st-surface); border: 1px solid var(--st-line); border-radius: var(--st-r-md); }

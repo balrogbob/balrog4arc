@@ -68,7 +68,7 @@ const Sounds = (() => {
       if (!v) throw new Error("The server sent no song."); words = "Fetching the song"; const blob = await (await file(v.url, { signal: stop.signal })).blob(), t = v.timings;
       const again = el("button", "btn small", "Use this seed"); again.type = "button"; again.onclick = () => { at("m-seed").value = v.seed; at("m-seed").closest("details").open = true; };
       card({ blob, name: "song-" + v.seed, title: body.prompt, more: [again], other: async f => (await file(v.url + "?format=" + f)).blob(), text: (v.caption !== body.prompt ? v.caption + "\n\n" : "") + (body.lyrics || "Instrumental"),
-        facts: [time(v.duration), v.bpm && v.bpm + " bpm", v.key, v.time_signature && v.time_signature + " beats to the bar", body.lyrics && can.music.languages[v.language], "seed " + v.seed, "made in " + secs(t.plan_s + t.prompt_s + t.steps_s + t.decode_s)].filter(Boolean).join(" · ") });
+        facts: [time(v.duration), v.bpm && v.bpm + " bpm", v.key, v.time_signature && v.time_signature + " beats per bar", body.lyrics && can.music.languages[v.language], "seed " + v.seed, "made in " + secs(t.plan_s + t.prompt_s + t.steps_s + t.decode_s)].filter(Boolean).join(" · ") });
       done = true; at("a-none").textContent = "Songs are not stored anywhere: download the ones you want to keep before you close this page.";
     } catch (x) { say("m-error", failed(x)); }
     clearInterval(tick); work = null; bar.hidden = true; at("m-go").textContent = "Make song"; at("m-note").textContent = stop.signal.aborted ? "Stopped" : done ? "Done in " + secs((performance.now() - begun) / 1000) : "";

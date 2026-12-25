@@ -211,7 +211,6 @@ class PictureOptions(Options):
 
 class MusicOptions(PictureOptions):
     """The same for a music model."""
-    DEVICES = {"arc": "Graphics card (Arc)"}
     FILES, DEVICE, ARCH, WORKS = music_files, "music_device", "ace-step", "songs"
 
 
