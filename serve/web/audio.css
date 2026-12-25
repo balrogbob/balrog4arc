@@ -16,4 +16,6 @@
 .track-name { font-size: var(--st-fs-md); overflow-wrap: anywhere; }
 .track a.btn { color: var(--st-ink); text-decoration: none; }
 .track pre { margin: 6px 0 0; white-space: pre-wrap; font-family: inherit; font-size: var(--st-fs-sm); }
+.sung { margin-top: 8px; }
+.sung .track p { margin: 0; }
 @media (min-width: 960px) { #audio { overflow: hidden; } }

@@ -3,7 +3,7 @@
 const Sounds = (() => {
   let can = null, work = null;
   const at = id => document.getElementById(id), fields = { "m-seconds": "duration", "m-bpm": "bpm", "m-beats": "time_signature", "m-seed": "seed" };
-  const fill = (id, rows, none) => { const old = at(id).value; at(id).replaceChildren(...(none ? [pick("", none)] : []), ...rows.map(([v, t]) => pick(v, t))); at(id).value = old; if (at(id).selectedIndex < 0) at(id).selectedIndex = 0; };
+  const choices = (id, rows, none) => { const old = at(id).value; at(id).replaceChildren(...(none ? [pick("", none)] : []), ...rows.map(([v, t]) => pick(v, t))); at(id).value = old; if (at(id).selectedIndex < 0) at(id).selectedIndex = 0; };
   const say = (id, text) => { at(id).textContent = text; at(id).hidden = !text; };
   function kind() {
     const both = can.music && can.voice; at("a-kinds").hidden = !both; const voice = both ? at("a-voice").checked : !can.music;
@@ -17,25 +17,28 @@ const Sounds = (() => {
   async function show() {
     try { can = await api("/api/audio"); } catch (e) { say("m-error", e.message); return; }
     if (can.music) {
-      fill("m-key", can.music.keys.map(k => [k, k.replace("#", "♯").replace(/^([A-G])b/, "$1♭")]), "Automatic"); fill("m-beats", can.music.beats.map(b => [b, b]), "Automatic"); fill("m-language", Object.entries(can.music.languages), "Automatic");
+      choices("m-key", can.music.keys.map(k => [k, k.replace("#", "♯").replace(/^([A-G])b/, "$1♭")]), "Automatic"); choices("m-beats", can.music.beats.map(b => [b, b]), "Automatic"); choices("m-language", Object.entries(can.music.languages), "Automatic");
       at("m-plan").disabled = !can.music.planner; at("m-plan").checked = can.music.planner && store.get("plan-songs", true);
     }
-    if (can.voice) fill("t-voice", can.voice.voices.map(v => [v, v[0].toUpperCase() + v.slice(1)]));
+    if (can.voice) choices("t-voice", can.voice.voices.map(v => [v, v[0].toUpperCase() + v.slice(1)]));
     kind(); notes();
   }
   const time = s => Math.floor(s / 60) + ":" + String(Math.round(s % 60)).padStart(2, "0");
-  // A card with a player. s: { blob, name, title, facts, text, more: [buttons], other(format): the same in another format }
+  // A card with a player. s: { src, name, kind: "wav" or "mp3", title, facts, text }
+  function player(s) {
+    const box = el("article", "track"), play = el("audio"), row = el("div", "row"), save = el("a", "btn small", "Download " + s.kind.toUpperCase()); play.controls = true; play.src = s.src; play.preload = "metadata"; play.setAttribute("aria-label", s.title);
+    save.href = s.src; save.download = s.name + "." + s.kind; row.append(save); box.append(el("p", "track-name", s.title), play, el("p", "muted small", s.facts), row);
+    if (s.text) { const d = el("details"); d.append(el("summary", "small", "Description and lyrics"), el("pre", "", s.text)); box.append(d); }
+    return { box, play, row };
+  }
+  // The same on the Audio tab. s: also { blob, more: [buttons], other(format): the same in another format }
   function card(s) {
-    const box = el("article", "track"), play = el("audio"), row = el("div", "row"), src = URL.createObjectURL(s.blob), save = el("a", "btn small", "Download WAV"); play.controls = true; play.src = src; play.preload = "metadata"; play.setAttribute("aria-label", s.title);
-    save.href = src; save.download = s.name + ".wav"; row.append(save);
+    const src = URL.createObjectURL(s.blob), { box, play, row } = player({ ...s, src, kind: "wav" });
     if (s.other && can.formats.includes("mp3")) {
       const b = el("button", "btn small", "Download MP3"); b.type = "button"; row.append(b);
       b.onclick = async () => { b.disabled = true; try { const a = el("a"), u = URL.createObjectURL(await s.other("mp3")); a.href = u; a.download = s.name + ".mp3"; a.click(); setTimeout(() => URL.revokeObjectURL(u), 60000); } catch (e) { toast(e.message); } b.disabled = false; };
     }
-    row.append(...s.more); const drop = el("button", "btn small", "Remove"); drop.type = "button"; drop.onclick = () => { play.pause(); box.remove(); URL.revokeObjectURL(src); }; row.append(drop);
-    box.append(el("p", "track-name", s.title), play, el("p", "muted small", s.facts), row);
-    if (s.text) { const d = el("details"); d.append(el("summary", "small", "Description and lyrics"), el("pre", "", s.text)); box.append(d); }
-    at("a-out").prepend(box);
+    row.append(...s.more); const drop = el("button", "btn small", "Remove"); drop.type = "button"; drop.onclick = () => { play.pause(); box.remove(); URL.revokeObjectURL(src); }; row.append(drop); at("a-out").prepend(box);
   }
   async function file(url, options) {
     const r = await fetch(url, { headers: headers(), ...options });
@@ -53,6 +56,8 @@ const Sounds = (() => {
     }
   }
   const PARTS = { plan: ["Planning", 0, .1], sketch: ["Sketching the melody", .1, .75], step: ["Making the music", .75, .9], decode: ["Turning it into sound", .9, 1] };
+  const facts = (v, sung) => [time(v.duration), v.bpm && v.bpm + " bpm", v.key, v.time_signature && v.time_signature + " beats per bar", sung && can.music.languages[v.language], "seed " + v.seed, "made in " + secs(v.timings.plan_s + v.timings.prompt_s + v.timings.steps_s + v.timings.decode_s)].filter(Boolean).join(" · ");
+  const words = (v, prompt, lyrics) => (v.caption !== prompt ? v.caption + "\n\n" : "") + (lyrics || "Instrumental");
   const failed = e => e.name === "AbortError" ? "" : e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message;
   at("m-form").onsubmit = async e => {
     e.preventDefault(); if (work) return work.abort(); if (!can?.music) return; say("m-error", "");
@@ -61,14 +66,13 @@ const Sounds = (() => {
     if (!body.lyrics && !at("m-quiet").checked) { say("m-error", "Write some lyrics, or tick “Instrumental”."); at("m-lyrics").focus(); return; }
     for (const [id, k] of Object.entries(fields)) if (at(id).value !== "") body[k] = Number(at(id).value);
     for (const k of ["key", "language"]) if (at("m-" + k).value) body[k] = at("m-" + k).value;
-    const stop = work = new AbortController(), begun = performance.now(), bar = at("m-bar"); let words = "Waiting for its turn", done = false, moving = false; at("m-go").textContent = "Stop"; bar.hidden = false; bar.firstElementChild.style.width = "0%";
-    const tick = setInterval(() => { at("m-note").textContent = (state?.state === "loading" && !moving ? "Loading the model" : words) + ", " + secs((performance.now() - begun) / 1000); }, 200);
+    const stop = work = new AbortController(), begun = performance.now(), bar = at("m-bar"); let doing = "Waiting for its turn", done = false, moving = false; at("m-go").textContent = "Stop"; bar.hidden = false; bar.firstElementChild.style.width = "0%";
+    const tick = setInterval(() => { at("m-note").textContent = (state?.state === "loading" && !moving ? "Loading the model" : doing) + ", " + secs((performance.now() - begun) / 1000); }, 200);
     try {
-      const v = await make(body, stop.signal, p => { const [name, from, to] = PARTS[p.part] || PARTS.step; moving = true; words = name; bar.firstElementChild.style.width = (from + (p.of ? p.at / p.of : .5) * (to - from)) * 100 + "%"; });
-      if (!v) throw new Error("The server sent no song."); words = "Fetching the song"; const blob = await (await file(v.url, { signal: stop.signal })).blob(), t = v.timings;
+      const v = await make(body, stop.signal, p => { const [name, from, to] = PARTS[p.part] || PARTS.step; moving = true; doing = name; bar.firstElementChild.style.width = (from + (p.of ? p.at / p.of : .5) * (to - from)) * 100 + "%"; });
+      if (!v) throw new Error("The server sent no song."); doing = "Fetching the song"; const blob = await (await file(v.url, { signal: stop.signal })).blob();
       const again = el("button", "btn small", "Use this seed"); again.type = "button"; again.onclick = () => { at("m-seed").value = v.seed; at("m-seed").closest("details").open = true; };
-      card({ blob, name: "song-" + v.seed, title: body.prompt, more: [again], other: async f => (await file(v.url + "?format=" + f)).blob(), text: (v.caption !== body.prompt ? v.caption + "\n\n" : "") + (body.lyrics || "Instrumental"),
-        facts: [time(v.duration), v.bpm && v.bpm + " bpm", v.key, v.time_signature && v.time_signature + " beats per bar", body.lyrics && can.music.languages[v.language], "seed " + v.seed, "made in " + secs(t.plan_s + t.prompt_s + t.steps_s + t.decode_s)].filter(Boolean).join(" · ") });
+      card({ blob, name: "song-" + v.seed, title: body.prompt, more: [again], other: async f => (await file(v.url + "?format=" + f)).blob(), text: words(v, body.prompt, body.lyrics), facts: facts(v, body.lyrics) });
       done = true; at("a-none").textContent = "Songs are not stored anywhere: download the ones you want to keep before you close this page.";
     } catch (x) { say("m-error", failed(x)); }
     clearInterval(tick); work = null; bar.hidden = true; at("m-go").textContent = "Make song"; at("m-note").textContent = stop.signal.aborted ? "Stopped" : done ? "Done in " + secs((performance.now() - begun) / 1000) : "";
@@ -81,5 +85,58 @@ const Sounds = (() => {
   };
   for (const id of ["a-music", "a-voice"]) at(id).onchange = kind;
   at("m-quiet").onchange = notes; at("m-plan").onchange = () => { store.set("plan-songs", at("m-plan").checked); notes(); };
-  return { show };
+
+  // ---------------------------------------------------------------- songs in a chat
+  // The model writes the description and the lyrics; the song appears with its player where the model made it. It stays in this browser's database, beside the pictures (Art in app.js).
+  // How to write for ACE-Step 1.5 follows its own guide for makers of songs.
+  const TOOL = { type: "function", function: { name: "make_song", description: `Makes a song or a piece of music, with or without singing, using the music model on this computer. Use it when the user asks for a song, music, a jingle, a beat or a background track, not when they only want to read lyrics. Write everything yourself, even if the wish is short ("make a happy song"): keep what the user named and choose the rest.
+
+description, the most important part: the sound as a whole, in English, one to three sentences or comma-separated terms. Combine style, mood, main instruments, texture (warm, crisp, airy, punchy, lush, raw), era or production (80s synth-pop, lo-fi bedroom recording, studio-polished) and the voice (female, breathy). "Melancholic piano ballad with soft strings, intimate, breathy female vocal, building to a powerful chorus" is good; "a sad song" is too vague. Never mix styles that fight each other; if two are wanted, let one turn into the other over time ("starts with soft strings, becomes heavy rock"). Put no tempo, key or time signature here: they have their own settings.
+
+lyrics, the script of the song in time: each section starts with a mark in square brackets on its own line and is followed by an empty line. Marks: [Intro], [Verse 1], [Pre-Chorus], [Chorus], [Bridge], [Outro], [Build], [Drop], [Breakdown], [Guitar Solo], [Piano Interlude], [Fade Out]. One short hint may be added, as in [Chorus - anthemic] or [Bridge - whispered], never several. The marks must agree with the description: no [Guitar Solo] in a song without a guitar. Lines of 6 to 10 syllables, about equally long in matching places, each singable in one breath. CAPITALS are sung with force, (round brackets) are backing vocals. Sing about concrete things, with one central image and clean rhymes, not piles of adjectives like "neon skies, electric hearts". Only words to be sung and marks belong here. Music without singing: leave lyrics out.
+
+seconds must fit the lyrics: 3 to 5 for each sung line, 5 to 10 each for intro and outro, 5 to 15 for each solo. 10 lines need about 60, two verses and two choruses 120 to 150, a full song with a bridge 180 to 240. When in doubt, longer: too short sounds rushed.
+
+You cannot hear the result. The user sees it with a player right away, with the lyrics, so do not repeat them or add a link: say in a sentence what you made. For another version, call it again with the changes; the same seed keeps more of the old song.`,
+    parameters: { type: "object", properties: {
+      title: { type: "string", description: "A short title" },
+      description: { type: "string", description: "Style, mood, instruments, texture and voice" },
+      lyrics: { type: "string", description: "The lyrics with their section marks. Leave out for music without singing" },
+      seconds: { type: "integer", description: "The length, from 10 to 600" },
+      bpm: { type: "integer", description: "The tempo, only if it matters: 60 to 80 slow, 90 to 120 medium, 130 to 180 fast. Must agree with the description" },
+      key: { type: "string", description: 'Only if it matters, like "C major" or "F# minor"' },
+      beats: { type: "integer", enum: [2, 3, 4, 6], description: "Beats per bar, only if it matters: 3 for a waltz, 6 for 6/8" },
+      language: { type: "string", description: 'The language of the lyrics as a code: "en", "de", "es", "ja", "zh"' },
+      seed: { type: "integer", description: "A number. Default: random" } }, required: ["title", "description", "seconds"] } } };
+  const songs = c => c.msgs.flatMap(m => m.calls || []).map(k => k.song).filter(Boolean), players = new WeakMap();
+  async function sing(c, m, k, stop) {
+    const a = k.args || {}, redraw = () => { if (c === chat) fill(m, true); }, end = (state, text, song) => { delete k.note; k.state = state; k.output = text; c.msgs.push({ role: "tool", id: k.id, content: text, ...(song ? { song } : {}) }); if (c === chat) fill(m); if (chats.includes(c)) save(); };
+    const title = String(a.title || "Song").trim().slice(0, 120), prompt = String(a.description || "").trim(); let lyrics = String(a.lyrics || "").trim(); if (/^[[(]?(instrumental|none|no lyrics)[\])]?\.?$/i.test(lyrics)) lyrics = "";
+    if (!prompt) return end("failed", "Error: the description is missing. Describe the music.");
+    if (c.msgs.slice(c.msgs.findLastIndex(x => x.role === "user") + 1).filter(x => x.song).length >= 4) return end("failed", "Error: four songs were made for this message already. Ask the user how to go on.");
+    const begun = performance.now(); let doing = "waiting for its turn", moving = false, timer = 0;
+    try {
+      can = await api("/api/audio"); if (!can.music) throw new Error("The music model is not available.");
+      const body = { prompt, lyrics, planner: can.music.planner && store.get("plan-songs", true), stream: true }, whole = v => Number.isFinite(Number(v)) && v !== null && v !== "" ? Math.round(Number(v)) : null, code = String(a.language || "").trim().toLowerCase(), [low, high] = can.music.seconds;
+      for (const [from, to] of [["seconds", "duration"], ["bpm", "bpm"], ["beats", "time_signature"], ["seed", "seed"]]) if (whole(a[from]) !== null) body[to] = whole(a[from]);
+      if (body.duration) body.duration = Math.min(high, Math.max(low, body.duration)); if (body.seed < 0) delete body.seed; else if (body.seed) body.seed %= 4294967296; if (!body.bpm) delete body.bpm; if (!body.time_signature) delete body.time_signature;
+      if (a.key) body.key = String(a.key).trim().replace(/^([A-Ga-g][#b♯♭]?)\s*(m|min)$/, "$1 minor").replace(/^([A-Ga-g][#b♯♭]?)\s*(maj)?$/i, "$1 major");
+      const lang = Object.entries(can.music.languages).find(([v, name]) => v === code.split(/[-_]/)[0] || name.toLowerCase() === code); if (lang && lyrics) body.language = lang[0];
+      const tick = () => { k.note = (state?.state === "loading" && !moving ? "loading the model" : doing) + ", " + secs((performance.now() - begun) / 1000); redraw(); }; timer = setInterval(tick, 500); tick();
+      const v = await make(body, stop.signal, p => { moving = true; doing = (PARTS[p.part] || PARTS.step)[0].toLowerCase() + (p.of > 1 ? ` ${Math.round(p.at / p.of * 100)}%` : ""); }); if (!v) throw new Error("The server sent no song.");
+      const kind = can.formats.includes("mp3") ? "mp3" : "wav", blob = await (await file(v.url + "?format=" + kind, { signal: stop.signal })).blob(), n = Math.max(0, ...songs(c).map(s => s.n)) + 1, id = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+      await Art.put(id, { png: blob }); k.song = { n, id, title, kind, facts: facts(v, lyrics), text: words(v, prompt, lyrics) };
+      end("done", `Song ${n}, "${title}", is ready: ${[time(v.duration), v.bpm && v.bpm + " bpm", v.key, "seed " + v.seed].filter(Boolean).join(", ")}. The user sees it with a player.`, id);
+    } catch (e) { if (e.name === "AbortError") throw e; end("failed", "Error: no song was made. " + failed(e)); }
+    finally { clearInterval(timer); delete k.note; }
+  }
+  function songBox(k) {
+    const s = k.song, a = k.args || {}; if (s) {
+      if (players.has(k)) return players.get(k); const box = el("div", "sung"); players.set(k, box);  // made once, so that redrawing the message does not start it over
+      Art.get(s.id).then(v => box.replaceChildren(v ? player({ ...s, src: v.src, name: s.title.replace(/[^\p{L}\p{N} _-]+/gu, "").trim() || "song" }).box : el("p", "muted small", `(The song “${s.title}” is no longer in this browser.)`))); return box;
+    }
+    const box = el("div", "tool"), d = el("details"); d.open = !!k.open; d.ontoggle = () => { if (d.isConnected) k.open = d.open; };
+    d.append(el("summary", "", k.state === "failed" ? "No song was made" : "Making a song" + (k.note ? ": " + k.note : "…")), el("pre", "", [a.title, a.description, a.lyrics].filter(Boolean).join("\n\n"))); if (k.output !== undefined) d.append(el("pre", "", k.output)); box.append(d); return box;
+  }
+  return { show, TOOL, sing, songBox };
 })();

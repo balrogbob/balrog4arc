@@ -441,6 +441,7 @@ At 1024 x 1024 the Xe takes 17 s per step. The processor makes at most that size
 
 - **Describe it:** style, instruments, mood and voice in your own words, and the lyrics with marks such as `[Verse]` and `[Chorus]`. Without lyrics it is an instrumental.
 - **If you like, set** the length (10 seconds to 10 minutes), tempo, key, beats per bar, the language of the lyrics and the seed. The same settings and seed give the same song again on the same device.
+- **In a chat:** with **Make songs** ticked under the message box, the chat model can make songs itself. From a few words it writes the description and the lyrics the way ACE-Step's own guide asks for, sets a length that fits them, and the song appears in the reply with its player. The two models take turns on the card, so a song also costs the time for swapping: a song of 2:10 was in the chat 56 s after Qwen3.6-35B-A3B had asked for it, 22 s of them for making it. The chat model cannot hear the result. These songs stay in the browser with the chat, as MP3 if ffmpeg is installed.
 - **The song planner** is a language model of its own (1.7 billion parameters). It chooses what you left open, may add to your description, and sketches the melody before the music model fills it in. Switch it off for speed.
 - **Listen and keep:** every song gets a card with a player, its settings and a download. The server keeps the last six songs in memory until it stops, and no files.
 - **Files:** four folders of ACE-Step 1.5: `acestep-v15-turbo`, `Qwen3-Embedding-0.6B`, `vae` and, for the planner, `acestep-5Hz-lm-1.7B`. These paths can only be changed in a browser on the computer itself.
@@ -449,6 +450,13 @@ At 1024 x 1024 the Xe takes 17 s per step. The processor makes at most that size
 - **Not yet:** the base model, the 4B planner, covers, changing a part of a song, reference recordings and LoRAs.
 
 Measurements: [results-ace-step-a770m.txt](results-ace-step-a770m.txt).
+
+**Without the graphics card:** the Iris Xe in the processor or the processor alone can make the same songs, while a chat model stays on the card. Choose it under **Audio model** as "Runs on", or with `--music-device xe` or `cpu`. The Xe has a program of its own, built with `build_xe.bat music`. Both need about 9 GiB of system RAM. The processor slows down to its power limit after a minute or two, hence the range.
+
+| i7-12700H, song of 1 minute | With the song planner | Without |
+|---|---|---|
+| Iris Xe (96 units) | 64 s | 20 s |
+| Processor (AVX2) | 100 s to 3 min | 1 to 2 min |
 
 ### Hearing, speaking, video, and images for models without vision
 

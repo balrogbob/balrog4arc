@@ -27,3 +27,30 @@ AGAINST 32-BIT REFERENCES ON THE CPU (tests/ace_reference.py, src/test_ace.cpp);
   Planner, scores after the prompt / of 12 codes      0.29 % / 0.04 %; the best code is the same in 12 of 12; the chances differ by 0.0000 nats
   In int8 the music model was too coarse (one step 16 % off, in the authors' code as well), and the planner's chances drifted by 0.086 nats (limit 0.05).
     So both stay in 16 bits. The planner in int8 would be 1.6 times as fast.
+  Repeated: 160 different requests (10 to 20 s, a third with the planner), each made twice in a row: 320 songs, none failed, every pair equal to the last bit.
+  Before that, one of about 40 songs had stopped with "a value that is not a number"; it never came back and its cause is not known. Now every value of every
+    step is checked, a step that breaks is repeated up to twice, and the program's log says what broke.
+  From a chat: Qwen3.6-35B-A3B wrote description and lyrics itself, and a song of 2:10 was there 56 s after its call: 32 s for the swap, 22 s for the song.
+
+ON THE IRIS XE IN THE PROCESSOR: i7-12700H, 96 units, no XMX (music_xe --device xe; build_xe.bat music), 2026-12-25
+  Loading 31 s, 8.9 GiB of system RAM. The first run after a build is slower: the driver compiles the kernels and keeps them.
+  length    planner   planning   prompt   all steps   decoding   together
+   30 s     no           0        0.66      5.62        4.01       10.3
+   60 s     no           0        0.60     11.29        7.84       19.8
+   30 s     yes         30.16     0.79      5.92        4.11       41.0
+   60 s     yes         44.00     0.91     11.66        7.77       64.4
+  The planner takes about 100 ms per code. Against the same references: text 0.22 %, codes 0.03 %, condition 0.05 %, one step 1.73 % / 0.24 %, a finished
+    song's rows 3.22 % (cosine 0.99948), sound decoder 0.11 %, planner 0.04 %, 12 of 12 best codes, chances 0.0001 nats apart.
+  Without XMX eight products are summed in half precision first. The planner's first token reached 123,000 there, beyond its limit of 65,504, so on such
+    units the feed-forward's inner values are kept four times smaller.
+
+ON THE PROCESSOR ALONE: i7-12700H, 20 threads, AVX2 (music --device cpu), 2026-12-25
+  Loading 24 s, 8.7 GiB of system RAM.
+  length    planner   planning   prompt   all steps   decoding   together
+   30 s     no           0        2.19     39.49       19.20       60.9
+   60 s     no           0        2.32     77.54       34.36      114.2
+   30 s     yes         43.62     3.46     41.78       13.14      102.0   (these three one after the other, so at the power limit)
+   60 s     yes         47.45     1.97     33.33       17.09       99.9   (alone, on a cool processor)
+  Against the same references every part is exact to the digits shown: 0.00 %, cosine 1.000000, 12 of 12 best codes.
+  The planner's speed is that of the memory (3.4 GB per code), the music model's that of the processor's power limit: 290 G multiplications/s for the first
+    seconds, 130 G/s after that. Splitting the matrices to fit the caches gave 10 % at most and was left out.

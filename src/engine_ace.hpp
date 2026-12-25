@@ -5,6 +5,7 @@
 // Music is 25 rows of 64 numbers per second; the large model takes two rows as one token. T, the number of tokens a kernel sees, is a multiple of 128.
 #pragma once
 #include <algorithm>
+#include <iostream>
 #include <memory>
 #include "carry_ace.hpp"
 #include "engine_moss.hpp"
@@ -121,6 +122,18 @@ public:
     void length(int rows) { place_ = std::make_unique<Memory>(q_); rope_ = way_.put<float>(*place_, rope(pad((rows + 1) / 2))); rows_ = rows; }
     // context: [rows][128], the sketch and the mask. x, out: [rows][64].
     void step(Room& R, const std::vector<float>& context, const std::vector<float>& x, const Song& s, size_t which, std::vector<float>& out) const {
+        for (int tries = 0;; tries++) {
+            pass(R, context, x, s, which, out); size_t bad = 0, first = out.size(), last = 0; for (size_t i = 0; i < out.size(); i++) if (!std::isfinite(out[i])) { bad++; first = std::min(first, i); last = i; } if (!bad) return;
+            std::cerr << "step " << which + 1 << ", " << rows_ << " rows, try " << tries + 1 << ": " << bad << " of " << out.size() << " values are not numbers, from row " << first / CH << " to " << last / CH << std::endl; inspect(s);
+            if (tries == 2) throw std::runtime_error("the music model met a value that is not a number");  // everything it starts from is still there, so another try is cheap
+        }
+    }
+private:
+    void inspect(const Song& s) const {  // what the steps share: is it still sound?
+        auto look = [&](const char* name, const auto* p, size_t n) { std::vector<std::remove_cv_t<std::remove_pointer_t<decltype(p)>>> v(n); way_.down(p, v.data(), n * sizeof(v[0])); size_t bad = 0; for (auto y : v) bad += !std::isfinite(float(y)); if (bad) std::cerr << "  " << name << ": " << bad << " of " << n << std::endl; };
+        look("times", turn_, steps_ * Clock::STEP); look("places", rope_, size_t(pad((rows_ + 1) / 2)) * HD); for (size_t i = 0; i < s.k.size(); i++) { look("keys", s.k[i], size_t(pad(s.n)) * VW); look("values", s.v[i], size_t(pad(s.n)) * VW); }
+    }
+    void pass(Room& R, const std::vector<float>& context, const std::vector<float>& x, const Song& s, size_t which, std::vector<float>& out) const {
         const int n = (rows_ + 1) / 2, T = pad(n); if (T > R.most || which >= steps_) throw std::runtime_error("the song is longer than there is room for"); std::vector<sycl::half> in(size_t(T) * 384, sycl::half(0.0f)); for (int r = 0; r < rows_; r++) { auto* p = &in[size_t(r) * 192]; for (int k = 0; k < 128; k++) p[k] = context[size_t(r) * 128 + k]; for (int k = 0; k < CH; k++) p[128 + k] = x[size_t(r) * CH + k]; }
         R.way.up(in.data(), R.a, in.size() * 2); dense<Out::Float>(q_, in_.w, in_.b, R.a, 384, WIDE, T, R.x); const float* m = turn_ + which * Clock::STEP;
         for (int i = 0; i < LAYERS; i++, m += 6 * WIDE) { auto& l = layers_[i];
@@ -129,10 +142,8 @@ public:
             feed<WIDE, true, float>(R, true, R.x, l.nc, R.zero, T); multiply<WIDE, Tail::Store>(R, l.cq, T, R.y); queries(q_, R.y, QW, l.ch.q, nullptr, T, R.qs); attention(q_, R.qs, T, s.k[i], s.v[i], s.n, pad(s.n), See::All, R.a); feed<QW, false, half>(R, true, R.a, nullptr, nullptr, T); multiply<QW, Tail::Add>(R, l.co, T, R.x, R.one);
             feed<WIDE, true, float>(R, true, R.x, m + 3 * WIDE, m + 4 * WIDE, T); multiply<WIDE, Tail::Swish>(R, l.up, T, R.y); feed<DEEP, false, half>(R, true, R.y, nullptr, nullptr, T); multiply<DEEP, Tail::Add>(R, l.down, T, R.x, m + 5 * WIDE); }
         to_half<true>(q_, R.x, m, m + WIDE, WIDE, T, R.a); dense<Out::Float>(q_, out_.w, out_.b, R.a, WIDE, 128, T, R.y); out.resize(size_t(rows_) * CH); R.way.down(R.y, out.data(), out.size() * 4);
-        for (size_t i = 0; i < out.size(); i += 61) if (!std::isfinite(out[i])) throw std::runtime_error("the music model met a value that is not a number");
     }
-private:
     using Wide = Stack<WIDE, DEEP>;
-    sycl::queue& q_; Memory mem_; Carrier way_; SafeTensors f_; Clock clock_; Codebook codebook_; std::vector<Layer> layers_; Fp16 in_, out_, cond_, text_, lyric_, timbre_, code_in_, code_out_; std::vector<float> fives_; std::unique_ptr<Wide> lyrics_, timbres_, codes_; std::unique_ptr<Memory> turns_, place_; float *turn_ = nullptr, *rope_ = nullptr; size_t steps_ = 0; int rows_ = 0;
+    sycl::queue& q_; Memory mem_; mutable Carrier way_; SafeTensors f_; Clock clock_; Codebook codebook_; std::vector<Layer> layers_; Fp16 in_, out_, cond_, text_, lyric_, timbre_, code_in_, code_out_; std::vector<float> fives_; std::unique_ptr<Wide> lyrics_, timbres_, codes_; std::unique_ptr<Memory> turns_, place_; float *turn_ = nullptr, *rope_ = nullptr; size_t steps_ = 0; int rows_ = 0;
 };
 } // namespace b4a::ace
