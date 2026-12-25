@@ -5,21 +5,10 @@
 #include "engine_moss_cpu.hpp"
 #include "sample_moss.hpp"
 #include "text_qwen35.hpp"
-#include "tokenizer.hpp"
+#include "token_files.hpp"
 #include "vae_flux2.hpp"
 
 namespace b4a::moss {
-// What Tokenizer asks for, from a folder with vocab.json, merges.txt and tokenizer_config.json, as Hugging Face stores it.
-struct TokenFiles {
-    std::map<std::string, std::string> strs{{"tokenizer.ggml.pre", "qwen35"}}, made; std::map<std::string, std::vector<std::string>> str_arrays; std::map<std::string, std::vector<int64_t>> int_arrays; std::map<std::string, int64_t> ints;
-    explicit TokenFiles(const std::string& dir) {
-        auto text = [&](const char* n) { std::ifstream f(std::filesystem::path(reinterpret_cast<const char8_t*>((dir + "/" + n).c_str())), std::ios::binary); if (!f) throw std::runtime_error("cannot read " + dir + "/" + n); return std::string(std::istreambuf_iterator<char>(f), {}); }; auto json = [&](const char* n) { const auto s = text(n); return Json::parse(s.data(), s.data() + s.size()); };
-        auto& t = str_arrays["tokenizer.ggml.tokens"]; auto& k = int_arrays["tokenizer.ggml.token_type"]; auto put = [&](size_t id, const std::string& s, int kind) { if (id > 1 << 22) throw std::runtime_error("implausible vocabulary"); if (t.size() <= id) { t.resize(id + 1); k.resize(id + 1, 5); } t[id] = s; k[id] = kind; };
-        for (auto& [s, id] : json("vocab.json").o) put(size_t(id.i), s, 1);
-        const Json conf = json("tokenizer_config.json"); for (auto& [id, v] : conf.at("added_tokens_decoder").o) put(size_t(std::stoul(id)), v.at("content").s, v.at("special").i ? 3 : 4);
-        auto& m = str_arrays["tokenizer.ggml.merges"]; std::istringstream in(text("merges.txt")); for (std::string l; std::getline(in, l);) { if (!l.empty() && l.back() == '\r') l.pop_back(); if (!l.empty() && l.rfind("#version", 0) != 0) m.push_back(l); }
-    }
-};
 struct Files { std::string model, encoder, vae, tokenizer, device = XMX ? "arc" : "xe"; };
 struct Request { std::string prompt, negative; int width = 1024, height = 1024, steps = 8; float cfg = 1.0f; uint64_t seed = 0; bool er_sde = false; std::vector<std::pair<std::string, float>> loras; std::string model, vae; };  // model, vae: other files than the ones loaded, empty for those of the start
 struct Times { double load = 0, loras = 0, read = 0, steps = 0, decode = 0; };

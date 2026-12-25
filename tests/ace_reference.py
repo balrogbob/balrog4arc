@@ -1,0 +1,87 @@
+"""Reference values for the ACE-Step 1.5 music engine: the authors' own model code in 32-bit floats on the CPU.
+
+    PYTHON tests/ace_reference.py CHECKPOINTS OUT_FOLDER text|model|vae|planner [--seconds 40] [--threads 8]
+
+CHECKPOINTS is the folder with acestep-v15-turbo, vae, Qwen3-Embedding-0.6B and acestep-5Hz-lm-1.7B. PYTHON needs torch, transformers, diffusers and
+vector_quantize_pytorch, as in ACE-Step's own environment. Run "text" first: "model" reads what it wrote. test_ace compares our engine with the files.
+"""
+import argparse, pathlib, sys, time, types
+import torch
+from safetensors.torch import load_file, save_file
+
+CAPTION = "An upbeat indie pop song with bright electric guitars, a driving bass line, handclaps and a warm female voice"
+LYRICS = "[Verse]\nMorning light on the window pane\nCoffee steam and a passing train\n\n[Chorus]\nWe are running with the rising sun\nEvery road is a road begun\n"
+METAS = "- bpm: 118\n- timesignature: 4\n- keyscale: G major\n- duration: {} seconds\n"
+COT = "<think>\nbpm: 118\ncaption: An upbeat indie pop song\nduration: {}\nkeyscale: G major\nlanguage: en\ntimesignature: '4'\n</think>"
+
+
+def keep(path, d): save_file({k: v.contiguous().clone() for k, v in d.items()}, str(path)); print("wrote", path.name, {k: tuple(v.shape) for k, v in d.items()})
+
+
+@torch.inference_mode()
+def text(a):
+    from transformers import AutoModel, AutoTokenizer
+    p = str(a.checkpoints / "Qwen3-Embedding-0.6B"); tok = AutoTokenizer.from_pretrained(p); m = AutoModel.from_pretrained(p, dtype=torch.float32).eval()
+    one = f"# Instruction\nFill the audio semantic mask based on the given conditions:\n\n# Caption\n{CAPTION}\n\n# Metas\n{METAS.format(a.seconds)}<|endoftext|>\n"
+    two = f"# Languages\nen\n\n# Lyric\n{LYRICS}<|endoftext|>"
+    ids, lyr = (tok(s, return_tensors="pt", truncation=True, max_length=n).input_ids for s, n in ((one, 256), (two, 2048)))
+    keep(a.out / "text.safetensors", {"ids": ids[0], "lyric_ids": lyr[0], "rows": m(ids).last_hidden_state[0], "lyric_rows": m.embed_tokens(lyr)[0]})
+    (a.out / "text.txt").write_bytes(one.encode()); (a.out / "lyric.txt").write_bytes(two.encode())
+
+
+def turbo(a):
+    """The model class out of the checkpoint's own files, without Hugging Face's machinery for remote code."""
+    import importlib
+    pack = types.ModuleType("acestep_model"); pack.__path__ = [str(a.checkpoints / "acestep-v15-turbo")]; sys.modules["acestep_model"] = pack
+    conf = importlib.import_module("acestep_model.configuration_acestep_v15").AceStepConfig.from_pretrained(str(a.checkpoints / "acestep-v15-turbo")); conf._attn_implementation = "sdpa"
+    m = importlib.import_module("acestep_model.modeling_acestep_v15_turbo").AceStepConditionGenerationModel(conf)
+    w = load_file(str(a.checkpoints / "acestep-v15-turbo" / "model.safetensors")); lost = m.load_state_dict({k: v.float() for k, v in w.items()}, strict=False); print("not matched:", lost)
+    return m.float().eval()
+
+
+@torch.inference_mode()
+def model(a):
+    t = load_file(str(a.out / "text.safetensors")); m = turbo(a); T = a.seconds * 25; d = {}
+    silence = torch.load(str(a.checkpoints / "acestep-v15-turbo" / "silence_latent.pt"), weights_only=True).float(); print("silence", tuple(silence.shape)); silence = silence if silence.shape[-1] == 64 else silence.transpose(1, 2)
+    codes = torch.randint(0, 64000, (T // 5,), generator=torch.Generator().manual_seed(7)); fsq = m.tokenizer.quantizer.get_output_from_indices(codes[None, :, None]).float(); hints = m.detokenizer(fsq)
+    ones = lambda n: torch.ones(1, n, dtype=torch.long); n, k = len(t["rows"]), len(t["lyric_rows"])
+    enc, mask = m.encoder(text_hidden_states=t["rows"][None], text_attention_mask=ones(n), lyric_hidden_states=t["lyric_rows"][None], lyric_attention_mask=ones(k),
+                          refer_audio_acoustic_hidden_states_packed=silence[:, :750], refer_audio_order_mask=torch.zeros(1, dtype=torch.long))
+    ctx = torch.cat([hints[:, :T], torch.ones(1, T, 64)], -1); x = torch.randn(1, T, 64, generator=torch.Generator().manual_seed(3))
+    d |= {"codes": codes, "fsq": fsq[0], "hints": hints[0], "silence": silence[0, :T], "condition": enc[0], "noise": x[0]}
+    from transformers.cache_utils import DynamicCache, EncoderDecoderCache
+    times = [1.0, 0.9545454545454546, 0.9, 0.8333333333333334, 0.75, 0.6428571428571429, 0.5, 0.3]; cache = EncoderDecoderCache(DynamicCache(), DynamicCache())
+    for i, s in enumerate(times):
+        at = time.time(); v, cache = m.decoder(hidden_states=x, timestep=torch.tensor([s]), timestep_r=torch.tensor([s]), attention_mask=None, encoder_hidden_states=enc, encoder_attention_mask=None, context_latents=ctx, use_cache=True, past_key_values=cache)[:2]
+        if i in (0, 5): d |= {f"in{i}": x[0], f"out{i}": v[0]}
+        x = x - v * (s - (times[i + 1] if i < 7 else 0.0)); print(f"step {i + 1}: {time.time() - at:.1f} s", flush=True)
+    keep(a.out / "model.safetensors", d | {"latent": x[0]})
+
+
+@torch.inference_mode()
+def vae(a):
+    from diffusers import AutoencoderOobleck
+    m = AutoencoderOobleck.from_pretrained(str(a.checkpoints / "vae"), torch_dtype=torch.float32).eval(); f = a.out / "model.safetensors"
+    x = load_file(str(f))["latent"][:200] if f.exists() else torch.randn(200, 64, generator=torch.Generator().manual_seed(5))
+    at = time.time(); y = m.decode(x.T[None]).sample[0]; print(f"{time.time() - at:.1f} s, largest value {y.abs().max():.3f}"); keep(a.out / "vae.safetensors", {"latent": x, "sound": y})
+
+
+@torch.inference_mode()
+def planner(a):
+    from transformers import AutoModel, AutoTokenizer
+    p = str(a.checkpoints / "acestep-5Hz-lm-1.7B"); tok = AutoTokenizer.from_pretrained(p); m = AutoModel.from_pretrained(p, dtype=torch.float32).eval()
+    ask = lambda user: [{"role": "system", "content": "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n"}, {"role": "user", "content": user}]
+    user = f"# Caption\n{CAPTION}\n\n# Lyric\n{LYRICS}\n"; say = lambda c, **k: tok.apply_chat_template(c, tokenize=False, **k)
+    parts = {"plan": say(ask(user), add_generation_prompt=True), "plan_without": say(ask(f"# Lyric\n{LYRICS}\n"), add_generation_prompt=True),
+             "codes": say(ask(user) + [{"role": "assistant", "content": COT.format(a.seconds)}], add_generation_prompt=False), "codes_without": say(ask(user) + [{"role": "assistant", "content": "<think>\n</think>"}], add_generation_prompt=False)}
+    d = {}
+    for k, s in parts.items(): s = s if s.endswith("\n") else s + "\n"; (a.out / f"{k}.txt").write_bytes(s.encode()); d[k + "_ids"] = tok(s, return_tensors="pt").input_ids[0]
+    ids = d["codes_ids"][None]; r = m(ids, use_cache=True); h, c = r.last_hidden_state, r.past_key_values; d["rows"] = h[0]; got, tops = [], []
+    for i in range(12):  # greedy among the audio codes, without guidance
+        z = m.embed_tokens.weight @ h[0, -1]; tops.append(z[151669:151669 + 64000]); n = int(tops[-1].argmax()) + 151669; got.append(n); r = m(torch.tensor([[n]]), past_key_values=c, use_cache=True); h, c = r.last_hidden_state, r.past_key_values
+    keep(a.out / "planner.safetensors", d | {"next": torch.tensor(got), "scores": torch.stack(tops)})
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(); p.add_argument("checkpoints", type=pathlib.Path); p.add_argument("out", type=pathlib.Path); p.add_argument("part", choices=("text", "model", "vae", "planner")); p.add_argument("--seconds", type=int, default=40); p.add_argument("--threads", type=int, default=8)
+    a = p.parse_args(); torch.set_num_threads(a.threads); a.out.mkdir(parents=True, exist_ok=True); globals()[a.part](a)

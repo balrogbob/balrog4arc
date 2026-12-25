@@ -111,7 +111,8 @@ template <int K, bool NORM, class In> sycl::event quantize(sycl::queue& q, const
 // together, then each multiplies 32 rows by 16 tokens. So each byte that is fetched serves 128 tokens or 256 rows.
 // LOW adds a LoRA before the tail: lx holds the inputs times its first matrix, [token][rank], and lb its second, packed as for dense().
 // Weights: [n / 8][k / 32][4 columns][n % 8][4], as the instruction wants them. Bands of 2048 rows (6 MB) stay in the card's cache while all tokens pass by.
-enum class Tail { Store, Add, Situ };  // Store: fp16 [token][N]. Add: x[token][N] += gate * y. Situ: the feed-forward's gated curve, fp16 [token][N / 2]
+constexpr float SWISH_SCALE = 1.0f / 16;
+enum class Tail { Store, Add, Situ, Swish };  // Store: fp16 [token][N]. Add: x[token][N] += gate * y. Situ, Swish: the feed-forward's gated curve, fp16 [token][N / 2]; Swish is x g / (1 + exp(-g)) times SWISH_SCALE
 // Without XMX every thread works alone: 32 rows by 16 tokens, all tokens for a strip of rows before the next.
 constexpr int kMatSlm = 49152;
 template <int K, Tail F, bool LOW = false> sycl::event matrix(sycl::queue& q, const int8_t* w, const float* ws, int N, const int8_t* x, const float* xs, int PS, void* out, const float* gate = nullptr, const half* lb = nullptr, const half* lx = nullptr, int rank = 0) {
@@ -167,6 +168,8 @@ template <int K, Tail F, bool LOW = false> sycl::event matrix(sycl::queue& q, co
             for (int n = 0; n < 4; n++) y.template select<8, 1>(n * 8) = f.template select<8, 1>(n * 128 + t * 8);
             if constexpr (F == Tail::Store) { es::simd<half, 32> h = es::convert<half>(y); es::block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(static_cast<half*>(out) + row + row0), es::simd<uint32_t, 16>(h.template bit_cast_view<uint32_t>()), es::properties{es::alignment<STORE>}); }
             else if constexpr (F == Tail::Add) { float* p = static_cast<float*>(out) + row + row0; es::simd<float, 32> old = loadf<32>(p); old += y * gt; es::block_store<float, 32>(p, old, es::properties{es::alignment<STORE>}); }
+            else if constexpr (F == Tail::Swish) { es::simd<float, 16> h = y.template select<16, 1>(0), gg = y.template select<16, 1>(16), e = es::exp(es::max(es::min(es::simd<float, 16>(-gg), es::simd<float, 16>(80.0f)), es::simd<float, 16>(-80.0f))); h *= gg * es::inv(es::simd<float, 16>(e + 1.0f)); h *= SWISH_SCALE;
+                es::simd<half, 16> o = es::convert<half>(h); es::block_store<uint32_t, 8>(reinterpret_cast<uint32_t*>(static_cast<half*>(out) + size_t(tok0 + t) * (N / 2) + row0 / 2), es::simd<uint32_t, 8>(o.template bit_cast_view<uint32_t>()), es::properties{es::alignment<STORE>}); }
             else {  // The packing puts 16 hidden rows and their 16 gates side by side. 4 tanh(g / 4) sigmoid(g) * 25 tanh(h / 25), with e = exp(g / 2).
                 es::simd<float, 16> h = y.template select<16, 1>(0) * 0.08f, gg = y.template select<16, 1>(16) * 0.5f; h = es::max(es::min(h, es::simd<float, 16>(40.0f)), es::simd<float, 16>(-40.0f)); gg = es::max(es::min(gg, es::simd<float, 16>(20.0f)), es::simd<float, 16>(-40.0f));
                 es::simd<float, 16> e = es::exp(gg), e2 = e * e, a = 4.0f - 8.0f * es::inv(es::simd<float, 16>(e + 1.0f)); a *= e2 * es::inv(es::simd<float, 16>(e2 + 1.0f)); es::simd<float, 16> u = es::exp(h); a *= 25.0f - 50.0f * es::inv(es::simd<float, 16>(u + 1.0f));
