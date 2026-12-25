@@ -205,7 +205,7 @@ serve.bat "path\to\model.gguf" --mtp "path\to\mtp.gguf"
 
 Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat` do all of this with the settings that tested best for each model: copy `local-paths.example.bat` to `local-paths.bat`, put your model paths in it, and double-click. The server needs Python 3.10 or newer with `jinja2`, and a module built as described in [Build and run](#build-and-run).
 
-- **Chat:** thinking shown apart, code blocks, text files and images as attachments. Chats stay in the browser.
+- **Chat:** thinking shown apart, code blocks, text files and images as attachments. Chats are [saved as files](#saved-chats) and are there in all your browsers.
 - **Monitor:** reading and writing speed, GPU temperature and power, CPU use (the whole system and the engine), video memory, experts in VRAM (and how many lodge in unused cache, so you can see how far it drops as the context fills), the expert cache since loading (runs from VRAM and from RAM, experts copied in), drafts accepted, prompt cache hits, and every request with its input and output.
 - **Model:** every setting of the chosen model, such as context length, cache format, drafting and memory. **Reload with new configuration** loads it again with them, after the reply at work. See [Change a model's settings](#change-a-models-settings).
 - **API:** `/v1/chat/completions` with streaming and tool calls, `/v1/completions` and `/v1/models`. Use `http://127.0.0.1:8484/v1` as the base URL. An example for opencode is in [tests/coding-task/opencode.example.json](tests/coding-task/opencode.example.json).
@@ -394,7 +394,7 @@ Build the encoders once with `build_vision.bat` and give the server the model's 
 - **Looking at them:** every picture gets a card with its prompt, size, steps, seed, model, VAE and LoRAs. A click shows it large: zoom with the buttons, the mouse wheel or two fingers, drag to move, and download it there. The page keeps the pictures only until it is closed.
 - **Download catalog** saves all of them in a folder you choose: a page named by date and time (`2026-12-25-041500-balrog.html`) with the same cards and large view, and an `images` folder beside it. It works without the server. Only Chrome and Edge can write into a folder, on the computer itself or over https; elsewhere the same files come as one zip.
 - **Start from a picture:** choose or drop one, or press **Edit** on a card. Paint over what should change and describe the whole picture as it should be; everything outside the marks keeps its pixels. Without marks, the whole picture is made anew over the old one, and the slider says how far it may move away. With the [AnyPaint LoRA](https://huggingface.co/yijunwang2/moss-anypaint) set under **Image model**, marked places look at a small copy of the rest of the picture while they are filled.
-- **In a chat** ([example](#-new-ask-for-make-pretty-beach-and-the-chat-model-paints-it-checks-it-and-changes-it))**:** with **Make pictures** ticked under the message box, the chat model can make pictures and show them in its replies. It turns a short wish into a full prompt, gets the picture to check before you see it, and can change a part of one step by step, also of a picture you attached. It uses the model, speed and LoRAs chosen on the Pictures tab. On one card the two models take turns, so each picture also costs the time for swapping. A model without vision cannot check. These pictures stay in the browser with the chat.
+- **In a chat** ([example](#-new-ask-for-make-pretty-beach-and-the-chat-model-paints-it-checks-it-and-changes-it))**:** with **Make pictures** ticked under the message box, the chat model can make pictures and show them in its replies. It turns a short wish into a full prompt, gets the picture to check before you see it, and can change a part of one step by step, also of a picture you attached. It uses the model, speed and LoRAs chosen on the Pictures tab. On one card the two models take turns, so each picture also costs the time for swapping. A model without vision cannot check. These pictures stay in the browser with the chat. Ask for a file, and the model saves it: into the workspace if it works in one, for example into the web page it is building, otherwise as a download in your browser, as PNG, JPEG or WebP.
 - **LoRAs:** applied beside the int8 weights, so these are not rounded again. Several can be combined, each with its strength. DoRA files are refused.
 - **API:** `/v1/images/generations`, like OpenAI's, with `prompt`, `size` and `n`. It also takes `negative_prompt`, `steps`, `cfg`, `sampler` (`euler` or `er_sde`), `seed`, `loras` (`[{"name": ..., "strength": ...}]`), `checkpoint` and `vae` (names from `GET /api/images`), and `fast`: 8, 4, or false for the 25 steps. To start from a picture: `image` (a data URL), `strength` (0.05 to 1), and either `mask` (a data URL, white may change) or `areas` (boxes `[left, top, right, bottom]` from 0 to 1000). Pictures come back as PNG in base64; the server keeps none.
 - **Sizes:** both sides in multiples of 64, from 256, up to about 1.18 megapixels together.
@@ -441,7 +441,7 @@ At 1024 x 1024 the Xe takes 17 s per step. The processor makes at most that size
 
 - **Describe it:** style, instruments, mood and voice in your own words, and the lyrics with marks such as `[Verse]` and `[Chorus]`. Without lyrics it is an instrumental.
 - **If you like, set** the length (10 seconds to 10 minutes), tempo, key, beats per bar, the language of the lyrics and the seed. The same settings and seed give the same song again on the same device.
-- **In a chat:** with **Make songs** ticked under the message box, the chat model can make songs itself. From a few words it writes the description and the lyrics the way ACE-Step's own guide asks for, sets a length that fits them, and the song appears in the reply with its player. The two models take turns on the card, so a song also costs the time for swapping: a song of 2:10 was in the chat 56 s after Qwen3.6-35B-A3B had asked for it, 22 s of them for making it. The chat model cannot hear the result. These songs stay in the browser with the chat, as MP3 if ffmpeg is installed.
+- **In a chat:** with **Make songs** ticked under the message box, the chat model can make songs itself. From a few words it writes the description and the lyrics the way ACE-Step's own guide asks for, sets a length that fits them, and the song appears in the reply with its player. The two models take turns on the card, so a song also costs the time for swapping: a song of 2:10 was in the chat 56 s after Qwen3.6-35B-A3B had asked for it, 22 s of them for making it. The chat model cannot hear the result. These songs stay in the browser with the chat, as MP3 if ffmpeg is installed. The model can save them as files, like pictures.
 - **The song planner** is a language model of its own (1.7 billion parameters). It chooses what you left open, may add to your description, and sketches the melody before the music model fills it in. Switch it off for speed.
 - **Listen and keep:** every song gets a card with a player, its settings and a download. The server keeps the last six songs in memory until it stops, and no files.
 - **Files:** four folders of ACE-Step 1.5: `acestep-v15-turbo`, `Qwen3-Embedding-0.6B`, `vae` and, for the planner, `acestep-5Hz-lm-1.7B`. These paths can only be changed in a browser on the computer itself.
@@ -487,9 +487,28 @@ Measured on 2026-12-24, one run each, after a first request; starting it takes a
 
 The main model sees only the omni model's words. Details that a 2B model misses or gets wrong are lost, so use the model's own `mmproj` where there is one.
 
+### Saved chats
+
+The server keeps each chat of the chat page as a JSON file in `cache/chats` (the folder `chats` in `--keep-dir`). The pictures and songs made in it are beside it, in `media`. All your browsers show the same list; on a phone, press **Chats**.
+
+- **Older chats** that a browser kept for itself move to the server when you open the page there. The browser lets go of its copy only after the server has saved it.
+- **Without the server** a new message stays in the browser and is saved when the server is back.
+- **Two browsers at once:** if both change the same chat, both versions are kept, one as a copy. While one page takes in a reply, the others wait for it, so that no tool runs twice. **Continue here** takes the reply over.
+- **Who can read them:** a browser on the computer itself, and everyone on your network who has the API key. Through the tunnel or a relay, chats stay in the browser that made them.
+- **Deleting** a chat deletes its file, and the pictures and songs that no other chat shows.
+- `--no-save-chats` leaves all chats in the browsers.
+
+`python serve/test_chats.py` checks this.
+
 ### Work in a folder
 
-`--workspace C:\path\to\project` gives the chat page tools for that folder: list, find, search, read, write, edit, delete, run commands, git, and skills. Turn on **Work in ...** under the message box.
+Press **Workspace** under the message box and choose a folder. The model then has tools for it: list, find, search, read, write, edit, delete, run commands, git, and skills. The tick at **Work in ...** turns them on and off for the messages you send.
+
+- **New folders are chosen at the computer itself,** in a browser there at `localhost`. From a phone or another computer you can switch between the folders chosen before, and close the workspace, if the server has an API key.
+- **It is one folder for the whole server,** and it is remembered across restarts (`workspaces.json` in `--keep-dir`). If someone switches while a reply is running, its next tool call does nothing and the reply stops.
+- `--workspace C:\path\to\project` opens a folder at the start instead. Through the tunnel or a relay there is no workspace.
+
+What the tools may do:
 
 - **It asks first** before it runs a command, deletes something, or uses git to change something. Settings has a switch to stop asking; it is off again when the page is reloaded.
 - **Commands run in a sandbox.** They run at Windows' low integrity level and can write only to the workspace. They get a time limit, 8 GiB of memory and none of your environment's other variables.
@@ -973,6 +992,7 @@ The main options from the usage text in [src/balrog.cpp](src/balrog.cpp):
 | `--temp T`, `--top-k K`, `--top-p P`, `--seed S` | Sampling. `--temp 0` is the default. |
 | `--profile F` | Place experts by a usage profile (default: `profiles/<module>.bin` if it exists). |
 | `--save-profile F` | Write which experts this run used. |
+| `--no-save-chats` | For the server: leave the chats of the chat page in each browser, instead of in files. See [Saved chats](#saved-chats) |
 | `--no-save-profile` | For the server: do not learn. Otherwise each model counts which experts your work uses and adds that to `learned/<module>.bin` (after requests, at most every two minutes, and when it closes), and its next load places the experts by it, before `profiles/<module>.bin`. The file holds counts only, no text, and stays on this computer. Delete it to start over. `"no_save_profile": true` does this for one model in `models.json`. |
 | `--vram-gib X` | Cap VRAM use. |
 | `--reserve-gib X` | VRAM to leave for the desktop (default 1). |
