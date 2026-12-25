@@ -22,7 +22,7 @@ class Engine : public Base {
     struct Low { Bytes a, b; }; struct Layer { Bytes qkv, o, up, down; Low lqkv, lo, lup, ldown; std::vector<float> n1, n2, qw, kw; };
     struct Dense { Floats w; std::vector<float> b; }; struct Two { std::vector<float> n1, n2, qw, kw; };
 public:
-    using Context = Threads; struct Prompt { int n = 0, h = 0, w = 0; std::vector<float> rows, rope; };
+    using Context = Threads; struct Prompt { int n = 0, h = 0, w = 0, rh = 0, rw = 0; std::vector<float> rows, rope; };
     Engine(Threads& t, const std::string& path, int most) : Base(t, path), most_(most) {
         for (const char* p : {"", "model.diffusion_model.", "diffusion_model."}) { f_.prefix = p; if (f_.find("shared_block_modulation.weight")) break; }
         if (!f_.find("shared_block_modulation.weight") || !f_.find("layers.41.proj.qkv.weight") || f_.find("layers.42.proj.qkv.weight")) throw std::runtime_error(path + " is not a MOSS-Image model with joined int8 matrices");
@@ -36,9 +36,9 @@ public:
         bool text = false; for (auto& [name, m] : dense_) { bool any = false; for (auto& [lora, s] : set) any |= s != 0 && lora->find(name); if (!any && !changed_[name]) continue; auto w = f_.floats(name + ".weight"); for (auto& [lora, s] : set) if (auto* d = lora->find(name)) lora->add(*d, s, w.data(), int(m.w.N), int(m.w.K)); m.w = pack_floats(w.data(), m.w.N, m.w.K); changed_[name] = any; if (name.rfind("text_", 0) == 0) text = true; }
         steps_.clear(); return text;
     }
-    Prompt prompt(const float* rows, int n, int h, int w) {
-        if (n < 1 || h < 1 || w < 1 || h * w + n > most_) throw std::runtime_error("the picture and its prompt take " + std::to_string(h * w + n) + " tokens, more than the " + std::to_string(most_) + " there is room for");
-        Prompt p; p.n = n; p.h = h; p.w = w; p.rope = positions(h, w, n); const auto rope = positions(0, 0, n); const size_t S = size_t(n); p.rows.resize(S * D); run("text_embedder.proj", rows, S, p.rows.data()); Block<float> y(S * D), q(S * 3 * D), a(S * D), u(S * FF), g(S * FF);
+    Prompt prompt(const float* rows, int n, int h, int w, int rh = 0, int rw = 0) {
+        if (n < 1 || h < 1 || w < 1 || h * w + rh * rw + n > most_) throw std::runtime_error("the picture and its prompt take " + std::to_string(h * w + rh * rw + n) + " tokens, more than the " + std::to_string(most_) + " there is room for");
+        Prompt p; p.n = n; p.h = h; p.w = w; p.rh = rh; p.rw = rw; p.rope = positions(h, w, n, rh, rw); const auto rope = positions(0, 0, n); const size_t S = size_t(n); p.rows.resize(S * D); run("text_embedder.proj", rows, S, p.rows.data()); Block<float> y(S * D), q(S * 3 * D), a(S * D), u(S * FF), g(S * FF);
         for (int i = 0; i < 2; i++) { const std::string b = "text_embedder.blocks." + std::to_string(i) + "."; auto& l = blocks_[i];
             t_.run(S, [&](size_t t) { unit(&p.rows[t * D], l.n1.data(), nullptr, y + t * D, D); }); run(b + "qkv", y, S, q); look(q, l.qw, l.kw, rope, S, a); run(b + "proj", a, S, y); t_.run(S, [&](size_t t) { for (size_t k = 0; k < D; k++) p.rows[t * D + k] += y[t * D + k]; unit(&p.rows[t * D], l.n2.data(), nullptr, y + t * D, D); });
             run(b + "ffn_up", y, S, u); run(b + "ffn_gate", y, S, g); t_.run(S, [&](size_t t) { situ(u + t * FF, g + t * FF, u + t * FF, FF); }); run(b + "ffn_down", u, S, y); t_.run(S, [&](size_t t) { for (size_t k = 0; k < D; k++) p.rows[t * D + k] += y[t * D + k]; }); }
@@ -48,18 +48,25 @@ public:
         steps_.assign(t.size(), {}); for (size_t i = 0; i < t.size(); i++) { std::vector<float> e(256), a(D), b(D); for (int j = 0; j < 128; j++) { const double x = double(t[i]) * 1000.0 * std::pow(10000.0, -j / 128.0); e[j] = float(std::cos(x)); e[128 + j] = float(std::sin(x)); }
             run("time_embedding.0", e.data(), 1, a.data()); silu(a.data(), D); run("time_embedding.2", a.data(), 1, b.data()); steps_[i].resize(8 * D); run("shared_block_modulation", b.data(), 1, &steps_[i][0]); run("video_head_modulation", b.data(), 1, &steps_[i][6 * D]); }
     }
+    // As engine_moss.hpp's: a small picture that the steps look at.
+    void reference(const float* latent, int rh, int rw, int h, int w, size_t which) {
+        const size_t R = size_t(rh) * rw, L = R * 3 * D; if (!R) throw std::runtime_error("the reference picture has no size"); kept_.resize(L * LAYERS); begin(latent, R, R); layers(positions(h, w, 0, rh, rw, true), R, which, [&](size_t i) { std::memcpy(&kept_[i * L], y_, L * 4); }); rows_ = R;
+    }
     void step(const float* latent, const Prompt& p, size_t which, float* out) {
-        const size_t P = size_t(p.h) * p.w, S = P + p.n; const auto& m = steps_.at(which); const float *sa = &m[0], *ga = &m[2 * D], *sf = &m[3 * D], *gf = &m[5 * D];
-        room(S); { std::vector<float> in(P * LATENT); for (size_t t = 0; t < P; t++) for (size_t k = 0; k < LATENT; k++) in[t * LATENT + k] = latent[k * P + t]; run("video_embedder", in.data(), P, x_); } std::memcpy(x_ + P * D, p.rows.data(), p.rows.size() * 4);
-        std::vector<float> f1(D), f2(D);
-        for (auto& l : layers_) { for (size_t k = 0; k < D; k++) { f1[k] = l.n1[k] * (1 + m[D + k]); f2[k] = l.n2[k] * (1 + m[4 * D + k]); }
-            enter(f1.data(), sa, S); matrix(l.qkv, l.lqkv, S, y_); look(y_, l.qw, l.kw, p.rope, S, a_); squeeze(a_, D, S); matrix(l.o, l.lo, S, y_); leave(ga, S);
-            enter(f2.data(), sf, S); matrix(l.up, l.lup, S, y_); t_.run(S, [&](size_t t) { situ(y_ + t * 2 * FF, y_ + t * 2 * FF + FF, g_ + t * FF, FF); }); squeeze(g_, FF, S); matrix(l.down, l.ldown, S, y_); leave(gf, S); }
+        const size_t P = size_t(p.h) * p.w, R = size_t(p.rh) * p.rw, L = R * 3 * D, S = P + R + p.n; const auto& m = steps_.at(which); if (R && R != rows_) throw std::runtime_error("the reference picture is missing"); begin(latent, P, S); std::memcpy(x_ + (P + R) * D, p.rows.data(), p.rows.size() * 4);
+        layers(p.rope, S, which, [&](size_t i) { if (R) std::memcpy(y_ + P * 3 * D, &kept_[i * L], L * 4); }); std::vector<float> f1(D);
         for (size_t k = 0; k < D; k++) f1[k] = out_norm_[k] * (1 + m[7 * D + k]); t_.run(P, [&](size_t t) { unit(x_ + t * D, f1.data(), &m[6 * D], a_ + t * D, D); }); std::vector<float> o(P * LATENT); run("final_linear_video", a_, P, o.data());
         for (size_t t = 0; t < P; t++) for (size_t k = 0; k < LATENT; k++) out[k * P + t] = o[t * LATENT + k];
     }
     double spent[3] = {};  // seconds in int8 products, attention, and all steps' LoRAs
 private:
+    void begin(const float* latent, size_t P, size_t S) { room(S); std::memset(x_, 0, S * D * 4); std::vector<float> in(P * LATENT); for (size_t t = 0; t < P; t++) for (size_t k = 0; k < LATENT; k++) in[t * LATENT + k] = latent[k * P + t]; run("video_embedder", in.data(), P, x_); }
+    template <class F> void layers(const std::vector<float>& rope, size_t S, size_t which, const F& between) {
+        const auto& m = steps_.at(which); const float *sa = &m[0], *ga = &m[2 * D], *sf = &m[3 * D], *gf = &m[5 * D]; std::vector<float> f1(D), f2(D); size_t i = 0;
+        for (auto& l : layers_) { for (size_t k = 0; k < D; k++) { f1[k] = l.n1[k] * (1 + m[D + k]); f2[k] = l.n2[k] * (1 + m[4 * D + k]); }
+            enter(f1.data(), sa, S); matrix(l.qkv, l.lqkv, S, y_); between(i++); look(y_, l.qw, l.kw, rope, S, a_); squeeze(a_, D, S); matrix(l.o, l.lo, S, y_); leave(ga, S);
+            enter(f2.data(), sf, S); matrix(l.up, l.lup, S, y_); t_.run(S, [&](size_t t) { situ(y_ + t * 2 * FF, y_ + t * 2 * FF + FF, g_ + t * FF, FF); }); squeeze(g_, FF, S); matrix(l.down, l.ldown, S, y_); leave(gf, S); }
+    }
     static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
     void room(size_t S) { if (S <= room_) return; x_ = Block<float>(S * D); y_ = Block<float>(S * 2 * FF); a_ = Block<float>(S * D); g_ = Block<float>(S * FF); u_ = Block<uint8_t>(S * FF); s_ = Block<float>(S); room_ = S; }
     void norms(const std::string& p, std::vector<float>& q, std::vector<float>& k) { q = vec(p + "q_norm.weight", HD); k = vec(p + "k_norm.weight", HD); for (auto& v : q) v *= 0.08838834764831845f; }
@@ -81,10 +88,10 @@ private:
         // Each pair of a row in one and a column in the other gets the same size, so that the 8 bits serve all of them alike.
         for (size_t j = 0; j < R; j++) { float x = 0, y = 0; for (size_t k = 0; k < K; k++) x = std::max(x, std::fabs(a[j * K + k])); for (size_t n = 0; n < N; n++) y = std::max(y, std::fabs(b[n * R + j])); if (!(x > 0 && y > 0)) continue; const float f = 1 / x; for (size_t k = 0; k < K; k++) a[j * K + k] *= f; for (size_t n = 0; n < N; n++) b[n * R + j] *= x; }
         return {round_bytes(std::move(a), R, K, true), round_bytes(std::move(b), N, R, false)}; }
-    static std::vector<float> positions(int h, int w, int text) {  // as engine_moss.hpp's
-        const int P = h * w, S = P + text; std::vector<float> r(size_t(S) * HD); double f[16]; for (int b = 0; b < 16; b++) f[b] = std::pow(10000.0, -b / 16.0);
-        for (int t = 0; t < S; t++) { double c[4] = {0, 0, 0, 0}; if (t < P) { c[1] = text; c[2] = t / w - (h - 1) / 2.0; c[3] = t % w - (w - 1) / 2.0; } else c[1] = t - P; for (int a = 0; a < 4; a++) for (int b = 0; b < 16; b++) { r[size_t(t) * HD + a * 16 + b] = float(std::cos(c[a] * f[b])); r[size_t(t) * HD + 64 + a * 16 + b] = float(std::sin(c[a] * f[b])); } } return r; }
-    int most_; size_t room_ = 0; std::vector<Layer> layers_; std::vector<Two> blocks_; std::map<std::string, Dense> dense_; std::map<std::string, bool> changed_; std::vector<float> out_norm_; std::vector<std::vector<float>> steps_; Block<float> x_, y_, a_, g_, s_, split_, r_, rs_; Block<uint8_t> u_, ru_;
+    static std::vector<float> positions(int h, int w, int text, int rh = 0, int rw = 0, bool alone = false) {  // as engine_moss.hpp's
+        const int P = alone ? 0 : h * w, R = rh * rw, S = P + R + text; std::vector<float> r(size_t(S) * HD); double f[16]; for (int b = 0; b < 16; b++) f[b] = std::pow(10000.0, -b / 16.0);
+        for (int t = 0; t < S; t++) { double c[4] = {0, 0, 0, 0}; if (t < P) { c[1] = text; c[2] = t / w - (h - 1) / 2.0; c[3] = t % w - (w - 1) / 2.0; } else if (const int k = t - P; k < R) { c[0] = 1; c[1] = text; c[2] = (k / rw + 0.5) * h / rh - h / 2.0; c[3] = (k % rw + 0.5) * w / rw - w / 2.0; } else c[1] = k - R; for (int a = 0; a < 4; a++) for (int b = 0; b < 16; b++) { r[size_t(t) * HD + a * 16 + b] = float(std::cos(c[a] * f[b])); r[size_t(t) * HD + 64 + a * 16 + b] = float(std::sin(c[a] * f[b])); } } return r; }
+    int most_; size_t room_ = 0, rows_ = 0; std::vector<float> kept_; std::vector<Layer> layers_; std::vector<Two> blocks_; std::map<std::string, Dense> dense_; std::map<std::string, bool> changed_; std::vector<float> out_norm_; std::vector<std::vector<float>> steps_; Block<float> x_, y_, a_, g_, s_, split_, r_, rs_; Block<uint8_t> u_, ru_;
 };
 
 class TextEncoder : public Base {
@@ -121,18 +128,11 @@ private:
     std::vector<Layer> layers_; std::vector<float> last_, scales_;
 };
 
-class Decoder : public Base {
+// What the image encoder and decoder share, as in vae_flux2.hpp.
+class Coder : public Base {
+protected:
     struct Conv { Floats w; std::vector<float> b; size_t side; }; struct Picture { Block<float> p; size_t c, h, w; size_t row() const { return (w + 2) * c; } float* at(size_t y, size_t x) const { return p + (y + 1) * row() + (x + 1) * c; } };  // with a border of one empty point
-public:
-    Decoder(Threads& t, const std::string& path) : Base(t, path) { flux_names(f_); mean_ = vec("bn.running_mean", 128); dev_ = vec("bn.running_var", 128); for (auto& v : dev_) v = std::sqrt(v + 1e-4f); for (auto& [n, d] : f_.tensors) if (n.rfind("decoder.", 0) == 0 && n.size() > 7 && n.compare(n.size() - 7, 7, ".weight") == 0) { const std::string b = n.substr(0, n.size() - 7); if (d.dims.size() == 4) conv_[b] = conv(b); else norm_[b] = {f_.floats(n), f_.floats(b + ".bias")}; } }
-    std::vector<uint8_t> decode(const float* latent, int h, int w) {
-        const size_t H = size_t(h) * 2, W = size_t(w) * 2; Picture z = picture(32, H, W); for (size_t y = 0; y < H; y++) for (size_t x = 0; x < W; x++) for (size_t c = 0; c < 32; c++) { const size_t j = c * 4 + y % 2 * 2 + x % 2; z.at(y, x)[c] = latent[(j * h + y / 2) * w + x / 2] * dev_[j] + mean_[j]; }
-        Picture x = turned("decoder.post_quant_conv", z); x = turned("decoder.conv_in", x); x = block("decoder.mid.block_1", std::move(x)); middle(x); x = block("decoder.mid.block_2", std::move(x));
-        for (int l = 3; l >= 0; l--) { const std::string u = "decoder.up." + std::to_string(l) + "."; for (int i = 0; i < 3; i++) x = block(u + "block." + std::to_string(i), std::move(x)); if (l) { Picture b = picture(x.c, x.h * 2, x.w * 2); t_.run(b.h, [&](size_t y) { for (size_t k = 0; k < b.w; k++) std::memcpy(b.at(y, k), x.at(y / 2, k / 2), x.c * 4); }); x = Picture{Block<float>(), 0, 0, 0}; x = turned(u + "upsample.conv", b); } }
-        curve("decoder.norm_out", x, true); const Picture o = turned("decoder.conv_out", x); std::vector<uint8_t> rgb(o.h * o.w * 3);
-        for (size_t y = 0; y < o.h; y++) for (size_t k = 0; k < o.w; k++) for (int c = 0; c < 3; c++) rgb[(y * o.w + k) * 3 + c] = uint8_t(std::lround(std::clamp((o.at(y, k)[c] * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f))); return rgb;
-    }
-private:
+    Coder(Threads& t, const std::string& path, const std::string& side) : Base(t, path), side_(side) { flux_names(f_); if (!f_.find(side + ".conv_in.weight")) throw std::runtime_error(path + " has no image " + side); mean_ = vec("bn.running_mean", 128); dev_ = vec("bn.running_var", 128); for (auto& v : dev_) v = std::sqrt(v + 1e-4f); for (auto& [n, d] : f_.tensors) if (n.rfind(side + ".", 0) == 0 && n.size() > 7 && n.compare(n.size() - 7, 7, ".weight") == 0) { const std::string b = n.substr(0, n.size() - 7); if (d.dims.size() == 4) conv_[b] = conv(b); else norm_[b] = {f_.floats(n), f_.floats(b + ".bias")}; } }
     Conv conv(const std::string& n) { const auto d = f_.at(n + ".weight").dims; const size_t S = d[2], O = (d[0] + 15) / 16 * 16, C = d[1]; if (d[3] != S || (S != 1 && S != 3)) throw std::runtime_error(n + " has an unexpected size"); auto w = f_.floats(n + ".weight"), b = f_.floats(n + ".bias"); b.resize(O, 0.0f); std::vector<float> o(O * C * S * S, 0.0f); for (size_t r = 0; r < d[0]; r++) for (size_t c = 0; c < C; c++) for (size_t s = 0; s < S * S; s++) o[r * C * S * S + s * C + c] = w[(r * C + c) * S * S + s]; used_ += o.size() * 4; return {pack_floats(o.data(), O, C * S * S), b, S}; }
     Picture picture(size_t c, size_t h, size_t w) { Picture p{Block<float>(c * (h + 2) * (w + 2)), c, h, w}; t_.run(h + 2, [&](size_t y) { float* r = p.p + y * p.row(); if (y == 0 || y == h + 1) std::memset(r, 0, p.row() * 4); else { std::memset(r, 0, c * 4); std::memset(r + (w + 1) * c, 0, c * 4); } }); return p; }
     Picture turned(const std::string& n, const Picture& x, Picture* onto = nullptr) {
@@ -146,8 +146,34 @@ private:
         t_.run(x.h, [&](size_t y) { for (size_t k = 0; k < x.w; k++) { float* p = x.at(y, k); for (size_t c = 0; c < x.c; c++) p[c] = p[c] * mul[c] + add[c]; } if (bend) silu(x.at(y, 0), x.w * x.c); }); }
     Picture copy(const Picture& x) { Picture y{Block<float>(x.p.n), x.c, x.h, x.w}; t_.run(x.h + 2, [&](size_t r) { std::memcpy(y.p + r * x.row(), x.p + r * x.row(), x.row() * 4); }); return y; }
     Picture block(const std::string& n, Picture x) { Picture y = conv_.count(n + ".nin_shortcut") ? turned(n + ".nin_shortcut", x) : copy(x); curve(n + ".norm1", x, true); { Picture h = turned(n + ".conv1", x); x = std::move(h); } curve(n + ".norm2", x, true); turned(n + ".conv2", x, &y); return y; }
-    void middle(Picture& x) { const std::string a = "decoder.mid.attn_1."; const size_t P = x.h * x.w, C = x.c; Picture n = copy(x); curve(a + "norm", n, false); Block<float> v[3]; const char* names[] = {"q", "k", "v"}; for (int i = 0; i < 3; i++) { const Picture y = turned(a + names[i], n); v[i] = Block<float>(P * C); t_.run(x.h, [&](size_t r) { std::memcpy(v[i] + r * x.w * C, y.at(r, 0), x.w * C * 4); }); }
+    void middle(Picture& x) { const std::string a = side_ + ".mid.attn_1."; const size_t P = x.h * x.w, C = x.c; Picture n = copy(x); curve(a + "norm", n, false); Block<float> v[3]; const char* names[] = {"q", "k", "v"}; for (int i = 0; i < 3; i++) { const Picture y = turned(a + names[i], n); v[i] = Block<float>(P * C); t_.run(x.h, [&](size_t r) { std::memcpy(v[i] + r * x.w * C, y.at(r, 0), x.w * C * 4); }); }
         const float f = float(1 / std::sqrt(double(C))); for (size_t i = 0; i < P * C; i++) v[0][i] *= f; Block<float> o(P * C); attention(t_, v[0], v[1], v[2], P, 1, 1, C, false, o); t_.run(x.h, [&](size_t r) { std::memcpy(n.at(r, 0), o + r * x.w * C, x.w * C * 4); }); turned(a + "proj_out", n, &x); }
-    std::vector<float> mean_, dev_; std::map<std::string, Conv> conv_; std::map<std::string, std::pair<std::vector<float>, std::vector<float>>> norm_;
+    std::string side_; std::vector<float> mean_, dev_; std::map<std::string, Conv> conv_; std::map<std::string, std::pair<std::vector<float>, std::vector<float>>> norm_;
+};
+
+class Decoder : public Coder {
+public:
+    Decoder(Threads& t, const std::string& path) : Coder(t, path, "decoder") {}
+    std::vector<uint8_t> decode(const float* latent, int h, int w) {
+        const size_t H = size_t(h) * 2, W = size_t(w) * 2; Picture z = picture(32, H, W); for (size_t y = 0; y < H; y++) for (size_t x = 0; x < W; x++) for (size_t c = 0; c < 32; c++) { const size_t j = c * 4 + y % 2 * 2 + x % 2; z.at(y, x)[c] = latent[(j * h + y / 2) * w + x / 2] * dev_[j] + mean_[j]; }
+        Picture x = turned("decoder.post_quant_conv", z); x = turned("decoder.conv_in", x); x = block("decoder.mid.block_1", std::move(x)); middle(x); x = block("decoder.mid.block_2", std::move(x));
+        for (int l = 3; l >= 0; l--) { const std::string u = "decoder.up." + std::to_string(l) + "."; for (int i = 0; i < 3; i++) x = block(u + "block." + std::to_string(i), std::move(x)); if (l) { Picture b = picture(x.c, x.h * 2, x.w * 2); t_.run(b.h, [&](size_t y) { for (size_t k = 0; k < b.w; k++) std::memcpy(b.at(y, k), x.at(y / 2, k / 2), x.c * 4); }); x = Picture{Block<float>(), 0, 0, 0}; x = turned(u + "upsample.conv", b); } }
+        curve("decoder.norm_out", x, true); const Picture o = turned("decoder.conv_out", x); std::vector<uint8_t> rgb(o.h * o.w * 3);
+        for (size_t y = 0; y < o.h; y++) for (size_t k = 0; k < o.w; k++) for (int c = 0; c < 3; c++) rgb[(y * o.w + k) * 3 + c] = uint8_t(std::lround(std::clamp((o.at(y, k)[c] * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f))); return rgb;
+    }
+};
+
+class Encoder : public Coder {
+public:
+    Encoder(Threads& t, const std::string& path) : Coder(t, path, "encoder") {}
+    std::vector<float> encode(const uint8_t* rgb, int h, int w) {
+        const size_t H = size_t(h) * 16, W = size_t(w) * 16; Picture x = picture(3, H, W); for (size_t y = 0; y < H; y++) for (size_t k = 0; k < W * 3; k++) x.at(y, 0)[k] = rgb[y * W * 3 + k] / 127.5f - 1.0f; x = turned("encoder.conv_in", x);
+        for (int l = 0; l < 4; l++) { const std::string d = "encoder.down." + std::to_string(l) + "."; for (int i = 0; i < 2; i++) x = block(d + "block." + std::to_string(i), std::move(x)); if (l < 3) x = halved(d + "downsample.conv", x); }
+        x = block("encoder.mid.block_1", std::move(x)); middle(x); x = block("encoder.mid.block_2", std::move(x)); curve("encoder.norm_out", x, true); const Picture o = turned("encoder.quant_conv", turned("encoder.conv_out", x)); std::vector<float> latent(size_t(128) * h * w);
+        for (size_t y = 0; y < o.h; y++) for (size_t k = 0; k < o.w; k++) for (size_t c = 0; c < 32; c++) { const size_t j = c * 4 + y % 2 * 2 + k % 2; latent[(j * h + y / 2) * w + k / 2] = (o.at(y, k)[c] - mean_[j]) / dev_[j]; } return latent;
+    }
+private:
+    // A convolution in steps of 2 with zeros on the right and below: the ordinary one, of which every second pixel stays.
+    Picture halved(const std::string& n, const Picture& x) { const Picture b = turned(n, x); Picture y = picture(x.c, x.h / 2, x.w / 2); t_.run(y.h, [&](size_t r) { for (size_t k = 0; k < y.w; k++) std::memcpy(y.at(r, k), b.at(r * 2 + 1, k * 2 + 1), x.c * 4); }); return y; }
 };
 } // namespace b4a::moss::cpu

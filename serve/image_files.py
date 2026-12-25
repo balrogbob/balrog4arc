@@ -4,7 +4,7 @@ import json, os, pathlib, struct, threading
 
 # (key, label, whether it is needed). The keys are the names of server.py's options. FOLDERS: the ones whose files are chosen anew for every picture.
 PARTS = (("model", "Folder with image models (unet)", True), ("image_vae", "Folder with VAEs", True), ("loras", "Folder with LoRAs", False), ("image_encoder", "Text encoder", True),
-         ("image_tokenizer", "Tokenizer folder of the text encoder", True), ("fast_lora", "LoRA for 8 steps", False), ("fast4_lora", "LoRA for 4 steps", False))
+         ("image_tokenizer", "Tokenizer folder of the text encoder", True), ("fast_lora", "LoRA for 8 steps", False), ("fast4_lora", "LoRA for 4 steps", False), ("mask_lora", "LoRA for marked places (AnyPaint)", False))
 FOLDERS = {"model": "model", "image_vae": "image_vae", "loras": "lora"}
 SLOTS = 5  # LoRAs to choose on the page
 KINDS = {"moss-image": "MOSS-Image"}  # what the engine can run
@@ -56,7 +56,7 @@ def wrong(key, path, kind="moss-image"):
     if not p.is_file(): return "there is no such folder or file" if key in FOLDERS else "there is no such file"
     try: part, of, why = role(header(p))
     except ValueError as x: return str(x)
-    want = "lora" if key in ("fast_lora", "fast4_lora") else key
+    want = "lora" if key in ("fast_lora", "fast4_lora", "mask_lora") else key
     if part is None: return f"this file is not {NAMES[want]} that is known here"
     if part != want: return f"this file is {NAMES[part]}, not {NAMES[want]}"
     return why or (None if of == kind else f"this file does not belong to {KINDS[kind]}")

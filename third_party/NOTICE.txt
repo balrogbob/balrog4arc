@@ -116,6 +116,12 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       published design. The code is our own. The models keep their own licences.
       The int8 files with rotated weights ("int8_convrot"): the rotation is described by comfy_kitchen, Apache-2.0.
       ComfyUI (GPL-3.0) was only run, to compare results. None of its code was copied.
+      The instructions for prompts and the layout form in serve/web/app.js follow its user guide and its prompt enhancer skill.
+  MOSS AnyPaint, MIT (code), Apache-2.0 (LoRA)    https://huggingface.co/yijunwang2/moss-anypaint
+      Copyright (c) 2026 RealRebelAI and yijunwang2; helpers after https://github.com/alexw5702-afk/krea2-anypaint, MIT.
+      How a marked place is filled: the kept part goes back in before every step, and a small reference picture with its own positions, passed through the
+      layers once at time 0, is looked at in every step (engine_moss.hpp, pipeline_moss.hpp, serve/edits.py). Written anew after its code.
+      License: LICENSE-moss-anypaint.txt.
   ER-SDE, arXiv 2309.06169
       The er_sde sampler (sample_moss.hpp), written from the paper's formulas.
   PyTorch, BSD-3-Clause

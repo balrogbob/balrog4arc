@@ -49,6 +49,22 @@ ON THE IRIS XE IN THE PROCESSOR: i7-12700H, 96 units, no XMX (moss_xe --device x
   Same seed as on the card: the same scene, mean difference 13 of 255.
   The 4-step LoRA: coherent, with the sign's text right. One prompt and one seed only.
 
+EDITING PICTURES, 2026-12-25
+  A picture is encoded by the VAE's encoder, then the last steps of a longer row of steps are made (strength), or only the marked places are made anew.
+  Encoder, 512 x 512, against the 32-bit reference (values of 0.985 rms): A770M rms 0.0032, 0.09 s; Iris Xe 0.0033, 0.85 s; processor the same as the
+    reference, 4.4 s with 6 threads. Decoder unchanged: rms 0.29 of 255.
+  1024 x 1024 on the A770M, 8 steps, 8-step LoRA     encoding   all steps   decoding
+    a place marked, without AnyPaint                    0.5 s      10.2 s      0.5 s
+    a place marked, with the AnyPaint LoRA              0.9 s      11.9 s      1.3 s
+    the whole picture, strength 0.7                     0.5 s      10.0 s      1.3 s
+  512 x 512 on the Iris Xe, the same: marked 1.1 s, 24.8 s, 1.7 s; with AnyPaint 3.4 s, 38.9 s, 1.7 s.
+  The same on the processor alone, with AnyPaint: 8.4 s, 97.9 s, 4.5 s.
+  Marked places with and without AnyPaint: both fit in on two examples (a sign's text, a snowman). One prompt and one seed each: no verdict on which is better.
+  In a chat, Muse-Glimmer-1.5-30B and MOSS-Image taking turns on the A770M: "make pretty beach" to the posted picture 84 s; then "add a small wooden sailboat"
+    92 s, with 93 % of the pixels exactly as before and all changes inside one box. The files were still in the system's memory; the first time takes longer.
+  Pictures without editing: the same as before this change, bit for bit (Iris Xe, one picture).
+  1216 x 832 and 832 x 1216 could not be decoded on the card or the Xe before; now they can (576 x 320, the same case: rms 0.29 of 255).
+
 NOT TESTED YET
   A whole picture against a 32-bit one. Left for later: the same seed and the time in ComfyUI. Other LoRAs than the 8-step one; other sizes than
   1024 x 1024 and 512 x 512; the base model; long prompts.

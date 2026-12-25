@@ -7,7 +7,10 @@
 <link rel="icon" href="/web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/web/tokens.css">
 <link rel="stylesheet" href="/web/app.css">
+<link rel="stylesheet" href="/web/gallery.css">
 <script src="/web/markdown.js" defer></script>
+<script src="/web/gallery.js" defer></script>
+<script src="/web/catalog.js" defer></script><script src="/web/edit.js" defer></script>
 <script src="/web/app.js" defer></script>
 </head>
 <body>
@@ -44,6 +47,7 @@
         <button class="btn" id="settings-btn" type="button" aria-expanded="false" aria-controls="settings">Settings</button>
         <label class="check"><input type="checkbox" id="think"> Think first</label>
         <label class="check" id="ws-box" hidden><input type="checkbox" id="ws"> <span id="ws-name">Work in folder</span></label>
+        <label class="check" id="draw-box" title="The model may make pictures with the image model and show them in its replies. It uses the model, VAE, speed and LoRAs chosen on the Pictures tab." hidden><input type="checkbox" id="draw"> Make pictures</label>
         <span class="grow"></span>
         <span class="muted small" id="meter"></span>
         <button class="btn primary" id="send" type="submit">Send</button>
@@ -65,6 +69,18 @@
   <form class="page paint" id="p-form">
     <section class="card ask-picture">
       <label>What the picture shows<textarea id="p-prompt" rows="5" placeholder="A red fox in fresh snow at sunrise"></textarea></label>
+      <div class="start" id="p-start">
+        <button class="btn" id="p-choose" type="button">Start from a picture</button><input type="file" id="p-file" accept="image/*" aria-label="Picture to start from" hidden>
+        <div id="p-edit" hidden>
+          <div class="stage" id="p-stage"><img id="p-from" alt="The picture to start from"><canvas id="p-marks" aria-label="Paint over what should change"></canvas></div>
+          <p class="muted small" id="p-hint"></p>
+          <div class="row">
+            <label>Brush<input type="range" id="p-brush" min="2" max="40" value="12"></label>
+            <label><span>How much changes: <span id="p-much-now"></span></span><input type="range" id="p-much" min="0.05" max="1" step="0.05" value="0.7"></label>
+          </div>
+          <div class="row"><button class="btn small" id="p-unmark" type="button">Clear marks</button><button class="btn small" id="p-drop" type="button">Remove picture</button></div>
+        </div>
+      </div>
       <div class="row">
         <label>Model<select class="btn" id="p-model"></select></label>
         <label>VAE<select class="btn" id="p-vae"></select></label>
@@ -94,6 +110,7 @@
       <p class="error-text" id="p-error" role="alert" hidden></p>
     </section>
     <section class="gallery" aria-label="Pictures made" tabindex="0">
+      <div class="row" id="p-tools" hidden><b id="p-count"></b><span class="grow"></span><button class="btn" id="p-catalog" type="button">Download catalog</button></div>
       <p class="muted small" id="p-none">Your pictures appear here. They are not stored anywhere: download the ones you want to keep before you close this page.</p>
       <div id="p-out" class="shots"></div>
     </section>
@@ -195,23 +212,6 @@
     </div>
   </form>
 </main>
-<dialog class="viewer" id="viewer" aria-label="Picture">
-  <div class="viewer-bar">
-    <button class="btn" id="v-out" type="button" aria-label="Zoom out">−</button>
-    <button class="btn" id="v-zoom" type="button" title="Back to the whole picture">100%</button>
-    <button class="btn" id="v-in" type="button" aria-label="Zoom in">+</button>
-    <button class="btn" id="v-full" type="button" title="One pixel of the picture on one of the screen">Actual size</button>
-    <span class="grow"></span>
-    <a class="btn primary" id="v-save">Download</a>
-    <button class="btn" id="v-close" type="button">Close</button>
-  </div>
-  <div class="viewer-stage" id="v-stage">
-    <img id="v-img" alt="" draggable="false">
-    <button class="btn viewer-turn" id="v-prev" type="button" aria-label="Newer picture">‹</button>
-    <button class="btn viewer-turn" id="v-next" type="button" aria-label="Older picture">›</button>
-  </div>
-  <div class="viewer-text"><p id="v-prompt"></p><p class="small" id="v-about"></p></div>
-</dialog>
 <div class="toast" id="toast" role="status" hidden></div>
 </body>
 </html>

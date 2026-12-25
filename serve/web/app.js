@@ -77,8 +77,8 @@ function message(m) {
 function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a second
   const box = m.box, old = box.querySelector("details"); box.replaceChildren();
   if (m.think) { const d = el("details", "thought"), t = el("div", "", m.think); d.open = live && !m.content ? (old ? old.open : true) : old && m.touched ? old.open : false; d.append(el("summary", "", live && !m.content ? "Thinking…" : "Thoughts"), t); d.querySelector("summary").onclick = () => { m.touched = true; }; box.append(d); if (live) t.scrollTop = t.scrollHeight; }
-  if (m.content) box.append(markdown(m.content));
-  for (const k of m.calls || []) box.append(callBox(k));
+  if (m.content) { const text = markdown(m.content); for (const p of text.querySelectorAll(".drawn")) hang(m, p); box.append(text); }
+  for (const k of m.calls || []) box.append(callBox(k, m));
   if (m.error) box.append(el("p", "error", m.error));
   const foot = el("div", "foot");
   if (live) foot.append(el("span", "", m.note || ""));
@@ -92,7 +92,8 @@ function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a
 }
 // One use of a tool: what was asked for, what came back, and the question when it needs the user's consent.
 const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", run: "Ran", git: "Ran git", skill: "Read the skill" };
-function callBox(k) {
+function callBox(k, m) {
+  if (PAINTS.includes(k.name)) return drawBox(k, m);
   const box = el("div", "tool"), d = el("details"), a = k.args || {}, what = a.command || a.arguments || a.path || a.pattern || a.name || "";
   d.append(el("summary", "", (k.state === "failed" ? "Failed: " : k.state === "refused" ? "Not allowed: " : k.output === undefined ? "Wants: " : "") + (TELL[k.name] || k.name) + " " + String(what).split("\n")[0].slice(0, 160)));
   const more = Object.entries(a).filter(([n, v]) => v !== what || String(v).includes("\n")).map(([n, v]) => n + ": " + (typeof v === "string" ? v : JSON.stringify(v))).join("\n\n"); if (more) d.append(el("pre", "", more)); if (k.output !== undefined) d.append(el("pre", "", k.output));
@@ -105,6 +106,7 @@ async function tools() { try { space = await api("/api/tools"); } catch { space 
 $("ws").checked = !!settings.ws; $("ws").onchange = () => { settings.ws = $("ws").checked; store.set("settings", settings); };
 // "Run without asking" is deliberately not remembered: it holds until the page is closed.
 async function useTool(c, m, k, stop) {
+  if (PAINTS.includes(k.name)) return draw1(c, m, k, stop);
   const call = approved => api("/api/tools/call", { name: k.name, arguments: k.args, approved }, stop.signal), redraw = () => { if (c === chat) fill(m); };
   let r = await call($("free").checked);
   if (r.ask) {
@@ -116,6 +118,97 @@ async function useTool(c, m, k, stop) {
 async function copy(b, text) { try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; } catch { b.textContent = "Could not copy"; } setTimeout(() => { b.textContent = "Copy"; }, 1500); }
 $("log").onclick = e => { const b = e.target.closest("[data-copy]"); if (b) copy(b, b.closest(".code").querySelector("pre").textContent); };
 function meter() { const u = [...chat.msgs].reverse().find(m => m.used); $("meter").textContent = u && state ? num(u.used) + " of " + num(state.context) + " tokens used" : ""; }
+
+// ---------------------------------------------------------------- pictures in a chat
+// The model asks for a picture, looks at it, and shows it by writing ![what it shows](picture:1) where it belongs. The pictures are kept in this browser's
+// database, because the store for the chats is too small for them; a chat holds only their numbers.
+const Art = {
+  known: new Map(), base: null,
+  open() { return this.base ||= new Promise(ok => { try { const r = indexedDB.open("b4a", 1); r.onupgradeneeded = () => r.result.createObjectStore("pictures"); r.onsuccess = () => ok(r.result); r.onerror = r.onblocked = () => ok(null); } catch { ok(null); } }); },
+  async use(way, f) { const d = await this.open(); if (!d) return; return new Promise(ok => { try { const t = d.transaction("pictures", way), r = f(t.objectStore("pictures")); t.oncomplete = () => ok(r.result); t.onerror = t.onabort = () => ok(); } catch { ok(); } }); },
+  async put(id, v) { this.known.set(id, { ...v, src: URL.createObjectURL(v.png) }); await this.use("readwrite", s => s.put(v, id)); },  // png: the picture. seen: the smaller copy the model looks at, always the same bytes
+  async get(id) { if (!this.known.has(id)) { const v = await this.use("readonly", s => s.get(id)); if (!v) return null; if (!this.known.has(id)) this.known.set(id, { ...v, src: URL.createObjectURL(v.png) }); } return this.known.get(id); },
+  async views(c) { const out = new Map(); if (sees()) for (const x of c.msgs) if (x.picture) { const v = await this.get(x.picture); if (v?.seen) out.set(x.picture, v.seen); } return out; },
+  async clean() {  // what no chat has any more. A day is left to other open pages, which may not have saved theirs yet
+    const used = new Set(chats.flatMap(c => c.msgs.map(m => m.picture))), all = await this.use("readonly", s => s.getAllKeys()) || [], old = all.filter(id => !used.has(id) && parseInt(id.split("-")[0], 36) < Date.now() - 864e5); if (old.length) await this.use("readwrite", s => { let r; for (const id of old) r = s.delete(id); return r; });
+  },
+};
+const SHAPES = { square: 1, landscape: 4 / 3, portrait: 3 / 4, wide: 16 / 9, tall: 9 / 16 };
+const DRAW = { type: "function", function: { name: "make_picture", description: `Makes a picture with the image model on this computer. Use it when the user asks for a picture, or when showing something explains it better than words. Not for charts or exact diagrams.
+Write the prompt yourself, in English, even if the user's wish is short ("make pretty beach"): one or two paragraphs of plain, concrete prose that keep everything the user named and add what is open. Say the medium first (photograph, watercolour, 3D render), then subject and action, setting, framing, light, materials, colours, mood. Put words that must be readable in the picture in "quotes", exactly. No lists of tags, no "masterpiece", nothing the picture should not contain.
+You get the picture back to look at, and the user does not see it yet. If it is right, show it: write ![short description](picture:NUMBER) on a line of its own in your reply. If something that matters is wrong, make a new one with a better prompt.`,
+  parameters: { type: "object", properties: {
+    prompt: { type: "string", description: "The complete description of the picture" },
+    shape: { type: "string", enum: Object.keys(SHAPES), description: "Default: square" },
+    seed: { type: "integer", description: "A number. The same seed with a slightly changed prompt gives a similar picture. Default: random" },
+    elements: { type: "array", description: "Only when places matter, as in posters or several texts: the parts of the picture and where they go. The prompt still describes the whole.", items: { type: "object", properties: {
+      caption: { type: "string", description: "What this part looks like" }, text: { type: "string", description: "The exact words, if this part is text" },
+      box: { type: "array", items: { type: "number" }, description: "[left, top, right, bottom] from 0 to 1000" } }, required: ["caption", "box"] } } }, required: ["prompt"] } } };
+const EDIT = { type: "function", function: { name: "edit_picture", description: `Changes a picture: one you made, or one the user attached. Use it to put a detail right, or when the user wants something different in a picture that is otherwise good. You can go on in steps: every result is a new picture with its own number.
+To change a part, look where it is and give its place in areas. Only these boxes are painted anew; everything outside stays exactly as it is. Make them a little larger than the thing, with its shadow. Without areas the whole picture is painted anew over the old one, and amount says how far it may move away.
+The prompt describes the whole picture as it should look afterwards, not the change, in the same way as for make_picture, and says most about what belongs in the areas. You get the result back to look at, and show it the same way.`,
+  parameters: { type: "object", properties: {
+    picture: { type: "string", description: 'The number of a picture made in this chat, such as "2", or "user 1" for the first picture the user attached, "user 2" for the second' },
+    prompt: { type: "string", description: "The complete description of the picture after the change" },
+    areas: { type: "array", items: { type: "array", items: { type: "number" } }, description: "What to paint anew: boxes [left, top, right, bottom] from 0 to 1000" },
+    amount: { type: "number", description: "From 0.1 to 1. Without areas: 0.4 retouches, 0.7 (default) keeps the composition, 0.9 keeps little. With areas the default is 1: something new; lower keeps some of what was there" },
+    seed: { type: "integer", description: "A number. Default: random" } }, required: ["picture", "prompt"] } } };
+const PAINTS = ["make_picture", "edit_picture"], isBox = b => Array.isArray(b) && b.length === 4 && b.every(n => Number.isFinite(Number(n)));
+async function original(c, which) {  // the picture an edit starts from, as a data URL
+  const s = String(which ?? ""), n = Number(s.match(/\d+/)?.[0]); if (/user|attach/i.test(s)) return c.msgs.flatMap(m => m.role === "user" && m.images || [])[(n || 1) - 1];
+  const p = inChat(c).find(x => x.n === n), v = p && await Art.get(p.id); return v && "data:image/png;base64," + await base64(v.png);
+}
+const canDraw = () => settings.draw !== false && !!state && !state.relay && !!state.models?.some(m => m.paints);
+$("draw").checked = settings.draw !== false; $("draw").onchange = () => { settings.draw = $("draw").checked; store.set("settings", settings); };
+const inChat = c => c.msgs.flatMap(m => m.calls || []).map(k => k.picture).filter(Boolean), REF = /!?\[[^\]]*\]\(<?picture[:/_ -]?(\d+)[^)]*\)/g;
+const homeOf = m => chat?.msgs.includes(m) ? chat : chats.find(c => c.msgs.includes(m)) || chat;
+const asShot = (p, src) => ({ ...p, src });
+function sizeFor(shape) {  // as many pixels as the size chosen on the Pictures tab
+  const [a, b] = ($("p-size").value || paint.size).split("x").map(Number), k = SHAPES[shape] || 1, round = x => Math.max(256, Math.round(x / 64) * 64); let w = round(Math.sqrt(a * b * k)), h = round(Math.sqrt(a * b / k)); while (w * h > a * b * 1.03) { if (w >= h) w -= 64; else h -= 64; } return [w, h];
+}
+function laidOut(prompt, elements, w, h) {  // MOSS-Image's own form for pictures with places: boxes from the middle of the picture, top and left first
+  const at = (v, side) => Math.round(Math.min(1000, Math.max(0, Number(v) || 0)) / 1000 * side - side / 2);
+  return JSON.stringify({ summary: { canvas: "single", caption: prompt }, items: elements.map(x => ({ label: x.text ? "text" : "object", caption: String(x.caption || x.text), ...(x.text ? { text: String(x.text) } : {}), bbox: [at(Math.min(x.box[1], x.box[3]), h), at(Math.min(x.box[0], x.box[2]), w), at(Math.max(x.box[1], x.box[3]), h), at(Math.max(x.box[0], x.box[2]), w)] })), bbox_coord_space: "abs_centralized", bbox_format: "yxyx" });
+}
+async function draw1(c, m, k, stop) {
+  const a = k.args || {}, redraw = () => { if (c === chat) fill(m, true); }, end = (state, text, picture) => { delete k.note; k.state = state; k.output = text; c.msgs.push({ role: "tool", id: k.id, content: text, ...(picture ? { picture } : {}) }); if (c === chat) fill(m); if (chats.includes(c)) save(); };
+  const now = c.msgs.findLastIndex(x => x.role === "user"), tries = c.msgs.slice(now + 1).filter(x => x.picture).length; let list = a.elements;
+  try { if (typeof list === "string") list = JSON.parse(list || "[]"); } catch { list = null; }
+  if (typeof a.prompt !== "string" || !a.prompt.trim()) return end("failed", "Error: the prompt is missing. Describe the picture.");
+  const edits = k.name === "edit_picture"; let areas = a.areas, amount = Number(a.amount) || 0, base = null;
+  if (edits) {
+    try { if (typeof areas === "string") areas = JSON.parse(areas || "null"); } catch { areas = 0; } if (isBox(areas)) areas = [areas]; if (Array.isArray(areas) && !areas.length) areas = null;
+    if (areas != null && !(Array.isArray(areas) && areas.length <= 40 && areas.every(isBox))) return end("failed", "Error: areas is a list of boxes, each [left, top, right, bottom] from 0 to 1000.");
+    if (areas) { const unit = areas.every(b => b.every(n => Number(n) <= 1)) ? 1000 : 1; areas = areas.map(b => b.map(n => Math.min(1000, Math.max(0, Number(n) * unit)))); }
+    if (amount > 1) amount /= 100; base = await original(c, a.picture); if (!base) return end("failed", `Error: there is no picture "${a.picture}". Pictures made in this chat: ${inChat(c).map(p => p.n).join(", ") || "none"}. Pictures from the user: ${c.msgs.flatMap(m => m.role === "user" && m.images || []).map((_, i) => "user " + (i + 1)).join(", ") || "none"}.`);
+  }
+  if (list && !(Array.isArray(list) && list.length <= 40 && list.every(x => x && (x.caption || x.text) && Array.isArray(x.box) && x.box.length === 4 && x.box.every(n => Number.isFinite(Number(n)))))) return end("failed", "Error: each element needs a caption and a box of four numbers, [left, top, right, bottom] from 0 to 1000.");
+  if (tries >= 6) return end("failed", "Error: six pictures were made for this message already. Show the best one, or ask the user how to go on.");
+  const began = performance.now(); let words = "waiting for its turn", timer = 0;
+  try {
+    if (!paint) await painting(); if (!paint) throw new Error("The image model is not available.");
+    const [w, h] = sizeFor(a.shape), prompt = a.prompt.trim(), body = edits ? { ...order(prompt), size: undefined, image: base, ...(areas ? { areas } : {}), strength: Math.min(1, Math.max(0.05, amount || (areas ? 1 : 0.7))) } : { ...order(list?.length ? laidOut(prompt, list, w, h) : prompt), size: w + "x" + h }; if (Number.isInteger(a.seed) && a.seed >= 0) body.seed = a.seed % 4294967296;
+    const tick = () => { k.note = (state?.state === "loading" ? "loading the model" : words) + ", " + secs((performance.now() - began) / 1000); redraw(); }; timer = setInterval(tick, 500); tick();
+    let got = null; await paintNow(body, stop.signal, v => { words = `step ${v.step} of ${v.steps}`; }, v => { got = pictured(v, body, prompt); }); if (!got) throw new Error("No picture came back.");
+    const n = Math.max(0, ...inChat(c).map(p => p.n)) + 1, id = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8), { blob, src, ...rest } = got; URL.revokeObjectURL(src); await Art.put(id, { png: blob, seen: await picture(blob) }); k.picture = { ...rest, n, id };
+    end("done", `Picture ${n} is ready: ${got.w} x ${got.h}, seed ${got.seed}${edits ? ", made from picture " + a.picture : ""}. The user has not seen it. ` + (sees() ? "It is attached: compare it with what was asked for (subject, numbers of things, words, hands and faces). If it is right, " : "You cannot see pictures, so trust it, and ") + `show it by writing ![short description](picture:${n}) on a line of its own in your reply.` + (sees() ? " If something that matters is wrong, put it right with edit_picture, or make a new one with a better prompt." : ""), id);
+  } catch (e) { if (e.name === "AbortError") throw e; end("failed", "Error: no picture was made. " + (e instanceof TypeError ? "The server cannot be reached." : e.message)); }
+  finally { clearInterval(timer); delete k.note; }
+}
+const hung = new WeakMap();  // the elements of the pictures in a message: made once, so that they do not flicker while the text grows
+function pictureNode(m, key, p, list) {
+  let all = hung.get(m); if (!all) hung.set(m, all = new Map()); if (all.has(key)) return all.get(key);
+  const b = Gallery.thumb(asShot(p), async me => { const them = await Promise.all(list().map(async q => { const v = await Art.get(q.id); return v && asShot(q, v.src); })), there = them.filter(Boolean), at = there.findIndex(q => q.id === p.id); if (at >= 0) Gallery.view(there, at, me); });
+  Art.get(p.id).then(v => { if (v) b.firstChild.src = v.src; else b.replaceWith(el("span", "muted small", "(This picture is no longer in this browser: " + p.prompt.slice(0, 120) + ")")); }); all.set(key, b); return b;
+}
+function posted(c) { const all = new Map(inChat(c).map(p => [p.n, p])), out = []; for (const m of c.msgs) if (m.role === "assistant") for (const r of (m.content || "").matchAll(REF)) { const p = all.get(Number(r[1])); if (p && !out.includes(p)) out.push(p); } return out; }
+function hang(m, place) {  // ![..](picture:1) in a reply becomes the picture
+  const c = homeOf(m), p = c && inChat(c).find(x => x.n === Number(place.dataset.picture)); if (!p) return; const says = place.textContent; place.replaceChildren(pictureNode(m, "text" + p.n, p, () => posted(c))); if (says) place.append(el("span", "muted small", says)); place.firstChild.style.maxWidth = `min(100%, ${Math.round(520 * Math.sqrt(p.w / p.h))}px)`;
+}
+function drawBox(k, m) {
+  const box = el("div", "tool"), d = el("details"), a = k.args || {}, p = k.picture, c = homeOf(m), off = p && !busy && c && !posted(c).includes(p); d.open = !!k.open; d.ontoggle = () => { if (d.isConnected) k.open = d.open; };
+  d.append(el("summary", "", p ? (k.name === "edit_picture" ? `Made picture ${p.n} from picture ${a.picture}` : `Made picture ${p.n}`) + (off ? ", not shown in the reply" : "") : k.state === "failed" ? "No picture was made" : (k.name === "edit_picture" ? "Changing a picture" : "Making a picture") + (k.note ? ": " + k.note : "…")), el("pre", "", String(a.prompt || ""))); if (p) { const i = pictureNode(m, "draft", p, () => [p]); i.classList.add("draft"); d.append(i, el("p", "muted small", [p.facts, p.made].filter(Boolean).join(" · "))); } else if (k.output !== undefined) d.append(el("pre", "", k.output)); box.append(d); return box;
+}
 
 // ---------------------------------------------------------------- sending
 function showFiles() {
@@ -211,16 +304,16 @@ async function reply(back) {
   } catch (e) { if (e.name !== "AbortError") notice(e.message); }
   finally {  // every call needs an answer, or the next message would not make sense to the model
     for (const m of c.msgs) for (const k of m.calls || []) if (k.output === undefined) { k.output = "Stopped by the user."; k.state = "failed"; c.msgs.splice(c.msgs.indexOf(m) + 1 + m.calls.indexOf(k), 0, { role: "tool", id: k.id, content: k.output }); if (c === chat && m.box) fill(m); }
-    busy = null; $("send").textContent = "Send"; if (chats.includes(c)) save();
+    busy = null; $("send").textContent = "Send"; if (chats.includes(c)) save(); if (c === chat) for (const m of c.msgs) if (m.box && m.calls?.some(k => k.picture)) fill(m);
   }
 }
 // One reply of the model. It ends with text, or with calls of tools.
 async function turn(c, stop, back) {  // back: a message whose reply went on without this page
-  const m = back || { role: "assistant", content: "", think: "" }, began = performance.now(), work = settings.ws && space?.folder, system = [settings.system.trim(), work ? space.system : ""].filter(Boolean).join("\n\n"); let dirty = true, timer = 0;
-  const messages = [...(system ? [{ role: "system", content: system }] : []), ...c.msgs.filter(x => !x.error || x.content || x.calls).map(x => x.role === "tool" ? { role: "tool", tool_call_id: x.id, content: x.content } : ({ role: x.role, ...(x.calls ? { reasoning_content: x.think || "", tool_calls: x.calls.map(k => ({ id: k.id, type: "function", function: { name: k.name, arguments: JSON.stringify(k.args) } })) } : {}), content: x.images ? [...x.images.map(url => ({ type: "image_url", image_url: { url } })), ...(x.content ? [{ type: "text", text: x.content }] : [])] : x.content }))];
+  const views = await Art.views(c), draws = canDraw(), m = back || { role: "assistant", content: "", think: "" }, began = performance.now(), work = settings.ws && space?.folder, system = [settings.system.trim(), work ? space.system : ""].filter(Boolean).join("\n\n"); let dirty = true, timer = 0;
+  const messages = [...(system ? [{ role: "system", content: system }] : []), ...c.msgs.filter(x => !x.error || x.content || x.calls).map(x => x.role === "tool" ? { role: "tool", tool_call_id: x.id, content: views.has(x.picture) ? [{ type: "text", text: x.content }, { type: "image_url", image_url: { url: views.get(x.picture) } }] : x.content } : ({ role: x.role, ...(x.calls ? { reasoning_content: x.think || "", tool_calls: x.calls.map(k => ({ id: k.id, type: "function", function: { name: k.name, arguments: JSON.stringify(k.args) } })) } : {}), content: x.images ? [...x.images.map(url => ({ type: "image_url", image_url: { url } })), ...(x.content ? [{ type: "text", text: x.content }] : [])] : x.content }))];
   const body = { model: wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think } };
   if (settings.temp !== "") body.temperature = Number(settings.temp); if (settings.max !== "") body.max_tokens = Number(settings.max);
-  if (work) body.tools = space.tools;
+  if (work || draws) body.tools = [...(work ? space.tools : []), ...(draws ? [DRAW, EDIT] : [])];
   if (back) { m.content = m.think = ""; delete m.error; delete m.calls; } else { c.msgs.push(m); if (c === chat) $("log").append(message(m)); } m.note = "Waiting…";
   const scroll = $("scroll"), show = () => { if (!dirty) return; dirty = false; const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m, true); if (end) scroll.scrollTop = scroll.scrollHeight; };
   timer = setInterval(show, 100); show(); scroll.scrollTop = scroll.scrollHeight;
@@ -463,7 +556,7 @@ async function painting() {  // what the server offers, read when the tab is ope
   $("p-loras").replaceChildren(...Array.from({ length: paint.slots }, (_, i) => {
     const row = el("div", "row"), s = el("select", "btn"), n = el("input"), old = slots[i]; s.setAttribute("aria-label", "LoRA " + (i + 1)); n.setAttribute("aria-label", "Strength of LoRA " + (i + 1));
     s.append(pick("", "None"), ...paint.loras.map(l => pick(l, plainName(l)))); n.type = "number"; n.min = -4; n.max = 4; n.step = 0.05; n.value = old?.strength ?? 1; if (old && paint.loras.includes(old.name)) s.value = old.name; n.disabled = !s.value;
-    s.onchange = () => { const k = s.value && (s.value === paint.fast?.lora ? 8 : s.value === paint.fast4?.lora ? 4 : 0); if (k) { s.value = ""; toast(`That is the LoRA for ${k} steps. Tick “${k} steps” to use it.`); } n.disabled = !s.value; paintKeep(); }; n.onchange = paintKeep;
+    s.onchange = () => { const k = s.value && (s.value === paint.fast?.lora ? 8 : s.value === paint.fast4?.lora ? 4 : 0); if (s.value && s.value === paint.mask?.lora) { s.value = ""; toast("This LoRA works by itself whenever you mark a place in a picture."); } if (k) { s.value = ""; toast(`That is the LoRA for ${k} steps. Tick “${k} steps” to use it.`); } n.disabled = !s.value; paintKeep(); }; n.onchange = paintKeep;
     row.append(s, n); return row;
   }));
   if (first) { const want = kept.fast ?? 8; $("p-fast8").checked = want === 8; $("p-fast4").checked = want === 4; }
@@ -476,71 +569,49 @@ for (const id of ["p-model", "p-vae", "p-size"]) $(id).onchange = paintKeep;
 function wayNote() { const f = fastNow(), off = [!paint.fast && "8", !paint.fast4 && "4"].filter(Boolean); $("p-way").textContent = (f === 4 ? "Quickest, and plainer." : f === 8 ? "" : `Full quality, ${paint.full.steps} steps.`) + (off.length ? ` ${off.join(" and ")} steps: set the LoRA under Image model first.` : ""); }
 function usual() { const f = fastNow(), d = f === 8 ? paint.fast : f === 4 ? paint.fast4 : paint.full; $("p-steps").value = d.steps; $("p-cfg").value = d.cfg; $("p-sampler").value = d.sampler; wayNote(); }
 for (const [id, other] of [["p-fast8", "p-fast4"], ["p-fast4", "p-fast8"]]) $(id).onchange = () => { if ($(id).checked) $(other).checked = false; usual(); paintKeep(); };
-let shots = [];  // the newest first, like the cards
-function shot(v, body) {  // a card: the picture, the prompt, and what made it
-  const steps = body.steps + (body.steps === 1 ? " step" : " steps"), t = v.timings, src = "data:image/png;base64," + v.b64_json, [w, h] = v.size.split("x").map(Number), name = "picture-" + v.seed + ".png", loras = body.loras.map(l => `${plainName(l.name)} (${l.strength})`);
-  const s = { src, w, h, name, prompt: body.prompt, about: [v.size.replace("x", " × "), steps, "seed " + v.seed, plainName(body.checkpoint || ""), plainName(body.vae || ""), ...loras].filter(Boolean).join(" · ") };
-  const f = el("figure", "shot"), open = el("button", "shot-open"), i = el("img"), c = el("figcaption"), p = el("p", "shot-prompt", body.prompt), row = el("div", "row"), save = el("a", "btn small", "Download"), again = el("button", "btn small", "Use this seed");
-  open.type = again.type = "button"; open.setAttribute("aria-label", "Enlarge: " + body.prompt); open.onclick = () => view(shots.indexOf(s)); i.src = src; i.alt = ""; i.width = w; i.height = h; p.title = body.prompt; save.href = src; save.download = name; again.onclick = () => { $("p-seed").value = v.seed; };
-  row.append(save, again); c.append(p, el("p", "muted small", [v.size.replace("x", " × "), steps, "seed " + v.seed, secs(t.load_s + t.loras_s + t.prompt_s + t.steps_s + t.decode_s)].join(" · ")), row);
-  open.append(i); f.append(open, c); shots.unshift(s); $("p-none").textContent = "Pictures are not stored anywhere: download the ones you want to keep before you close this page."; return f;
+const shots = [];  // the newest first, like the cards
+const bytesOf = b64 => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+function pictured(v, body, prompt) {  // what the server sent, as gallery.js wants it
+  const t = v.timings, [w, h] = v.size.split("x").map(Number), blob = new Blob([bytesOf(v.b64_json)], { type: "image/png" }), loras = body.loras.map(l => `${plainName(l.name)} (${l.strength})`);
+  return { blob, src: URL.createObjectURL(blob), w, h, seed: v.seed, time: Date.now(), name: "picture-" + v.seed + ".png", prompt, made: [plainName(body.checkpoint || ""), plainName(body.vae || ""), ...loras].filter(Boolean).join(" · "),
+    facts: [v.size.replace("x", " × "), body.steps && body.steps + (body.steps === 1 ? " step" : " steps"), body.image && (body.mask || body.areas ? "a part changed" : Math.round(body.strength * 100) + "% changed"), "seed " + v.seed, secs(t.load_s + t.loras_s + t.prompt_s + (t.encode_s || 0) + t.steps_s + t.decode_s)].filter(Boolean).join(" · ") };
 }
-
-// One picture, large. scale 1 shows it whole; x and y move it from the middle of the stage, in pixels of the page.
-const see = { at: 0, scale: 1, x: 0, y: 0, fit: 1, points: new Map(), moved: false };
-const seeMost = () => Math.max(8 / see.fit, 4);  // up to 8 screen pixels for one of the picture
-function seePlace() {
-  const s = shots[see.at], b = $("v-stage"), i = $("v-img"); see.fit = Math.min(b.clientWidth / s.w, b.clientHeight / s.h, 1 / devicePixelRatio * 4); see.scale = Math.min(seeMost(), Math.max(1, see.scale));
-  const w = s.w * see.fit * see.scale, h = s.h * see.fit * see.scale, mx = Math.max(0, (w - b.clientWidth) / 2), my = Math.max(0, (h - b.clientHeight) / 2); see.x = Math.min(mx, Math.max(-mx, see.x)); see.y = Math.min(my, Math.max(-my, see.y));
-  i.style.width = w + "px"; i.style.height = h + "px"; i.style.transform = `translate(-50%, -50%) translate(${see.x}px, ${see.y}px)`; b.classList.toggle("zoomed", see.scale > 1);
-  $("v-zoom").textContent = Math.round(see.fit * see.scale * devicePixelRatio * 100) + "%"; $("v-out").disabled = see.scale <= 1; $("v-in").disabled = see.scale >= seeMost();
+function addShot(s) {
+  const again = el("button", "btn small", "Use this seed"); again.type = "button"; again.onclick = () => { $("p-seed").value = s.seed; };
+  const edit = el("button", "btn small", "Edit"); edit.type = "button"; edit.title = "Start the next picture from this one"; edit.onclick = async () => { await Start.take(s.blob); $("p-prompt").value = s.prompt; $("p-start").scrollIntoView({ block: "center" }); $("p-prompt").focus({ preventScroll: true }); };
+  shots.unshift(s); $("p-out").prepend(Gallery.card(s, shots, [edit, again])); Gallery.added(shots); $("p-tools").hidden = false; $("p-count").textContent = shots.length + (shots.length === 1 ? " picture" : " pictures");
+  $("p-none").textContent = "Pictures are not stored anywhere: download the ones you want to keep before you close this page.";
 }
-function seeZoom(scale, px, py) {  // the point px, py of the window stays where it is
-  const r = $("v-stage").getBoundingClientRect(), dx = px === undefined ? 0 : px - r.left - r.width / 2, dy = py === undefined ? 0 : py - r.top - r.height / 2, to = Math.min(seeMost(), Math.max(1, scale)), k = to / see.scale;
-  see.x = dx - (dx - see.x) * k; see.y = dy - (dy - see.y) * k; see.scale = to; seePlace();
+$("p-catalog").onclick = async () => {
+  const b = $("p-catalog"); b.disabled = true; b.textContent = "Putting it together…";
+  try { const said = await Catalog.save(shots.slice()); if (said) toast(said); } catch (e) { toast("The catalog could not be saved: " + e.message); }
+  b.disabled = false; b.textContent = "Download catalog";
+};
+function order(prompt) {  // a request with what is chosen on the page
+  const body = { prompt, negative_prompt: $("p-no").value.trim(), size: $("p-size").value, n: 1, fast: fastNow() || false, sampler: $("p-sampler").value, stream: true, checkpoint: $("p-model").value, vae: $("p-vae").value, loras: lorasNow() };
+  for (const [id, k] of [["p-steps", "steps"], ["p-cfg", "cfg"]]) if ($(id).value !== "") body[k] = Number($(id).value); return body;
 }
-const seeFull = (px, py) => { const one = 1 / devicePixelRatio / see.fit; seeZoom(see.scale > 1 ? 1 : one > 1.05 ? one : 2, px, py); };
-function view(k) {
-  const s = shots[k]; if (!s) return; Object.assign(see, { at: k, scale: 1, x: 0, y: 0 }); see.points.clear(); $("v-img").src = s.src; $("v-img").alt = s.prompt; $("v-prompt").textContent = s.prompt; $("v-about").textContent = s.about; $("v-save").href = s.src; $("v-save").download = s.name;
-  $("v-prev").hidden = k === 0; $("v-next").hidden = k === shots.length - 1; if (!$("viewer").open) $("viewer").showModal(); seePlace();
+async function paintNow(body, signal, step, got) {
+  const r = await fetch("/v1/images/generations", { method: "POST", headers: headers(), body: JSON.stringify(body), signal });
+  if (!r.ok) { const v = await r.json().catch(() => ({})); throw new Error(r.status === 401 ? "This server needs an API key. Enter it under Settings on the Chat tab." : v.error?.message || "HTTP " + r.status); }
+  const reader = r.body.pipeThrough(new TextDecoderStream()).getReader(); let buf = "";
+  while (true) {
+    const x = await reader.read(); if (x.done) throw new Error("The connection to the server was lost."); buf += x.value;
+    for (let k; (k = buf.indexOf("\n\n")) >= 0; buf = buf.slice(k + 2)) {
+      const line = buf.slice(0, k); if (!line.startsWith("data: ")) continue; if (line === "data: [DONE]") return;
+      const v = JSON.parse(line.slice(6)); if (v.error) throw new Error(v.error.message); if (v.type === "image_generation.progress") step(v); if (v.type === "image_generation.completed") got(v);
+    }
+  }
 }
-$("v-in").onclick = () => seeZoom(see.scale * 1.5); $("v-out").onclick = () => seeZoom(see.scale / 1.5); $("v-zoom").onclick = () => seeZoom(1); $("v-full").onclick = () => seeZoom(1 / devicePixelRatio / see.fit);
-$("v-close").onclick = () => $("viewer").close(); $("v-prev").onclick = () => view(see.at - 1); $("v-next").onclick = () => view(see.at + 1);
-$("viewer").onclose = () => { if ($("viewer").open) return; $("v-img").removeAttribute("src"); $("p-out").children[see.at]?.querySelector("button").focus({ preventScroll: true }); };
-$("viewer").onkeydown = e => { if (e.ctrlKey || e.metaKey || e.altKey) return; const f = { "+": () => seeZoom(see.scale * 1.5), "=": () => seeZoom(see.scale * 1.5), "-": () => seeZoom(see.scale / 1.5), "0": () => seeZoom(1), ArrowLeft: () => view(see.at - 1), ArrowRight: () => view(see.at + 1) }[e.key]; if (f) { e.preventDefault(); f(); } };
-{ const b = $("v-stage"), P = see.points, turn = e => e.target.closest("button");
-  b.addEventListener("wheel", e => { e.preventDefault(); seeZoom(see.scale * Math.exp(-e.deltaY * (e.deltaMode ? 0.05 : 0.0015)), e.clientX, e.clientY); }, { passive: false });
-  b.onpointerdown = e => { if (turn(e) || e.button) return; if (!P.size) see.moved = false; P.set(e.pointerId, [e.clientX, e.clientY]); b.setPointerCapture(e.pointerId); };
-  b.onpointermove = e => {
-    const was = P.get(e.pointerId); if (!was) return; const now = [e.clientX, e.clientY], other = [...P].find(([id]) => id !== e.pointerId)?.[1]; P.set(e.pointerId, now); if (Math.hypot(now[0] - was[0], now[1] - was[1]) > 2) see.moved = true;
-    if (other) { const d = p => Math.hypot(p[0] - other[0], p[1] - other[1]); see.moved = true; see.x += (now[0] - was[0]) / 2; see.y += (now[1] - was[1]) / 2; if (d(was) > 0) seeZoom(see.scale * d(now) / d(was), (now[0] + other[0]) / 2, (now[1] + other[1]) / 2); }  // two fingers
-    else { see.x += now[0] - was[0]; see.y += now[1] - was[1]; seePlace(); } };
-  b.onpointerup = b.onpointercancel = e => P.delete(e.pointerId);
-  b.ondblclick = e => { if (!turn(e)) seeFull(e.clientX, e.clientY); };
-  b.onclick = e => { const r = $("v-img").getBoundingClientRect(); if (!turn(e) && !see.moved && see.scale === 1 && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) $("viewer").close(); };  // beside the picture
-  addEventListener("resize", () => { if ($("viewer").open) seePlace(); }); }
 $("p-form").onsubmit = async e => {
   e.preventDefault(); if (drawing) return drawing.abort(); if (!paint) return;
   const prompt = $("p-prompt").value.trim(), bar = $("p-bar"), note = $("p-note"), error = $("p-error"), n = Number($("p-n").value) || 1; error.hidden = true;
   if (!prompt) { error.textContent = "Describe the picture first."; error.hidden = false; $("p-prompt").focus(); return; }
-  const body = { prompt, negative_prompt: $("p-no").value.trim(), size: $("p-size").value, n, fast: fastNow() || false, sampler: $("p-sampler").value, stream: true, checkpoint: $("p-model").value, vae: $("p-vae").value, loras: lorasNow() };
-  for (const [id, k] of [["p-steps", "steps"], ["p-cfg", "cfg"], ["p-seed", "seed"]]) if ($(id).value !== "") body[k] = Number($(id).value);
+  const body = { ...order(prompt), ...Start.request(), n }; if ($("p-seed").value !== "") body.seed = Number($("p-seed").value);
   const stop = drawing = new AbortController(), begun = performance.now(); $("p-go").textContent = "Stop"; bar.hidden = false; bar.firstElementChild.style.width = "0%"; let made = 0, words = "Waiting for its turn";
   const tick = setInterval(() => { note.textContent = (state?.state === "loading" && !made ? "Loading the model" : words) + ", " + secs((performance.now() - begun) / 1000); }, 200);
   try {
-    const r = await fetch("/v1/images/generations", { method: "POST", headers: headers(), body: JSON.stringify(body), signal: stop.signal });
-    if (!r.ok) { const v = await r.json().catch(() => ({})); throw new Error(r.status === 401 ? "This server needs an API key. Enter it under Settings on the Chat tab." : v.error?.message || "HTTP " + r.status); }
-    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader(); let buf = "", done = false;
-    while (!done) {
-      const x = await reader.read(); if (x.done) break; buf += x.value;
-      for (let k; (k = buf.indexOf("\n\n")) >= 0; buf = buf.slice(k + 2)) {
-        const line = buf.slice(0, k); if (!line.startsWith("data: ")) continue; if (line === "data: [DONE]") { done = true; break; }
-        const v = JSON.parse(line.slice(6)); if (v.error) throw new Error(v.error.message);
-        if (v.type === "image_generation.progress") { words = (n > 1 ? `Picture ${v.index + 1} of ${n}, step ` : "Step ") + v.step + " of " + v.steps; bar.firstElementChild.style.width = (v.index + v.step / v.steps) / n * 100 + "%"; }
-        if (v.type === "image_generation.completed") { made++; $("p-out").prepend(shot(v, body)); if ($("viewer").open) { see.at++; $("v-prev").hidden = false; } }
-      }
-    }
-    if (!done) throw new Error("The connection to the server was lost.");
+    await paintNow(body, stop.signal, v => { words = (n > 1 ? `Picture ${v.index + 1} of ${n}, step ` : "Step ") + v.step + " of " + v.steps; bar.firstElementChild.style.width = (v.index + v.step / v.steps) / n * 100 + "%"; }, v => { made++; addShot(pictured(v, body, prompt)); });
   } catch (e) { if (e.name !== "AbortError") { error.textContent = e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message; error.hidden = false; } }
   clearInterval(tick); drawing = null; bar.hidden = true; $("p-go").textContent = "Make picture"; note.textContent = stop.signal.aborted ? "Stopped" : made ? "Done in " + secs((performance.now() - begun) / 1000) : "";
 };
@@ -551,7 +622,7 @@ async function poll() {
   try {
     const s = await api("/api/state?since=" + (last ? last.toFixed(2) : 0)); if (state && s.now < last) samples = []; const met = !state; state = s; if (met && chat && !chat.msgs.length) draw(); samples.push(...s.samples); if (samples.length > 900) samples = samples.slice(-900); if (samples.length) last = samples[samples.length - 1].t;
     if (pageError.startsWith("Cannot reach") || pageError.startsWith("This server needs")) pageError = "";
-    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints); $("tab-studio").hidden = !!s.relay;
+    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints); $("draw-box").hidden = $("tab-images").hidden; $("tab-studio").hidden = !!s.relay;
     $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && r.path === "/v1/images/generations" ? "Making a picture" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) + " tok/s" : r.state === "remembering" ? "Taking notes" : "Writing, " + one(now.write) + " tok/s") : "Ready";
     $("revive").checked = s.auto_restart; $("revive").disabled = false; $("spare").disabled = false; if (document.activeElement !== $("spare")) $("spare").value = s.reserve_ram ?? ""; $("margin").disabled = false; if (document.activeElement !== $("margin")) $("margin").value = s.reserve_vram ?? ""; $("cool").checked = s.max_temp > 0; $("cool").disabled = $("coolat").disabled = false; if (s.max_temp > 0 && document.activeElement !== $("coolat")) $("coolat").value = s.max_temp; { const w = s.samples.at(-1)?.pause_ms; $("cooling").textContent = w ? ` It is cooling now: ${w} ms after every step.` : ""; } $("again").disabled = $("off").disabled = s.leaving || s.state === "loading" || s.state === "unloading";
     showNotice(); if (chat) meter(); if (s.relay) { machines(); $("pill-text").textContent = s.state === "ready" ? "Ready" : "No computer"; } else if (!$("monitor").hidden) monitor(); if (!s.relay && !$("options").hidden) options(); if (!s.relay && !$("studio").hidden) studioState();
@@ -560,4 +631,4 @@ async function poll() {
 }
 addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 addEventListener("resize", () => { if (state && !$("monitor").hidden) CHARTS.forEach(plot); });
-{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/pictures") tab("images"); if (location.pathname === "/model") tab("options"); if (location.pathname === "/image-model") tab("studio"); poll(); tools(); $("s-key").addEventListener("change", tools);
+{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/pictures") tab("images"); if (location.pathname === "/model") tab("options"); if (location.pathname === "/image-model") tab("studio"); poll(); tools(); setTimeout(() => Art.clean(), 5000); $("s-key").addEventListener("change", tools);

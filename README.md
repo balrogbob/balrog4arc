@@ -4,6 +4,26 @@ balrog4arc is an LLM inference engine written from scratch for the Intel Arc A77
 
 It comes with a chat page, a live monitor and an OpenAI-compatible API, so coding tools can use it.
 
+## 🎨 New: ask for "make pretty beach", and the chat model paints it, checks it and changes it
+
+**The chat model can show instead of tell.** It turns a few words into a full prompt, has [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) paint the picture on the same card, looks at the result, and only then puts it into its reply. Ask for a change, and it marks the place itself and has only that part painted again.
+
+![Left: a sunny beach with palm trees, made from the words "make pretty beach". Right: the same beach with a small wooden sailboat on the water, everything else unchanged](docs/images/chat-pictures.jpg)
+
+Both pictures are from one chat with Muse-Glimmer-1.5-30B on an A770M laptop chip with 16 GB. These were the user's only words:
+
+| What was typed | Until the picture was in the reply |
+|---|---|
+| "make pretty beach" | 84 s |
+| "add a small wooden sailboat on the water, keep everything else the same" | 92 s, and 93% of the pixels are exactly the same |
+
+- **Both models on one 16 GB card:** they take turns, and the server swaps them by itself. The swaps take a little under half of the time above; painting took 14 and 18 s, and the chat model's thinking and writing the rest. The first picture after a start takes longer, while the files are read from the disk.
+- **It checks its own work:** a chat model with vision gets the picture before you do and can try again. One without vision can make pictures, too, but not check them.
+- **Your pictures, too:** attach one to the chat and say what to change, or paint over the place yourself on the **Pictures** tab.
+- **Keep them all:** **Download catalog** saves every picture on that tab with its prompt and settings, as a page that works without the server.
+
+It all runs on your own computer, without an online service. How to set it up: [Make pictures](#make-pictures). Measurements: [results-moss-a770m.txt](results-moss-a770m.txt).
+
 ## 🛟 New: a computer dies in the middle of a reply, and another one finishes the sentence
 
 **Put several computers behind one address, and a reply survives the one that was writing it.** The relay knows the exact text the model has written so far. When a computer fails, another one with the same model reads the conversation and goes on from that spot: no text lost, none repeated, and the person sees a short message about the delay. It works in the middle of thinking and before a tool call, too.
@@ -355,11 +375,14 @@ Build the encoders once with `build_vision.bat` and give the server the model's 
 | First use of a LoRA of 1.1 GB | about 3 s more |
 
 - **Memory:** 11.9 GiB of VRAM for the image model, its text encoder (Qwen3.5-9B) and the image decoder together. Nothing is swapped between steps.
-- **Files:** the tab **Image model** takes folders for the image models, VAEs and LoRAs, and the paths of the text encoder, its tokenizer and the LoRAs for 8 and 4 steps. **Browse** opens the Windows dialog to choose one. It checks that each file is the right kind. These paths can only be changed in a browser on the computer itself.
+- **Files:** the tab **Image model** takes folders for the image models, VAEs and LoRAs, and the paths of the text encoder, its tokenizer, the LoRAs for 8 and 4 steps, and AnyPaint's LoRA for marked places. **Browse** opens the Windows dialog to choose one. It checks that each file is the right kind. These paths can only be changed in a browser on the computer itself.
 - **For every picture:** choose the model, the VAE and up to five LoRAs with their strengths. A new model or VAE is loaded with the first picture that uses it. The boxes **8 steps** and **4 steps** apply their LoRAs; with neither, a picture takes 25 steps.
-- **Looking at them:** every picture gets a card with its prompt, size, steps and seed. A click shows it large: zoom with the buttons, the mouse wheel or two fingers, drag to move, and download it there. The page keeps the pictures only until it is closed.
+- **Looking at them:** every picture gets a card with its prompt, size, steps, seed, model, VAE and LoRAs. A click shows it large: zoom with the buttons, the mouse wheel or two fingers, drag to move, and download it there. The page keeps the pictures only until it is closed.
+- **Download catalog** saves all of them in a folder you choose: a page named by date and time (`2026-12-25-041500-balrog.html`) with the same cards and large view, and an `images` folder beside it. It works without the server. Only Chrome and Edge can write into a folder, on the computer itself or over https; elsewhere the same files come as one zip.
+- **Start from a picture:** choose or drop one, or press **Edit** on a card. Paint over what should change and describe the whole picture as it should be; everything outside the marks keeps its pixels. Without marks, the whole picture is made anew over the old one, and the slider says how far it may move away. With the [AnyPaint LoRA](https://huggingface.co/yijunwang2/moss-anypaint) set under **Image model**, marked places look at a small copy of the rest of the picture while they are filled.
+- **In a chat** ([example](#-new-ask-for-make-pretty-beach-and-the-chat-model-paints-it-checks-it-and-changes-it))**:** with **Make pictures** ticked under the message box, the chat model can make pictures and show them in its replies. It turns a short wish into a full prompt, gets the picture to check before you see it, and can change a part of one step by step, also of a picture you attached. It uses the model, speed and LoRAs chosen on the Pictures tab. On one card the two models take turns, so each picture also costs the time for swapping. A model without vision cannot check. These pictures stay in the browser with the chat.
 - **LoRAs:** applied beside the int8 weights, so these are not rounded again. Several can be combined, each with its strength. DoRA files are refused.
-- **API:** `/v1/images/generations`, like OpenAI's, with `prompt`, `size` and `n`. It also takes `negative_prompt`, `steps`, `cfg`, `sampler` (`euler` or `er_sde`), `seed`, `loras` (`[{"name": ..., "strength": ...}]`), `checkpoint` and `vae` (names from `GET /api/images`), and `fast`: 8, 4, or false for the 25 steps. Pictures come back as PNG in base64; the server keeps none.
+- **API:** `/v1/images/generations`, like OpenAI's, with `prompt`, `size` and `n`. It also takes `negative_prompt`, `steps`, `cfg`, `sampler` (`euler` or `er_sde`), `seed`, `loras` (`[{"name": ..., "strength": ...}]`), `checkpoint` and `vae` (names from `GET /api/images`), and `fast`: 8, 4, or false for the 25 steps. To start from a picture: `image` (a data URL), `strength` (0.05 to 1), and either `mask` (a data URL, white may change) or `areas` (boxes `[left, top, right, bottom]` from 0 to 1000). Pictures come back as PNG in base64; the server keeps none.
 - **Sizes:** both sides in multiples of 64, from 256, up to about 1.18 megapixels together.
 
 Measurements: [results-moss-a770m.txt](results-moss-a770m.txt).
@@ -953,7 +976,8 @@ All measurements were made on this one machine with these model files. The lodgi
 - [Mistral5-NemoChonk-Preview](https://github.com/mistral/Mistral5-NemoChonk-Preview) by Mistral (Apache-2.0): a reference for Mistral 5 Nano's forward pass, beside llama.cpp's.
 - [MemKernel](https://github.com/flufy3d/MemKernel) by the MemKernel Contributors (MIT): the idea of a small, fixed store of facts beside the context, the ranks for who said something, and some rules for noting facts. The code in `serve/memory.py` is our own.
 - [ds4](https://github.com/antirez/ds4) by antirez, its [fork](https://github.com/iamwavecut/ds4) by iamwavecut (both MIT), and the model code of [DeepSeek-V4-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash) by deepseek-ai (MIT): references for DeepSeek V4 Flash.
-- [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) by OpenMOSS (Apache-2.0): the model code the forward pass follows. Its text encoder follows Hugging Face transformers (Apache-2.0), its decoder is FLUX.2's by Black Forest Labs, and the er_sde sampler comes from [ER-SDE](https://arxiv.org/abs/2309.06169).
+- [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) by OpenMOSS (Apache-2.0): the model code the forward pass follows. Its text encoder follows Hugging Face transformers (Apache-2.0), its decoder is FLUX.2's by Black Forest Labs, and the er_sde sampler comes from [ER-SDE](https://arxiv.org/abs/2309.06169). The chat model's instructions for prompts follow its prompt guide.
+- [MOSS AnyPaint](https://huggingface.co/yijunwang2/moss-anypaint) by yijunwang2 and RealRebelAI, after [krea2-anypaint](https://github.com/alexw5702-afk/krea2-anypaint) by alexw5702-afk (code MIT, LoRA Apache-2.0): how marked places are filled so that they fit the rest.
 - PrismML: the ternary formats, and the build that produced Bonsai's reference outputs.
 - [Outfit](https://github.com/Outfitio/Outfit-Fonts) (SIL Open Font License 1.1): the font of the web page.
 

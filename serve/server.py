@@ -16,7 +16,7 @@ import image_files, images, link, memory, omni, options, pictures, relay, tunnel
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 JS, CSS, FONT = "text/javascript; charset=utf-8", "text/css; charset=utf-8", "font/woff2"
-WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS),
+WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS),
        "/web/favicon.svg": ("favicon.svg", "image/svg+xml"), "/web/fonts/outfit-latin-wght.woff2": ("fonts/outfit-latin-wght.woff2", FONT), "/web/fonts/outfit-latin-ext-wght.woff2": ("fonts/outfit-latin-ext-wght.woff2", FONT)}
 BODY_LIMIT = 64 << 20
 QUIET = ":no-think"  # added to the model name: answer without thinking. Harnesses can use it for titles and summaries
@@ -572,7 +572,7 @@ class Painter(Engine):
     def order(self, b):
         """A request with everything filled in. Names are looked up in the folders as they are now."""
         a = self.options.args()
-        r = images.request(b, self.shelves, *(p if p and pathlib.Path(p).is_file() else None for p in (a.fast_lora, a.fast4_lora)), a.image_device)
+        r = images.request(b, self.shelves, *(p if p and pathlib.Path(p).is_file() else None for p in (a.fast_lora, a.fast4_lora)), a.image_device, a.mask_lora if a.mask_lora and pathlib.Path(a.mask_lora).is_file() else None)
         for k in ("model", "image_vae"): self.shelves[k].last = next((n for n, p in self.shelves[k].files().items() if str(p) == r[k]), None)
         return r
 
@@ -628,6 +628,7 @@ class Painter(Engine):
                     if ev == "fatal": raise ApiError(500, "the engine failed: " + self.error if self.error else "the engine was unloaded", "engine_failed")
                     if ev == "failed": raise ApiError(400, bytes.fromhex(m["hex"]).decode("utf8", "replace"))
                     if ev == "stopped": return
+                    if ev == "image" and r["edit"]: m["rgb"] = r["edit"].finish(m["rgb"])
                     yield m | {"picture": k, "seed": seed}
             finally:
                 if sent and not done:  # make sure the engine is idle before the next request gets its turn
@@ -1719,7 +1720,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/pictures", "/monitor", "/model", "/image-model"): path = "/"
         if path in WEB:
             name, kind = WEB[path]
-            policy = "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+            policy = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
             return self.reply(200, (HERE / "web" / name).read_bytes(), kind, (("Content-Security-Policy", policy),))
         if path in ("/health", "/v1/health"): return self.reply(200 if e.state == "ready" else 503, {"status": "ok" if e.state == "ready" else e.state})
         if path in ("/v1/models", "/models"):
@@ -1731,7 +1732,7 @@ class Handler(BaseHTTPRequestHandler):
             a, there = p.options.args(), {k: x.files() for k, x in p.shelves.items()}
             quick = lambda base, f: base | {"lora": next((n for n, q in there["loras"].items() if os.path.normcase(os.path.abspath(q)) == os.path.normcase(os.path.abspath(f))), None)} if f and pathlib.Path(f).is_file() else None
             return self.reply(200, {"engine": p.name, "family": "moss-image", "state": p.state, "device": a.image_device, "models": list(there["model"]), "vaes": list(there["image_vae"]), "loras": list(there["loras"]), "slots": image_files.SLOTS,
-                                    "used": {"model": p.shelves["model"].usual(there["model"]), "vae": p.shelves["image_vae"].usual(there["image_vae"])}, "fast": quick(images.FAST, a.fast_lora), "fast4": quick(images.FAST4, a.fast4_lora), "full": images.FULL,
+                                    "used": {"model": p.shelves["model"].usual(there["model"]), "vae": p.shelves["image_vae"].usual(there["image_vae"])}, "fast": quick(images.FAST, a.fast_lora), "fast4": quick(images.FAST4, a.fast4_lora), "mask": quick({}, a.mask_lora), "full": images.FULL,
                                     "sizes": [f"{w}x{h}" for w, h in images.SIZES if w * h <= images.MOST[a.image_device]], "size": images.USUAL[a.image_device]})
         if path == "/api/image-model": return self.reply(200, self.about_studio())
         if path == "/api/memory": return self.reply(200, app.memory.about() if app.memory else {"conversations": 0, "bytes": 0, "kb": 0})
@@ -1991,14 +1992,14 @@ class Handler(BaseHTTPRequestHandler):
         finally: tape.listen(-1)
 
     def paint(self, path, b):
-        """Pictures from words, as OpenAI's images API. With "stream": true each step is told as an event."""
+        """Pictures from words, or from a picture and words, as OpenAI's images API. With "stream": true each step is told as an event."""
         app, stream = self.app, bool(b.get("stream"))
         e = app.painter(b.get("model"))
         if b.get("response_format") not in (None, "b64_json"): raise ApiError(400, "response_format can only be b64_json: this server keeps no pictures")
         try: r = e.order(b)
         except images.BadRequest as x: raise ApiError(400, str(x))
         rid, done, m = "img-" + uuid.uuid4().hex[:24], [], None
-        rec = {"id": rid, "t": time.time(), "path": path, "state": "queued", "model": e.name, "stream": stream, "tools": 0, "input": json.dumps(b, ensure_ascii=False, indent=1)[:400000], "output": ""}
+        rec = {"id": rid, "t": time.time(), "path": path, "state": "queued", "model": e.name, "stream": stream, "tools": 0, "input": json.dumps(pictures.shorten(b), ensure_ascii=False, indent=1)[:400000], "output": ""}
         app.records.append(rec)
         run = app.generate(e, lambda: (r, {"max": 1}, None), self.gone, rec)
         try:
@@ -2007,7 +2008,7 @@ class Handler(BaseHTTPRequestHandler):
                 if m["ev"] == "beat" and stream: self.chunk(": working\n\n")
                 elif m["ev"] == "step" and stream: self.event({"type": "image_generation.progress", "index": m["picture"], "step": m["at"], "steps": m["of"]})
                 elif m["ev"] == "image" and m["picture"] == len(done):  # after a crash the first ones may come again
-                    t = {k: m[k] for k in ("load_s", "loras_s", "prompt_s", "steps_s", "decode_s")}
+                    t = {k: m[k] for k in ("load_s", "loras_s", "prompt_s", "encode_s", "steps_s", "decode_s")}
                     done.append({"b64_json": base64.b64encode(images.png(m["rgb"], m["width"], m["height"])).decode(), "seed": m["seed"], "timings": t})
                     rec["output"] += f"{m['width']} x {m['height']}, seed {m['seed']}, {r['steps']} steps: " + ", ".join(f"{k[:-2]} {v:.2f} s" for k, v in t.items()) + "\n"
                     if stream: self.event({"type": "image_generation.completed", "index": m["picture"], "size": f"{m['width']}x{m['height']}", "output_format": "png"} | done[-1])
@@ -2175,12 +2176,12 @@ def read_models(a):
         rows = listed["models"]
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
-    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "image_device": "image_device"}
+    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "image_device": "image_device"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
         m = argparse.Namespace(**vars(a))
-        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "loras", "fast_lora", "fast4_lora") else v)
+        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "loras", "fast_lora", "fast4_lora", "mask_lora") else v)
         if "llama_server" in r:
             m.guest, m.vram_gib = m.guest or "llama-server.exe", m.vram_gib or 3  # beside another model only if there is room for it
             m.kv, m.mtp = "llama.cpp", None
@@ -2232,6 +2233,7 @@ def main():
     o("--loras", metavar="FOLDER", help="with --image-encoder: LoRAs that requests may use")
     o("--fast-lora", metavar="FILE", help="with --image-encoder: the LoRA for pictures in 8 steps")
     o("--fast4-lora", metavar="FILE", help="with --image-encoder: the LoRA for pictures in 4 steps")
+    o("--mask-lora", metavar="FILE", help="with --image-encoder: AnyPaint's LoRA, used when only marked places of a picture change")
     o("--image-device", choices=("arc", "xe", "cpu"), help="what makes the pictures: the graphics card (default), the Iris Xe in the processor, or the processor. On the last two a chat model can stay on the card")
     o("--omni", help="GGUF of LFM3-Omni: describes images for models without a vision encoder, hears, speaks and watches videos")
     o("--omni-mmproj", help="its mmproj file")
@@ -2282,7 +2284,7 @@ def main():
         if m.reserve_vram is not None and not (isinstance(m.reserve_vram, (int, float)) and VRAM_MARGIN[0] <= m.reserve_vram <= VRAM_MARGIN[1]): sys.exit("the video memory to leave free must be {} to {} MiB".format(*VRAM_MARGIN))
     for m in listed:
         if not m.paints: continue
-        for k in ("fast_lora", "fast4_lora"):
+        for k in ("fast_lora", "fast4_lora", "mask_lora"):
             if (f := getattr(m, k)) and not pathlib.Path(f).is_file():
                 print(f"{m.name}: cannot find {f}", file=sys.stderr, flush=True)
                 setattr(m, k, None)

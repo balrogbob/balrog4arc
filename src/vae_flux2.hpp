@@ -1,4 +1,4 @@
-// The decoder that turns MOSS-Image's latent picture into pixels: FLUX.2's, in fp16 on the XMX units. Architecture as in OpenMOSS/MOSS-Image's loader and the
+// The decoder that turns MOSS-Image's latent picture into pixels, and the encoder for the way back: FLUX.2's, in fp16 on the XMX units. Architecture as in OpenMOSS/MOSS-Image's loader and the
 // file's own tensors: convolutions of 3 x 3 with group norms, one attention layer in the middle, three doublings of the size.
 //
 // Pictures: [channel / 16][y][x][16], with one row and column of zeros around each plane, so that no convolution has to treat the edges apart.
@@ -62,6 +62,11 @@ inline sycl::event enlarge(sycl::queue& q, Picture a, Picture b) {  // twice as 
     return launch<1, 0>(q, size_t(a.c / 16) * H, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { const int id = int(it.get_global_linear_id()), c = id / H, y = id % H; const half* r = A + size_t(c) * pa + size_t(y / 2 + 1) * ra + 16; half* o = B + size_t(c) * pb + size_t(y + 1) * rb + 16;
         for (int x = 0; x < W; x += 2) { es::simd<half, 32> v = loadh<32>(r + x * 16); es::simd<half, 64> u; u.template select<16, 1>(0) = v.template select<16, 1>(0); u.template select<16, 1>(16) = v.template select<16, 1>(0); u.template select<16, 1>(32) = v.template select<16, 1>(16); u.template select<16, 1>(48) = v.template select<16, 1>(16); storeh64(o + x * 32, u); } });
 }
+inline sycl::event halve(sycl::queue& q, Picture a, Picture b) {  // every second pixel, from the second on: after a convolution of 3 x 3, what one with steps of 2 and zeros on the right and below gives
+    const int H = b.h, W = b.w; const size_t ra = a.row(), pa = a.plane(), rb = b.row(), pb = b.plane(); const half* A = a.p; half* B = b.p;
+    return launch<1, 0>(q, size_t(a.c / 16) * H, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { const int id = int(it.get_global_linear_id()), c = id / H, y = id % H; const half* r = A + size_t(c) * pa + size_t(y * 2 + 2) * ra + 16; half* o = B + size_t(c) * pb + size_t(y + 1) * rb + 16;
+        for (int x = 0; x < W; x += 2) { es::simd<half, 64> v = loadh<64>(r + x * 32); es::simd<half, 32> u; u.template select<16, 1>(0) = v.template select<16, 1>(16); u.template select<16, 1>(16) = v.template select<16, 1>(48); es::block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(o + x * 16), es::simd<uint32_t, 16>(u.template bit_cast_view<uint32_t>()), es::properties{es::alignment<4>}); } });
+}
 // Between the picture's layout and [pixel][channel]. BACK adds the rows to the picture.
 template <bool BACK> sycl::event rows(sycl::queue& q, Picture a, half* t) {
     const int H = a.h, W = a.w, C = a.c; const size_t R = a.row(), P = a.plane(); half* p = a.p;
@@ -79,7 +84,7 @@ inline sycl::event pack_mid(sycl::queue& q, const half* kr, const half* vr, int 
             for (int k = 0; k < 2; k++) { es::simd<float, 64> v = es::convert<float>(loadh<64>(vr + size_t(t + k) * 512 + d)); z.template select<64, 2>(k) = es::convert<bf16>(v); }
             scatter64(reinterpret_cast<uint32_t*>(vs + size_t(t0) * 512 + d * 16), es::simd<uint32_t, 64>(step + uint32_t((t & 15) / 2 * 32) + in * 4u), es::simd<uint32_t, 64>(z.template bit_cast_view<uint32_t>())); } });
 }
-inline sycl::event attend_mid(sycl::queue& q, const half* qr, const half* ks, const bf16* vs, int T, half* out) {
+inline sycl::event attend_mid(sycl::queue& q, const half* qr, const half* ks, const bf16* vs, int n, int T, half* out) {  // of the T keys, n count
     return launch<64, kMidSlm>(q, size_t(T / 32), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         es::slm_init<kMidSlm>(); const int q0 = int(it.get_group_linear_id()) * 32, me = int(it.get_local_linear_id()), part = me >> 5, mine = me & 31;
         { const half* Q = qr + size_t(q0 + me / 2) * 512 + (me & 1) * 256;  // local memory: [q / 8][d / 16][q % 8][16]
@@ -94,7 +99,10 @@ inline sycl::event attend_mid(sycl::queue& q, const half* qr, const half* ks, co
                 for (int e = 0; e < 4; e++) { es::simd<half, 128> kk = loadh<128>(K + (d + e) * 128);
 #pragma unroll
                     for (int b = 0; b < 2; b++) { es::simd<uint32_t, 64> qv = es::slm_block_load<uint32_t, 64>(((part * 2 + b) * 32 + d + e) * 256); s.template select<64, 1>(b * 64) = macs<float>(es::simd<float, 64>(s.template select<64, 1>(b * 64)), kk, es::simd<half, 128>(qv.template bit_cast_view<half>())); } } }
-            s *= 0.044194173824159216f; es::simd<float, 16> top;
+            s *= 0.044194173824159216f; es::simd<float, 16> top; const int k0 = st * 256 + mine * 8;
+            if (k0 + 8 > n) { es::simd<int, 8> at(k0, 1); es::simd_mask<8> past = at >= n;
+#pragma unroll
+                for (int r = 0; r < 16; r++) s.template select<8, 1>(r * 8).merge(-1e30f, past); }
 #pragma unroll
             for (int r = 0; r < 16; r++) top[r] = es::hmax<float>(es::simd<float, 8>(s.template select<8, 1>(r * 8)));
             es::slm_block_store<float, 16>(49152 + me * 64, top); es::barrier(); es::simd<float, 32> all = best;
@@ -124,40 +132,26 @@ inline sycl::event attend_mid(sycl::queue& q, const half* qr, const half* ks, co
     });
 }
 
-class Decoder {
-    struct Conv { half* w = nullptr; float* b = nullptr; int in = 0, out = 0, side = 0; }; struct Norm { std::vector<float> w, b; float *mul = nullptr, *add = nullptr; }; struct Res { Norm n1, n2; Conv c1, c2, skip; };
+// What the encoder and the decoder share: the weights' layout, norms, blocks, and the attention layer in the middle.
+class Coder {
 public:
     float top = 0;  // the largest value any norm met, to see how far fp16's limit of 65504 is
-    Decoder(sycl::queue q, const std::string& path) : q_(std::move(q)), mem_(q_), f_(path) {
-        flux_names(f_);
-        mean_ = f_.floats("bn.running_mean"); auto var = f_.floats("bn.running_var"); if (mean_.size() != 128 || var.size() != 128) throw std::runtime_error(path + " is not FLUX.2's image decoder"); for (float v : var) dev_.push_back(std::sqrt(v + 1e-4f));
-        pw_ = f_.floats("decoder.post_quant_conv.weight"); pb_ = f_.floats("decoder.post_quant_conv.bias"); if (pw_.size() != 1024 || pb_.size() != 32) throw std::runtime_error(path + " is not FLUX.2's image decoder");
-        in_ = conv("decoder.conv_in"); mid_[0] = res("decoder.mid.block_1"); mid_[1] = res("decoder.mid.block_2"); an_ = norm("decoder.mid.attn_1.norm"); const char* names[] = {"q", "k", "v", "proj_out"};
-        for (int i = 0; i < 4; i++) { const std::string n = std::string("decoder.mid.attn_1.") + names[i]; auto w = f_.floats(n + ".weight"); if (w.size() != 512 * 512) throw std::runtime_error(n + " has an unexpected size"); aw_[i] = mem_.put<half>(pack_half(w.data(), 512, 512, false)); ab_[i] = mem_.put<float>(f_.floats(n + ".bias")); }
-        for (int l = 0; l < 4; l++) { const std::string p = "decoder.up." + std::to_string(l) + "."; for (int i = 0; i < 3; i++) up_[l][i] = res(p + "block." + std::to_string(i)); if (l) grow_[l] = conv(p + "upsample.conv"); }
-        on_ = norm("decoder.norm_out"); out_ = conv("decoder.conv_out");
-    }
     size_t vram() const { return mem_.used; }
-    // latent: [128][h][w] as the transformer leaves it. Returns [16 h][16 w][3], 0 .. 255. h and w are multiples of 4.
-    std::vector<uint8_t> decode(const float* latent, int h, int w) {
-        if (h < 4 || w < 4 || h % 4 || w % 4) throw std::runtime_error("the picture's sides must be multiples of 64 pixels");
-        const int H = h * 2, W = w * 2; Memory m(q_); const size_t most = std::max(size_t(256) * (H * 8 + 2) * (W * 8 + 2), size_t(512) * (H * 4 + 2) * (W * 4 + 2)); half *A = m.dev<half>(most), *B = m.dev<half>(most), *C = m.dev<half>(most); stats_ = m.dev<float>(size_t(32) * 32 * H * 8); tops_ = m.dev<float>(size_t(32) * H * 8);
-        Picture x{A, 512, H, W}; tmp_ = B; other_ = C; top = 0;
-        { Picture z{B, 32, H, W}; std::vector<sycl::half> v(z.size(), sycl::half(0.0f)); std::vector<float> u(32);
-          for (int y = 0; y < H; y++) for (int k = 0; k < W; k++) { for (int c = 0; c < 32; c++) { const int j = c * 4 + y % 2 * 2 + k % 2; u[c] = latent[(size_t(j) * h + y / 2) * w + k / 2] * dev_[j] + mean_[j]; }
-              for (int n = 0; n < 32; n++) { float s = pb_[n]; for (int c = 0; c < 32; c++) s += pw_[n * 32 + c] * u[c]; v[size_t(n / 16) * z.plane() + size_t(y + 1) * z.row() + (k + 1) * 16 + n % 16] = s; } }
-          q_.memcpy(B, v.data(), v.size() * 2).wait_and_throw(); convolve<3, false>(q_, in_.w, in_.b, z, x); }
-        x = block(mid_[0], x); middle(x); x = block(mid_[1], x);
-        for (int l = 3; l >= 0; l--) { for (auto& r : up_[l]) x = block(r, x);
-            if (l) { Picture big{tmp_, x.c, x.h * 2, x.w * 2}, y{other_, x.c, x.h * 2, x.w * 2}; enlarge(q_, x, big); clear_border(q_, big); convolve<3, false>(q_, grow_[l].w, grow_[l].b, big, y); std::swap(x.p, other_); x.h *= 2; x.w *= 2; x.p = y.p; } }
-        Picture t = curve(on_, x); Picture o{other_, 16, x.h, x.w}; convolve<3, false>(q_, out_.w, out_.b, t, o); std::vector<sycl::half> v(o.size()); q_.memcpy(v.data(), o.p, v.size() * 2).wait_and_throw(); q_.throw_asynchronous();
-        std::vector<uint8_t> rgb(size_t(x.h) * x.w * 3); for (int y = 0; y < x.h; y++) for (int k = 0; k < x.w; k++) for (int c = 0; c < 3; c++) { const float p = (float(v[size_t(y + 1) * o.row() + (k + 1) * 16 + c]) * 0.5f + 0.5f) * 255.0f; if (!std::isfinite(p)) throw std::runtime_error("the image decoder met a value beyond fp16's range"); rgb[(size_t(y) * x.w + k) * 3 + c] = uint8_t(std::lround(std::clamp(p, 0.0f, 255.0f))); }
-        return rgb;
+protected:
+    struct Conv { half* w = nullptr; float* b = nullptr; int in = 0, out = 0, side = 0; }; struct Norm { std::vector<float> w, b; float *mul = nullptr, *add = nullptr; }; struct Res { Norm n1, n2; Conv c1, c2, skip; };
+    Coder(sycl::queue q, const std::string& path, const std::string& side) : q_(std::move(q)), mem_(q_), f_(path) {
+        flux_names(f_); if (!f_.find(side + ".conv_in.weight")) throw std::runtime_error(path + " has no image " + side);
+        mean_ = f_.floats("bn.running_mean"); auto var = f_.floats("bn.running_var"); if (mean_.size() != 128 || var.size() != 128) throw std::runtime_error(path + " is not FLUX.2's VAE"); for (float v : var) dev_.push_back(std::sqrt(v + 1e-4f));
+        in_ = conv(side + ".conv_in"); mid_[0] = res(side + ".mid.block_1"); mid_[1] = res(side + ".mid.block_2"); an_ = norm(side + ".mid.attn_1.norm"); const char* names[] = {"q", "k", "v", "proj_out"};
+        for (int i = 0; i < 4; i++) { const std::string n = side + ".mid.attn_1." + names[i]; auto w = f_.floats(n + ".weight"); if (w.size() != 512 * 512) throw std::runtime_error(n + " has an unexpected size"); aw_[i] = mem_.put<half>(pack_half(w.data(), 512, 512, false)); ab_[i] = mem_.put<float>(f_.floats(n + ".bias")); }
+        on_ = norm(side + ".norm_out"); out_ = conv(side + ".conv_out");
     }
-private:
-    Conv conv(const std::string& n) { const auto d = f_.at(n + ".weight").dims; auto w = f_.floats(n + ".weight"), b = f_.floats(n + ".bias"); if (d.size() != 4 || d[2] != d[3] || (d[2] != 1 && d[2] != 3) || d[1] % 16 || b.size() != d[0]) throw std::runtime_error(n + " has an unexpected size");
-        Conv c; c.in = int(d[1]); c.side = int(d[2]); c.out = int(d[0] + 15) / 16 * 16; const size_t S = size_t(c.side) * c.side, K = d[1], N = size_t(c.out); b.resize(N, 0.0f); std::vector<uint16_t> o(N * K * S, 0);
-        for (size_t r = 0; r < d[0]; r++) for (size_t k = 0; k < K; k++) for (size_t s = 0; s < S; s++) { const sycl::half h = w[(r * K + k) * S + s]; std::memcpy(&o[((r / 8 * S + s) * (K / 16) + k / 16) * 128 + k % 16 / 2 * 16 + r % 8 * 2 + k % 2], &h, 2); }
+    // Three pictures of this many numbers, and room for the norms' sums.
+    void room(Memory& m, size_t most, int H, half* (&p)[3]) { for (auto& x : p) x = m.dev<half>(most); stats_ = m.dev<float>(size_t(32) * 32 * H); tops_ = m.dev<float>(size_t(32) * H); tmp_ = p[1]; other_ = p[2]; top = 0; }
+    std::vector<sycl::half> fetch(const Picture& o) { std::vector<sycl::half> v(o.size()); q_.memcpy(v.data(), o.p, v.size() * 2).wait_and_throw(); q_.throw_asynchronous(); return v; }
+    Conv conv(const std::string& n) { const auto d = f_.at(n + ".weight").dims; auto w = f_.floats(n + ".weight"), b = f_.floats(n + ".bias"); if (d.size() != 4 || d[2] != d[3] || (d[2] != 1 && d[2] != 3) || b.size() != d[0]) throw std::runtime_error(n + " has an unexpected size");
+        Conv c; c.in = int(d[1] + 15) / 16 * 16; c.side = int(d[2]); c.out = int(d[0] + 15) / 16 * 16; const size_t S = size_t(c.side) * c.side, K = size_t(c.in), N = size_t(c.out); b.resize(N, 0.0f); std::vector<uint16_t> o(N * K * S, 0);
+        for (size_t r = 0; r < d[0]; r++) for (size_t k = 0; k < d[1]; k++) for (size_t s = 0; s < S; s++) { const sycl::half h = w[(r * d[1] + k) * S + s]; std::memcpy(&o[((r / 8 * S + s) * (K / 16) + k / 16) * 128 + k % 16 / 2 * 16 + r % 8 * 2 + k % 2], &h, 2); }
         c.w = mem_.put<half>(o); c.b = mem_.put<float>(b); return c; }
     Norm norm(const std::string& n) { Norm o; o.w = f_.floats(n + ".weight"); o.b = f_.floats(n + ".bias"); if (o.w.size() != o.b.size() || o.w.size() % 32) throw std::runtime_error(n + " has an unexpected size"); o.mul = mem_.dev<float>(o.w.size()); o.add = mem_.dev<float>(o.w.size()); return o; }
     Res res(const std::string& p) { Res r; r.n1 = norm(p + ".norm1"); r.n2 = norm(p + ".norm2"); r.c1 = conv(p + ".conv1"); r.c2 = conv(p + ".conv2"); if (f_.find(p + ".nin_shortcut.weight")) r.skip = conv(p + ".nin_shortcut"); return r; }
@@ -176,10 +170,57 @@ private:
         Picture t = curve(r.n2, h), y{other_, r.c2.out, x.h, x.w}; convolve<1, false>(q_, r.skip.w, r.skip.b, x, y); convolve<3, true>(q_, r.c2.w, r.c2.b, t, y); other_ = x.p; return y;
     }
     void middle(Picture& x) {
-        const int P = x.h * x.w, T = (P + 255) / 256 * 256; if (T != P) throw std::runtime_error("the picture is too small for the image decoder: 256 x 256 pixels at least, in steps of 64"); const size_t S = size_t(T) * 512; Memory m(q_); half *r = m.dev<half>(S), *k = m.dev<half>(S), *v = m.dev<half>(S), *ks = m.dev<half>(S), *a = m.dev<half>(S); half* qr = m.dev<half>(S); bf16* vs = m.dev<bf16>(S);
-        measure(an_, x); Picture t{tmp_, x.c, x.h, x.w}; scale<false>(q_, x, an_.mul, an_.add, t); rows<false>(q_, t, r); half* to[] = {qr, k, v}; for (int i = 0; i < 3; i++) dense<Out::Half>(q_, aw_[i], ab_[i], r, 512, 512, T, to[i]);
-        pack_mid(q_, k, v, T, ks, vs); attend_mid(q_, qr, ks, vs, T, a); dense<Out::Half>(q_, aw_[3], ab_[3], a, 512, 512, T, r); rows<true>(q_, x, r); q_.wait_and_throw();
+        const int P = x.h * x.w, T = (P + 255) / 256 * 256; const size_t S = size_t(T) * 512; Memory m(q_); half *r = m.dev<half>(S), *k = m.dev<half>(S), *v = m.dev<half>(S), *ks = m.dev<half>(S), *a = m.dev<half>(S); half* qr = m.dev<half>(S); bf16* vs = m.dev<bf16>(S);
+        measure(an_, x); Picture t{tmp_, x.c, x.h, x.w}; scale<false>(q_, x, an_.mul, an_.add, t); q_.fill(r, half(0.0f), S); rows<false>(q_, t, r); half* to[] = {qr, k, v}; for (int i = 0; i < 3; i++) dense<Out::Half>(q_, aw_[i], ab_[i], r, 512, 512, T, to[i]);
+        pack_mid(q_, k, v, T, ks, vs); attend_mid(q_, qr, ks, vs, P, T, a); dense<Out::Half>(q_, aw_[3], ab_[3], a, 512, 512, T, r); rows<true>(q_, x, r); q_.wait_and_throw();
     }
-    sycl::queue q_; Memory mem_; SafeTensors f_; std::vector<float> mean_, dev_, pw_, pb_; Conv in_, out_, grow_[4]; Res mid_[2], up_[4][3]; Norm an_, on_; half* aw_[4]; float* ab_[4]; half *tmp_ = nullptr, *other_ = nullptr; float *stats_ = nullptr, *tops_ = nullptr;
+    sycl::queue q_; Memory mem_; SafeTensors f_; std::vector<float> mean_, dev_; Conv in_, out_; Res mid_[2]; Norm an_, on_; half* aw_[4]; float* ab_[4]; half *tmp_ = nullptr, *other_ = nullptr; float *stats_ = nullptr, *tops_ = nullptr;
+};
+
+class Decoder : public Coder {
+public:
+    Decoder(sycl::queue q, const std::string& path) : Coder(std::move(q), path, "decoder") {
+        pw_ = f_.floats("decoder.post_quant_conv.weight"); pb_ = f_.floats("decoder.post_quant_conv.bias"); if (pw_.size() != 1024 || pb_.size() != 32) throw std::runtime_error(path + " is not FLUX.2's image decoder");
+        for (int l = 0; l < 4; l++) { const std::string p = "decoder.up." + std::to_string(l) + "."; for (int i = 0; i < 3; i++) up_[l][i] = res(p + "block." + std::to_string(i)); if (l) grow_[l] = conv(p + "upsample.conv"); }
+    }
+    // latent: [128][h][w] as the transformer leaves it. Returns [16 h][16 w][3], 0 .. 255. h and w are multiples of 4.
+    std::vector<uint8_t> decode(const float* latent, int h, int w) {
+        if (h < 4 || w < 4 || h % 4 || w % 4) throw std::runtime_error("the picture's sides must be multiples of 64 pixels");
+        const int H = h * 2, W = w * 2; Memory m(q_); const size_t most = std::max(size_t(256) * (H * 8 + 2) * (W * 8 + 2), size_t(512) * (H * 4 + 2) * (W * 4 + 2)); half* p[3]; room(m, most, H * 8, p);
+        Picture x{p[0], 512, H, W};
+        { Picture z{p[1], 32, H, W}; std::vector<sycl::half> v(z.size(), sycl::half(0.0f)); std::vector<float> u(32);
+          for (int y = 0; y < H; y++) for (int k = 0; k < W; k++) { for (int c = 0; c < 32; c++) { const int j = c * 4 + y % 2 * 2 + k % 2; u[c] = latent[(size_t(j) * h + y / 2) * w + k / 2] * dev_[j] + mean_[j]; }
+              for (int n = 0; n < 32; n++) { float s = pb_[n]; for (int c = 0; c < 32; c++) s += pw_[n * 32 + c] * u[c]; v[size_t(n / 16) * z.plane() + size_t(y + 1) * z.row() + (k + 1) * 16 + n % 16] = s; } }
+          q_.memcpy(z.p, v.data(), v.size() * 2).wait_and_throw(); convolve<3, false>(q_, in_.w, in_.b, z, x); }
+        x = block(mid_[0], x); middle(x); x = block(mid_[1], x);
+        for (int l = 3; l >= 0; l--) { for (auto& r : up_[l]) x = block(r, x);
+            if (l) { Picture big{tmp_, x.c, x.h * 2, x.w * 2}, y{other_, x.c, x.h * 2, x.w * 2}; enlarge(q_, x, big); clear_border(q_, big); convolve<3, false>(q_, grow_[l].w, grow_[l].b, big, y); std::swap(x.p, other_); x.h *= 2; x.w *= 2; x.p = y.p; } }
+        Picture t = curve(on_, x); Picture o{other_, 16, x.h, x.w}; convolve<3, false>(q_, out_.w, out_.b, t, o); const auto v = fetch(o);
+        std::vector<uint8_t> rgb(size_t(x.h) * x.w * 3); for (int y = 0; y < x.h; y++) for (int k = 0; k < x.w; k++) for (int c = 0; c < 3; c++) { const float p = (float(v[size_t(y + 1) * o.row() + (k + 1) * 16 + c]) * 0.5f + 0.5f) * 255.0f; if (!std::isfinite(p)) throw std::runtime_error("the image decoder met a value beyond fp16's range"); rgb[(size_t(y) * x.w + k) * 3 + c] = uint8_t(std::lround(std::clamp(p, 0.0f, 255.0f))); }
+        return rgb;
+    }
+private:
+    std::vector<float> pw_, pb_; Conv grow_[4]; Res up_[4][3];
+};
+
+class Encoder : public Coder {
+public:
+    Encoder(sycl::queue q, const std::string& path) : Coder(std::move(q), path, "encoder") {
+        qw_ = f_.floats("encoder.quant_conv.weight"); qb_ = f_.floats("encoder.quant_conv.bias"); if (qw_.size() != 4096 || qb_.size() != 64) throw std::runtime_error(path + " is not FLUX.2's image encoder");
+        for (int l = 0; l < 4; l++) { const std::string p = "encoder.down." + std::to_string(l) + "."; for (int i = 0; i < 2; i++) down_[l][i] = res(p + "block." + std::to_string(i)); if (l < 3) shrink_[l] = conv(p + "downsample.conv"); }
+    }
+    // rgb: [16 h][16 w][3], 0 .. 255. Returns [128][h][w], as the transformer works on it: the middle of what the encoder thinks possible. h is even, w a multiple of 4.
+    std::vector<float> encode(const uint8_t* rgb, int h, int w) {
+        if (h < 2 || w < 4 || h % 2 || w % 4) throw std::runtime_error("the image encoder has no kernel for a picture of this size");
+        const int H = h * 16, W = w * 16; Memory m(q_); half* p[3]; room(m, std::max(size_t(128) * (H + 2) * (W + 2), size_t(256) * (H / 2 + 2) * (W / 2 + 2)), H, p); Picture x{p[0], 128, H, W};
+        { Picture z{p[1], 16, H, W}; std::vector<sycl::half> v(z.size(), sycl::half(0.0f)); for (int y = 0; y < H; y++) for (int k = 0; k < W; k++) for (int c = 0; c < 3; c++) v[size_t(y + 1) * z.row() + (k + 1) * 16 + c] = rgb[(size_t(y) * W + k) * 3 + c] / 127.5f - 1.0f; q_.memcpy(z.p, v.data(), v.size() * 2).wait_and_throw(); convolve<3, false>(q_, in_.w, in_.b, z, x); }
+        for (int l = 0; l < 4; l++) { for (auto& r : down_[l]) x = block(r, x);
+            if (l < 3) { clear_border(q_, x); Picture y{other_, x.c, x.h, x.w}; convolve<3, false>(q_, shrink_[l].w, shrink_[l].b, x, y); x.h /= 2; x.w /= 2; halve(q_, y, x); } }
+        x = block(mid_[0], x); middle(x); x = block(mid_[1], x); Picture t = curve(on_, x); Picture o{other_, 64, x.h, x.w}; convolve<3, false>(q_, out_.w, out_.b, t, o); const auto v = fetch(o); std::vector<float> latent(size_t(128) * h * w);
+        for (int y = 0; y < x.h; y++) for (int k = 0; k < x.w; k++) for (int c = 0; c < 32; c++) { float s = qb_[c]; for (int n = 0; n < 64; n++) s += qw_[c * 64 + n] * float(v[size_t(n / 16) * o.plane() + size_t(y + 1) * o.row() + (k + 1) * 16 + n % 16]); const int j = c * 4 + y % 2 * 2 + k % 2; s = (s - mean_[j]) / dev_[j]; if (!std::isfinite(s)) throw std::runtime_error("the image encoder met a value beyond fp16's range"); latent[(size_t(j) * h + y / 2) * w + k / 2] = s; }
+        return latent;
+    }
+private:
+    std::vector<float> qw_, qb_; Conv shrink_[3]; Res down_[4][2];
 };
 } // namespace b4a::moss
