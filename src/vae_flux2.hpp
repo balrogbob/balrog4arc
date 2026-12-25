@@ -5,6 +5,7 @@
 #pragma once
 #include <array>
 #include "engine_moss.hpp"
+#include "vae_names.hpp"
 
 namespace b4a::moss {
 struct Picture { half* p = nullptr; int c = 0, h = 0, w = 0; size_t row() const { return size_t(w + 2) * 16; } size_t plane() const { return row() * (h + 2); } size_t size() const { return plane() * (c / 16); } };
@@ -128,7 +129,7 @@ class Decoder {
 public:
     float top = 0;  // the largest value any norm met, to see how far fp16's limit of 65504 is
     Decoder(sycl::queue q, const std::string& path) : q_(std::move(q)), mem_(q_), f_(path) {
-        for (const char* p : {"", "vae.", "first_stage_model."}) { f_.prefix = p; if (f_.find("decoder.conv_in.weight")) break; }
+        flux_names(f_);
         mean_ = f_.floats("bn.running_mean"); auto var = f_.floats("bn.running_var"); if (mean_.size() != 128 || var.size() != 128) throw std::runtime_error(path + " is not FLUX.2's image decoder"); for (float v : var) dev_.push_back(std::sqrt(v + 1e-4f));
         pw_ = f_.floats("decoder.post_quant_conv.weight"); pb_ = f_.floats("decoder.post_quant_conv.bias"); if (pw_.size() != 1024 || pb_.size() != 32) throw std::runtime_error(path + " is not FLUX.2's image decoder");
         in_ = conv("decoder.conv_in"); mid_[0] = res("decoder.mid.block_1"); mid_[1] = res("decoder.mid.block_2"); an_ = norm("decoder.mid.attn_1.norm"); const char* names[] = {"q", "k", "v", "proj_out"};

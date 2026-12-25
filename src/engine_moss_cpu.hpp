@@ -4,6 +4,7 @@
 #include <memory>
 #include "cpu_moss.hpp"
 #include "lora_moss.hpp"
+#include "vae_names.hpp"
 
 namespace b4a::moss::cpu {
 class Base {
@@ -123,7 +124,7 @@ private:
 class Decoder : public Base {
     struct Conv { Floats w; std::vector<float> b; size_t side; }; struct Picture { Block<float> p; size_t c, h, w; size_t row() const { return (w + 2) * c; } float* at(size_t y, size_t x) const { return p + (y + 1) * row() + (x + 1) * c; } };  // with a border of one empty point
 public:
-    Decoder(Threads& t, const std::string& path) : Base(t, path) { mean_ = vec("bn.running_mean", 128); dev_ = vec("bn.running_var", 128); for (auto& v : dev_) v = std::sqrt(v + 1e-4f); for (auto& [n, d] : f_.tensors) if (n.rfind("decoder.", 0) == 0 && n.size() > 7 && n.compare(n.size() - 7, 7, ".weight") == 0) { const std::string b = n.substr(0, n.size() - 7); if (d.dims.size() == 4) conv_[b] = conv(b); else norm_[b] = {f_.floats(n), f_.floats(b + ".bias")}; } }
+    Decoder(Threads& t, const std::string& path) : Base(t, path) { flux_names(f_); mean_ = vec("bn.running_mean", 128); dev_ = vec("bn.running_var", 128); for (auto& v : dev_) v = std::sqrt(v + 1e-4f); for (auto& [n, d] : f_.tensors) if (n.rfind("decoder.", 0) == 0 && n.size() > 7 && n.compare(n.size() - 7, 7, ".weight") == 0) { const std::string b = n.substr(0, n.size() - 7); if (d.dims.size() == 4) conv_[b] = conv(b); else norm_[b] = {f_.floats(n), f_.floats(b + ".bias")}; } }
     std::vector<uint8_t> decode(const float* latent, int h, int w) {
         const size_t H = size_t(h) * 2, W = size_t(w) * 2; Picture z = picture(32, H, W); for (size_t y = 0; y < H; y++) for (size_t x = 0; x < W; x++) for (size_t c = 0; c < 32; c++) { const size_t j = c * 4 + y % 2 * 2 + x % 2; z.at(y, x)[c] = latent[(j * h + y / 2) * w + x / 2] * dev_[j] + mean_[j]; }
         Picture x = turned("decoder.post_quant_conv", z); x = turned("decoder.conv_in", x); x = block("decoder.mid.block_1", std::move(x)); middle(x); x = block("decoder.mid.block_2", std::move(x));
