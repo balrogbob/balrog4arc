@@ -1,7 +1,7 @@
 """Images in requests: from a data URL to the pixels the vision encoder wants. Needs Pillow."""
 import base64, binascii, hashlib, io, math
 
-CELL = 32  # one token covers 32 x 32 pixels, for Inkling 40 x 40
+CELL = 32  # one token covers 32 x 32 pixels, for Inkling 40 x 40, for Muse-Glimmer 28 x 28
 KINDS = ("PNG", "JPEG", "WEBP", "GIF", "BMP")
 
 
@@ -22,6 +22,15 @@ def fit(w, h, most, least=8):
         if a > b: a = most * CELL * CELL // b // CELL * CELL
         else: b = most * CELL * CELL // a // CELL * CELL
     return b, a
+
+
+def grid(w, h, most, cell):
+    """The size an image is resized to for Muse-Glimmer: whole cells, at most `most`, as close to its shape as rounding up or down allows. The rule of its own preprocessor."""
+    a, b = h / cell, w / cell
+    if a * b > most: a, b = math.sqrt(most * h / w), math.sqrt(most * w / h)
+    fits = [(abs(y / x - h / w), -y * x, x, y) for y in (math.floor(a), math.ceil(a)) for x in (math.floor(b), math.ceil(b)) if y and x and y * x <= most]
+    x, y = min(fits)[2:] if fits else (min(most, max(1, round(b))), min(most, max(1, round(a))))
+    return x * cell, y * cell
 
 
 def shrink(w, h, most, cell):
@@ -64,10 +73,11 @@ def scaled(url, most, cell=CELL):
         with Image.open(io.BytesIO(raw), formats=KINDS) as im:
             if im.width * im.height > 100_000_000: raise BadImage("the image is larger than 100 megapixels")
             im = ImageOps.exif_transpose(im)
-            if im.has_transparency_data: im = Image.alpha_composite(Image.new("RGBA", im.size, "white") if cell == CELL else board(im.size), im.convert("RGBA"))
+            if im.has_transparency_data: im = Image.alpha_composite(Image.new("RGBA", im.size, "white") if cell != 40 else board(im.size), im.convert("RGBA"))
             im = im.convert("RGB")
     except BadImage: raise
     except Exception as x: raise BadImage(f"the image cannot be read ({type(x).__name__}); PNG, JPEG, WebP, GIF and BMP work")
+    if cell == 28: return im.resize(grid(*im.size, most, cell), Image.Resampling.LANCZOS)
     if cell != CELL:
         size = shrink(*im.size, most, cell)
         if size != im.size: im = im.resize(size, Image.Resampling.BICUBIC)

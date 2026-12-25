@@ -1,0 +1,36 @@
+Muse-Glimmer-1.5-30B (GSQ-RCO IQ3_XXS) with its DFlash2 drafter (Q4_K_M) and image encoder (Q8_0) on an Arc A770M 16 GB, 50 W CPU limit, 2026-12-24
+131,072 tokens of context, tq4 cache, everything in VRAM: 13.38 GiB, and 0.22 GiB for the encoder; 1.2 to 1.5 GiB left. Loads in 9 s.
+With an int8 cache, 131,072 tokens do not fit beside the drafter; the engine says so and stops.
+
+Against our own exact reference on the CPU (65 tokens, int8 cache): KL 0.0079, same first choice 60 of 65; the drafter's guesses are the same, 15 of 15.
+Against llama.cpp's probabilities for the same file (1,275 positions, perplexity 12.60; prompts read in batches):
+  int8 cache     KL 0.0188, same first choice 94.1 %, perplexity 12.79
+  tq4 cache      KL 0.0233, same first choice 92.7 %, perplexity 12.81
+  That is further apart than Inkling (KL 0.0077); the worst single position has a KL of 1.64. The cause was not looked for.
+
+The tokenizer gives the same 18,301 tokens as llama.cpp's on a mixed text, except that "\to" after a line's start is split in another way (5 places).
+
+Time per pass of 1, 4, 8 and 16 tokens: 67, 68, 73 and 87 ms after a short prompt; 67, 85, 103 and 127 ms after 110,000 tokens. Guessing: 15 ms.
+
+Writing 400 tokens, greedy      code          story         plan
+  without drafts                about 14.9 tok/s (from the time per pass)
+  always 7 guesses              49.0 tok/s    19.2 tok/s    23.4 tok/s
+  always 15 guesses             48.7 tok/s    16.2 tok/s    20.6 tok/s
+  the engine chooses            45.8 tok/s    19.4 tok/s    23.3 tok/s
+The engine chooses 0, 3, 7 or 15 guesses each time, from the drafter's own confidence and from how often it was right so far.
+
+Reading       27,097 tokens    323 tok/s; 5 of 5 hidden facts found, written at 36.9 tok/s
+             110,143 tokens    203 tok/s; 5 of 5 hidden facts found, written at 31.2 tok/s
+
+Through the server (tq4): 20 of 20 hidden numbers in 7,419 tokens (read at 362 tok/s, 0.9 s per question) and
+  20 of 20 in 110,998 tokens (read at 182 tok/s with the card at its heat limit, 1.5 s per question); after them code 24.0 tok/s, prose 9.6 tok/s.
+  Drafting does not pay on prose at that depth: 53 guesses right in 131 rounds.
+
+Planning test (serve/test_planning.py, 3 tasks, 2 seeds, the model's own sampling): 18 replies, 40,848 tokens, 69 tool calls;
+  0 went in circles, 0 reached the limit of 8,000 tokens.
+
+During the long planning test the card reached 80 C and the server slowed itself down, which brought it below 70 C again; that test's times read a little low.
+
+Its image encoder: rows against PyTorch are 1.26 % apart on average (15 % at worst) at 560 x 504 pixels, 0.55 % at 168 x 140. 0.87 s and 0.47 s per picture.
+Its weights take about 4 GB of system RAM.
+Through the server: answers with and without thinking, two tool calls at once, the reply after them, and a picture's shapes, colours, places and text are right.

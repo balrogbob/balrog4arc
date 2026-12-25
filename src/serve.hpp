@@ -170,7 +170,7 @@ class Server {
         // Each image marker becomes one entry per row. at: every token's three positions. base: the position the text has reached there.
         struct Shown { int from, n; const Picture* p; std::shared_ptr<std::vector<float>> rows; }; std::vector<Shown> shown; std::vector<int> at, base;
         if (!j.pictures.empty()) {
-            int pad = tok.find("<|image_pad|>"); if (pad < 0) pad = tok.find("<\xEF\xBD\x9Chy_image\xE2\x96\x81pad:opensource\xEF\xBD\x9C>"); if (pad < 0) pad = tok.find("<|unused_200054|>"); /* Inkling, whose positions simply count on */ const bool centred = tok.find("<|role_end|>") >= 0;  // Ling: an image takes one position of the text, and its pieces lie around it
+            int pad = tok.find("<|image_pad|>"); if (pad < 0) pad = tok.find("<\xEF\xBD\x9Chy_image\xE2\x96\x81pad:opensource\xEF\xBD\x9C>"); if (pad < 0) pad = tok.find("<|unused_200054|>"); if (pad < 0) pad = tok.find("<|patch|>"); /* Inkling and Muse-Glimmer, whose positions simply count on */ const bool centred = tok.find("<|role_end|>") >= 0;  // Ling: an image takes one position of the text, and its pieces lie around it
             int c0, c1, extra; uint64_t c2; o.eyes->about(o.vision, &c0, &c1, &extra, &c2); std::vector<int> all; int r = 0; size_t k = 0;
             for (int x : t) { if (x != pad || k == j.pictures.size()) { all.push_back(x); base.push_back(r); at.insert(at.end(), {r, r, r}); r++; continue; }
                 const Picture& p = j.pictures[k++]; const int nx = p.w / cell + extra, ny = p.h / cell, n = nx * ny, up = centred ? (ny - 1) / 2 : 0, left = centred ? (nx - 1) / 2 : 0; uint64_t h = 0xcbf29ce484222325ull; for (unsigned char c : p.key) h = (h ^ c) * 0x100000001b3ull; shown.push_back({int(all.size()), n, &p, nullptr});
@@ -182,7 +182,7 @@ class Server {
         const int kept = rewind(t, j.cold); say("{\"ev\":\"start\",\"id\":%lld,\"prompt\":%d,\"cached\":%d,\"tokenize_ms\":%.1f}", j.id, P, kept, (t1 - t0) * 1e3);
         // Checkpoints belong where later prompts are likely to part from this one: where the first message after the system prompt starts,
         // and where the last message (the reply to come) starts, since the chat template rewrites the reply's thinking afterwards.
-        std::vector<int> cuts; int turn = -1; for (const char* s : {"<|im_start|>", "<role>", "<\xEF\xBD\x9Chy_start:opensource\xEF\xBD\x9C>"}) if (turn < 0) turn = tok.find(s); int nth = 0, last = -1; for (int i = 0; i < P; i++) if (t[i] == turn) { if (++nth == 2) cuts.push_back(i); last = i; } if (const int sys = tok.find(tok.find("<role>") >= 0 ? "SYSTEM" : "system"); turn >= 0 && sys >= 0) for (int i = 0; i + 1 < P; i++) if (t[i] == turn && t[i + 1] != sys) { if (std::find(cuts.begin(), cuts.end(), i) == cuts.end()) cuts.push_back(i); break; }  // the first message after the system ones: Qwen4's template adds a system message of its own
+        std::vector<int> cuts; int turn = -1; for (const char* s : {"<|im_start|>", "<|start|>", "<role>", "<\xEF\xBD\x9Chy_start:opensource\xEF\xBD\x9C>"}) if (turn < 0) turn = tok.find(s); int nth = 0, last = -1; for (int i = 0; i < P; i++) if (t[i] == turn) { if (++nth == 2) cuts.push_back(i); last = i; } if (const int sys = tok.find(tok.find("<role>") >= 0 ? "SYSTEM" : "system"); turn >= 0 && sys >= 0) for (int i = 0; i + 1 < P; i++) if (t[i] == turn && t[i + 1] != sys) { if (std::find(cuts.begin(), cuts.end(), i) == cuts.end()) cuts.push_back(i); break; }  // the first message after the system ones: Qwen4's template adds a system message of its own
         std::sort(cuts.begin(), cuts.end()); if (last > 0 && (cuts.empty() || last > cuts.back())) cuts.push_back(last);
         if (int user = tok.find("<|message_user|>"); turn < 0 && (user >= 0 || (user = tok.find("[INST]")) >= 0)) { const int first = int(std::find(t.begin(), t.end(), user) - t.begin()); if (first > 0 && first < P - 1) cuts.push_back(first); cuts.push_back(P - 1); }  // Inkling, Mistral: the reply starts after the prompt
         if (const int user = tok.find("<\xEF\xBD\x9CUser\xEF\xBD\x9C>"), reply = tok.find("<\xEF\xBD\x9C""Assistant\xEF\xBD\x9C>"); turn < 0 && cuts.empty() && user >= 0 && reply >= 0) {  // DeepSeek: the first question, and where the reply to come starts
@@ -203,24 +203,25 @@ class Server {
         while (!stop && int(have.size()) < P - 1) { feed(std::min(4, P - 1 - int(have.size())), false); stop = gone(); }
         // The prompt's last token is fed by the first step below, which also yields the first new one.
         const double t2 = now(); double t3 = t2; int made = 0; const char* why = "cancel"; Sampler s(j); std::vector<float> own; long long rounds = 0, right = 0; int next = t[P - 1]; const bool greedy = s.greedy(); bool go = !stop;
-        const int hints = echoes() ? std::min(hint_module(e, nullptr, 0), 7) : 0; if (hints > 0) { const int pays = hint_module(e, nullptr, -1); echo.bar = pays > 0 ? pays / 100.0 : 1.6; echo.begin(hints, std::min(drafts(), 7)); }
+        const int hints = echoes() ? std::min(hint_module(e, nullptr, 0), 15) : 0; if (hints > 0) { const int pays = hint_module(e, nullptr, -1); echo.bar = pays > 0 ? pays / 100.0 : 1.6; echo.begin(hints, std::min(drafts(), 15)); }
         // A reply that goes in circles is stopped. If that happens while the model thinks, its thinking is closed first, once, so that it can still answer.
         Circles turns; int open = -1, close = -1, closed = 0; bool thinking = false; for (auto& [a, b] : {std::pair{"<think>", "</think>"}, {"<think:opensource>", "</think:opensource>"}, {"[THINK]", "[/THINK]"}}) if (open < 0 || close < 0) { open = tok.find(a); close = tok.find(b); }
+        const int eom = tok.find("<|eom|>"), says = eom < 0 ? -1 : tok.find("<|message|>"); int before = t[P - 1];  // Muse-Glimmer: a message to itself is thinking
         if (open >= 0 && close >= 0) for (int i = P; i-- > 0;) if (t[i] == open || t[i] == close) { thinking = t[i] == open; break; }
         while (go) {
-            int got[8], n = 0, k = 0, own_n = 0; const int size = std::min(drafts(), 7);
+            int got[16], n = 0, k = 0, own_n = 0; const int size = std::min(drafts(), 15);
             if (int(have.size()) + 1 > st.context) { why = "length"; break; }
-            if (hints > 0) { int g[8]; if (const int h = echo.guess(have, next, hints, g)) echo.took(own_n = hint_module(e, g, h)); }
+            if (hints > 0) { int g[16]; if (const int h = echo.guess(have, next, hints, g)) echo.took(own_n = hint_module(e, g, h)); }
             if (greedy) { if (size > 0 || own_n) { must(M->draft(e, next, size, got, &n, err, sizeof err)); } else { must(M->eval(e, &next, 1, got, nullptr, err, sizeof err)); n = 1; } have.push_back(next); for (int i = 0; i + 1 < n; i++) have.push_back(got[i]); k = n - 1; }
             else {
-                int g[8]; const float* l = nullptr; must(M->propose(e, next, size, g, &k, &l, err, sizeof err)); for (n = 0; n <= k; n++) { const int x = got[n] = s.pick(l + size_t(n) * vocab, vocab, own); s.seen[x]++; if (n == k || x != g[n + 1] || tok.is_end(x)) { n++; break; } }
+                int g[16]; const float* l = nullptr; must(M->propose(e, next, size, g, &k, &l, err, sizeof err)); for (n = 0; n <= k; n++) { const int x = got[n] = s.pick(l + size_t(n) * vocab, vocab, own); s.seen[x]++; if (n == k || x != g[n + 1] || tok.is_end(x)) { n++; break; } }
                 must(M->accept(e, n, err, sizeof err)); have.push_back(next); for (int i = 0; i + 1 < n; i++) have.push_back(got[i]); k = n - 1; }
             if (hints > 0) echo.learn(n); rounds++; right += k; if (!made) t3 = now(); breathe(); std::string out; int sent = 0;
             for (int i = 0; i < n && go; i++) { if (tok.is_end(got[i])) { why = "stop"; go = false; break; } out += tok.decode_marked(got[i]); sent++; if (++made >= j.max) { why = "length"; go = false; } }
             if (sent) say("{\"ev\":\"text\",\"id\":%lld,\"n\":%d,\"hex\":\"%s\"}", j.id, sent, hex(out).c_str()); next = got[n - 1]; if (go && gone()) { why = "cancel"; go = false; }
-            if (o.circles || !go) continue; for (int i = 0; i < n; i++) { if (got[i] == open || got[i] == close) { thinking = got[i] == open; turns.clear(); } turns.add(got[i]); }
+            if (o.circles || !go) continue; for (int i = 0; i < n; i++) { if (got[i] == open || got[i] == close) { thinking = got[i] == open; turns.clear(); } if (eom >= 0) { if (got[i] == says) { const std::string to = tok.decode(before); thinking = to.size() >= 4 && to.compare(to.size() - 4, 4, "self") == 0; turns.clear(); } before = got[i]; } turns.add(got[i]); }
             if (!turns.stuck(thinking ? Circles::THINKING : Circles::REPLY)) continue;
-            std::vector<int> last; if (thinking && !closed) { last = tok.encode("\n\nI am going in circles, so I stop thinking here and go on with what I have.\n"); last.push_back(close); for (int x : tok.encode("\n\n")) last.push_back(x); }
+            std::vector<int> last; if (thinking && !closed) { last = tok.encode("\n\nI am going in circles, so I stop thinking here and go on with what I have.\n"); if (eom >= 0) { for (int x : tok.encode("<|eom|><|start|>assistant")) last.push_back(x); } else { last.push_back(close); for (int x : tok.encode("\n\n")) last.push_back(x); } }
             if (last.empty() || int(have.size() + last.size()) + 1 > st.context || made + int(last.size()) >= j.max) { why = "circles"; break; }
             closed++; std::vector<int> in{next}; in.insert(in.end(), last.begin(), last.end() - 1); for (size_t i = 0; i < in.size(); i += 4) { int x; const int k = int(std::min<size_t>(4, in.size() - i)); must(M->eval(e, in.data() + i, k, &x, nullptr, err, sizeof err)); have.insert(have.end(), in.begin() + i, in.begin() + i + k); }
             std::string told; for (int x : last) { told += tok.decode_marked(x); s.seen[x]++; } made += int(last.size()); next = last.back(); thinking = false; turns.clear();

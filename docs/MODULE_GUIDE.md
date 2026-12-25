@@ -101,6 +101,7 @@ Then list the tensors and their type numbers. The type table is `FMT` in `make_m
 | `qwen4exp` | `qwen4()` | `engine.hpp` with `HYPER` on | Qwen4, and Pack-of-Pups. Adds the n-gram table fields. Give the ordinary Qwen4 file as a third argument when its MTP layer should draft for a file that has none. |
 | `qwen4_moe_text` (a .strata file) | `compact()` | `engine.hpp` with `HYPER` and `COMPACT` on | Qwen4 as made by Strata. The third argument is required: a GGUF of the ordinary Qwen4, for the settings the pack does not name and for its MTP layer. |
 | `inkling2_loop` | `inkling()` | `engine_inkling.hpp` | Inkling 2 only. The script checks exact sizes. |
+| `muse-glimmer` | `muse()` | `engine_muse.hpp` | Muse-Glimmer 1.5 30B only, all in VRAM. |
 | `sensenova_loop` | `sensenova()` | `engine.hpp` with `TWIN` on | SenseNova-Loop. Two streams, and middle layers that run twice. |
 | `nemochonk` | `nemochonk()` | `engine_nemo.hpp` | Mistral 5 Nano only. The script checks exact sizes. Give it the first of the two files. |
 | `deepseek4` | `deepseek4()` | `engine_ds4.hpp` | DeepSeek V4 Flash with 144 experts per layer (REAM144) only. The script checks exact sizes and formats. |
@@ -247,6 +248,7 @@ Kernels live in `src/kernels_*.hpp`. The main files are:
 - `kernels_fold.hpp`: the rotation of the experts' inputs, for PTQ1_S experts (Pack-of-Pups).
 - `kernels_compact.hpp`: the experts of Strata's Qwen4 Compact. Every expert has one of four formats, which the lowest bits of its entry in the pointer table name.
 - `kernels_inkling.hpp`: Inkling only.
+- `kernels_muse.hpp`: Muse-Glimmer only.
 
 Steps:
 
@@ -477,11 +479,11 @@ In `engine.hpp`, the MTP layer is `blk.<LAYERS>.nextn.*`. It has three kinds of 
 
 The MTP layer may have another number of experts than the model, such as a layer made for the unpruned model. Set `MTP_EXPERTS` in `config.hpp` then (Qwen3.8 Coder: `EXPERTS = 256, MTP_EXPERTS = 512`). An expert's number is `layer * EXPERTS + place`, and the MTP layer comes last, so only its own count differs (`ExpertLayer::count`).
 
-The server and host options are `--mtp FILE` and `--draft N` (1 to 3 for MTP, up to 7 for DFlash2). To compare draft counts without loading the model each time, name a file in `B4A_DRAFTS` and write the number into it: it is read before every step.
+The server and host options are `--mtp FILE` and `--draft N` (1 to 3 for MTP, up to 7 for DFlash2, up to 15 if the drafter works in blocks of 16). To compare draft counts without loading the model each time, name a file in `B4A_DRAFTS` and write the number into it: it is read before every step.
 
 ### 6.2 DFlash2 drafter
 
-`src/draft_flash.hpp` holds the DFlash2 drafter. It is a five-layer transformer with a 2048-token window. It proposes a block of 8 tokens at once. It reads the inputs of five layers of the main model, and it keeps its own cache.
+`src/draft_flash.hpp` holds the DFlash2 drafter. It is a five-layer transformer with a 2048-token window. It proposes a block of 8 tokens at once, or of 16 (Muse-Glimmer). It reads the inputs of five layers of the main model, and it keeps its own cache.
 
 - The file is a GGUF or a "DF2P" pack (the Strata format). The pack shares the main model's vocabulary (`flash::`'s header reader).
 - For models with a different vocabulary, the drafter's tokens are matched to the main model's tokens by text. Bonsai Loop4 does this (README, "Bonsai Loop4 and DFlash2").
@@ -506,12 +508,14 @@ A vision encoder turns pixels into rows that replace token embeddings. Its file 
 
 For a model with no vision encoder, the omni helper (`serve/omni.py`, LFM3-Omni-2B through llama.cpp's server) describes images for it. The main model sees only the omni model's words.
 
+Muse-Glimmer's encoder (projector `muse-glimmer-1.5`) has heads of 96 numbers and looks at windows of 32 x 32 cells in most layers; its cells are put in window order at the start and back at the end.
+
 Inkling's encoder is the odd one in `vision_qwen.cpp`:
 
 - Patches of 20 x 20 pixels, so one row covers 40 x 40. The module reports that as `cell`; the host passes it to the server in the `ready` event, and `pictures.py` sizes the image for it.
 - Images are not stretched to fit. They keep their size (or shrink to the token limit) and are filled up with black to the right and below. Inkling's own preprocessor fills with a value just below black (-1 of 255), which the 8-bit interface cannot carry.
 - A summary token takes part in the layers and is dropped at the end. It sits after the patches, so that groups of 2 x 2 stay aligned.
-- Its attention scores reach 125. The other encoders' fixed offset (`exp(score - 20)`) would overflow there, so `attention64` subtracts the best score so far and scales down what it has summed up when a better one turns up.
+- Its attention scores reach 125. The other encoders' fixed offset (`exp(score - 20)`) would overflow there, so `attention_wide` subtracts the best score so far and scales down what it has summed up when a better one turns up.
 - Against PyTorch in double precision, the rows differ by 0.3 % on average and 2.2 % at worst.
 
 ---
@@ -572,6 +576,7 @@ The choice is in `complete()` (around line 889): `InkParser(...) if e.ink else P
 For a new model:
 
 - If its tool calls use the Qwen XML form, you need no code. The `Parser` handles it.
+- If its messages start with a token that no model here uses yet, add that token to the list of message markers in `src/serve.hpp` ("Checkpoints belong where"). Without it the server takes no checkpoints, and a model with layers that see only a window rereads the whole conversation for every new question. `"marks"` in `/api/state` must be above 0 after a request, and the second question must come back with a large `cache_n`. If its thinking does not stand between `<think>` marks, teach the loop guard there, too (`thinking`).
 - If it uses another form, write a class like `InkParser`: a `feed(text, last)` that returns (kind, value) pairs, and a `call(raw)`. Then add a rule to choose it. Add tests to `serve/test_parser.py`.
 - A call that is cut off must never be passed on as a call. `Parser` does this (DESIGN.md, "Server").
 

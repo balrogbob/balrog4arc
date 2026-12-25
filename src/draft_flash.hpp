@@ -16,7 +16,7 @@
 namespace b4a {
 namespace flash {
 template <MFmt... F> struct Formats {};
-constexpr int BLOCK = 8;
+constexpr int BLOCK = 8;  // tokens in a block, if the model does not say otherwise
 using Sg = sycl::sub_group;
 // Reads a pack's header into the names and keys of the GGUF form. Layout: "DF2P", a version, the length of the text, then lines of
 // "cfg key value" and "t name format rows columns offset bytes"; the data follows the text.
@@ -35,7 +35,8 @@ inline void read_pack(Gguf& f) {
 }
 // E: width, FF: its inner width, H and KVH: heads of the queries and of the cache. Those of the model it drafts for are the same E.
 // PLAIN: the last layer sees everything there is; here, what the cache holds.
-template <int E, int FF, int H, int KVH, int LAYERS = 5, int TAPS = 5, int SWA = 2048, bool PLAIN = false> struct Sized {
+template <int E, int FF, int H, int KVH, int LAYERS = 5, int TAPS = 5, int SWA = 2048, bool PLAIN = false, int PLACES = flash::BLOCK> struct Sized {
+static constexpr int BLOCK = PLACES;
 static constexpr int D = 128, KV = KVH * D, AD = H * D, GRP = E / 16, DYN = 4 * GRP, TOP = 16, RANK = 256, RING = PLAIN ? 8192 : 4096, SLICE = 512, PIECE = 256, OWN = 65536;
 struct Rot { float c[D / 2], s[D / 2]; int pos, pad[15]; };
 
@@ -71,7 +72,7 @@ static void store_kv(sycl::queue& q, int n, const float* k, const float* v, cons
         turn(sg, ln, x, kn, rot[t], eps); const size_t to = size_t(rot[t].pos & (RING - 1)) * KV + g % KVH * D + ln; _Pragma("unroll") for (int j = 0; j < 8; j++) { kr[to + j * 16] = half(x[j]); vr[to + j * 16] = half(v[size_t(g) * D + j * 16 + ln]); }
     });
 }
-// The block's 8 tokens see the window before them and each other, later ones too. Cache rows before `lo` hold nothing useful.
+// The block's tokens see the window before them and each other, later ones too. Cache rows before `lo` hold nothing useful.
 static void attend(sycl::queue& q, const float* qp, const float* qn, const Rot* rot, float eps, const half* kr, const half* vr, int lo, float* out, int seen = SWA) {
     q.parallel_for(sycl::nd_range<1>(size_t(BLOCK) * H * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), part = sg.get_group_linear_id(), g = it.get_group_linear_id(), t = g / H, h = g % H, kh = h / (H / KVH), end = rot[0].pos + BLOCK, first = sycl::max(lo, rot[t].pos - seen + 1), per = (end - first + 15) / 16;
@@ -107,7 +108,7 @@ class Flash {
     size_t words() const { return PLAIN ? size_t(OWN) : size_t(f.tensors.at("selector_successor.weight").dims[1]); }  // how many tokens it can guess
     struct Matrix { const uint8_t* p; uint32_t type; int K, N; }; struct Layer { Matrix w[MATS]; const float* f[VECS]; half *kr, *vr; };
     // Formats with a kernel here: those of the drafters seen so far, and Q8_0 for everything else.
-    template <class Fn> static void kernel(uint32_t type, Fn&& fn) { bool done = false; [&]<MFmt... F>(Formats<F...>) { (void)((type == MTr<F>::type ? (fn.template operator()<F>(), done = true) : false) || ...); }(Formats<MFmt::Q3_K, MFmt::Q4_K, MFmt::Q5_K, MFmt::IQ2_XXS, MFmt::IQ2_S, MFmt::IQ3_S, MFmt::Q4_0>{}); if (!done) fn.template operator()<MFmt::Q8_0>(); }
+    template <class Fn> static void kernel(uint32_t type, Fn&& fn) { bool done = false; [&]<MFmt... F>(Formats<F...>) { (void)((type == MTr<F>::type ? (fn.template operator()<F>(), done = true) : false) || ...); }(Formats<MFmt::Q3_K, MFmt::Q4_K, MFmt::Q5_K, MFmt::Q6_K, MFmt::IQ2_XXS, MFmt::IQ2_S, MFmt::IQ3_S, MFmt::Q4_0>{}); if (!done) fn.template operator()<MFmt::Q8_0>(); }
     static std::string in(int l, const char* n) { return "blk." + std::to_string(l) + "." + n; }
 
     sycl::queue q; Gguf f; float eps = 1e-6f; double base = 1e7; Layer L[LAYERS]; Matrix fc, sel; std::unordered_map<uint32_t, uint8_t*> tables; const float *enc, *fin; int* map; std::vector<int> to_target; std::unordered_map<int, int> from_target; std::vector<uint8_t> tab[2]; uint32_t tab_type[2]; size_t tab_row[2];
@@ -134,7 +135,7 @@ class Flash {
     }
     void put_f(const std::string& n, int N, const float* to) { const Tensor& t = f.at(n); if (t.type != 0 || t.bytes != uint64_t(N) * 4) throw std::runtime_error(f.path + ": " + n + " should be " + std::to_string(N) + " floats"); const auto b = read(t); q.memcpy(const_cast<float*>(to), b.data(), b.size()).wait_and_throw(); }
     // w times n tokens: some blocks of 8, or a multiple of 16 from a prompt.
-    void mul(const Matrix& w, ActM x, int n, float* y) { kernel(w.type, [&]<MFmt F> { const void* tab = tables.count(w.type) ? tables.at(w.type) : nullptr; if (n % 16 == 0) mixed_batch<F>(q, w.p, w.N, w.K, x, n, y, tab); else for (int t = 0; t < n; t += 8) mixed_mv<F, 8>(q, w.p, w.N, w.K, mixed_split(w.K, w.N), from(x, t, w.K), y + size_t(t) * w.N, tab); }); }
+    void mul(const Matrix& w, ActM x, int n, float* y) { kernel(w.type, [&]<MFmt F> { const void* tab = tables.count(w.type) ? tables.at(w.type) : nullptr; if constexpr (BLOCK == 16) if (n == 16) { mixed_mv16<F>(q, w.p, w.N, w.K, w.K <= 8192 && w.K / 256 % 13 ? 8 : w.K / 256 % 26 ? 13 : w.K > 8192 ? 26 : 13, x, y, tab); return; } if (n % 16 == 0) mixed_batch<F>(q, w.p, w.N, w.K, x, n, y, tab); else for (int t = 0; t < n; t += 8) mixed_mv<F, 8>(q, w.p, w.N, w.K, mixed_split(w.K, w.N), from(x, t, w.K), y + size_t(t) * w.N, tab); }); }
     static ActM from(ActM a, int t, int K) { return {a.q + size_t(t) * K, a.d + size_t(t) * (K / 128), a.s + size_t(t) * (K / 16)}; }  // from token t on, a multiple of 8
     void turns(Rot* r, int pos, int rope, int n) { for (int i = 0; i < n; i++) { r[i].pos = pos + i; for (int j = 0; j < D / 2; j++) { const double a = double(rope + i) * std::pow(base, -double(j) / (D / 2)); r[i].c[j] = float(std::cos(a)); r[i].s[j] = float(std::sin(a)); } } }
     void table_row(int which, size_t id, float* out) const { any_row(tab_type[which], tab[which].data() + size_t(id) * tab_row[which], RANK, out); }
@@ -144,9 +145,11 @@ public:
     // own: it has a vocabulary of its own. Otherwise its token ids are the big model's, and draft_vocab.bin beside it may name the only ones worth guessing.
     bool own = true; size_t row_of(int i) const { return own ? size_t(i) : size_t(to_target[size_t(i)]); }
     Flash(sycl::queue qq, const std::string& path) : q(qq), f(path, false, "DF2P") {
-        if (f.foreign) { read_pack(f); own = false; } if (PLAIN) { own = false; auto it = f.ints.find("tokenizer.ggml.mask_token_id"); if (it != f.ints.end()) f.ints["dflash.mask_token_id"] = it->second; }
+        for (auto& [_, t] : f.tensors) while (t.dims.size() > 1 && t.dims.back() == 1) t.dims.pop_back();  // some files always write four dimensions
+        if (f.foreign) { read_pack(f); own = false; } if (PLAIN) own = false; if (auto it = f.ints.find("tokenizer.ggml.mask_token_id"); it != f.ints.end() && (PLAIN || !f.ints.count("dflash.mask_token_id"))) f.ints["dflash.mask_token_id"] = it->second;
         auto want = [&](const char* k, int v) { if (f.arch_int(k, -1) != v) throw std::runtime_error(path + ": " + k + " is not " + std::to_string(v) + ", this drafter is not supported"); };
         want("block_count", LAYERS); want("embedding_length", E); want("feed_forward_length", FF); want("attention.head_count", H); want("attention.head_count_kv", KVH); want("block_size", BLOCK); if (!PLAIN) { want("conv_kernel_size", 2); want("conv_group_size", 16); want("selector_rank", RANK); want("selector_top_k", TOP); } want("attention.sliding_window", SWA);
+        if (auto it = f.floats.find("dflash.attention.layer_norm_rms_epsilon"); it != f.floats.end()) eps = float(it->second); if (auto it = f.floats.find("dflash.rope.freq_base"); it != f.floats.end()) base = double(it->second);
     }
     ~Flash() { for (auto& [_, p] : tables) sycl::free(p, q); }
     std::vector<uint64_t> parts(int batch) { return layout(nullptr, batch); }
@@ -177,7 +180,8 @@ public:
             for (auto& l : L) { mul(l.w[K], FA, k8, KO); mul(l.w[V], FA, k8, VO); store_kv(q, k, KO, VO, l.f[NK], d + s, eps, l.kr, l.vr); } }
         if (pos != hi) lo = pos; hi = pos + n; lo = std::max(lo, hi + BLOCK - RING);
     }
-    // Guesses 7 tokens to follow `token`, which stands at pos. head(x): the big model's output matrix, from the last hidden states to floats [8][vocab].
+    // Guesses BLOCK - 1 tokens to follow `token`, which stands at pos. head(x): the big model's output matrix, from the last hidden states to floats [BLOCK][vocab].
+    float sure[BLOCK] = {};  // how likely each guess of the last round is, among the best few, by the drafter itself
     template <class Embed, class Head> void guess(int token, int pos, int rope, int vocab, Embed embed, Head head, int* out) {
         embed(token, host_x); for (int i = 1; i < BLOCK; i++) std::copy(mask_row.begin(), mask_row.end(), host_x + i * E); q.memcpy(X, host_x, size_t(BLOCK) * E * 4);
         slot = (slot + 1) % 64; Rot *h = host_r + slot * BLOCK, *d = R + slot * BLOCK; turns(h, pos, rope, BLOCK); q.memcpy(d, h, BLOCK * sizeof(Rot)); const ActM none{nullptr, nullptr, nullptr};
@@ -190,8 +194,8 @@ public:
         { const float* v = V1; const int* w = I1; best(q, n1, [=](int t, int i) { return v[t * n1 + i]; }, [=](int t, int i) { return w[t * n1 + i]; }, V2, I2); } q.memcpy(host_v, V2, size_t(BLOCK) * n2 * 4); q.memcpy(host_i, I2, size_t(BLOCK) * n2 * 4); if (!PLAIN) q.memcpy(host_sel, SEL, BLOCK * RANK * 4); q.wait_and_throw();
         auto it = from_target.find(token); int64_t before = PLAIN ? -1 : !own ? token : it == from_target.end() ? -1 : it->second; float a[RANK], b[RANK]; std::vector<int> ord(n2);
         for (int t = 1; t < BLOCK; t++) { const float* v = host_v + t * n2; const int* id = host_i + t * n2; for (int i = 0; i < n2; i++) ord[i] = i; std::partial_sort(ord.begin(), ord.begin() + TOP, ord.end(), [&](int x, int y) { return v[x] > v[y]; });
-            if (before >= 0) { table_row(0, size_t(before), a); for (int r = 0; r < RANK; r++) a[r] *= host_sel[t * RANK + r]; } float top = -INFINITY; int pick = id[ord[0]];  // a token the drafter does not know has no pair scores
-            for (int c = 0; c < TOP; c++) { const int j = ord[c]; float s = v[j]; if (before >= 0) { table_row(1, row_of(id[j]), b); for (int r = 0; r < RANK; r++) s += a[r] * b[r]; } if (s > top) { top = s; pick = id[j]; } } if (!PLAIN) before = int64_t(row_of(pick)); out[t - 1] = to_target[size_t(pick)]; }
+            if (before >= 0) { table_row(0, size_t(before), a); for (int r = 0; r < RANK; r++) a[r] *= host_sel[t * RANK + r]; } float top = -INFINITY, all[TOP]; int pick = id[ord[0]];  // a token the drafter does not know has no pair scores
+            for (int c = 0; c < TOP; c++) { const int j = ord[c]; float s = v[j]; if (before >= 0) { table_row(1, row_of(id[j]), b); for (int r = 0; r < RANK; r++) s += a[r] * b[r]; } all[c] = s; if (s > top) { top = s; pick = id[j]; } } { float sum = 0; for (int c = 0; c < TOP; c++) sum += std::exp(all[c] - top); sure[t] = 1 / sum; } if (!PLAIN) before = int64_t(row_of(pick)); out[t - 1] = to_target[size_t(pick)]; }
     }
 };
 }; // Sized

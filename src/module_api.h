@@ -36,7 +36,7 @@ typedef struct {
     void (*reset)(B4aEngine *);
     /* Continues at `position` with `cached` tokens in the KV cache; added rows are blank. For long-context tests. */
     int (*seek)(B4aEngine *, int cached, int position, char *err, int err_len);
-    /* Feeds one token and guesses up to `size` (1 to 7) more. out: the n (1 to size + 1) tokens that really follow, by greedy choice.
+    /* Feeds one token and guesses up to `size` (1 to 15) more. out: the n (1 to size + 1) tokens that really follow, by greedy choice.
        All but the last are then in the context. Fewer are guessed where the model cannot check that many. Without a drafter, or when the context is nearly full, n is 1. */
     int (*draft)(B4aEngine *, int token, int size, int *out, int *n, char *err, int err_len);
     /* Saves the conversation to a file, or restores it. next: the most likely next token. */

@@ -180,7 +180,7 @@ Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat
 | Option | What it does |
 |---|---|
 | `-c N` | Context size (default 131,072). |
-| `--mtp F`, `--draft N` | Drafting, with an MTP layer (up to 3 tokens) or a DFlash2 drafter (up to 7). Works with sampling too. |
+| `--mtp F`, `--draft N` | Drafting, with an MTP layer (up to 3 tokens) or a DFlash2 drafter (up to 7, or 15 if it was made for blocks of 16). Works with sampling too. |
 | `--batch N` | 2,048 reads 5 to 12% faster than the default 1,024, for about 0.1 GiB of VRAM. |
 | `--checkpoints N` | Points a conversation can go back to, in system RAM (default 16). |
 | `--park-gib X` | System RAM for conversations put aside while another runs (default 8). |
@@ -449,7 +449,7 @@ int8 is the default. It has the lowest mean KL of the nine formats (0.0092) and 
 
 ### The large models have small formats too
 
-Mistral 5, Inkling, Ling 3.2 Air, Hy4 Flash and DeepSeek V4 Flash each lay out their cache in their own way, so they have their own kernels for it ([src/kernels_tq.hpp](src/kernels_tq.hpp)) and fewer choices. For them the point is a longer context in the same VRAM, not speed.
+Mistral 5, Inkling, Muse-Glimmer, Ling 3.2 Air, Hy4 Flash and DeepSeek V4 Flash each lay out their cache in their own way, so they have their own kernels for it ([src/kernels_tq.hpp](src/kernels_tq.hpp)) and fewer choices. For them the point is a longer context in the same VRAM, not speed.
 
 | Model | Formats | Cache in VRAM |
 |---|---|---|
@@ -457,6 +457,7 @@ Mistral 5, Inkling, Ling 3.2 Air, Hy4 Flash and DeepSeek V4 Flash each lay out t
 | Hy4 Flash | 16-bit, tq4, tq3, tq2 | 32K: 456 MiB in 16-bit. 64K: 300 MiB in tq4. 128K: 600 in tq4, 504 in tq3. 120K: 382 in tq2 |
 | Mistral 5 Nano | int8, tq4 | tq4 holds twice the context of int8 in the same space |
 | Inkling 2 Mini | int8, tq4 (the layers without a window) | 88K: about 1.6 GiB in int8, 0.8 in tq4 |
+| Muse-Glimmer 1.5 | int8, tq4 (the layers without a window) | 128K: about 0.4 GiB in tq4. With the drafter, 128K in int8 does not fit |
 | DeepSeek V4 Flash | int8, tq4 | nothing below 4 bits: its cache is already compressed 4 to 128 times |
 
 Hy4's layers with a window and its search keys stay in 16-bit. Recall and speeds: [results-tq-large-models](results-tq-large-models-a770m.txt). `src/test_tq.cpp` compares the kernels of each format with the usual ones on made-up numbers.
@@ -598,6 +599,9 @@ Each model has its own module, built for that file's quant, and its own start fi
 | Ling 3.2 Air (512 experts per layer) | `LING` | Strata's version, downloaded by Strata | `Ling-3.2-Air-SQ-96.strata` |
 |  | `LING_VISION` | Strata's version, downloaded by Strata | `Ling-3.2-Air-Vision.strata` |
 | VibeThinker-3B (runs on the Iris Xe) | `VIBETHINKER` | mradermacher / VibeThinker-3B-i1-GGUF | `VibeThinker-3B.i1-Q5_K_M.gguf` |
+| Muse-Glimmer-1.5-30B | `MUSE` | Xylolabs / Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF | `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` |
+|  | `MUSE_DFLASH` | Xylolabs / Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF | `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` |
+|  | `MUSE_VISION` | Xylolabs / Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF | `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` |
 | Inkling-2-Mini | `INKLING` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` |
 |  | `INKLING_DSPARK` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `dspark-Inkling-2-Mini-Q8_0.gguf` |
 |  | `INKLING_TEMPLATE` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `chat_template.jinja` |
@@ -631,6 +635,7 @@ Writing speed after a short prompt, greedy, alone and with the drafter. Long con
 | Qwen3.8 Coder, experimental | the MTP layer of Flash Next, 3 drafts | 16.3 → 19.7 | 17 → 15 (story) | 18K at 426 tok/s | 20 of 20 |
 | Qwen3.8 Flash Next (GSQ-RCO IQ3_S) | its MTP layer, 3 drafts | 5.3-8.6 → 21-23 | 6.2-6.8 → 19-20 (story) | 18K at 203 tok/s | 20 of 20 ([results-flash-next](results-flash-next-a770m.txt)) |
 | Swift Flash Next (GSQ-RCO IQ3_S) | the MTP layer of Flash Next, 3 drafts | 10.2 → 20-25 | 8.9 → 18-19 (story) | 18K at 199 tok/s | 20 of 20 |
+| Muse-Glimmer-1.5-30B (GSQ-RCO IQ3_XXS) | its DFlash2, up to 15 drafts | 14.9 → 45.8 | 14.9 → 19.4 (story) | 111K at 182 tok/s in tq4 | 20 of 20 ([results-muse](results-muse-a770m.txt)) |
 | Mistral 5 Nano Concise (Q4_K_M) | its own MTP layer, 3 drafts | 7-8 → 15.8-17.4 | 7-8 → 10.1-11.5 | 46K at 397 tok/s | 18 of 20 |
 | DeepSeek V4 Flash (REAM144) | none (drafts from the conversation's own text) | 7.8-7.9 | 10.9-14.0 (story) | 13K at 118 tok/s in tq4 | 20 of 20 ([results-deepseek](results-deepseek-a770m.txt)) |
 | Ling 3.2 Air (Strata, 96 GB pack) | none | 13 with all experts in RAM (estimated by a replay); 0.1 here, with 64 GB and a slow drive | not tested | not tested | not tested |
@@ -717,6 +722,8 @@ Use its recommended sampling (temperature 1, top_p 0.95, top_k 20), which the se
 **Compact can get stuck while it thinks.** In a day of agent work, 3 of its 63 replies were confirmed to repeat themselves without end, one of them for 80,000 tokens. The ordinary Qwen4 (IQ3_XXS) had no endless reply in 58, though on other tasks. Compact is also reported to loop in Strata on an RTX 3060, so the pack is suspected, but replays of two of the prompts did not settle it: the ordinary Qwen4 also went in circles on them. For agents and long thinking, the ordinary Qwen4 has worked better in practice ([results-compact-loops](results-compact-loops-a770m.txt)).
 
 On the short tests above, Compact did better than Pack-of-Pups: it stays closer to the ordinary Qwen4 on every text tried and is a little faster. Pack-of-Pups keeps one advantage, its n-gram table of 4.5 GB instead of 21 ([results-compact](results-compact-a770m.txt)).
+
+**Muse-Glimmer-1.5-30B** (`start-muse-glimmer.bat`) is a dense model with 131,072 tokens of context in a tq4 cache, all in VRAM. Its drafter guesses up to 15 tokens at once. Always guessing 15 is no faster than 7 on code and slower on prose, so the engine picks 0, 3, 7 or 15 each time, from the drafter's own confidence and from how often it was right so far. It sees pictures with its own encoder (`MUSE_VISION`), about 0.9 s for one of 560 x 504 pixels; the encoder's weights take about 4 GB of system RAM. The server turns its chat format into OpenAI messages and tool calls. Details: [results-muse](results-muse-a770m.txt).
 
 **Inkling-2-Mini** writes in its own chat format, which the server turns into OpenAI messages and tool calls; its DSpark drafter guesses up to seven tokens. It sees pictures with its own encoder (`INKLING_VISION`), about 0.15 s for a small one and 0.4 s for one of 1,200 x 1,000 pixels. The encoder loads first and takes 0.12 GiB of video memory. The suggested context is 131,072 tokens with a tq4 cache. Details: [results-inkling-a770m.txt](results-inkling-a770m.txt).
 

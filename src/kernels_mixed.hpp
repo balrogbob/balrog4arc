@@ -155,6 +155,18 @@ template <MFmt F, int T> void mixed_mv(sycl::queue& q, const uint8_t* w, int N, 
         for (int t = 0; t < T; t++) m_store(y + size_t(t) * N + g * 16, N - g * 16, acc.template select<16, 1>(t * 16));
     });
 }
+// The same for 16 tokens, which share the unpacking of the weights: hardly slower than 8.
+template <MFmt F> void mixed_mv16(sycl::queue& q, const uint8_t* w, int N, int K, int Q, ActM x, float* y, const void* tab) {
+    constexpr int TAB = m_table<F>(), EACH = 1024, MOST = std::min(kMaxGroup, (kMaxSlm - TAB) / EACH), SLM = TAB + MOST * EACH; const int R = (N + 15) / 16; while (Q > MOST) Q /= 2; while (K / 256 % Q) Q--; const int C = K / 256 / Q; if (K % 256 || Q < 1) throw std::logic_error("mixed_mv16: bad shape");
+    const int P = std::min(R, TAB ? MOST / Q : 1), WG = P * Q;
+    q.parallel_for(sycl::nd_range<1>(size_t((R + P - 1) / P) * WG, WG), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        es::slm_init<SLM>(); const int me = int(it.get_local_linear_id()), p = me % Q, g = int(it.get_group_linear_id()) * P + me / Q; m_load_table<F>(tab, me, WG); es::simd<float, 256> acc = 0.0f;
+        if (g < R) m_product<F, 8, 2, true>(tab, w + size_t(g) * (K / 256) * m_unit<F>(), x.q, x.d, x.s, size_t(K), p * C, (p + 1) * C, acc);
+        if (Q > 1) { for (int i = 0; i < 4; i++) es::slm_block_store<float, 64>(TAB + me * EACH + i * 256, es::simd<float, 64>(acc.template select<64, 1>(i * 64))); es::barrier(); if (p) return; for (int o = 1; o < Q; o++) for (int i = 0; i < 4; i++) acc.template select<64, 1>(i * 64) += es::slm_block_load<float, 64>(TAB + (me + o) * EACH + i * 256); }
+        if (g >= R) return;
+        for (int t = 0; t < 16; t++) m_store(y + size_t(t) * N + g * 16, N - g * 16, acc.template select<16, 1>(t * 16));
+    });
+}
 // Up to four matrices of one format that read the same input, in one launch: the rows of part i follow those of part i - 1.
 struct MvPart { const uint8_t* w = nullptr; int N = 0; float* y = nullptr; };
 template <MFmt F, int T, int NP> void mixed_mvs(sycl::queue& q, std::array<MvPart, NP> parts, int K, int Q, ActM x, const void* tab) {

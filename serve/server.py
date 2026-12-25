@@ -4,7 +4,7 @@ Each model runs as a separate process (balrog.exe --serve), so a GPU failure nev
 offers several. A request for one that is not loaded waits for the running reply, then the models swap. Conversations go to files meanwhile.
 Needs Python 3.10+ and jinja2, and Pillow to read images. Nothing here talks to any other machine.
 """
-import argparse, base64, codecs, collections, contextlib, ctypes, datetime, email.parser, email.policy, hmac, http.client, json, os, pathlib, queue, random, re, select, signal, socket, subprocess, sys, threading, time, types, uuid, webbrowser
+import argparse, base64, codecs, collections, contextlib, ctypes, datetime, email.parser, email.policy, hmac, html, http.client, json, os, pathlib, queue, random, re, select, signal, socket, subprocess, sys, threading, time, types, uuid, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -163,7 +163,7 @@ class Engine:
         self.info, self.status, self.live = {}, {}, {}
         self.ids, self.log = iter(range(1, 1 << 62)), collections.deque(maxlen=200)
         self.write_total, self.read_rate = 0, 0.0  # tokens written so far; speed of the latest batch read
-        self.started, self.template, self.ink, self.efforts, self.mistral, self.tags, self.dsml = 0.0, None, False, False, False, None, False
+        self.started, self.template, self.ink, self.efforts, self.mistral, self.tags, self.dsml, self.muse = 0.0, None, False, False, False, None, False, False
         self.resume = 0.0  # load the conversations saved since this time when it starts next
         self.late = None  # a process that was stopped for loading too long
         self.paced = 0  # the pause it was told to make after every step, in ms
@@ -283,7 +283,7 @@ class Engine:
                 try:
                     if self.args.template: source = pathlib.Path(self.args.template).read_text("utf8")
                     self.template, self.ink, self.info, self.efforts, self.mistral, self.tags = compile_template(source), INK in source, m, "('xhigh', 'high', 'low', 'off')" in source, "[MODEL_SETTINGS]" in source, ":opensource" if "':opensource'" in source else "" if "<arg_key>" in source and "<|role_end|>" in source else None  # Hy4, Ling
-                    self.dsml = DsmlParser.D in source  # DeepSeek V4
+                    self.dsml, self.muse = DsmlParser.D in source, MuseParser.CALLS in source  # DeepSeek V4, Muse-Glimmer
                     with self.lock:
                         if self.state == "loading": self.state = "ready"
                 except jinja2.TemplateError as x:
@@ -943,6 +943,75 @@ class MistralParser:
         return "call", {"index": self.calls - 1, "id": "call_" + uuid.uuid4().hex[:24], "type": "function", "function": {"name": self.name, "arguments": json.dumps(args, ensure_ascii=False)}}
 
 
+class MuseParser:
+    """The same for Muse-Glimmer. Every message names who it is for: <|start|>assistant to=self<|message|>..<|eom|> is thinking, to=commentary and to=user are for
+    the reader, and to=TOOL holds a call as <atem:invoke name="..">. The engine puts U+F8FF before its control tokens."""
+    CALLS = "<atem:function_calls>"
+    MARK, MARK_CALLS = re.compile("\uf8ff<\\|([a-z0-9_]+)\\|>"), re.compile("\uf8ff<\\|([a-z0-9_]+)\\|>|<atem:function_calls>")
+    INVOKE = re.compile(r'<atem:invoke name="([^"\n]+)">(.*?)</atem:invoke>\s*(?=<atem:invoke |</atem:function_calls>|$)', re.S)
+    ARG = re.compile(r'<atem:parameter name="([^"\n]+)">(.*?)</atem:parameter>\s*(?=<atem:parameter |$)', re.S)
+
+    def __init__(self, tools, stops, raw=False, opened=False):
+        self.kind, self.buf, self.stops, self.stopped, self.calls, self.raw = "content" if raw or opened else "to", "", [s for s in stops if s], False, 0, raw
+        self.schemas, self.begun = {t["function"]["name"]: t["function"].get("parameters", {}).get("properties", {}) for t in tools}, set()  # begun: what has had text already
+
+    def feed(self, text, last=False):
+        out = []
+        self.buf += text
+        while not self.stopped:
+            inline = self.kind == "content" and self.schemas and not self.raw  # it may also write a call into a message for the reader
+            m = (self.MARK_CALLS if inline else self.MARK).search(self.buf)
+            body = self.buf[:m.start()] if m else self.buf
+            if self.kind in ("call", "to"):
+                if not m and not last: break
+                if self.kind == "call": self.call(out, body)
+            elif self.kind:
+                stops = self.stops if self.kind == "content" else []
+                if hit := min(((i, s) for s in stops if (i := body.find(s)) >= 0), default=None): body, self.stopped = body[:hit[0]], True
+                elif not m and not last:  # hold back what may be the start of a mark, a call or a stop text
+                    cut = body.rfind("\uf8ff")
+                    keep = max([len(body) - cut if cut >= 0 else 0] + [k for s in stops + ([self.CALLS] if inline else []) for k in range(1, min(len(s), len(body) + 1)) if body.endswith(s[:k])])
+                    body = body[:len(body) - keep]
+                    self.emit(out, body)
+                    self.buf = self.buf[len(body):]
+                    break
+                self.emit(out, body)
+            if not m:
+                if last or self.stopped: self.buf = ""
+                break
+            self.buf = self.buf[m.end():]
+            if self.raw: continue
+            if not m[1]: self.kind = "call"
+            elif m[1] == "start": self.kind = "to"
+            elif m[1] == "message":
+                to = re.search(r"to=(\S+)", body) if self.kind == "to" else None
+                to = to[1] if to else "user"
+                self.kind = {"self": "reasoning", "user": "content", "commentary": "content"}.get(to, "call")
+                self.gap = self.kind in self.begun
+            else: self.kind = None  # between two messages
+        return out
+
+    gap = False  # a second message of the same kind starts a new paragraph
+
+    def emit(self, out, body):
+        if not body: return
+        if self.gap: body = "\n\n" + body
+        self.gap = False
+        self.begun.add(self.kind)
+        out.append((self.kind, body))
+
+    def call(self, out, raw):
+        found = self.INVOKE.findall(raw)
+        if not found or any(html.unescape(n) not in self.schemas for n, _ in found):  # cut off, or no tool of ours: never run
+            if raw.strip(): out.append(("content", raw))
+            return
+        for name, body in found:
+            name = html.unescape(name)
+            args = {html.unescape(k): typed(v, self.schemas[name].get(html.unescape(k))) for k, v in self.ARG.findall(body)}
+            out.append(("call", {"index": self.calls, "id": "call_" + uuid.uuid4().hex[:24], "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}))
+            self.calls += 1
+
+
 # ---------------------------------------------------------------- HTTP
 
 class App:
@@ -1278,6 +1347,7 @@ class App:
         if e.ink: more["reasoning_effort"] = b.get("reasoning_effort") if think and b.get("reasoning_effort") in ("minimal", "low", "medium", "high", "xhigh", "max") else 0.9 if think else "none"
         if e.efforts and think and (much := {"low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh"}.get(str(b.get("reasoning_effort")))): more["reasoning_effort"] = much  # Qwen4
         if e.tags: more["reasoning_effort"] = "no_think" if not think else "max" if b.get("reasoning_effort") in ("xhigh", "max") else "high"  # Hy4
+        if e.muse: more["bos_token"], more["reasoning_effort"] = "<|begin_of_text|>", "low" if not think else {"minimal": "low", "low": "low", "medium": "medium", "high": "high"}.get(str(b.get("reasoning_effort")), "xhigh")
         if e.mistral: more |= {"bos_token": "<s>", "eos_token": "</s>", "reasoning_effort": {"minimal": "low", "low": "low", "xhigh": "max", "max": "max"}.get(str(b.get("reasoning_effort")), "high") if think else "low"}
         if e.dsml: more["bos_token"] = "<\uff5cbegin\u2581of\u2581sentence\uff5c>"
         see = Media(e, self.omni, check)
@@ -1291,6 +1361,8 @@ class App:
         except jinja2.TemplateError as x: raise ApiError(400, f"the chat template rejected these messages: {x}")
         if e.tags == "": text = text.replace("<|image_pad|><|vision_end|>", "<|image_pad|><|vision_end|>\n")  # Ling's own processor does this
         if e.ink and not think and not tools: text += InkParser.OPEN  # it thinks even at effort 0, unless its text has already begun
+        if e.muse: text = text.replace("<|patch|>", "<|image_start|><|patch|><|image_end|>")
+        if e.muse and not think and not tools: text += " to=user<|message|>"  # with tools it has to choose whom it speaks to, and thinks briefly
         if e.mistral and not think: text += "[THINK][/THINK]"  # its lowest effort still thinks
         if e.args.open_think: text += "<think>" if think else "<think>\n\n</think>\n\n"  # its template leaves that to the model
         return text, bool(think), tools, see.images
@@ -1546,7 +1618,7 @@ class Handler(BaseHTTPRequestHandler):
         app.records.append(rec)
         base = {"id": rid, "object": "chat.completion.chunk" if chat and stream else "chat.completion" if chat else "text_completion", "created": int(time.time()), "model": e.name}
         guest = isinstance(e, Guest)
-        parse = lambda: Sorted() if guest else InkParser(tools, stops, not chat, chat and not think and not tools) if e.ink else MistralParser(tools, stops) if e.mistral else ArgParser(think, tools, stops, e.tags) if e.tags is not None else DsmlParser(think, tools, stops) if e.dsml else Parser(think, tools, stops)
+        parse = lambda: Sorted() if guest else InkParser(tools, stops, not chat, chat and not think and not tools) if e.ink else MuseParser(tools, stops, not chat, chat and not think and not tools) if e.muse else MistralParser(tools, stops) if e.mistral else ArgParser(think, tools, stops, e.tags) if e.tags is not None else DsmlParser(think, tools, stops) if e.dsml else Parser(think, tools, stops)
         parser, said = parse(), {"reasoning": [], "content": [], "call": []}
         opt, end, finish = b.get("stream_options") or {}, None, "stop"
 
@@ -1696,7 +1768,7 @@ def main():
     o("--mtp", help="GGUF with the MTP layer or a DFlash2 drafter")
     o("--loop", help="Qwen4: its Loop adapter (Qwen4-35B-A3B-Loop.safetensors); the core layers run again on a second pass")
     o("--loop-passes", type=int, default=2, choices=(2, 3), help="passes with --loop (default 2)")
-    o("--draft", type=int, default=1, choices=(1, 2, 3, 7), help="tokens per draft (default 1: best at long context; 3 is best at short; 7 with a DFlash2 drafter)")
+    o("--draft", type=int, default=1, choices=(1, 2, 3, 7, 15), help="tokens per draft (default 1: best at long context; 3 is best at short; 7 with a DFlash2 drafter, 15 if its blocks are of 16)")
     o("--mmproj", help="GGUF with the model's vision encoder, for images")
     o("--template", help="a chat template file (jinja), for models whose GGUF has none")
     o("--tokenizer", metavar="FILE", help="for a model file without a tokenizer (Qwen4 Compact): a GGUF of the same model, or its tokenizer.json")

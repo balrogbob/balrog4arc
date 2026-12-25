@@ -33,7 +33,7 @@ inline int run(const B4aModule* M, B4aEngine* e, const Tokenizer& tok, Set set, 
     const int per = drafts > 0 ? drafts + 1 : 1, want = drafts > 0 ? 58 * per : 128; std::vector<Text> texts;
     std::printf("writing %d texts to measure with ...\n", int(std::size(ASK)));
     for (const char* a : ASK) { Text t; const std::string bar = "\xEF\xBD\x9C"; t.prompt = tok.encode(tok.find("<" + bar + "Assistant" + bar + ">") >= 0 ? "<" + bar + "User" + bar + ">" + a + "<" + bar + "Assistant" + bar + "></think>" : std::string("<|im_start|>user\n") + a + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"); M->reset(e); int next = 0; must(M->eval(e, t.prompt.data(), int(t.prompt.size()), &next, nullptr, err, sizeof err));
-        while (int(t.body.size()) < want && !tok.is_end(next)) { int out[8], k = 1; if (drafts > 0) must(M->draft(e, next, drafts, out, &k, err, sizeof err)); else must(M->eval(e, &next, 1, out, nullptr, err, sizeof err)); t.body.push_back(next); for (int i = 0; i + 1 < k; i++) t.body.push_back(out[i]); next = out[k - 1]; }
+        while (int(t.body.size()) < want && !tok.is_end(next)) { int out[16], k = 1; if (drafts > 0) must(M->draft(e, next, drafts, out, &k, err, sizeof err)); else must(M->eval(e, &next, 1, out, nullptr, err, sizeof err)); t.body.push_back(next); for (int i = 0; i + 1 < k; i++) t.body.push_back(out[i]); next = out[k - 1]; }
         t.body.resize(t.body.size() / per * per); if (int(t.body.size()) >= 24 * per) texts.push_back(std::move(t)); }
     if (texts.size() < 2) throw std::runtime_error("the model's texts are too short to measure with");
     auto time = [&](const Text& t, const Setting& s) {  // milliseconds a pass; the first quarter only settles things

@@ -9,6 +9,7 @@ ROWS16 = "16-bit floats (most exact)"
 FIXED = {
     "nemochonk": ({"int8": KV["int8"], "tq4": KV["tq4"]}, "tq4 fits twice the context into the same video memory and is less exact."),
     "inkling": ({"int8": KV["int8"], "tq4": KV["tq4"]}, "tq4 fits almost twice the context into the same video memory and is less exact. Layers that only see the last 1,024 tokens stay int8."),
+    "muse-glimmer": ({"int8": KV["int8"], "tq4": KV["tq4"]}, "tq4 fits almost twice the context into the same video memory and is less exact. Layers that only see the last 2,048 tokens stay int8."),
     "hy_v4": ({"int8": ROWS16, "tq4": "tq4 (about a third of the size)", "tq3": "tq3", "tq2": "tq2 (smallest, least exact)"}, "Smaller formats fit more context into video memory and are less exact. Layers that only see the last 512 tokens stay as they are."),
     "bailing": ({"int8": ROWS16, "tq4": "tq4 (less than a third of the size)"}, "tq4 fits about three times the context into the same video memory and is less exact."),
     "deepseek4": ({"int8": KV["int8"], "tq4": KV["tq4"]}, "For the compressed rows of older text; the latest 2,048 tokens are always int8. tq4 leaves more video memory to the experts, most of all with a long context."),
@@ -92,7 +93,7 @@ class Options:
         if own: add("batch", "Speed", "Tokens per step when reading", "choice", "2048 is best for most models. More only helps those with many experts in system RAM, and takes video memory from the rest.", choices=[[n, str(n)] for n in sorted({128, 256, 512, 1024, 2048, 3072, 4096, b.batch})])
         if b.mtp and own:
             add("use_drafter", "Speed", "Draft tokens ahead", "switch", "Guesses the next tokens and checks them together.")
-            add("draft", "Speed", "Tokens per draft", "choice", choices=[[n, str(n)] for n in sorted({*((1, 3, 7) if f["steps"] else (1, 2, 3)), b.draft})])
+            add("draft", "Speed", "Tokens per draft", "choice", choices=[[n, str(n)] for n in sorted({*((1, 3, 7, 15) if b.draft == 15 else (1, 3, 7) if f["steps"] else (1, 2, 3)), b.draft})])
         if b.loop: add("use_loop", "Abilities", "Loop adapter", "switch", "Runs the core layers again. Slower, and meant to answer better."); add("loop_passes", "Abilities", "Passes with the Loop adapter", "choice", choices=[[2, "2"], [3, "3"]])
         if b.mmproj and own:
             add("use_vision", "Abilities", "See images", "switch", "Off: the encoder's video memory goes to the model.")
@@ -117,7 +118,7 @@ class Options:
         return None if key in ("kv_in_vram", "vram_gib") and not v else v
 
     LIMITS = {"context": (256, 1 << 20, True), "kv_in_vram": (256, 1 << 20, True), "image_tokens": (16, 4096, True), "checkpoints": (0, 256, True), "temp": (0, 5, False), "vram_gib": (1, 1024, False), "reserve_system_ram": (2, 1024, False), "reserve_vram": (512, 8192, False), "park_gib": (0, 1024, False), "load_timeout": (0, 1440, False)}
-    LISTS = {"kv": tuple(KV), "batch": tuple(range(32, 8193, 32)), "draft": (1, 2, 3, 7), "loop_passes": (2, 3)}
+    LISTS = {"kv": tuple(KV), "batch": tuple(range(32, 8193, 32)), "draft": (1, 2, 3, 7, 15), "loop_passes": (2, 3)}
 
     def check(self, key, v):
         """The value to keep, or a ValueError that says what is wrong with it."""

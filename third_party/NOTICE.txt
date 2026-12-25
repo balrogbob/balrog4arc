@@ -35,6 +35,8 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       mtmd-image.cpp, which in turn follows the Qwen processor in Hugging Face transformers, Apache-2.0.
       The Q2_K, Q4_0, IQ1_S, IQ1_M and IQ4_NL block layouts and their decoding (iq_formats.hpp, mixed_format.hpp).
       Inkling-2 and its loop (kernels_inkling.hpp, engine_inkling.hpp) follow src/models/inkling2.cpp and inkling2-loop.cpp;
+      Muse-Glimmer (kernels_muse.hpp, engine_muse.hpp) follows src/models/muse-glimmer.cpp and dflash.cpp, its image encoder
+      (vision_qwen.cpp) and picture sizes (serve/pictures.py) tools/mtmd/models/muse-glimmer.cpp and mtmd-image.cpp;
       the DSpark drafter (draft_spark.hpp) follows src/models/dspark.cpp; Qwen4's hyper-connections, sparse attention and
       n-gram memory (kernels_qwen4.hpp, ngram.hpp) follow src/models/qwen4exp.cpp and llama-memory-hybrid-idx.cpp.
 

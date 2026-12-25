@@ -153,6 +153,22 @@ def nemochonk(path, name, kv, T, g):
     print(f'{name}: {len(kinds)} matrix formats, signature {signature(T)}')
 
 
+def muse(path, name, kv, T, g):
+    """Muse-Glimmer 1.5. Its engine is written for one size of model, so this only checks the shape and lists the formats."""
+    want = dict(block_count=52, embedding_length=6656, feed_forward_length=19968, vocab_size=202048)
+    want.update({'attention.head_count': 32, 'attention.head_count_kv': 2, 'attention.key_length': 128, 'attention.sliding_window': 2048})
+    problems, kinds = [f'{k} is {g(k)}, not {v}' for k, v in want.items() if g(k, v if k == 'vocab_size' else None) != v], set()
+    if [bool(x) for x in g('attention.sliding_window_pattern')] != [i % 4 != 3 for i in range(52)]: problems.append('its windows repeat in a way this engine does not know')
+    for n, (t, d) in T.items():
+        while len(d) > 1 and d[-1] == 1: d = d[:-1]  # this file always writes four dimensions
+        if n == 'token_embd.weight' or len(d) == 1 and t == 0: continue
+        if len(d) == 2 and d[0] % 256 == 0 and t in MIXED: kinds.add(t)
+        else: problems.append(f'{n}: {FMT.get(t, t)} {d}')
+    if problems: sys.exit('No kernels for:\n  ' + '\n  '.join(problems[:20]))
+    write(path, name, 'muse-glimmer', signature(T), dict(VOCAB=202048), g, ['    // Matrix formats.', '    using Mixed = List<' + ', '.join(f'MFmtC<MFmt::{MIXED[t]}>' for t in sorted(kinds)) + '>;'], window=16, engine='engine_muse.hpp')
+    print(f'{name}: {len(kinds)} matrix formats, signature {signature(T)}')
+
+
 def deepseek4(path, name, kv, T, g):
     """DeepSeek V4 Flash with 144 experts. Its engine is written for this one size and these formats, so this only checks them."""
     want = dict(block_count=43, embedding_length=4096, expert_count=144, expert_used_count=6, expert_feed_forward_length=2048, vocab_size=129280, hash_layer_count=3)
@@ -236,10 +252,11 @@ def main():
     if arch == 'sensenova_loop': return sensenova(path, name, kv, T, g)
     if arch == 'inkling2_loop': return inkling(path, name, kv, T, g)
     if arch == 'nemochonk': return nemochonk(path, name, kv, T, g)
+    if arch == 'muse-glimmer': return muse(path, name, kv, T, g)
     if arch == 'deepseek4': return deepseek4(path, name, kv, T, g)
     if arch == 'qwen4exp': return qwen4(path, name, kv, T, g, mtp)
     if arch == 'qwen2': return small(path, name, kv, T, g)
-    if arch != 'qwen35moe': sys.exit(f'{arch}: no engine for this architecture yet (only qwen2, qwen35, qwen35moe, qwen4exp, sensenova_loop, inkling2_loop, nemochonk and deepseek4)')
+    if arch != 'qwen35moe': sys.exit(f'{arch}: no engine for this architecture yet (only qwen2, qwen35, qwen35moe, qwen4exp, sensenova_loop, inkling2_loop, nemochonk, muse-glimmer and deepseek4)')
     layers = g('block_count') - g('nextn_predict_layers', 0)
     dense, gu, dn, problems = set(), set(), set(), []
     block = lambda n: int(n.split('.')[1]) if n.startswith('blk.') else -1

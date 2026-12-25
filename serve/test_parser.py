@@ -65,6 +65,28 @@ mis(said + one[:-3], ("a [INST] <b>", 'Hi [x].\nwrite{"path": "x", "n":', []))  
 mis(said + one, ("a [INST] <b>", 'Hi [x].\nwrite{"path": "x", "n": 5}', []), tools=[])  # no such tool
 mis(said, ("a [INST] <b>", "Hi", []), stops=[" [x"])
 assert s.plain({"a": ["[INST] <s> [1] a < b </s>"]}, True) == {"a": [f"[{U}INST] <{U}s> [1] a < b <{U}/s>"]}
+# Muse-Glimmer
+def muse(text, want, **k):
+    for step in range(1, len(text) + 1):
+        p, got = s.MuseParser(k.get("tools", TOOLS), k.get("stops", ()), k.get("raw", False), k.get("opened", False)), {"reasoning": "", "content": "", "call": []}
+        for a, v in [x for i in range(0, len(text), step) for x in p.feed(text[i:i + step])] + p.feed("", True):
+            if a == "call": got[a].append((v["index"], v["function"]["name"], json.loads(v["function"]["arguments"])))
+            else: got[a] += v
+        assert tuple(got.values()) == want, (step, got, want)
+START, MSG, EOM = f"{U}<|start|>assistant", f"{U}<|message|>", f"{U}<|eom|>"
+one = '<atem:function_calls>\n<atem:invoke name="write">\n<atem:parameter name="path">a </atem:parameter> "b"\n</atem:parameter>\n<atem:parameter name="n">5</atem:parameter>\n</atem:invoke>\n</atem:function_calls>'
+did = {"path": 'a </atem:parameter> "b"\n', "n": 5}
+said = f" to=self{MSG}a <|b|> {one[:30]}{EOM}{START} to=commentary{MSG}I look.{EOM}"
+think = f"a <|b|> {one[:30]}"
+muse(said + f"{START} to=write{MSG}{one}{EOM}{START} to=write{MSG}{one}", (think, "I look.", [(0, "write", did), (1, "write", did)]))
+muse(said + f"{START} to=user{MSG}Done.", (think, "I look.\n\nDone.", []))
+muse(said + f"{START} to=self{MSG}more{EOM}", (think + "\n\nmore", "I look.", []))
+muse(said + f"{START} to=write{MSG}{one[:-50]}", (think, "I look." + one[:-50], []))  # cut off: never run
+muse(said + f"{START} to=write{MSG}{one}", (think, "I look." + one, []), tools=[])    # no such tool
+muse(f" to=user{MSG}Now: {one}", ("", "Now: ", [(0, "write", did)]))                    # a call inside a message for the reader
+muse("Hi. a < b", ("", "Hi. a < b", []), opened=True)
+muse(f" to=user{MSG}one STOP two", ("", "one ", []), stops=["STOP"])
+muse(f"x{EOM}y", ("", "xy", []), raw=True)
 # DeepSeek V4
 D = "\uff5cDSML\uff5c"
 def dsml(text, want, **k):
