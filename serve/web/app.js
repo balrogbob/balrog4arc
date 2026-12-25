@@ -95,11 +95,11 @@ function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a
   box.append(foot);
 }
 // One use of a tool: what was asked for, what came back, and the question when it needs the user's consent.
-const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", run: "Ran", git: "Ran git", skill: "Read the skill" };
+const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", run: "Ran", git: "Ran git", skill: "Read the skill", save_media: "Saved" };
 function callBox(k, m) {
   if (PAINTS.includes(k.name)) return drawBox(k, m);
   if (k.name === "make_song") return Sounds.songBox(k);
-  const box = el("div", "tool"), d = el("details"), a = k.args || {}, what = a.command || a.arguments || a.path || a.pattern || a.name || "";
+  const box = el("div", "tool"), d = el("details"), a = k.args || {}, what = a.command || a.arguments || (a.what && a.path ? a.what + " as " + a.path : a.path) || a.pattern || a.name || "";
   d.append(el("summary", "", (k.state === "failed" ? "Failed: " : k.state === "refused" ? "Not allowed: " : k.output === undefined ? "Wants: " : "") + (TELL[k.name] || k.name) + " " + String(what).split("\n")[0].slice(0, 160)));
   const more = Object.entries(a).filter(([n, v]) => v !== what || String(v).includes("\n")).map(([n, v]) => n + ": " + (typeof v === "string" ? v : JSON.stringify(v))).join("\n\n"); if (more) d.append(el("pre", "", more)); if (k.output !== undefined) d.append(el("pre", "", k.output));
   box.append(d);
@@ -113,6 +113,7 @@ $("ws").checked = !!settings.ws; $("ws").onchange = () => { settings.ws = $("ws"
 async function useTool(c, m, k, stop) {
   if (PAINTS.includes(k.name)) return draw1(c, m, k, stop);
   if (k.name === "make_song") return Sounds.sing(c, m, k, stop);
+  if (k.name === "save_media") return saveMedia(c, m, k, stop);
   const call = approved => api("/api/tools/call", { name: k.name, arguments: k.args, approved }, stop.signal), redraw = () => { if (c === chat) fill(m); };
   let r = await call($("free").checked);
   if (r.ask) {
@@ -120,6 +121,24 @@ async function useTool(c, m, k, stop) {
     redraw(); r = yes ? await call(true) : { ok: false, refused: true, output: "The user did not allow this. Do not try it again in another way; ask them or go on without it." };
   }
   k.output = r.output; k.state = r.refused ? "refused" : r.ok ? "done" : "failed"; c.msgs.push({ role: "tool", id: k.id, content: r.output }); redraw(); if (chats.includes(c)) save();
+}
+// Songs and pictures live in the browser, so the page hands their bytes to the server, which writes them into the workspace.
+const SAVE = { type: "function", function: { name: "save_media", description: "Saves a finished song or picture from this chat as a file in the workspace, for example to use it in a web page or game, or when the user wants the file there. Making a song or picture does not save it. The user can also download each one from the chat, so do not save unasked.",
+  parameters: { type: "object", properties: {
+    what: { type: "string", description: 'What to save, by its number: "song 1", "picture 2", or "user 1" for the first picture the user attached' },
+    path: { type: "string", description: "Path inside the workspace, for example assets/theme.mp3 or images/beach.png. Songs are saved as they are, usually MP3; pictures as .png, .jpg or .webp" } }, required: ["what", "path"] } } };
+async function saveMedia(c, m, k, stop) {
+  const a = k.args || {}, what = String(a.what ?? ""), n = Number(what.match(/\d+/)?.[0]), end = (state, text) => { k.state = state; k.output = text; c.msgs.push({ role: "tool", id: k.id, content: text }); if (c === chat) fill(m); if (chats.includes(c)) save(); };
+  const song = /song|music|track/i.test(what) && Sounds.songs(c).find(s => s.n === n), all = [...Sounds.songs(c).map(s => "song " + s.n), ...inChat(c).map(p => "picture " + p.n), ...c.msgs.flatMap(x => x.role === "user" && x.images || []).map((_, i) => "user " + (i + 1))];
+  let path = String(a.path ?? "").trim(); if (!path) return end("failed", "Error: the path is missing.");
+  try {
+    let blob = null; if (song) blob = (await Art.get(song.id))?.png; else if (!/song|music|track/i.test(what)) { const src = n && await original(c, what); if (src) blob = new Blob([Uint8Array.from(atob(src.slice(src.indexOf(",") + 1)), x => x.charCodeAt(0))], { type: src.slice(5, src.indexOf(";")) }); }
+    if (!blob) return end("failed", `Error: there is no "${what}" to save. In this chat: ${all.join(", ") || "nothing"}.`);
+    let kind = song ? song.kind : blob.type === "image/jpeg" ? "jpg" : "png"; const ext = path.match(/\.(\w{1,5})$/)?.[1].toLowerCase(), want = ext === "jpeg" ? "jpg" : ext;
+    if (!song && want !== kind && ["png", "jpg", "webp"].includes(want)) { const b = await createImageBitmap(blob), v = el("canvas"); v.width = b.width; v.height = b.height; v.getContext("2d").drawImage(b, 0, 0); blob = await new Promise(ok => v.toBlob(ok, want === "jpg" ? "image/jpeg" : "image/" + want, 0.92)); kind = want; }
+    let note = ""; if (want !== kind) { path = (/^(mp3|wav|flac|ogg|opus|m4a|png|jpe?g|webp|gif|bmp|svg|avif)$/.test(ext) ? path.slice(0, -ext.length - 1) : path) + "." + kind; if (ext) note = ` It is ${kind.toUpperCase()}, so the name ends in .${kind}.`; }
+    const r = await api("/api/tools/call", { name: "save_media", arguments: { path, data: await base64(blob) }, folder: space?.folder }, stop.signal); end(r.ok ? "done" : "failed", r.output + (r.ok ? note : ""));
+  } catch (e) { if (e.name === "AbortError") throw e; end("failed", "Error: nothing was saved. " + e.message); }
 }
 async function copy(b, text) { try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; } catch { b.textContent = "Could not copy"; } setTimeout(() => { b.textContent = "Copy"; }, 1500); }
 $("log").onclick = e => { const b = e.target.closest("[data-copy]"); if (b) copy(b, b.closest(".code").querySelector("pre").textContent); };
@@ -327,7 +346,7 @@ async function turn(c, stop, back) {  // back: a message whose reply went on wit
   const messages = [...(system ? [{ role: "system", content: system }] : []), ...c.msgs.filter(x => !x.error || x.content || x.calls).map(x => x.role === "tool" ? { role: "tool", tool_call_id: x.id, content: views.has(x.picture) ? [{ type: "text", text: x.content }, { type: "image_url", image_url: { url: views.get(x.picture) } }] : x.content } : ({ role: x.role, ...(x.calls ? { reasoning_content: x.think || "", tool_calls: x.calls.map(k => ({ id: k.id, type: "function", function: { name: k.name, arguments: JSON.stringify(k.args) } })) } : {}), content: x.images ? [...x.images.map(url => ({ type: "image_url", image_url: { url } })), ...(x.content ? [{ type: "text", text: x.content }] : [])] : x.content }))];
   const body = { model: wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think } };
   if (settings.temp !== "") body.temperature = Number(settings.temp); if (settings.max !== "") body.max_tokens = Number(settings.max);
-  if (work || draws || sings) body.tools = [...(work ? space.tools : []), ...(draws ? [DRAW, EDIT, ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.TOOL] : [])];
+  if (work || draws || sings) body.tools = [...(work ? space.tools : []), ...(draws ? [DRAW, EDIT, ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.TOOL] : []), ...(work && (draws || sings) ? [SAVE] : [])];
   if (back) { m.content = m.think = ""; delete m.error; delete m.calls; } else { c.msgs.push(m); if (c === chat) $("log").append(message(m)); } m.note = "Waiting…";
   const scroll = $("scroll"), show = () => { if (!dirty) return; dirty = false; const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m, true); if (end) scroll.scrollTop = scroll.scrollHeight; };
   timer = setInterval(show, 100); show(); scroll.scrollTop = scroll.scrollHeight;
