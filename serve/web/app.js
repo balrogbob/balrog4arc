@@ -476,11 +476,49 @@ for (const id of ["p-model", "p-vae", "p-size"]) $(id).onchange = paintKeep;
 function wayNote() { const f = fastNow(), off = [!paint.fast && "8", !paint.fast4 && "4"].filter(Boolean); $("p-way").textContent = (f === 4 ? "Quickest, and plainer." : f === 8 ? "" : `Full quality, ${paint.full.steps} steps.`) + (off.length ? ` ${off.join(" and ")} steps: set the LoRA under Image model first.` : ""); }
 function usual() { const f = fastNow(), d = f === 8 ? paint.fast : f === 4 ? paint.fast4 : paint.full; $("p-steps").value = d.steps; $("p-cfg").value = d.cfg; $("p-sampler").value = d.sampler; wayNote(); }
 for (const [id, other] of [["p-fast8", "p-fast4"], ["p-fast4", "p-fast8"]]) $(id).onchange = () => { if ($(id).checked) $(other).checked = false; usual(); paintKeep(); };
-function shot(v, prompt) {
-  const f = el("figure"), i = el("img"), c = el("figcaption"), save = el("a", "", "Save"), again = el("button", "", "Use this seed"), t = v.timings, [w, h] = v.size.split("x");
-  i.src = "data:image/png;base64," + v.b64_json; i.alt = prompt; i.width = w; i.height = h; save.href = i.src; save.download = "picture-" + v.seed + ".png"; again.type = "button"; again.onclick = () => { $("p-seed").value = v.seed; };
-  c.append(el("span", "", "Seed " + v.seed + ", " + secs(t.load_s + t.loras_s + t.prompt_s + t.steps_s + t.decode_s)), save, again); f.append(i, c); return f;
+let shots = [];  // the newest first, like the cards
+function shot(v, body) {  // a card: the picture, the prompt, and what made it
+  const steps = body.steps + (body.steps === 1 ? " step" : " steps"), t = v.timings, src = "data:image/png;base64," + v.b64_json, [w, h] = v.size.split("x").map(Number), name = "picture-" + v.seed + ".png", loras = body.loras.map(l => `${plainName(l.name)} (${l.strength})`);
+  const s = { src, w, h, name, prompt: body.prompt, about: [v.size.replace("x", " × "), steps, "seed " + v.seed, plainName(body.checkpoint || ""), plainName(body.vae || ""), ...loras].filter(Boolean).join(" · ") };
+  const f = el("figure", "shot"), open = el("button", "shot-open"), i = el("img"), c = el("figcaption"), p = el("p", "shot-prompt", body.prompt), row = el("div", "row"), save = el("a", "btn small", "Download"), again = el("button", "btn small", "Use this seed");
+  open.type = again.type = "button"; open.setAttribute("aria-label", "Enlarge: " + body.prompt); open.onclick = () => view(shots.indexOf(s)); i.src = src; i.alt = ""; i.width = w; i.height = h; p.title = body.prompt; save.href = src; save.download = name; again.onclick = () => { $("p-seed").value = v.seed; };
+  row.append(save, again); c.append(p, el("p", "muted small", [v.size.replace("x", " × "), steps, "seed " + v.seed, secs(t.load_s + t.loras_s + t.prompt_s + t.steps_s + t.decode_s)].join(" · ")), row);
+  open.append(i); f.append(open, c); shots.unshift(s); $("p-none").textContent = "Pictures are not stored anywhere: download the ones you want to keep before you close this page."; return f;
 }
+
+// One picture, large. scale 1 shows it whole; x and y move it from the middle of the stage, in pixels of the page.
+const see = { at: 0, scale: 1, x: 0, y: 0, fit: 1, points: new Map(), moved: false };
+const seeMost = () => Math.max(8 / see.fit, 4);  // up to 8 screen pixels for one of the picture
+function seePlace() {
+  const s = shots[see.at], b = $("v-stage"), i = $("v-img"); see.fit = Math.min(b.clientWidth / s.w, b.clientHeight / s.h, 1 / devicePixelRatio * 4); see.scale = Math.min(seeMost(), Math.max(1, see.scale));
+  const w = s.w * see.fit * see.scale, h = s.h * see.fit * see.scale, mx = Math.max(0, (w - b.clientWidth) / 2), my = Math.max(0, (h - b.clientHeight) / 2); see.x = Math.min(mx, Math.max(-mx, see.x)); see.y = Math.min(my, Math.max(-my, see.y));
+  i.style.width = w + "px"; i.style.height = h + "px"; i.style.transform = `translate(-50%, -50%) translate(${see.x}px, ${see.y}px)`; b.classList.toggle("zoomed", see.scale > 1);
+  $("v-zoom").textContent = Math.round(see.fit * see.scale * devicePixelRatio * 100) + "%"; $("v-out").disabled = see.scale <= 1; $("v-in").disabled = see.scale >= seeMost();
+}
+function seeZoom(scale, px, py) {  // the point px, py of the window stays where it is
+  const r = $("v-stage").getBoundingClientRect(), dx = px === undefined ? 0 : px - r.left - r.width / 2, dy = py === undefined ? 0 : py - r.top - r.height / 2, to = Math.min(seeMost(), Math.max(1, scale)), k = to / see.scale;
+  see.x = dx - (dx - see.x) * k; see.y = dy - (dy - see.y) * k; see.scale = to; seePlace();
+}
+const seeFull = (px, py) => { const one = 1 / devicePixelRatio / see.fit; seeZoom(see.scale > 1 ? 1 : one > 1.05 ? one : 2, px, py); };
+function view(k) {
+  const s = shots[k]; if (!s) return; Object.assign(see, { at: k, scale: 1, x: 0, y: 0 }); see.points.clear(); $("v-img").src = s.src; $("v-img").alt = s.prompt; $("v-prompt").textContent = s.prompt; $("v-about").textContent = s.about; $("v-save").href = s.src; $("v-save").download = s.name;
+  $("v-prev").hidden = k === 0; $("v-next").hidden = k === shots.length - 1; if (!$("viewer").open) $("viewer").showModal(); seePlace();
+}
+$("v-in").onclick = () => seeZoom(see.scale * 1.5); $("v-out").onclick = () => seeZoom(see.scale / 1.5); $("v-zoom").onclick = () => seeZoom(1); $("v-full").onclick = () => seeZoom(1 / devicePixelRatio / see.fit);
+$("v-close").onclick = () => $("viewer").close(); $("v-prev").onclick = () => view(see.at - 1); $("v-next").onclick = () => view(see.at + 1);
+$("viewer").onclose = () => { if ($("viewer").open) return; $("v-img").removeAttribute("src"); $("p-out").children[see.at]?.querySelector("button").focus({ preventScroll: true }); };
+$("viewer").onkeydown = e => { if (e.ctrlKey || e.metaKey || e.altKey) return; const f = { "+": () => seeZoom(see.scale * 1.5), "=": () => seeZoom(see.scale * 1.5), "-": () => seeZoom(see.scale / 1.5), "0": () => seeZoom(1), ArrowLeft: () => view(see.at - 1), ArrowRight: () => view(see.at + 1) }[e.key]; if (f) { e.preventDefault(); f(); } };
+{ const b = $("v-stage"), P = see.points, turn = e => e.target.closest("button");
+  b.addEventListener("wheel", e => { e.preventDefault(); seeZoom(see.scale * Math.exp(-e.deltaY * (e.deltaMode ? 0.05 : 0.0015)), e.clientX, e.clientY); }, { passive: false });
+  b.onpointerdown = e => { if (turn(e) || e.button) return; if (!P.size) see.moved = false; P.set(e.pointerId, [e.clientX, e.clientY]); b.setPointerCapture(e.pointerId); };
+  b.onpointermove = e => {
+    const was = P.get(e.pointerId); if (!was) return; const now = [e.clientX, e.clientY], other = [...P].find(([id]) => id !== e.pointerId)?.[1]; P.set(e.pointerId, now); if (Math.hypot(now[0] - was[0], now[1] - was[1]) > 2) see.moved = true;
+    if (other) { const d = p => Math.hypot(p[0] - other[0], p[1] - other[1]); see.moved = true; see.x += (now[0] - was[0]) / 2; see.y += (now[1] - was[1]) / 2; if (d(was) > 0) seeZoom(see.scale * d(now) / d(was), (now[0] + other[0]) / 2, (now[1] + other[1]) / 2); }  // two fingers
+    else { see.x += now[0] - was[0]; see.y += now[1] - was[1]; seePlace(); } };
+  b.onpointerup = b.onpointercancel = e => P.delete(e.pointerId);
+  b.ondblclick = e => { if (!turn(e)) seeFull(e.clientX, e.clientY); };
+  b.onclick = e => { const r = $("v-img").getBoundingClientRect(); if (!turn(e) && !see.moved && see.scale === 1 && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) $("viewer").close(); };  // beside the picture
+  addEventListener("resize", () => { if ($("viewer").open) seePlace(); }); }
 $("p-form").onsubmit = async e => {
   e.preventDefault(); if (drawing) return drawing.abort(); if (!paint) return;
   const prompt = $("p-prompt").value.trim(), bar = $("p-bar"), note = $("p-note"), error = $("p-error"), n = Number($("p-n").value) || 1; error.hidden = true;
@@ -499,7 +537,7 @@ $("p-form").onsubmit = async e => {
         const line = buf.slice(0, k); if (!line.startsWith("data: ")) continue; if (line === "data: [DONE]") { done = true; break; }
         const v = JSON.parse(line.slice(6)); if (v.error) throw new Error(v.error.message);
         if (v.type === "image_generation.progress") { words = (n > 1 ? `Picture ${v.index + 1} of ${n}, step ` : "Step ") + v.step + " of " + v.steps; bar.firstElementChild.style.width = (v.index + v.step / v.steps) / n * 100 + "%"; }
-        if (v.type === "image_generation.completed") { made++; $("p-out").prepend(shot(v, prompt)); }
+        if (v.type === "image_generation.completed") { made++; $("p-out").prepend(shot(v, body)); if ($("viewer").open) { see.at++; $("v-prev").hidden = false; } }
       }
     }
     if (!done) throw new Error("The connection to the server was lost.");

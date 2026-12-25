@@ -93,8 +93,10 @@
       <div class="bar" id="p-bar" hidden><i></i></div>
       <p class="error-text" id="p-error" role="alert" hidden></p>
     </section>
-    <div id="p-out" class="shots"></div>
-    <p class="muted small">Pictures are not stored anywhere. Save the ones you want to keep before you close this page.</p>
+    <section class="gallery" aria-label="Pictures made" tabindex="0">
+      <p class="muted small" id="p-none">Your pictures appear here. They are not stored anywhere: download the ones you want to keep before you close this page.</p>
+      <div id="p-out" class="shots"></div>
+    </section>
   </form>
 </main>
 
@@ -193,6 +195,23 @@
     </div>
   </form>
 </main>
+<dialog class="viewer" id="viewer" aria-label="Picture">
+  <div class="viewer-bar">
+    <button class="btn" id="v-out" type="button" aria-label="Zoom out">−</button>
+    <button class="btn" id="v-zoom" type="button" title="Back to the whole picture">100%</button>
+    <button class="btn" id="v-in" type="button" aria-label="Zoom in">+</button>
+    <button class="btn" id="v-full" type="button" title="One pixel of the picture on one of the screen">Actual size</button>
+    <span class="grow"></span>
+    <a class="btn primary" id="v-save">Download</a>
+    <button class="btn" id="v-close" type="button">Close</button>
+  </div>
+  <div class="viewer-stage" id="v-stage">
+    <img id="v-img" alt="" draggable="false">
+    <button class="btn viewer-turn" id="v-prev" type="button" aria-label="Newer picture">‹</button>
+    <button class="btn viewer-turn" id="v-next" type="button" aria-label="Older picture">›</button>
+  </div>
+  <div class="viewer-text"><p id="v-prompt"></p><p class="small" id="v-about"></p></div>
+</dialog>
 <div class="toast" id="toast" role="status" hidden></div>
 </body>
 </html>
