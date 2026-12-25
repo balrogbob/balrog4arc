@@ -253,6 +253,53 @@ class Workspace:
         return s["text"].strip()
 
 
+class Folders:
+    """The workspace that is open, and the folders that were chosen at this computer. The list is kept in a file, so that a restart changes nothing."""
+    MOST = 12
+
+    def __init__(self, file, undo, skills=None, first=None):
+        self.file, self.undo, self.skills, self.lock, self.space = pathlib.Path(file), undo, skills, threading.Lock(), None
+        try: kept = json.loads(self.file.read_text("utf8"))
+        except (OSError, ValueError): kept = {}
+        if not isinstance(kept, dict): kept = {}
+        seen = kept.get("folders")
+        self.known = [x for x in seen if isinstance(x, str)][:self.MOST] if isinstance(seen, list) else []
+        if first: self.open(first)
+        elif isinstance(kept.get("open"), str) and kept["open"] in self.known:
+            try: self.space = Workspace(kept["open"], undo, skills)
+            except (ToolError, OSError): pass  # it is gone, or its drive is not there today
+
+    def save(self):
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        new = self.file.with_suffix(".new")
+        new.write_text(json.dumps({"open": str(self.space.root) if self.space else None, "folders": self.known}, ensure_ascii=False, indent=1), "utf8")
+        os.replace(new, self.file)
+
+    def open(self, folder):
+        """For a folder from someone at this computer, or from the list."""
+        space = Workspace(folder, self.undo, self.skills)
+        with self.lock:
+            self.space, name = space, str(space.root)
+            self.known = [name, *(x for x in self.known if x != name)][:self.MOST]
+            self.save()
+
+    def reopen(self, folder):
+        """For everyone else: only what was chosen at this computer before."""
+        if folder not in self.known: raise ToolError("this folder was not chosen at the computer itself before")
+        self.open(folder)
+
+    def close(self):
+        with self.lock:
+            self.space = None
+            self.save()
+
+    def forget(self, folder):
+        with self.lock:
+            self.known = [x for x in self.known if x != folder]
+            if self.space and str(self.space.root) == folder: self.space = None
+            self.save()
+
+
 def search(root, top, pattern, glob, ignore_case):
     r, n, top = re.compile(pattern, re.I if ignore_case else 0), 0, pathlib.Path(top)
     sys.stdout.reconfigure(encoding="utf8", errors="replace")

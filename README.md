@@ -205,7 +205,7 @@ serve.bat "path\to\model.gguf" --mtp "path\to\mtp.gguf"
 
 Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat` do all of this with the settings that tested best for each model: copy `local-paths.example.bat` to `local-paths.bat`, put your model paths in it, and double-click. The server needs Python 3.10 or newer with `jinja2`, and a module built as described in [Build and run](#build-and-run).
 
-- **Chat:** thinking shown apart, code blocks, text files and images as attachments. Chats stay in the browser.
+- **Chat:** thinking shown apart, code blocks, text files and images as attachments. Chats are [saved as files](#saved-chats) and are there in all your browsers.
 - **Monitor:** reading and writing speed, GPU temperature and power, CPU use (the whole system and the engine), video memory, experts in VRAM (and how many lodge in unused cache, so you can see how far it drops as the context fills), the expert cache since loading (runs from VRAM and from RAM, experts copied in), drafts accepted, prompt cache hits, and every request with its input and output.
 - **Model:** every setting of the chosen model, such as context length, cache format, drafting and memory. **Reload with new configuration** loads it again with them, after the reply at work. See [Change a model's settings](#change-a-models-settings).
 - **API:** `/v1/chat/completions` with streaming and tool calls, `/v1/completions` and `/v1/models`. Use `http://127.0.0.1:8484/v1` as the base URL. An example for opencode is in [tests/coding-task/opencode.example.json](tests/coding-task/opencode.example.json).
@@ -487,9 +487,28 @@ Measured on 2026-12-24, one run each, after a first request; starting it takes a
 
 The main model sees only the omni model's words. Details that a 2B model misses or gets wrong are lost, so use the model's own `mmproj` where there is one.
 
+### Saved chats
+
+The server keeps each chat of the chat page as a JSON file in `cache/chats` (the folder `chats` in `--keep-dir`). The pictures and songs made in it are beside it, in `media`. All your browsers show the same list; on a phone, press **Chats**.
+
+- **Older chats** that a browser kept for itself move to the server when you open the page there. The browser lets go of its copy only after the server has saved it.
+- **Without the server** a new message stays in the browser and is saved when the server is back.
+- **Two browsers at once:** if both change the same chat, both versions are kept, one as a copy. While one page takes in a reply, the others wait for it, so that no tool runs twice. **Continue here** takes the reply over.
+- **Who can read them:** a browser on the computer itself, and everyone on your network who has the API key. Through the tunnel or a relay, chats stay in the browser that made them.
+- **Deleting** a chat deletes its file, and the pictures and songs that no other chat shows.
+- `--no-save-chats` leaves all chats in the browsers.
+
+`python serve/test_chats.py` checks this.
+
 ### Work in a folder
 
-`--workspace C:\path\to\project` gives the chat page tools for that folder: list, find, search, read, write, edit, delete, run commands, git, and skills. Turn on **Work in ...** under the message box.
+Press **Workspace** under the message box and choose a folder. The model then has tools for it: list, find, search, read, write, edit, delete, run commands, git, and skills. The tick at **Work in ...** turns them on and off for the messages you send.
+
+- **New folders are chosen at the computer itself,** in a browser there at `localhost`. From a phone or another computer you can switch between the folders chosen before, and close the workspace, if the server has an API key.
+- **It is one folder for the whole server,** and it is remembered across restarts (`workspaces.json` in `--keep-dir`). If someone switches while a reply is running, its next tool call does nothing and the reply stops.
+- `--workspace C:\path\to\project` opens a folder at the start instead. Through the tunnel or a relay there is no workspace.
+
+What the tools may do:
 
 - **It asks first** before it runs a command, deletes something, or uses git to change something. Settings has a switch to stop asking; it is off again when the page is reloaded.
 - **Commands run in a sandbox.** They run at Windows' low integrity level and can write only to the workspace. They get a time limit, 8 GiB of memory and none of your environment's other variables.
@@ -973,6 +992,7 @@ The main options from the usage text in [src/balrog.cpp](src/balrog.cpp):
 | `--temp T`, `--top-k K`, `--top-p P`, `--seed S` | Sampling. `--temp 0` is the default. |
 | `--profile F` | Place experts by a usage profile (default: `profiles/<module>.bin` if it exists). |
 | `--save-profile F` | Write which experts this run used. |
+| `--no-save-chats` | For the server: leave the chats of the chat page in each browser, instead of in files. See [Saved chats](#saved-chats) |
 | `--no-save-profile` | For the server: do not learn. Otherwise each model counts which experts your work uses and adds that to `learned/<module>.bin` (after requests, at most every two minutes, and when it closes), and its next load places the experts by it, before `profiles/<module>.bin`. The file holds counts only, no text, and stays on this computer. Delete it to start over. `"no_save_profile": true` does this for one model in `models.json`. |
 | `--vram-gib X` | Cap VRAM use. |
 | `--reserve-gib X` | VRAM to leave for the desktop (default 1). |

@@ -11,12 +11,12 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import image_files, images, link, memory, music, music_files, omni, options, pictures, relay, tunnel, workspace
+import chats, image_files, images, link, memory, music, music_files, omni, options, pictures, relay, tunnel, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 JS, CSS, FONT = "text/javascript; charset=utf-8", "text/css; charset=utf-8", "font/woff2"
-WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/audio.js": ("audio.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS),
+WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/audio.js": ("audio.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS),
        "/web/favicon.svg": ("favicon.svg", "image/svg+xml"), "/web/fonts/outfit-latin-wght.woff2": ("fonts/outfit-latin-wght.woff2", FONT), "/web/fonts/outfit-latin-ext-wght.woff2": ("fonts/outfit-latin-ext-wght.woff2", FONT)}
 BODY_LIMIT = 64 << 20
 QUIET = ":no-think"  # added to the model name: answer without thinking. Harnesses can use it for titles and summaries
@@ -1291,7 +1291,9 @@ class App:
         for key, low, high in (("reserve_ram", 2, 1024), ("reserve_vram", *VRAM_MARGIN)):
             v = kept.get(key)
             shared[key] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and low <= v <= high else None
-        self.space = workspace.Workspace(args.workspace, pathlib.Path(args.keep_dir or HERE.parent / "cache") / "undo", args.skills) if args.workspace else None
+        keep = pathlib.Path(args.keep_dir or HERE.parent / "cache")
+        self.folders = workspace.Folders(keep / "workspaces.json", keep / "undo", args.skills, args.workspace)
+        self.chats = None if args.no_save_chats else chats.Chats(keep / "chats")
         self.memory = memory.Memory(str(pathlib.Path(args.keep_dir) / "memory"), args.memory_kb) if args.memory else None
         self.omni = omni.Omni(Engine(helper_args(args)), args.omni_device, self.sensors.free_gib, plain) if args.omni else None
         threading.Thread(target=self.sample, daemon=True).start()
@@ -1851,14 +1853,15 @@ class Handler(BaseHTTPRequestHandler):
             if not (song := app.songs.get(path.rsplit("/", 1)[1])): raise ApiError(404, "this song is no longer here: only the newest ones are kept, until the server closes")
             return self.song(song, next(iter(parse_qs(urlsplit(self.path).query).get("format", [])), "wav"))
         if path == "/api/memory": return self.reply(200, app.memory.about() if app.memory else {"conversations": 0, "bytes": 0, "kb": 0})
-        if path == "/api/tools": return self.reply(200, self.app.space.about() if self.app.space and not self.outside else {"folder": None, "tools": [], "system": ""})
+        if path == "/api/tools": return self.reply(200, self.about_space())
+        if path.startswith("/api/chats"): return self.chat_files(path)
         if path == "/api/model": return self.reply(200, self.about(app.pick(next(iter(parse_qs(urlsplit(self.path).query).get("model", [])), ""))))
         if path == "/api/state":
             m = re.search(r"(?:^|&)since=([0-9.]{1,20})(?:&|$)", urlsplit(self.path).query)
             since = float(m[1]) if m and m[1].count(".") < 2 and m[1] != "." else 0
             rows = [{k: v for k, v in r.items() if k not in ("input", "output")} for r in reversed(list(app.records))]
-            return self.reply(200, {"now": time.time(), "model": e.name, "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
-                                    "kv": "–" if isinstance(e, Maker) else "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "paints": isinstance(o, Painter), "makes": isinstance(o, Painter) and o.set_up, "enlarges": isinstance(o, Painter) and o.enlarges, "sings": isinstance(o, Musician), "composes": isinstance(o, Musician) and o.set_up, "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.space.root) if app.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
+            return self.reply(200, {"now": time.time(), "chats": app.chats.token if app.chats and self.may_switch() else None, "model": e.name, "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
+                                    "kv": "–" if isinstance(e, Maker) else "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "paints": isinstance(o, Painter), "makes": isinstance(o, Painter) and o.set_up, "enlarges": isinstance(o, Painter) and o.enlarges, "sings": isinstance(o, Musician), "composes": isinstance(o, Musician) and o.set_up, "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.folders.space.root) if app.folders.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
         if path.startswith("/api/replies/"): return self.replay(path)
         if path.startswith("/api/requests/"):
             for r in list(app.records):
@@ -1883,7 +1886,76 @@ class Handler(BaseHTTPRequestHandler):
         return {"families": [{"id": k, "name": v} for k, v in o.FILES.KINDS.items()], "family": o.ARCH, "engine": e.name, "state": e.state, "error": e.error, "set_up": e.set_up, "enlarges": e.enlarges, "here": self.at_home(), "parts": e.options.parts(),
                 "device": getattr(e.options.args(), o.DEVICE), "device_key": o.DEVICE, "devices": [[k, v] for k, v in e.options.DEVICES.items() if k != "xe" or (ROOT / "bin" / ("moss_xe.exe" if kind is Painter else "music_xe.exe")).is_file()], "load_timeout": e.options.values()["load_timeout"], "pending": e.state in ("loading", "ready") and e.pending()}
 
+    def may_switch(self): return self.at_home() or bool(self.app.args.api_key) and not self.outside and not self.relayed
+
+    def chat_files(self, path):
+        """The page's saved chats: the list, one chat, or a picture or song in it. For the same browsers that may switch the workspace."""
+        kept, post = self.app.chats, self.command == "POST"
+        if not kept: raise ApiError(404, "this server keeps no chats (--no-save-chats)")
+        if not self.may_switch(): raise ApiError(403, "saved chats can only be used at the computer itself" + ("" if self.app.args.api_key else ", as this server has no API key"), "only_at_the_computer")
+        try:
+            if path == "/api/chats" and not post: return self.reply(200, kept.list())
+            if m := re.fullmatch(r"/api/chats/media/([\w.-]{1,60})", path):
+                if not post: return self.reply(200, *kept.get_media(m[1]))
+                kept.put_media(m[1], self.raw())
+                return self.reply(200, {"saved": m[1]})
+            if m := re.fullmatch(r"/api/chats/([\w-]{1,60})(/delete)?", path):
+                if m[2] and post:
+                    self.body()
+                    kept.delete(m[1])
+                    return self.reply(200, {"deleted": m[1]})
+                if not m[2]: return self.reply(200, kept.put(m[1], self.body()) if post else kept.get(m[1]))
+        except chats.ChatError as x: raise ApiError(x.status, str(x), x.code)
+        except OSError as x: raise ApiError(500, f"the chat could not be saved or read: {x.strerror or x}")
+        raise ApiError(404, "not found")
+
+    def about_space(self):
+        """The workspace's tools, and which folders this browser may switch to."""
+        space, may = self.app.folders.space, self.may_switch()
+        try: now = space.about() if space and not self.outside else None
+        except OSError: now = None  # the folder is gone
+        return (now or {"folder": None, "tools": [], "system": ""}) | {"here": self.at_home(), "may": may, "folders": self.app.folders.known if may else []}
+
+    def set_space(self, b):
+        """Opens or closes the workspace. A new folder can only be chosen at this computer; others may switch between those, if the server has a key."""
+        do, folder, f = b.get("do"), b.get("folder"), self.app.folders
+        if not self.may_switch(): raise ApiError(403, "the workspace can only be changed at the computer itself" + ("" if self.app.args.api_key else ", as this server has no API key"), "only_at_the_computer")
+        try:
+            if do == "choose":
+                if not self.at_home(): raise ApiError(403, "a new folder can only be chosen at the computer itself", "only_at_the_computer")
+                got = self.window("folder", "Folder for the model to work in", str(f.space.root) if f.space else f.known[0] if f.known else "")
+                if got is None: return  # the page is gone
+                if got[0]: f.open(got[0])
+            elif do == "open":
+                if not isinstance(folder, str): raise ApiError(400, "folder must be one of the list")
+                f.reopen(folder)
+            elif do == "close": f.close()
+            elif do == "forget":
+                if not self.at_home(): raise ApiError(403, "the list can only be changed at the computer itself", "only_at_the_computer")
+                f.forget(folder)
+            else: raise ApiError(400, "do can be choose, open, close or forget")
+        except workspace.ToolError as x: raise ApiError(400, str(x))
+        except OSError as x: raise ApiError(500, f"the folder could not be opened or remembered: {x.strerror or x}")
+        self.reply(200, self.about_space())
+
     choosing = threading.Lock()  # one window at a time
+
+    def window(self, kind, label, value):
+        """The system's own window to choose a file or folder, for the person at this computer. (path or None,), or None if the page went away meanwhile."""
+        if not Handler.choosing.acquire(blocking=False): raise ApiError(409, "a window to choose a file is open already: look behind the browser")
+        p = None
+        try:
+            p = subprocess.Popen([sys.executable, str(HERE / "choose.py"), kind, label, value], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=HIDDEN)
+            while p.poll() is None:
+                if self.hung_up():  # the page was closed or loaded again
+                    self.close_connection = True
+                    return None
+                time.sleep(0.1)
+            try: return (json.loads(p.stdout.read()),)
+            except ValueError: raise ApiError(500, "the window could not be opened: type the path instead")
+        finally:
+            if p and p.poll() is None: p.kill()
+            Handler.choosing.release()
 
     def browse(self, b, kind=Painter):
         """Lets the person at this computer choose a file or folder in the system's own window. Nothing is saved yet."""
@@ -1892,21 +1964,9 @@ class Handler(BaseHTTPRequestHandler):
         files = kind.OPTIONS.FILES
         label, folder = next((n for k, n, _ in files.PARTS if k == key), None), key in files.FOLDERS or key == "image_tokenizer" or files is music_files
         if not label or not isinstance(value, str) or len(value) > 4096 or any(ord(c) < 32 for c in value): raise ApiError(400, "key must be one of the model's files, and value a path")
-        if not Handler.choosing.acquire(blocking=False): raise ApiError(409, "a window to choose a file is open already: look behind the browser")
-        p = None
-        try:
-            p = subprocess.Popen([sys.executable, str(HERE / "choose.py"), "folder" if folder else "file", label, value.strip().strip('"')],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=HIDDEN)
-            while p.poll() is None:
-                if self.hung_up():  # the page was closed or loaded again
-                    self.close_connection = True
-                    return
-                time.sleep(0.1)
-            try: path = json.loads(p.stdout.read())
-            except ValueError: raise ApiError(500, "the window could not be opened: type the path instead")
-        finally:
-            if p and p.poll() is None: p.kill()
-            Handler.choosing.release()
+        got = self.window("folder" if folder else "file", label, value.strip().strip('"'))
+        if got is None: return
+        path = got[0]
         self.reply(200, {"path": path, "wrong": files.wrong(key, path) if path else None})
 
     def set_studio(self, b, kind=Painter):
@@ -1933,7 +1993,7 @@ class Handler(BaseHTTPRequestHandler):
         elif do is not None: raise ApiError(400, "do can be load, reload or unload")
         return self.reply(200, self.about_studio(kind))
 
-    def body(self):
+    def raw(self):
         if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
             raw = b""
             while True:
@@ -1948,7 +2008,10 @@ class Handler(BaseHTTPRequestHandler):
             if not n.isdigit(): raise ApiError(411, "Content-Length is missing")
             if int(n) > BODY_LIMIT: raise ApiError(413, "the request is too large")
             raw = self.rfile.read(int(n))
-        try: b = json.loads(raw or b"{}")
+        return raw
+
+    def body(self):
+        try: b = json.loads(self.raw() or b"{}")
         except ValueError: raise ApiError(400, "the request is not valid JSON")
         if not isinstance(b, dict): raise ApiError(400, "the request must be a JSON object")
         return b
@@ -1994,6 +2057,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def post(self, path):
         if path in ("/v1/audio/transcriptions", "/v1/audio/speech", "/api/watch"): return self.sounds(path)
+        if path.startswith("/api/chats/"): return self.chat_files(path)
         b = self.body()
         if path == "/api/settings":
             if not {"auto_restart", "max_temp", "reserve_ram", "reserve_vram"} & b.keys(): raise ApiError(400, "nothing to set: auto_restart, max_temp, reserve_ram or reserve_vram")
@@ -2010,15 +2074,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"stopped": True})
         if path == "/api/memory/forget": return self.reply(200, {"forgotten": self.app.memory.forget() if self.app.memory else 0})
         if path == "/api/tools/call":
-            if not self.app.space: raise ApiError(404, "this server was started without --workspace")
+            space = self.app.folders.space
+            if not space: raise ApiError(404, "no workspace folder is open")
+            if b.get("folder") not in (None, str(space.root)): raise ApiError(409, f"The workspace is now {space.root.name}, so nothing was done. Send a message to go on there.", "workspace_changed")
             try:
                 a = b.get("arguments")
                 if isinstance(a, str): a = json.loads(a or "{}")
                 if not isinstance(a, dict): raise ValueError
-                if b.get("approved") is not True and (what := self.app.space.asks(b.get("name"), a)): return self.reply(200, {"ask": what})
-                return self.reply(200, {"ok": True, "output": self.app.space.call(b.get("name"), a, self.gone)})
+                if b.get("approved") is not True and (what := space.asks(b.get("name"), a)): return self.reply(200, {"ask": what})
+                return self.reply(200, {"ok": True, "output": space.call(b.get("name"), a, self.gone)})
             except workspace.ToolError as x: return self.reply(200, {"ok": False, "output": f"Error: {x}"})
             except ValueError: return self.reply(200, {"ok": False, "output": "Error: the arguments are not right for this tool"})
+        if path == "/api/workspace": return self.set_space(b)
         if path in ("/api/restart", "/api/shutdown"):
             self.app.exit(path[5:])
             return self.reply(200, {"state": path[5:]})
@@ -2391,7 +2458,7 @@ def main():
     o("--template", help="a chat template file (jinja), for models whose GGUF has none")
     o("--tokenizer", metavar="FILE", help="for a model file without a tokenizer (Qwen4 Compact): a GGUF of the same model, or its tokenizer.json")
     o("--image-tokens", type=int, default=1024, help="most tokens for one image, 16 to 4096; 1024 is about one megapixel (default 1024)")
-    o("--workspace", help="a project folder the chat page may work in: the model gets tools to read, change and search files and to run commands there")
+    o("--workspace", help="open this project folder at the start: the model on the chat page gets tools to read, change and search files and to run commands there. The page's Workspace button does the same without a restart")
     o("--skills", help="a folder of skills (name/SKILL.md), besides the ones in skills/ and in the workspace's .balrog/skills")
     o("--image-encoder", metavar="FILE", help="the model is MOSS-Image, which makes pictures: its prompt reader, Qwen3.5-9B in int8 (.safetensors)")
     o("--image-vae", metavar="FILE", help="with --image-encoder: FLUX.2's image decoder (.safetensors)")
@@ -2430,6 +2497,7 @@ def main():
     o("--temp", type=float, help="default temperature (default: the model's own)")
     o("--open-think", action="store_true", help="the model thinks, but its chat template does not begin the thinking (VibeThinker)")
     o("--igpu", action="store_true", help="the model runs on the graphics unit inside the processor, so it may stay loaded beside one on the graphics card")
+    o("--no-save-chats", action="store_true", help="leave the chats of the chat page in each browser. Otherwise they are saved in the folder chats of --keep-dir, one JSON file each, for all your browsers")
     o("--no-save-profile", action="store_true", help="do not keep which experts are used. Otherwise that is counted, and the next load places the experts by it")
     o("--allow-repeats", action="store_true", help="let a reply repeat itself without end. Otherwise thinking that goes in circles is closed, and an answer that does is ended")
     o("--no-think", action="store_true", help="do not think unless a request asks for it")

@@ -2,7 +2,7 @@
 import os, pathlib, subprocess, sys, tempfile, time
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-from workspace import ToolError, Workspace, split
+from workspace import Folders, ToolError, Workspace, split
 
 bad = 0
 
@@ -70,6 +70,27 @@ with tempfile.TemporaryDirectory(prefix="b4a-test-", ignore_cleanup_errors=True)
     check("skills", "fix-a-bug" in w.about()["system"] and "Reproduce" in use("skill", name="fix-a-bug") and fails(lambda: use("skill", name="fix-a-bug", file="../../README.md")) is None)
     for n, a in (("read_file", {}), ("nothing", {}), ("grep", {"pattern": "("})): check(f"wrong call: {n}", fails(lambda: w.call(n, a)) is None)
     for wide in (pathlib.Path.home(), pathlib.Path.home().parent, "C:/", "C:/Windows/System32"): check(f"too wide: {pathlib.Path(wide).name or wide}", fails(lambda: Workspace(wide, d)) is None)
+    other, file = d / "other", d / "keep" / "workspaces.json"
+    other.mkdir()
+    f = Folders(file, d / "undo")
+    check("no folder at first", f.space is None and f.known == [] and not file.exists())
+    check("a folder never chosen here is refused", fails(lambda: f.reopen(str(root))) is None and f.space is None)
+    f.open(str(root)); f.open(str(other))
+    check("folders are listed, the newest first", f.known == [str(other), str(root)] and f.space.root == other, f.known)
+    f.reopen(str(root))
+    check("switching back", f.space.root == root and f.known == [str(root), str(other)], f.known)
+    check("a wide folder changes nothing", fails(lambda: f.open("C:/")) is None and f.space.root == root and len(f.known) == 2)
+    g = Folders(file, d / "undo")
+    check("a restart keeps them", g.space.root == root and g.known == f.known)
+    g.close()
+    check("closed stays closed", Folders(file, d / "undo").space is None and len(Folders(file, d / "undo").known) == 2)
+    g.open(str(other)); other.rmdir()
+    check("a folder that is gone does not stop the start", Folders(file, d / "undo").space is None)
+    g.forget(str(other))
+    check("forgetting the open one closes it", g.space is None and g.known == [str(root)])
+    file.write_text("[1, {")
+    check("a damaged list does not stop the start", Folders(file, d / "undo").known == [])
+    check("--workspace goes first", Folders(file, d / "undo", None, str(root)).space.root == root)
     os.rmdir(root / "hole")
 print("all passed" if not bad else f"{bad} failed")
 sys.exit(bad > 0)

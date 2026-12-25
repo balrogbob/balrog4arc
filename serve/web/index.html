@@ -11,7 +11,7 @@
 <script src="/web/markdown.js" defer></script>
 <script src="/web/gallery.js" defer></script>
 <script src="/web/catalog.js" defer></script><script src="/web/edit.js" defer></script>
-<script src="/web/audio.js" defer></script>
+<script src="/web/audio.js" defer></script><script src="/web/chats.js" defer></script>
 <script src="/web/app.js" defer></script>
 </head>
 <body>
@@ -34,10 +34,11 @@
 <div class="notice" id="notice" role="alert" hidden></div>
 
 <main id="chat" role="tabpanel" aria-labelledby="tab-chat">
-  <aside class="side">
+  <aside class="side" id="side" aria-label="Chats">
+    <button class="btn wide narrow-only" id="side-close" type="button">Back to the chat</button>
     <button class="btn primary wide" id="new" type="button">New chat</button>
     <div id="chats" class="chats"></div>
-    <p class="muted small">Chats stay in this browser.</p>
+    <p class="muted small" id="chats-note">Chats stay in this browser.</p>
   </aside>
   <section class="talk">
     <div class="scroll" id="scroll"><div class="col" id="log"></div></div>
@@ -45,9 +46,11 @@
       <div id="files" class="files"></div>
       <textarea id="input" rows="1" placeholder="Message the model" aria-label="Message"></textarea>
       <div class="row">
+        <button class="btn narrow-only" id="side-btn" type="button" aria-controls="side" aria-expanded="false">Chats</button>
         <button class="btn" id="attach" type="button">Add files</button><input type="file" id="file" multiple hidden>
         <button class="btn" id="mic" type="button" hidden>Speak</button>
         <button class="btn" id="settings-btn" type="button" aria-expanded="false" aria-controls="settings">Settings</button>
+        <button class="btn" id="space-btn" type="button" aria-expanded="false" aria-controls="space" title="A folder on the computer in which the model may read, change and search files and run commands" hidden>Workspace</button>
         <label class="check"><input type="checkbox" id="think"> Think first</label>
         <label class="check" id="ws-box" hidden><input type="checkbox" id="ws"> <span id="ws-name">Work in folder</span></label>
         <label class="check" id="draw-box" title="The model may make pictures with the image model and show them in its replies. It uses the model, VAE, speed and LoRAs chosen on the Pictures tab." hidden><input type="checkbox" id="draw"> Make pictures</label>
@@ -56,6 +59,11 @@
         <span class="muted small" id="meter"></span>
         <button class="btn primary" id="send" type="submit">Send</button>
       </div>
+      <section class="settings spaces" id="space" aria-label="Workspace" hidden>
+        <p class="muted small" id="space-about"></p>
+        <div id="space-list"></div>
+        <div class="row"><button class="btn primary" id="space-choose" type="button">Choose a folder…</button><button class="btn" id="space-close" type="button">Close the workspace</button><span class="muted small" id="space-note" role="status"></span></div>
+      </section>
       <div class="settings" id="settings" hidden>
         <label>System prompt<textarea id="s-system" rows="3" placeholder="None"></textarea></label>
         <div class="row">

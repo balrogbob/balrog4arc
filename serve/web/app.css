@@ -33,6 +33,7 @@ button, input, textarea { font: inherit; color: inherit; }
 
 #chat { flex: 1; min-height: 0; display: flex; }
 .side { width: 240px; flex: none; display: flex; flex-direction: column; gap: var(--st-s-3); padding: var(--st-s-4); border-right: 1px solid var(--st-line); background: var(--st-surface); }
+.btn.narrow-only { display: none; }
 .chats { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 2px; }
 .chat-row { display: flex; border-radius: var(--st-r-sm); }
 .chat-row:hover { background: var(--st-surface-2); }
@@ -62,6 +63,12 @@ details.thought div { white-space: pre-wrap; padding: 8px 0 0 16px; max-height: 
 textarea, input[type="number"], input[type="password"], input[type="text"] { width: 100%; background: var(--st-surface); border: 1px solid var(--st-line); border-radius: var(--st-r-sm); padding: 8px 10px; resize: none; }
 #input { border-radius: var(--st-r-md); padding: 12px 14px; max-height: 40vh; }
 .check { display: inline-flex; align-items: center; gap: 6px; font-size: var(--st-fs-md); padding: 0 6px; }
+#space-list { display: flex; flex-direction: column; gap: 6px; max-height: 30vh; overflow: auto; }
+#space-list:empty { display: none; }
+#space-list .row { flex-wrap: nowrap; }
+#space-list .pick { flex: 1; min-width: 0; text-align: left; overflow-wrap: anywhere; }
+#space-list .pick[aria-pressed="true"] { border-color: var(--st-accent); background: var(--st-accent-tint); }
+#space-list .pick span { display: block; }
 .files { display: flex; gap: 6px; flex-wrap: wrap; }
 .files:empty { display: none; }
 .files img { height: 20px; vertical-align: middle; margin-right: 6px; border-radius: 3px; }
@@ -122,6 +129,10 @@ dt { color: var(--st-ink-muted); } dd { margin: 0; overflow-wrap: anywhere; }
 .card > h2 + p { margin-top: 6px; }
 @media (max-width: 720px) {
   .side { display: none; }
+  .side.open { display: flex; position: absolute; inset: 0; z-index: 5; width: auto; border: 0; }
+  #chat { position: relative; }
+  .btn.narrow-only { display: inline-block; }
+  .chat-row .del { opacity: 1; }
   .charts { grid-template-columns: 1fr; }
   .brand { display: none; }
   .top { padding: 10px var(--st-s-3); gap: var(--st-s-2); }

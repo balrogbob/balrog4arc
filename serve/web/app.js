@@ -50,22 +50,27 @@ $("settings-btn").onclick = () => { const s = $("settings"); s.hidden = !s.hidde
 
 // ---------------------------------------------------------------- chats
 let chats = store.get("chats", []), chat = null, busy = null, files = [];
-function save() { if (!store.set("chats", chats)) notice("This browser's storage is full, so new messages are not being saved. Delete some chats to make room."); }
-function open(c) { if (busy) busy.abort(); chat = c; draw(); list(); if (c.msgs.at(-1)?.rid) setTimeout(() => { if (chat === c && !busy && c.msgs.at(-1)?.rid) reply(c.msgs.at(-1)); }); }  // a reply that this page lost sight of goes on
+const save = () => Keep.save();  // finds by itself what changed (chats.js)
+function open(c) { if (busy) busy.abort(); chat = c; draw(); list(); setTimeout(() => { if (chat === c) Keep.open(c); }); }  // fetches its messages if need be; a reply that this page lost sight of goes on
 function fresh() { open({ id: Date.now().toString(36), title: "New chat", msgs: [] }); $("input").focus(); }
 function list() {
+  Keep.sort();
   $("chats").replaceChildren(...chats.map(c => {
     const row = el("div", "chat-row"), name = el("button", "name", c.title), del = el("button", "del", "Delete");
     row.setAttribute("aria-current", c === chat); name.onclick = () => c !== chat && open(c); name.title = c.title; del.setAttribute("aria-label", "Delete " + c.title);
-    del.onclick = () => { if (!confirm("Delete “" + c.title + "”? This cannot be undone.")) return; chats = chats.filter(x => x !== c); save(); if (c === chat) fresh(); else list(); };
+    del.onclick = () => { if (confirm("Delete “" + c.title + "”" + (Keep.shared() ? " in all your browsers" : "") + "? This cannot be undone.")) Keep.remove(c); };
     row.append(name, del); return row;
   }));
 }
-$("new").onclick = fresh;
+function side(on) { $("side").classList.toggle("open", on); $("side-btn").setAttribute("aria-expanded", on); }  // on a phone the list lies over the chat
+$("new").onclick = () => { side(false); fresh(); };
+$("side-btn").onclick = () => side(true); $("side-close").onclick = () => side(false);
+$("chats").addEventListener("click", e => { if (e.target.closest(".name")) side(false); });
 
 function draw() {
   const log = $("log"); log.replaceChildren();
-  if (!chat.msgs.length) { const e = el("div", "empty"); e.append(el("h1", "", "What can I help with?"), el("p", "muted", !state ? "" : state.relay ? "The model runs on one of the computers behind this address." : "The model runs on this computer. Nothing you type leaves it.")); log.append(e); }
+  if (chat.stub) log.append(el("p", "empty muted", "Opening the chat…"));
+  else if (!chat.msgs.length) { const e = el("div", "empty"); e.append(el("h1", "", "What can I help with?"), el("p", "muted", !state ? "" : state.relay ? "The model runs on one of the computers behind this address." : "The model runs on this computer. Nothing you type leaves it.")); log.append(e); }
   for (const m of chat.msgs) if (m.role !== "tool") log.append(message(m));
   $("scroll").scrollTop = $("scroll").scrollHeight; meter();
 }
@@ -90,7 +95,8 @@ function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a
     if (m.stats) foot.append(el("span", "", m.stats));
     if (m.content && state?.omni) { const s = el("button", "", "Read aloud"); s.type = "button"; s.onclick = () => aloud(s, m.content); foot.append(s); }
     if (m.content) { const c = el("button", "", "Copy"); c.type = "button"; c.onclick = () => copy(c, m.content); foot.append(c); }
-    if (chat && m === chat.msgs[chat.msgs.length - 1]) { const r = el("button", "", "Try again"); r.type = "button"; r.onclick = () => { if (busy) return; while (chat.msgs.length && chat.msgs[chat.msgs.length - 1].role !== "user") chat.msgs.pop(); draw(); reply(); }; foot.append(r); }
+    if (Keep.elsewhere(m)) { const t = el("button", "", "Continue here"); t.type = "button"; t.onclick = () => { if (!busy) Keep.take(m); }; foot.append(el("span", "", "Another page is taking in this reply. It appears here when it is finished."), t); }
+    else if (chat && m === chat.msgs[chat.msgs.length - 1]) { const r = el("button", "", "Try again"); r.type = "button"; r.onclick = () => { if (busy) return; while (chat.msgs.length && chat.msgs[chat.msgs.length - 1].role !== "user") chat.msgs.pop(); draw(); reply(); }; foot.append(r); }
   }
   box.append(foot);
 }
@@ -107,13 +113,34 @@ function callBox(k, m) {
   return box;
 }
 let space = null;
-async function tools() { try { space = await api("/api/tools"); } catch { space = null; } const on = !!space?.folder; $("ws-box").hidden = $("free-box").hidden = !on; if (on) { $("ws-name").textContent = "Work in " + space.folder.split(/[\\/]/).pop(); $("ws-box").title = space.folder; } }
+async function tools() { try { showSpace(await api("/api/tools")); } catch { showSpace(null); } }
+const folderName = f => f.split(/[\\/]/).filter(Boolean).pop() || f;
+function showSpace(v) {
+  space = v; $("space-note").textContent = ""; const on = !!v?.folder; $("ws-box").hidden = $("free-box").hidden = !on; if (on) { $("ws-name").textContent = "Work in " + folderName(v.folder); $("ws-box").title = v.folder; }
+  $("space-btn").hidden = !v || !(v.may || on); if ($("space-btn").hidden) openSpace(false);
+  $("space-about").textContent = !v ? "" : (on ? "The model can work in the marked folder while “Work in " + folderName(v.folder) + "” is ticked. " : "Choose a folder, and the model gets tools to read, change and search its files and to run commands there. ") + (v.here ? "" : v.may ? "New folders can only be chosen in a browser on the computer itself, at localhost. Here you can switch between those." : "The folder can only be changed in a browser on the computer itself, at localhost.");
+  $("space-choose").hidden = !v?.here; $("space-close").hidden = !on || !v.may;
+  $("space-list").replaceChildren(...(v?.may ? v.folders : on ? [v.folder] : []).map(f => {
+    const row = el("div", "row"), b = el("button", "btn pick"); b.type = "button"; b.append(el("b", "", folderName(f)), el("span", "muted small", f)); b.setAttribute("aria-pressed", f === v.folder); b.disabled = !v.may; b.onclick = () => f === space.folder || changeSpace({ do: "open", folder: f }); row.append(b);
+    if (v.here) { const x = el("button", "btn small", "Forget"); x.type = "button"; x.title = "Takes the folder off this list. The folder itself stays as it is."; x.setAttribute("aria-label", "Forget " + f); x.onclick = () => changeSpace({ do: "forget", folder: f }); row.append(x); } return row;
+  }));
+}
+function openSpace(on) { $("space").hidden = !on; $("space-btn").setAttribute("aria-expanded", on); }
+async function changeSpace(what) {
+  const note = $("space-note"), all = on => document.querySelectorAll("#space button").forEach(b => { b.disabled = !on; }), was = space?.folder;
+  if (busy) { note.textContent = "Wait until the reply is finished, or stop it."; return; }
+  all(false); note.textContent = what.do === "choose" ? "Choose in the window that has opened. It may be behind the browser." : ""; let said = "";
+  try { const v = await api("/api/workspace", what); if (v.folder && v.folder !== was) { settings.ws = $("ws").checked = true; store.set("settings", settings); said = "The model can now work in " + folderName(v.folder) + "."; } space = v; } catch (e) { said = e.message[0].toUpperCase() + e.message.slice(1) + "."; }
+  all(true); showSpace(space); note.textContent = said;
+}
+$("space-btn").onclick = () => { openSpace($("space").hidden); $("space-note").textContent = ""; if (!$("space").hidden && !busy) tools(); };
+$("space-choose").onclick = () => changeSpace({ do: "choose" }); $("space-close").onclick = () => changeSpace({ do: "close" });
 $("ws").checked = !!settings.ws; $("ws").onchange = () => { settings.ws = $("ws").checked; store.set("settings", settings); };
 // "Run without asking" is deliberately not remembered: it holds until the page is closed.
 async function useTool(c, m, k, stop) {
   if (PAINTS.includes(k.name)) return draw1(c, m, k, stop);
   if (k.name === "make_song") return Sounds.sing(c, m, k, stop);
-  const call = approved => api("/api/tools/call", { name: k.name, arguments: k.args, approved }, stop.signal), redraw = () => { if (c === chat) fill(m); };
+  const folder = space?.folder, call = approved => api("/api/tools/call", { name: k.name, arguments: k.args, approved, folder }, stop.signal), redraw = () => { if (c === chat) fill(m); };
   let r = await call($("free").checked);
   if (r.ask) {
     const yes = await new Promise((ok, no) => { k.asks = r.ask; k.decide = ok; redraw(); $("scroll").scrollTop = $("scroll").scrollHeight; stop.signal.addEventListener("abort", () => no(new DOMException("", "AbortError")), { once: true }); }).finally(() => { delete k.decide; delete k.asks; });
@@ -127,16 +154,16 @@ function meter() { const u = [...chat.msgs].reverse().find(m => m.used); $("mete
 
 // ---------------------------------------------------------------- pictures in a chat
 // The model asks for a picture, looks at it, and shows it by writing ![what it shows](picture:1) where it belongs. The pictures are kept in this browser's
-// database, because the store for the chats is too small for them; a chat holds only their numbers.
+// database, because the store for the chats is too small for them; a chat holds only their numbers. The server keeps them too, if it keeps the chats.
 const Art = {
   known: new Map(), base: null,
   open() { return this.base ||= new Promise(ok => { try { const r = indexedDB.open("b4a", 1); r.onupgradeneeded = () => r.result.createObjectStore("pictures"); r.onsuccess = () => ok(r.result); r.onerror = r.onblocked = () => ok(null); } catch { ok(null); } }); },
   async use(way, f) { const d = await this.open(); if (!d) return; return new Promise(ok => { try { const t = d.transaction("pictures", way), r = f(t.objectStore("pictures")); t.oncomplete = () => ok(r.result); t.onerror = t.onabort = () => ok(); } catch { ok(); } }); },
   async put(id, v) { this.known.set(id, { ...v, src: URL.createObjectURL(v.png) }); await this.use("readwrite", s => s.put(v, id)); },  // png: the picture. seen: the smaller copy the model looks at, always the same bytes
-  async get(id) { if (!this.known.has(id)) { const v = await this.use("readonly", s => s.get(id)); if (!v) return null; if (!this.known.has(id)) this.known.set(id, { ...v, src: URL.createObjectURL(v.png) }); } return this.known.get(id); },
+  async get(id) { if (!this.known.has(id)) { const v = await this.use("readonly", s => s.get(id)) || await Keep.media(id); if (!v) return null; if (!this.known.has(id)) this.known.set(id, { ...v, src: URL.createObjectURL(v.png) }); } return this.known.get(id); },
   async views(c) { const out = new Map(); if (sees()) for (const x of c.msgs) if (x.picture) { const v = await this.get(x.picture); if (v?.seen) out.set(x.picture, v.seen); } return out; },
   async clean() {  // what no chat has any more. A day is left to other open pages, which may not have saved theirs yet
-    const used = new Set(chats.flatMap(c => c.msgs.map(m => m.picture || m.song))), all = await this.use("readonly", s => s.getAllKeys()) || [], old = all.filter(id => !used.has(id) && parseInt(id.split("-")[0], 36) < Date.now() - 864e5); if (old.length) await this.use("readwrite", s => { let r; for (const id of old) r = s.delete(id); return r; });
+    const used = Keep.used(); if (!used) return; const all = await this.use("readonly", s => s.getAllKeys()) || [], old = all.filter(id => !used.has(id) && parseInt(id.split("-")[0], 36) < Date.now() - 864e5); if (old.length) await this.use("readwrite", s => { let r; for (const id of old) r = s.delete(id); return r; });
   },
 };
 const SHAPES = { square: 1, landscape: 4 / 3, portrait: 3 / 4, wide: 16 / 9, tall: 9 / 16 };
@@ -298,10 +325,11 @@ input.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing)
 $("composer").onsubmit = e => {
   e.preventDefault(); if (busy) { busy.abort(); return; }
   if (files.some(f => f.pending)) { notice("Wait until the attached files are read."); return; }
-  const text = input.value.trim(); if (!text && !files.length) return;
+  const text = input.value.trim(); if (!text && !files.length || chat.stub) return;
+  if (Keep.elsewhere(chat.msgs.at(-1))) { notice("Another page is still taking in the last reply. Wait until it is finished, or press Continue here."); return; }
   const images = files.flatMap(f => f.image ? [f.image] : f.images || []), content = [...files.filter(f => !f.image).map(f => f.media || "File: " + f.name + "\n" + fenceFor(f.text) + "\n" + f.text + "\n" + fenceFor(f.text)), text].filter(Boolean).join("\n\n");
   if (!chats.includes(chat)) { chat.title = (text || files[0].name).slice(0, 60); chats.unshift(chat); }
-  files = []; showFiles(); input.value = ""; grow(); notice(""); chat.msgs.push({ role: "user", content, ...(images.length ? { images } : {}) }); draw(); list(); reply();
+  chat.at = Date.now(); files = []; showFiles(); input.value = ""; grow(); notice(""); chat.msgs.push({ role: "user", content, ...(images.length ? { images } : {}) }); draw(); list(); reply();
 };
 
 async function reply(back) {
@@ -315,7 +343,7 @@ async function reply(back) {
         await useTool(c, m, k, stop);
       }
     }
-  } catch (e) { if (e.name !== "AbortError") notice(e.message); }
+  } catch (e) { if (e.name !== "AbortError") { notice(e.message); if (settings.ws) tools(); } }
   finally {  // every call needs an answer, or the next message would not make sense to the model
     for (const m of c.msgs) for (const k of m.calls || []) if (k.output === undefined) { k.output = "Stopped by the user."; k.state = "failed"; c.msgs.splice(c.msgs.indexOf(m) + 1 + m.calls.indexOf(k), 0, { role: "tool", id: k.id, content: k.output }); if (c === chat && m.box) fill(m); }
     busy = null; $("send").textContent = "Send"; if (chats.includes(c)) save(); if (c === chat) for (const m of c.msgs) if (m.box && m.calls?.some(k => k.picture)) fill(m);
@@ -346,7 +374,7 @@ async function turn(c, stop, back) {  // back: a message whose reply went on wit
           for (let k; (k = buf.indexOf("\n\n")) >= 0; buf = buf.slice(k + 2)) {
             let line = buf.slice(0, k); const id = /^id: (\d+)\n/.exec(line); if (id) { at = Number(id[1]); line = line.slice(id[0].length); }
             if (!line.startsWith("data: ")) continue; if (line === "data: [DONE]") { done = true; break; }
-            const v = JSON.parse(line.slice(6)); if (v.resumable) { m.rid = v.id; if (chats.includes(c)) save(); }
+            const v = JSON.parse(line.slice(6)); if (v.resumable) { m.rid = v.id; m.by = Keep.me(); if (chats.includes(c)) save(); }
             dirty = true; if (v.error) throw new Error(v.error.message);
             if (v.prompt_progress) { const p = v.prompt_progress; m.note = "Reading, " + num(p.processed) + " of " + num(p.total) + " tokens"; }
             if (v.usage) m.used = v.usage.total_tokens;
@@ -369,7 +397,7 @@ async function turn(c, stop, back) {  // back: a message whose reply went on wit
     if (e.name === "AbortError" && m.rid) api("/api/replies/" + m.rid + "/stop", {}).catch(() => {});
     if (e.name === "AbortError") m.stats = "Stopped after " + secs((performance.now() - began) / 1000); else m.error = e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message;
   }
-  clearInterval(timer); delete m.note; delete m.rid; if (!m.think) delete m.think;
+  clearInterval(timer); delete m.note; delete m.rid; delete m.by; if (!m.think) delete m.think;
   if (chats.includes(c)) { save(); } if (c === chat) { const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m); if (end) scroll.scrollTop = scroll.scrollHeight; meter(); }
   return m;
 }
@@ -657,7 +685,7 @@ let pollTimer = 0, polling = false;
 async function poll() {
   if (polling) return; polling = true; clearTimeout(pollTimer);
   try {
-    const s = await api("/api/state?since=" + (last ? last.toFixed(2) : 0)); if (state && s.now < last) samples = []; const met = !state; state = s; if (met && chat && !chat.msgs.length) draw(); samples.push(...s.samples); if (samples.length > 900) samples = samples.slice(-900); if (samples.length) last = samples[samples.length - 1].t;
+    const s = await api("/api/state?since=" + (last ? last.toFixed(2) : 0)); if (state && s.now < last) samples = []; const met = !state; state = s; Keep.tick(s); if (met && chat && !chat.msgs.length) draw(); samples.push(...s.samples); if (samples.length > 900) samples = samples.slice(-900); if (samples.length) last = samples[samples.length - 1].t;
     if (pageError.startsWith("Cannot reach") || pageError.startsWith("This server needs")) pageError = "";
     const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints); $("draw-box").hidden = s.relay || !s.models?.some(m => m.makes ?? m.paints); $("sing-box").hidden = s.relay || !s.models?.some(m => m.composes); $("tab-studio").hidden = $("tab-sound").hidden = !!s.relay; $("tab-audio").hidden = s.relay || !(s.omni || s.models?.some(m => m.composes));
     $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && r.path.startsWith("/v1/images/") ? (r.path.endsWith("upscale") ? "Enlarging a picture" : "Making a picture") : r && r.path === "/v1/audio/music" ? "Making a song" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) + " tok/s" : r.state === "remembering" ? "Taking notes" : "Writing, " + one(now.write) + " tok/s") : "Ready";

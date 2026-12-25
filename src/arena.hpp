@@ -55,7 +55,10 @@ public:
         arenas_.push_back({std::max(bytes, std::min(kArena, left)), bytes, nullptr}); return Slot{int(arenas_.size()) - 1, 0};
     }
     Slot plan(uint64_t bytes, const std::string& what) {
-        auto s = try_plan(bytes); if (!s) throw FitError(what + " (" + fmt_gib(bytes) + ") does not fit in the " + fmt_gib(budget_) + " VRAM budget, in pieces of at most " + fmt_gib(max_) + "; " + fmt_gib(planned()) + " is already planned");
+        auto s = try_plan(bytes);
+        // Nothing is allocated yet, so the unused ends of the blocks can still be given to what has to fit.
+        if (!s && planned() + bytes <= budget_) { for (auto& a : arenas_) a.cap = a.used; s = try_plan(bytes); }
+        if (!s) throw FitError(what + " (" + fmt_gib(bytes) + ") does not fit in the " + fmt_gib(budget_) + " VRAM budget, in pieces of at most " + fmt_gib(max_) + "; " + fmt_gib(planned()) + " is already planned");
         return *s;
     }
     // To try a plan and take it back.
