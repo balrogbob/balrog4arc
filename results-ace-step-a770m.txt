@@ -32,6 +32,17 @@ AGAINST 32-BIT REFERENCES ON THE CPU (tests/ace_reference.py, src/test_ace.cpp);
     step is checked, a step that breaks is repeated up to twice, and the program's log says what broke.
   From a chat: Qwen3.6-35B-A3B wrote description and lyrics itself, and a song of 2:10 was there 56 s after its call: 32 s for the swap, 22 s for the song.
 
+THE FULL MODEL (acestep-v15-base, 50 steps of two passes, guidance 7, shift 3), 2026-12-25
+  Against the authors' own code in 32 bits on the CPU (tests/ace_reference.py full), a song of 10 s; rms error on the Arc / the Iris Xe / the processor
+    Condition                                         0.03 % / 0.05 % / 0.00 %
+    Step 1, with the condition / without              0.05, 0.05 % / 0.07, 0.06 % / 0.00, 0.00 %
+    Step 31, with the condition / without             0.20, 1.12 % / 0.15, 0.66 % / 0.00, 0.00 %
+    Rows of the finished song                         1.11 % / 1.11 % / 0.00 %
+  All steps for 10 s of music: 5.1 s on the Arc, 27.9 s on the Iris Xe. 60 s of music on the Iris Xe, without the planner: 153 s, 143 s of them for the steps.
+A CRASH, found by a user and fixed: a song of 170 s with lyrics ended in the graphics driver (0xC0000005) right after the plan, each time, on the Arc and the Iris Xe.
+  The sketch needed more room than the plan, and the planner gave the old memory back while its last step was still at work. Now it waits first; the same request
+  then gave the whole song on both.
+
 ON THE IRIS XE IN THE PROCESSOR: i7-12700H, 96 units, no XMX (music_xe --device xe; build_xe.bat music), 2026-12-25
   Loading 31 s, 8.9 GiB of system RAM. The first run after a build is slower: the driver compiles the kernels and keeps them.
   length    planner   planning   prompt   all steps   decoding   together

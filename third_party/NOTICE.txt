@@ -124,7 +124,8 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       License: LICENSE-moss-anypaint.txt.
   ACE-Step 1.5, MIT (code and models)    https://github.com/ace-step/ACE-Step-1.5
       Copyright (c) 2026 ACEStep
-      The forward pass (host_ace.hpp, engine_ace.hpp, engine_ace_cpu.hpp, kernels_ace.hpp, planner_ace.hpp) follows modeling_acestep_v15_turbo.py; the prompts,
+      The forward pass (host_ace.hpp, engine_ace.hpp, engine_ace_cpu.hpp, kernels_ace.hpp, planner_ace.hpp) follows modeling_acestep_v15_turbo.py, the full model's
+      steps and guidance (host_ace.hpp, pipeline_ace.hpp) modeling_acestep_v15_base.py and apg_guidance.py; the prompts,
       the planner's rules and the sampler's times (pipeline_ace.hpp) follow llm_inference.py, constrained_logits_processor.py and handler.py. Written anew.
       What the chat model is told about writing for it (serve/web/audio.js) follows ACE-Step's guide for making music, in our own words.
       Its planner and its text reader (Qwen3-Embedding-0.6B) are Qwen3 language models by Alibaba's Qwen team.
