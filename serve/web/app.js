@@ -41,7 +41,7 @@ $("settings-btn").onclick = () => { const s = $("settings"); s.hidden = !s.hidde
 // ---------------------------------------------------------------- chats
 let chats = store.get("chats", []), chat = null, busy = null, files = [];
 function save() { if (!store.set("chats", chats)) notice("This browser's storage is full, so new messages are not being saved. Delete some chats to make room."); }
-function open(c) { if (busy) busy.abort(); chat = c; draw(); list(); }
+function open(c) { if (busy) busy.abort(); chat = c; draw(); list(); if (c.msgs.at(-1)?.rid) setTimeout(() => { if (chat === c && !busy && c.msgs.at(-1)?.rid) reply(c.msgs.at(-1)); }); }  // a reply that this page lost sight of goes on
 function fresh() { open({ id: Date.now().toString(36), title: "New chat", msgs: [] }); $("input").focus(); }
 function list() {
   $("chats").replaceChildren(...chats.map(c => {
@@ -191,11 +191,11 @@ $("composer").onsubmit = e => {
   files = []; showFiles(); input.value = ""; grow(); notice(""); chat.msgs.push({ role: "user", content, ...(images.length ? { images } : {}) }); draw(); list(); reply();
 };
 
-async function reply() {
+async function reply(back) {
   const c = chat, stop = busy = new AbortController(); $("send").textContent = "Stop"; let last = "", same = 0;
   try {
     for (let i = 0; i < 100; i++) {
-      const m = await turn(c, stop); if (!m.calls) break;
+      const m = await turn(c, stop, i ? null : back); if (!m.calls) break;
       for (const k of m.calls) {
         const now = k.name + JSON.stringify(k.args); same = now === last ? same + 1 : 0; last = now;
         if (same >= 4) { m.error = "Stopped: the model keeps making the same call."; if (c === chat) fill(m); return; }
@@ -209,38 +209,54 @@ async function reply() {
   }
 }
 // One reply of the model. It ends with text, or with calls of tools.
-async function turn(c, stop) {
-  const m = { role: "assistant", content: "", think: "" }, began = performance.now(), work = settings.ws && space?.folder, system = [settings.system.trim(), work ? space.system : ""].filter(Boolean).join("\n\n"); let dirty = true, timer = 0;
+async function turn(c, stop, back) {  // back: a message whose reply went on without this page
+  const m = back || { role: "assistant", content: "", think: "" }, began = performance.now(), work = settings.ws && space?.folder, system = [settings.system.trim(), work ? space.system : ""].filter(Boolean).join("\n\n"); let dirty = true, timer = 0;
   const messages = [...(system ? [{ role: "system", content: system }] : []), ...c.msgs.filter(x => !x.error || x.content || x.calls).map(x => x.role === "tool" ? { role: "tool", tool_call_id: x.id, content: x.content } : ({ role: x.role, ...(x.calls ? { reasoning_content: x.think || "", tool_calls: x.calls.map(k => ({ id: k.id, type: "function", function: { name: k.name, arguments: JSON.stringify(k.args) } })) } : {}), content: x.images ? [...x.images.map(url => ({ type: "image_url", image_url: { url } })), ...(x.content ? [{ type: "text", text: x.content }] : [])] : x.content }))];
-  const body = { model: wanted(), messages, stream: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think } };
+  const body = { model: wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think } };
   if (settings.temp !== "") body.temperature = Number(settings.temp); if (settings.max !== "") body.max_tokens = Number(settings.max);
   if (work) body.tools = space.tools;
-  c.msgs.push(m); if (c === chat) $("log").append(message(m)); m.note = "Waiting…";
+  if (back) { m.content = m.think = ""; delete m.error; delete m.calls; } else { c.msgs.push(m); if (c === chat) $("log").append(message(m)); } m.note = "Waiting…";
   const scroll = $("scroll"), show = () => { if (!dirty) return; dirty = false; const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m, true); if (end) scroll.scrollTop = scroll.scrollHeight; };
   timer = setInterval(show, 100); show(); scroll.scrollTop = scroll.scrollHeight;
   try {
-    const r = await fetch("/v1/chat/completions", { method: "POST", headers: headers(), body: JSON.stringify(body), signal: stop.signal });
-    if (!r.ok) { const v = await r.json().catch(() => ({})); throw new Error(r.status === 401 ? "This server needs an API key. Enter it under Settings." : v.error?.message || "HTTP " + r.status); }
-    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader(); let buf = "", done = false;
+    let done = false, at = -1, lost = 0;
     while (!done) {
-      const x = await reader.read(); if (x.done) break; buf += x.value;
-      for (let k; (k = buf.indexOf("\n\n")) >= 0; buf = buf.slice(k + 2)) {
-        const line = buf.slice(0, k); if (!line.startsWith("data: ")) continue; if (line === "data: [DONE]") { done = true; break; }
-        const v = JSON.parse(line.slice(6)); dirty = true; if (v.error) throw new Error(v.error.message);
-        if (v.prompt_progress) { const p = v.prompt_progress; m.note = "Reading, " + num(p.processed) + " of " + num(p.total) + " tokens"; }
-        if (v.usage) m.used = v.usage.total_tokens;
-        if (v.relay_notice) { m.note = v.relay_notice; continue; } const ch = v.choices?.[0]; if (!ch) continue; const d = ch.delta;
-        for (const t of d.tool_calls || []) { let args = {}; try { args = JSON.parse(t.function.arguments || "{}"); } catch { args = { arguments: t.function.arguments }; } (m.calls ||= []).push({ id: t.id, name: t.function.name, args }); m.note = "Using tools…"; }
-        if (d.reasoning_content || d.content) { m.think += d.reasoning_content || ""; m.content += d.content || ""; m.note = "Writing…"; }
-        if (v.timings) { const t = v.timings; m.stats = num(t.predicted_n) + " tokens" + (t.predicted_per_second ? " at " + one(t.predicted_per_second) + " tok/s" : "") + ", first token after " + secs(t.first_token_ms / 1000); if (ch.finish_reason === "length") m.stats += ", cut at the length limit"; }
-      }
+      // A phone that slept can hold a dead connection without an error: after a while without a byte, take a new one.
+      const link = new AbortController(), end1 = () => link.abort(); let heard = Date.now(); stop.signal.addEventListener("abort", end1, { once: true }); if (stop.signal.aborted) end1();
+      const quiet = most => { if (m.rid && Date.now() - heard > most) end1(); }, seen1 = () => { if (!document.hidden) quiet(8000); }, watch = setInterval(quiet, 2000, m.rid ? 12000 : 30000)  /* a reply taken up again gives a sign every 5 seconds */; document.addEventListener("visibilitychange", seen1);
+      try {
+        const r = await (m.rid ? fetch("/api/replies/" + m.rid + "?from=" + (at + 1), { headers: headers(), cache: "no-store", signal: link.signal }) : fetch("/v1/chat/completions", { method: "POST", headers: headers(), body: JSON.stringify(body), signal: link.signal }));
+        if (!r.ok) { const v = await r.json().catch(() => ({})); throw new Error(r.status === 401 ? "This server needs an API key. Enter it under Settings." : r.status === 404 && m.rid ? "The connection was lost, and the server no longer has this reply." : v.error?.message || "HTTP " + r.status); }
+        const reader = r.body.pipeThrough(new TextDecoderStream()).getReader(); let buf = "";
+        while (!done) {
+          const x = await reader.read(); if (x.done) break; buf += x.value; lost = 0; heard = Date.now();
+          for (let k; (k = buf.indexOf("\n\n")) >= 0; buf = buf.slice(k + 2)) {
+            let line = buf.slice(0, k); const id = /^id: (\d+)\n/.exec(line); if (id) { at = Number(id[1]); line = line.slice(id[0].length); }
+            if (!line.startsWith("data: ")) continue; if (line === "data: [DONE]") { done = true; break; }
+            const v = JSON.parse(line.slice(6)); if (v.resumable) { m.rid = v.id; if (chats.includes(c)) save(); }
+            dirty = true; if (v.error) throw new Error(v.error.message);
+            if (v.prompt_progress) { const p = v.prompt_progress; m.note = "Reading, " + num(p.processed) + " of " + num(p.total) + " tokens"; }
+            if (v.usage) m.used = v.usage.total_tokens;
+            if (v.relay_notice) { m.note = v.relay_notice; continue; } const ch = v.choices?.[0]; if (!ch) continue; const d = ch.delta;
+            for (const t of d.tool_calls || []) { let args = {}; try { args = JSON.parse(t.function.arguments || "{}"); } catch { args = { arguments: t.function.arguments }; } (m.calls ||= []).push({ id: t.id, name: t.function.name, args }); m.note = "Using tools…"; }
+            if (d.reasoning_content || d.content) { m.think += d.reasoning_content || ""; m.content += d.content || ""; m.note = "Writing…"; }
+            if (v.timings) { const t = v.timings; m.stats = num(t.predicted_n) + " tokens" + (t.predicted_per_second ? " at " + one(t.predicted_per_second) + " tok/s" : "") + ", first token after " + secs(t.first_token_ms / 1000) + (t.memory ? ", " + t.memory.recalled + (t.memory.recalled === 1 ? " piece" : " pieces") + " from memory" : ""); if (ch.finish_reason === "length") m.stats += ", cut at the length limit"; }
+          }
+        }
+        if (done || !m.rid) break;
+      } catch (e) { if (!m.rid || stop.signal.aborted || !(e instanceof TypeError || e.name === "NetworkError" || e.name === "AbortError")) throw e; }
+      finally { clearInterval(watch); document.removeEventListener("visibilitychange", seen1); stop.signal.removeEventListener("abort", end1); }
+      if ((lost ||= Date.now()) < Date.now() - 900000) break;  // 15 minutes without the server
+      m.note = "The connection was lost. The reply goes on; trying to get back to it…"; dirty = true;
+      await new Promise((ok, no) => { const t = setTimeout(ok, 2000); stop.signal.addEventListener("abort", () => { clearTimeout(t); no(new DOMException("", "AbortError")); }, { once: true }); });
     }
     if (!done) throw new Error("The connection to the server was lost.");
   } catch (e) {
     delete m.calls;
+    if (e.name === "AbortError" && m.rid) api("/api/replies/" + m.rid + "/stop", {}).catch(() => {});
     if (e.name === "AbortError") m.stats = "Stopped after " + secs((performance.now() - began) / 1000); else m.error = e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message;
   }
-  clearInterval(timer); delete m.note; if (!m.think) delete m.think;
+  clearInterval(timer); delete m.note; delete m.rid; if (!m.think) delete m.think;
   if (chats.includes(c)) { save(); } if (c === chat) { const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m); if (end) scroll.scrollTop = scroll.scrollHeight; meter(); }
   return m;
 }
@@ -284,12 +300,12 @@ function machines() {
 }
 
 function monitor() {
-  const s = state, st = s.status, r = s.requests.find(q => q.state === "reading" || q.state === "writing"), cur = s.samples.length ? s.samples[s.samples.length - 1] : samples[samples.length - 1] || {};
+  const s = state, st = s.status, r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)), cur = s.samples.length ? s.samples[s.samples.length - 1] : samples[samples.length - 1] || {};
   $("m-model").textContent = s.model; $("m-sub").textContent = [num(s.context) + " tokens of context", s.kv + " cache", s.draft ? "drafting " + s.draft + (s.draft > 1 ? " tokens" : " token") : "no drafting"].join(", ");
   const pick = s.models.find(m => m.id === wanted()) || s; $("load").hidden = ["ready", "loading", "unloading"].includes(pick.state); $("load").textContent = s.models.length > 1 ? "Load " + wanted() : "Load model"; $("unload").hidden = !$("load").hidden && s.state !== "ready"; $("unload").disabled = s.state !== "ready";
-  $("t-now").textContent = s.state === "loading" ? "Loading" : s.state === "unloading" ? "Unloading" : s.state !== "ready" ? (s.state === "failed" ? "Stopped by an error" : "Not loaded") : r ? (r.state === "reading" ? "Reading" : "Writing") : "Idle";
+  $("t-now").textContent = s.state === "loading" ? "Loading" : s.state === "unloading" ? "Unloading" : s.state !== "ready" ? (s.state === "failed" ? "Stopped by an error" : "Not loaded") : r ? (r.state === "reading" ? "Reading" : r.state === "remembering" ? "Taking notes" : "Writing") : "Idle";
   $("t-now-bar").hidden = !(r && r.state === "reading"); if (r && r.state === "reading") bar("t-now-bar", r.at / r.prompt);
-  $("t-now-note").textContent = s.state === "loading" ? secs(s.loading_s) + " so far" : r ? (r.state === "reading" ? num(r.at) + " of " + num(r.prompt) + " tokens" : num(r.made) + " tokens written") + (s.queued ? ", " + s.queued + " waiting" : "") : "";
+  $("t-now-note").textContent = s.state === "loading" ? secs(s.loading_s) + " so far" : r ? (r.state === "reading" ? num(r.at) + " of " + num(r.prompt) + " tokens" : r.state === "remembering" ? "the conversation has outgrown the context" : num(r.made) + " tokens written") + (s.queued ? ", " + s.queued + " waiting" : "") : "";
   const on = s.state === "ready", used = on ? (r ? (r.state === "reading" ? r.at : r.prompt + (r.made || 0)) : st.pos) || 0 : 0;
   $("t-ctx").textContent = on ? num(used) : "–"; bar("t-ctx-bar", used / s.context); $("t-ctx-note").textContent = on ? "of " + num(s.context) + (st.marks ? ", " + st.marks + (st.marks > 1 ? " checkpoints" : " checkpoint") + " to go back to" : "") + (st.parked ? ". " + st.parked + (st.parked > 1 ? " other chats" : " other chat") + " kept in RAM" : "") : "";
   $("t-mem").textContent = cur.vram_used_gib ? one(cur.vram_used_gib) + " GiB" : on ? one(st.vram_gib) + " GiB" : "–"; bar("t-mem-bar", cur.vram_gib ? cur.vram_used_gib / cur.vram_gib : 0);
@@ -399,8 +415,8 @@ async function poll() {
   try {
     const s = await api("/api/state?since=" + (last ? last.toFixed(2) : 0)); if (state && s.now < last) samples = []; const met = !state; state = s; if (met && chat && !chat.msgs.length) draw(); samples.push(...s.samples); if (samples.length > 900) samples = samples.slice(-900); if (samples.length) last = samples[samples.length - 1].t;
     if (pageError.startsWith("Cannot reach") || pageError.startsWith("This server needs")) pageError = "";
-    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => q.state === "writing" || q.state === "reading"); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models();
-    $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) : "Writing, " + one(now.write)) + " tok/s" : "Ready";
+    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models();
+    $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) + " tok/s" : r.state === "remembering" ? "Taking notes" : "Writing, " + one(now.write) + " tok/s") : "Ready";
     $("revive").checked = s.auto_restart; $("revive").disabled = false; $("spare").disabled = false; if (document.activeElement !== $("spare")) $("spare").value = s.reserve_ram ?? ""; $("margin").disabled = false; if (document.activeElement !== $("margin")) $("margin").value = s.reserve_vram ?? ""; $("cool").checked = s.max_temp > 0; $("cool").disabled = $("coolat").disabled = false; if (s.max_temp > 0 && document.activeElement !== $("coolat")) $("coolat").value = s.max_temp; { const w = s.samples.at(-1)?.pause_ms; $("cooling").textContent = w ? ` It is cooling now: ${w} ms after every step.` : ""; } $("again").disabled = $("off").disabled = s.leaving || s.state === "loading" || s.state === "unloading";
     showNotice(); if (chat) meter(); if (s.relay) { machines(); $("pill-text").textContent = s.state === "ready" ? "Ready" : "No computer"; } else if (!$("monitor").hidden) monitor(); if (!s.relay && !$("options").hidden) options();
   } catch (e) { $("pill").dataset.state = "failed"; $("pill-text").textContent = "No connection"; notice(e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message); }
@@ -408,4 +424,4 @@ async function poll() {
 }
 addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 addEventListener("resize", () => { if (state && !$("monitor").hidden) CHARTS.forEach(plot); });
-fresh(); if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/model") tab("options"); poll(); tools(); $("s-key").addEventListener("change", tools);
+{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/model") tab("options"); poll(); tools(); $("s-key").addEventListener("change", tools);

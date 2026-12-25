@@ -285,9 +285,34 @@ With **Restart after a crash and resume** on the monitor page (or `--auto-restar
 
 Not supported: `response_format`, `logprobs`, `logit_bias`, more than one reply per request, and forcing a tool with `tool_choice`. Requests take turns.
 
+### Replies survive a lost connection
+
+When a phone sleeps or the network drops, the chat page's reply goes on in the server. The page finds its way back by itself and shows what it missed, even after it was reloaded. **Stop** still stops the model. With nobody listening, the model goes on for up to an hour. Finished replies are kept for an hour, the last 20 of them, in the server's memory only, so a restart of the server ends them.
+
+Your own tools can do the same: send `"resumable": true` with a streamed request. Every part then has an `id:` line, and the first one names the reply. `GET /api/replies/<name>?from=<number>` streams the rest, `POST /api/replies/<name>/stop` ends it. Without that field, a client that hangs up ends its reply, as before. It does not work through the relay yet. `python serve/test_resume.py` checks it.
+
+### Conversations longer than the context
+
+With `--memory`, a conversation may outgrow the context instead of ending in an error. When it no longer fits, its older half leaves the prompt. Before that, the model writes down the facts of that half, while it is still in the cache. After that, its facts stay in view while they fit a small budget, and every new message brings back what fits it: up to ten facts, and up to five passages word for word.
+
+- **It keeps the cache useful.** The older half leaves in one step, what is brought back stands only at the end of the newest message, and later requests show it in the same place.
+- **What is stored:** up to 128 KB of facts for each conversation (`--memory-kb`), and its passages, up to 32 times that. The files lie in `memory` inside `--keep-dir`, hold what was said, and are deleted after 60 days without use. `POST /api/memory/forget` deletes all of them.
+- **Who said it counts.** Facts are marked as the user's, a tool's or the model's own. A fact is kept only if its numbers and most of its words occur in the conversation, and one that the user did not say is not stored as the user's.
+- **Nothing is shared.** A conversation is recognised by the exact messages it began with. Other conversations see nothing of it.
+- A request with `"memory": false` goes without. A single message larger than the context is still refused.
+
+`python serve/test_long.py` builds a long working session and asks 24 questions about it, with or without the memory. With Qwen3.6 on the A770M, one run each:
+
+| Session | 128K context | 64K context with `--memory` |
+|---|---|---|
+| 107,000 tokens | 24 of 24 right | 23 of 24 |
+| 209,000 tokens | refused, too long | 19 of 24 |
+
+While the whole session fits, a long context still knows more. The memory is for what comes after that, and for models whose context has to be short. Writing the notes took 61 to 111 seconds each time. Details: [results-memory](results-memory-a770m.txt).
+
 ### Several models behind one address
 
-`start-all-models.bat` offers every model in [models.json](models.json). `/v1/models` lists them, the chat page has a picker, and a request for a model that is not loaded brings it in:
+`start-all-models.bat` offers every model in [models.json](models.json). `/v1/models` lists them, the chat page has a picker, and a request for a model that is not loaded brings it in. The first one in the file whose model is on your computer loads at the start: Muse-Glimmer 1.5 if you have it, otherwise Qwen3.6.
 
 1. The reply that is running finishes.
 2. If both models fit in VRAM, the new one loads beside the old one. That is only tried for models with a `vram_gib` limit in `models.json`.
@@ -723,7 +748,7 @@ Use its recommended sampling (temperature 1, top_p 0.95, top_k 20), which the se
 
 On the short tests above, Compact did better than Pack-of-Pups: it stays closer to the ordinary Qwen4 on every text tried and is a little faster. Pack-of-Pups keeps one advantage, its n-gram table of 4.5 GB instead of 21 ([results-compact](results-compact-a770m.txt)).
 
-**Muse-Glimmer-1.5-30B** (`start-muse-glimmer.bat`) is a dense model with 131,072 tokens of context in a tq4 cache, all in VRAM. Its drafter guesses up to 15 tokens at once. Always guessing 15 is no faster than 7 on code and slower on prose, so the engine picks 0, 3, 7 or 15 each time, from the drafter's own confidence and from how often it was right so far. It sees pictures with its own encoder (`MUSE_VISION`), about 0.9 s for one of 560 x 504 pixels; the encoder's weights take about 4 GB of system RAM. The server turns its chat format into OpenAI messages and tool calls. Details: [results-muse](results-muse-a770m.txt).
+**Muse-Glimmer-1.5-30B** (`start-muse-glimmer.bat`) is the default model. It wrote a [playable Doom-style game](examples/doom/README.md) from a single one-line request, with every level, monster and sound made in code. It is a dense model with 131,072 tokens of context in a tq4 cache, all in VRAM. Its drafter guesses up to 15 tokens at once. Always guessing 15 is no faster than 7 on code and slower on prose, so the engine picks 0, 3, 7 or 15 each time, from the drafter's own confidence and from how often it was right so far. It sees pictures with its own encoder (`MUSE_VISION`), about 0.9 s for one of 560 x 504 pixels; the encoder's weights take about 4 GB of system RAM. The server turns its chat format into OpenAI messages and tool calls. Details: [results-muse](results-muse-a770m.txt).
 
 **Inkling-2-Mini** writes in its own chat format, which the server turns into OpenAI messages and tool calls; its DSpark drafter guesses up to seven tokens. It sees pictures with its own encoder (`INKLING_VISION`), about 0.15 s for a small one and 0.4 s for one of 1,200 x 1,000 pixels. The encoder loads first and takes 0.12 GiB of video memory. The suggested context is 131,072 tokens with a tq4 cache. Details: [results-inkling-a770m.txt](results-inkling-a770m.txt).
 
@@ -886,6 +911,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - [Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups) by LoyalAI (Apache-2.0), and its [GGUF](https://huggingface.co/DogukanUrker/Pack-of-Pups-PTQ1_S-GGUF) by DogukanUrker: the PTQ1_S format and its multipliers.
 - [SenseNova-Loop-9B](https://huggingface.co/sensenova/SenseNova-Loop-9B) by SenseTime (Apache-2.0): the modelling code the forward pass follows. [GuideboardLabs' llama.cpp fork](https://github.com/GuideboardLabs/llama.cpp-sensenova-loop) (MIT): the GGUF layout. The closed form of its 20 Sinkhorn steps follows an idea by blueswhen. The files tested, with the drafter, are satellitedown's.
 - [Mistral5-NemoChonk-Preview](https://github.com/mistral/Mistral5-NemoChonk-Preview) by Mistral (Apache-2.0): a reference for Mistral 5 Nano's forward pass, beside llama.cpp's.
+- [MemKernel](https://github.com/flufy3d/MemKernel) by the MemKernel Contributors (MIT): the idea of a small, fixed store of facts beside the context, the ranks for who said something, and some rules for noting facts. The code in `serve/memory.py` is our own.
 - [ds4](https://github.com/antirez/ds4) by antirez, its [fork](https://github.com/iamwavecut/ds4) by iamwavecut (both MIT), and the model code of [DeepSeek-V4-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash) by deepseek-ai (MIT): references for DeepSeek V4 Flash.
 - PrismML: the ternary formats, and the build that produced Bonsai's reference outputs.
 - [Outfit](https://github.com/Outfitio/Outfit-Fonts) (SIL Open Font License 1.1): the font of the web page.

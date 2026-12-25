@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import link, omni, options, pictures, relay, tunnel, workspace
+import link, memory, omni, options, pictures, relay, tunnel, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -1014,8 +1014,32 @@ class MuseParser:
 
 # ---------------------------------------------------------------- HTTP
 
+class Tape:
+    """A streamed reply that outlives its connection: what was sent, so that a page which lost the connection can hear the rest."""
+    AWAY, KEPT = 3600, 3600  # seconds: how long the model goes on with nobody listening, and how long a finished reply is kept
+
+    def __init__(self): self.parts, self.turn, self.done, self.stopped, self.heard, self.left = [], threading.Condition(), False, False, 1, time.time()
+
+    def add(self, s):
+        with self.turn:
+            self.parts.append(f"id: {len(self.parts)}\n{s}")
+            self.turn.notify_all()
+            return self.parts[-1]
+
+    def listen(self, by):
+        with self.turn: self.heard, self.left = self.heard + by, time.time()
+
+    def close(self):
+        with self.turn:
+            self.done, self.left = True, time.time()
+            self.turn.notify_all()
+
+    def gone(self): return self.stopped or (self.heard < 1 and time.time() - self.left > self.AWAY)
+
+
 class App:
     def __init__(self, args, models):
+        self.tapes = {}
         shared["store"] = options.Store(pathlib.Path(args.keep_dir) / "model-options.json")
         self.args, self.engines, self.records, self.sensors = args, [Guest(m) if m.guest else Engine(m) for m in models], collections.deque(maxlen=100), Sensors()
         self.leaving = None  # "restart" or "shutdown", once asked for
@@ -1039,6 +1063,7 @@ class App:
             v = kept.get(key)
             shared[key] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and low <= v <= high else None
         self.space = workspace.Workspace(args.workspace, pathlib.Path(args.keep_dir or HERE.parent / "cache") / "undo", args.skills) if args.workspace else None
+        self.memory = memory.Memory(str(pathlib.Path(args.keep_dir) / "memory"), args.memory_kb) if args.memory else None
         self.omni = omni.Omni(args.llama_server, args.omni, args.omni_mmproj, args.omni_device, free=self.sensors.free_gib, load_minutes=args.load_timeout) if args.omni else None
         threading.Thread(target=self.sample, daemon=True).start()
 
@@ -1180,10 +1205,10 @@ class App:
         self.check_leaving()
         threading.Thread(target=work, daemon=True).start()
 
-    def generate(self, e, build, gone, rec, go_on=None):
+    def generate(self, e, build, gone, rec, go_on=None, prepare=None):
         """Waits for its turn, loads the model if needed, and yields the events of one reply. The GPU does one reply at a time; leave()
         says in which order. build() makes the prompt, once the model is there. Without it the model is only loaded. go_on: the text and the
-        number of tokens of a reply that another computer began."""
+        number of tokens of a reply that another computer began. prepare(): a generator of work to do before the prompt is made, with the model there."""
         beat = time.time()
         me = types.SimpleNamespace(e=e, t=beat)
         with self.turn: self.waiting.append(me)
@@ -1209,6 +1234,13 @@ class App:
                     self.engine, e.used = e, time.time()
                     journal(e.name, "request goes on," if again else "request begins," if build else "loaded by hand,", len(self.waiting) - 1, "waiting")
                     if not build: return
+                    if prepare and not job:
+                        for _ in prepare():
+                            if gone(): return
+                            if time.time() - beat > 5:
+                                beat = time.time()
+                                yield {"ev": "beat"}
+                        if gone(): return
                     job = job or build()
                     text, p, images = job
                     # After a crash the reply so far becomes part of the prompt, and the model goes on from there.
@@ -1231,6 +1263,45 @@ class App:
         finally:
             journal(e.name, "request ends:", " ".join(f"{k} {rec[k]}" for k in ("state", "prompt", "cached", "made") if k in rec))
             self.leave(me)
+
+    def remember(self, b, e, gone, rec):
+        """Lets a conversation that no longer fits go on: see memory.py. Changes b's messages; the requests of the client stay as they are."""
+        p = self.sampling(b, e)
+        reply = min(p["max"], max(2048, e.args.context // 8)) if p["max"] < e.args.context else max(2048, e.args.context // 8)
+        room = e.args.context - reply - 1024
+
+        def size(messages):
+            text, _, _, images = self.prompt(dict(b, messages=messages), e)
+            most = len(text.encode("utf8", "replace")) + len(images) * e.args.image_tokens
+            return most if most <= room else len(images) * e.args.image_tokens + e.count(text)
+
+        def write(messages, question):
+            """The model's own notes. The prompt starts as the last one did, so most of it is still in the engine's cache."""
+            messages = list(messages)
+            if e.mistral and messages and messages[-1].get("role") == "user": messages[-1] = memory.add_text(messages[-1], "\n\n" + question)
+            else: messages.append({"role": "user", "content": question})
+            asked, was = dict(b, messages=messages), rec.get("state")
+            loud, thinks, _, images = self.prompt(asked, e)
+            quiet = self.prompt(asked | {"chat_template_kwargs": (b.get("chat_template_kwargs") or {}) | {"enable_thinking": False}}, e)[0] if thinks else loud
+            same = len(os.path.commonprefix([loud, quiet]))
+            text = quiet if same > 0.9 * min(len(loud), len(quiet)) else loud  # where the template says at the very start how much to think, a change would cost the cache
+            if text is loud and e.muse: text += " to=user<|message|>"
+            if text is loud and e.ink: text += InkParser.OPEN
+            did, said, began = {}, "", time.time()
+            try:
+                for m in e.generate(text, p | {"max": min(2400, max(1000, room // 12)), "temperature": 0, "presence": 0, "frequency": 0, "cold": False}, images, gone, did):
+                    if m["ev"] in ("text", "end"): said += m["text"]
+                    rec["state"] = "remembering"
+                    yield
+            except ApiError as x:
+                if e.state != "ready": raise
+                journal(e.name, "memory: no notes,", x.message)
+            rec["state"] = was
+            journal(e.name, "memory: notes in", round(time.time() - began, 1), "s, prompt", did.get("prompt"), "cached", did.get("cached"), "written", did.get("made", 0))
+            return said.rsplit("</think>", 1)[-1]
+
+        b["messages"], rec["memory"] = yield from self.memory.prepare(b, size, write, room)
+        if rec["memory"]["dropped"]: journal(e.name, "memory:", json.dumps(rec["memory"]))
 
     def bring(self, e, rec, asked):
         """Loads e, and unloads others when they do not fit beside it, the one used longest ago first. Yields while it waits.
@@ -1409,11 +1480,22 @@ class Handler(BaseHTTPRequestHandler):
         if self.outside and path.startswith("/api/tools/"): raise ApiError(403, "the workspace cannot be used through the tunnel")
 
     def gone(self):
+        if self.tape:
+            if self.here and self.hung_up(): self.leave_tape()
+            return self.tape.gone()
+        return self.hung_up()
+
+    def leave_tape(self):
+        """The connection is gone, the reply goes on."""
+        if self.here: self.tape.listen(-1)
+        self.here, self.close_connection = False, True
+
+    def hung_up(self):
         try: return bool(select.select([self.connection], [], [], 0)[0]) and self.connection.recv(1, socket.MSG_PEEK) == b""
         except (OSError, ValueError): return True
 
     def handle_one(self, fn):
-        self.streaming = False
+        self.streaming, self.tape, self.here = False, None, True
         try:
             path = urlsplit(self.path).path
             self.allowed(path)
@@ -1422,6 +1504,7 @@ class Handler(BaseHTTPRequestHandler):
         except ApiError as x: status, body = x.status, x.body()
         except (ConnectionError, TimeoutError):
             self.close_connection = True
+            if self.tape: self.tape.close()
             return
         except Exception as x:
             print(f"server error: {type(x).__name__}: {x}", file=sys.stderr, flush=True)
@@ -1449,6 +1532,7 @@ class Handler(BaseHTTPRequestHandler):
             row = lambda o, name: {"id": name, "object": "model", "created": int(o.started), "owned_by": "balrog4arc", "state": "loaded" if o.state == "ready" else "not-loaded", "context_length": o.args.context, "max_model_len": o.args.context,
                                    "meta": {"n_ctx": o.args.context, "n_ctx_train": o.info.get("trained_context")}}
             return self.reply(200, {"object": "list", "data": [row(o, name) for o in app.engines for name in (o.name, o.name + QUIET)]})
+        if path == "/api/memory": return self.reply(200, app.memory.about() if app.memory else {"conversations": 0, "bytes": 0, "kb": 0})
         if path == "/api/tools": return self.reply(200, self.app.space.about() if self.app.space and not self.outside else {"folder": None, "tools": [], "system": ""})
         if path == "/api/model": return self.reply(200, self.about(app.pick(next(iter(parse_qs(urlsplit(self.path).query).get("model", [])), ""))))
         if path == "/api/state":
@@ -1457,6 +1541,7 @@ class Handler(BaseHTTPRequestHandler):
             rows = [{k: v for k, v in r.items() if k not in ("input", "output")} for r in reversed(list(app.records))]
             return self.reply(200, {"now": time.time(), "model": e.name, "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
                                     "kv": "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.space.root) if app.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
+        if path.startswith("/api/replies/"): return self.replay(path)
         if path.startswith("/api/requests/"):
             for r in list(app.records):
                 if r["id"] == path.rsplit("/", 1)[1]: return self.reply(200, r)
@@ -1540,6 +1625,11 @@ class Handler(BaseHTTPRequestHandler):
             if "reserve_ram" in b: self.app.set_reserve("reserve_ram", None if b["reserve_ram"] is None else float(self.app.number(b, "reserve_ram", 5, 2, 1024)))
             if "reserve_vram" in b: self.app.set_reserve("reserve_vram", None if b["reserve_vram"] is None else float(self.app.number(b, "reserve_vram", 1024, *VRAM_MARGIN)))
             return self.reply(200, {"auto_restart": self.app.auto_restart, "max_temp": self.app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"]})
+        if m := re.fullmatch(r"/api/replies/([\w-]{1,64})/stop", path):
+            if not (tape := self.app.tapes.get(m[1])): raise ApiError(404, "this reply is no longer here")
+            tape.stopped = True
+            return self.reply(200, {"stopped": True})
+        if path == "/api/memory/forget": return self.reply(200, {"forgotten": self.app.memory.forget() if self.app.memory else 0})
         if path == "/api/tools/call":
             if not self.app.space: raise ApiError(404, "this server was started without --workspace")
             try:
@@ -1579,11 +1669,25 @@ class Handler(BaseHTTPRequestHandler):
     # streaming, as server-sent events
     def begin_stream(self):
         self.streaming = True
+        try: self.stream_head()
+        except OSError:
+            if not self.tape: raise
+            self.leave_tape()
+
+    def stream_head(self):
         self.send_response(200)
         for k, v in (("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"), ("Transfer-Encoding", "chunked")): self.send_header(k, v)
         self.end_headers()
 
     def chunk(self, s):
+        if self.tape:
+            if not s.startswith(":"): s = self.tape.add(s)
+            if not self.here: return
+            try: return self.put(s)
+            except OSError: return self.leave_tape()
+        self.put(s)
+
+    def put(self, s):
         d = s.encode("utf8", "replace")
         self.wfile.write(b"%x\r\n%s\r\n" % (len(d), d))
         self.wfile.flush()
@@ -1592,8 +1696,34 @@ class Handler(BaseHTTPRequestHandler):
 
     def finish_stream(self):
         self.chunk("data: [DONE]\n\n")
-        self.wfile.write(b"0\r\n\r\n")
-        self.wfile.flush()
+        if self.tape: self.tape.close()
+        if not self.here: return
+        try:
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except OSError:
+            if not self.tape: raise
+
+    def replay(self, path):
+        """The rest of a reply whose connection was lost, from the part ?from= on."""
+        tape = self.app.tapes.get(path.rsplit("/", 1)[1])
+        if not tape: raise ApiError(404, "this reply is no longer here")
+        m = re.search(r"(?:^|&)from=(\d{1,9})(?:&|$)", urlsplit(self.path).query)
+        at = int(m[1]) if m else 0
+        tape.listen(1)
+        try:
+            self.begin_stream()
+            while True:
+                with tape.turn:
+                    if at >= len(tape.parts) and not tape.done: tape.turn.wait(5)
+                    new, done = tape.parts[at:], tape.done
+                at += len(new)
+                if new: self.put("".join(new))
+                elif done: break
+                else: self.put(": working\n\n")
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        finally: tape.listen(-1)
 
     def complete(self, path, b, chat):
         app, stream = self.app, bool(b.get("stream"))
@@ -1641,8 +1771,18 @@ class Handler(BaseHTTPRequestHandler):
             if e.mistral and not chat and not text.startswith("<s>"): text = "<s>" + text
             return {"prompt": text, "stop": stops} if guest and not chat else text, app.sampling(b, e), images
 
-        run = app.generate(e, build, self.gone, rec, go)
+        recall = None
+        if chat and app.memory and not guest and not go and not aloud and b.get("memory") is not False and not needs_helper(b.get("messages"), e): text, recall = None, lambda: app.remember(b, e, self.gone, rec)
+        if stream and b.get("resumable") is True and not self.relayed:
+            for k in [k for k, t in list(app.tapes.items()) if t.done and time.time() - t.left > t.KEPT]: app.tapes.pop(k, None)
+            for k in [k for k, t in list(app.tapes.items()) if t.done][:-20]: app.tapes.pop(k, None)
+            self.tape = app.tapes[rid] = Tape()
+        run = app.generate(e, build, self.gone, rec, go, recall)
         try:
+            if self.tape:
+                self.begin_stream()
+                self.event(base | {"choices": [], "resumable": True})
+                if chat: delta({"role": "assistant", "content": ""})
             for m in run:
                 ev = m["ev"]
                 if stream and not self.streaming:
@@ -1669,7 +1809,7 @@ class Handler(BaseHTTPRequestHandler):
             usage = {"prompt_tokens": prompt, "completion_tokens": made, "total_tokens": prompt + made, "prompt_tokens_details": {"cached_tokens": cached}}
             per = lambda n, ms: round(n * 1e3 / ms, 1) if ms and n > 0 else None
             timings = {"cache_n": cached, "prompt_n": read, "prompt_ms": m.get("read_ms"), "prompt_per_second": per(read, m.get("read_ms")), "predicted_n": made, "predicted_ms": m.get("write_ms"), "predicted_per_second": per(made - 1, m.get("write_ms")),
-                       "first_token_ms": m.get("first_ms"), "draft_rounds": m.get("rounds", 0) if e.args.mtp or m.get("drafted") else 0, "draft_n_accepted": m.get("drafted", 0), "draft_size": e.args.draft if e.args.mtp else 0} | ({"image_n": len(images), "image_ms": m.get("see_ms")} if images else {})
+                       "first_token_ms": m.get("first_ms"), "draft_rounds": m.get("rounds", 0) if e.args.mtp or m.get("drafted") else 0, "draft_n_accepted": m.get("drafted", 0), "draft_size": e.args.draft if e.args.mtp else 0} | ({"image_n": len(images), "image_ms": m.get("see_ms")} if images else {}) | ({"memory": rec["memory"]} if rec.get("memory", {}).get("dropped") else {})
             rec.update(state="completed", finish=finish, timings=timings, made=made)
             sound = None
             if aloud and (words := omni.sayable("".join(said["content"]))):
@@ -1698,6 +1838,7 @@ class Handler(BaseHTTPRequestHandler):
             raise
         finally:
             run.close()
+            if self.tape and (not sys.exc_info()[0] or rec["state"] == "cancelled"): self.tape.close()  # after an error, its message still comes
             rec.update(took=time.time() - rec["t"], wait=rec.get("begun", time.time()) - rec["t"])
 
 
@@ -1793,6 +1934,8 @@ def main():
     o("--park-gib", type=float, default=8, help="system RAM for conversations put aside while another runs (default 8)")
     o("--keep-gib", type=float, help="disk space for conversations saved when a model is unloaded or the server closes (default 8, 0: none)")
     o("--keep-dir", default=str(ROOT / "cache"), help="where to save them (default: cache, beside the server). They hold what was said")
+    o("--memory", action="store_true", help="let conversations outgrow the context: the model notes the facts of the older half before it leaves, and what fits a question is brought back. Kept in the folder memory inside --keep-dir. A request with \"memory\": false goes without")
+    o("--memory-kb", type=int, default=128, help="room for the facts of one conversation, in KB (default 128; 16 to 4096)")
     o("--auto-restart", action=argparse.BooleanOptionalAction, help="after a crash of the engine or the graphics driver, load the model again and go on with the reply: once per request, at most 3 times in 10 minutes (default: as last set on the monitor page, at first off)")
     o("--temp", type=float, help="default temperature (default: the model's own)")
     o("--open-think", action="store_true", help="the model thinks, but its chat template does not begin the thinking (VibeThinker)")
@@ -1805,6 +1948,7 @@ def main():
     a = a.parse_args()
     for f in (sys.stdout, sys.stderr): f.reconfigure(encoding="utf8", errors="replace")
     if a.host not in ("127.0.0.1", "localhost", "::1") and not a.api_key: sys.exit("--host opens the server to the network: set an --api-key too")
+    if not 16 <= a.memory_kb <= 4096: sys.exit("--memory-kb must be from 16 to 4096")
     if a.tunnel_host and not a.tunnel: sys.exit("--tunnel-host needs --tunnel")
     token = os.environ.pop("CLOUDFLARE_TUNNEL_TOKEN", "").strip()  # not handed on to the engines
     if a.tunnel:

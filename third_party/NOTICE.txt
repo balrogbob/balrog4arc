@@ -40,6 +40,10 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       the DSpark drafter (draft_spark.hpp) follows src/models/dspark.cpp; Qwen4's hyper-connections, sparse attention and
       n-gram memory (kernels_qwen4.hpp, ngram.hpp) follow src/models/qwen4exp.cpp and llama-memory-hybrid-idx.cpp.
 
+  MemKernel, MIT, (c) 2026 MemKernel Contributors    https://github.com/flufy3d/MemKernel
+      serve/memory.py: the idea of a small, fixed store of facts beside the context, the ranks for who said something
+      (user, tool, assistant), the check that a fact is borne out by the conversation, and some of the rules for noting facts.
+
   llama-cpp-turboquant-SYCL, MIT, by balrogbob    https://github.com/balrogbob/llama-cpp-turboquant-SYCL
       The design of the tq4, tq3 and tq2 cache formats: rotation in groups of 128, levels for a Gaussian, and the
       length-preserving scale. A fork of llama.cpp. The method is TurboQuant, arXiv 2504.19874.

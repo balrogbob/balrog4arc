@@ -1,0 +1,29 @@
+Conversations longer than the context: --memory, on an Arc A770M 16 GB, 2026-12-24
+
+The test: serve/test_long.py builds a made-up working session (a design document, decisions, some of them changed later, results of commands,
+and between them source files of this project), then asks 24 questions about it in other words than the session used.
+Model: Qwen3.6-35B-A3B (Apex I-Mini), int8 cache, temperature 0, one run each.
+
+Session of about 107,000 tokens
+  context   memory   right      what it read when the session arrived    time for all, with notes
+  128K      no       24 of 24   107,477 tokens                           211 s
+  64K       yes      21 of 24   60,839 tokens                            246 s   first version of the notes
+  64K       yes      23 of 24   62,247 tokens                            -       better notes, all facts always in view
+
+  What the first version missed: two values that the model had not noted down, because it spent most of its notes on the names in source files.
+  The request for notes now puts decisions and results first and allows a file one fact. The facts also stand in the kept part while they fit,
+  so that a question finds them in any words. The last miss gives the rule "never add a dependency without asking" as "do not add any".
+
+Session of about 209,000 tokens, which arrived in one piece
+  128K      no       refused: "this prompt is 208,974 tokens, but the context is 131,072"
+  64K       yes      19 of 24   notes three times, 240 s in all, then a prompt of 64,835 tokens
+
+  The five misses: twice the wrong passage came back, one answer said "no" without the rule's exception, one gave a wrong value, and one answer
+  was a wish to read the file again.
+
+What it costs: the model writes its notes itself. That took 61 to 111 s each time here, because a whole session arrived at once and had to be read as well.
+The last version stops the notes at 40 facts and 2,400 tokens; the 107,000-token runs above were made before that limit.
+
+Not measured: other models, a session that grows step by step on this card, more than one run of each.
+
+A changed last message: 15,072 of 15,116 prompt tokens came from the cache (a checkpoint now stands before the newest message).
