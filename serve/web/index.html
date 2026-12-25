@@ -6,11 +6,12 @@
 <title>balrog4arc</title>
 <link rel="icon" href="/web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/web/tokens.css">
-<link rel="stylesheet" href="/web/app.css">
+<link rel="stylesheet" href="/web/app.css"><link rel="stylesheet" href="/web/audio.css">
 <link rel="stylesheet" href="/web/gallery.css">
 <script src="/web/markdown.js" defer></script>
 <script src="/web/gallery.js" defer></script>
 <script src="/web/catalog.js" defer></script><script src="/web/edit.js" defer></script>
+<script src="/web/audio.js" defer></script>
 <script src="/web/app.js" defer></script>
 </head>
 <body>
@@ -19,9 +20,11 @@
   <nav class="tabs" role="tablist" aria-label="Views">
     <button role="tab" id="tab-chat" aria-controls="chat" aria-selected="true">Chat</button>
     <button role="tab" id="tab-images" aria-controls="images" aria-selected="false" hidden>Pictures</button>
+    <button role="tab" id="tab-audio" aria-controls="audio" aria-selected="false" hidden>Audio</button>
     <button role="tab" id="tab-monitor" aria-controls="monitor" aria-selected="false">Monitor</button>
     <button role="tab" id="tab-options" aria-controls="options" aria-selected="false">Model</button>
     <button role="tab" id="tab-studio" aria-controls="studio" aria-selected="false" hidden>Image model</button>
+    <button role="tab" id="tab-sound" aria-controls="sound" aria-selected="false" hidden>Audio model</button>
   </nav>
   <span class="grow"></span>
   <select class="btn" id="model" aria-label="Model" hidden></select>
@@ -117,6 +120,50 @@
   </form>
 </main>
 
+<main id="audio" role="tabpanel" aria-labelledby="tab-audio" hidden>
+  <div class="page paint">
+    <div class="card ask-picture">
+      <fieldset class="ways" id="a-kinds" hidden><legend>What to make</legend>
+        <label class="check"><input type="radio" name="a-kind" id="a-music" checked> Music</label>
+        <label class="check"><input type="radio" name="a-kind" id="a-voice"> Voice</label>
+      </fieldset>
+      <form class="ask-picture" id="m-form">
+        <label>What the music sounds like<textarea id="m-prompt" rows="3" maxlength="4000" placeholder="Upbeat indie pop with bright guitars, driving drums and a warm female voice"></textarea></label>
+        <label class="check"><input type="checkbox" id="m-quiet"> Instrumental, without a voice</label>
+        <label id="m-lyrics-box">Lyrics<textarea id="m-lyrics" rows="9" maxlength="8000" placeholder="[Verse]&#10;First line&#10;Second line&#10;&#10;[Chorus]&#10;…"></textarea></label>
+        <div class="row">
+          <label>Length, seconds<input id="m-seconds" type="number" min="10" max="600" step="1" placeholder="Automatic"></label>
+          <label>Beats per minute<input id="m-bpm" type="number" min="30" max="300" step="1" placeholder="Automatic"></label>
+        </div>
+        <div class="row">
+          <label>Key<select class="btn" id="m-key"></select></label>
+          <label>Beats to the bar<select class="btn" id="m-beats"></select></label>
+          <label>Language<select class="btn" id="m-language"></select></label>
+        </div>
+        <label class="check" id="m-plan-box"><input type="checkbox" id="m-plan" checked> Plan the song first</label>
+        <p class="muted small" id="m-plan-note"></p>
+        <details><summary>More settings</summary>
+          <label>Seed<input id="m-seed" type="number" min="0" max="4294967295" step="1" placeholder="Random"></label>
+          <label class="check"><input type="checkbox" id="m-enhance" checked> The planner may add to my description</label>
+        </details>
+        <div class="row"><button class="btn primary" id="m-go" type="submit">Make song</button><span class="muted small" id="m-note" role="status"></span></div>
+        <div class="bar" id="m-bar" hidden><i></i></div>
+        <p class="error-text" id="m-error" role="alert" hidden></p>
+      </form>
+      <form class="ask-picture" id="t-form" hidden>
+        <label>What to say<textarea id="t-text" rows="8" maxlength="20000"></textarea></label>
+        <label>Voice<select class="btn" id="t-voice"></select></label>
+        <div class="row"><button class="btn primary" id="t-go" type="submit">Speak</button><span class="muted small" id="t-note" role="status"></span></div>
+        <p class="error-text" id="t-error" role="alert" hidden></p>
+      </form>
+    </div>
+    <section class="gallery" aria-label="Sounds made" tabindex="0">
+      <p class="muted small" id="a-none">Your songs appear here. They are not stored anywhere: download the ones you want to keep before you close this page.</p>
+      <div class="tracks" id="a-out"></div>
+    </section>
+  </div>
+</main>
+
 <main id="monitor" role="tabpanel" aria-labelledby="tab-monitor" hidden>
   <div class="page">
     <div class="row head">
@@ -191,6 +238,29 @@
         <button class="btn" id="i-unload" type="button" disabled>Unload</button>
       </div>
       <p class="muted small" id="i-note" role="status"></p>
+    </div>
+  </form>
+</main>
+
+<main id="sound" role="tabpanel" aria-labelledby="tab-sound" hidden>
+  <form class="page narrow" id="u-form" novalidate>
+    <div><h1>Audio model</h1><p class="muted" id="u-sub"></p></div>
+    <p class="error-text" id="u-error" role="alert" hidden></p>
+    <section class="card">
+      <div class="option"><label for="u-family">Kind of model</label><select class="btn" id="u-family"></select></div>
+      <div class="option"><label for="u-device">Runs on</label><select class="btn" id="u-device"></select><p class="muted small" id="u-device-note"></p></div>
+    </section>
+    <section class="card"><h2 id="u-title">Files</h2>
+      <p class="muted small" id="u-where"></p>
+      <div id="u-parts"></div>
+    </section>
+    <div class="actions">
+      <div class="row">
+        <button class="btn primary" id="u-save" type="submit" disabled>Save</button>
+        <button class="btn" id="u-load" type="button" disabled>Load</button>
+        <button class="btn" id="u-unload" type="button" disabled>Unload</button>
+      </div>
+      <p class="muted small" id="u-note" role="status"></p>
     </div>
   </form>
 </main>

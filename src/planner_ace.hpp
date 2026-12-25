@@ -9,7 +9,7 @@ namespace b4a::ace {
 class Planner {
 public:
     static constexpr int SLOTS = 64, LAYERS = 28, FIRST_CODE = 151669, CODES = 64000, WORDS = 151669;  // the vocabulary: words and signs, then the codes
-    Planner(sycl::queue& q, const std::string& path, bool wide = false) : q_(q), mem_(q), f_(path), wide_(wide) {
+    Planner(sycl::queue& q, const std::string& path, bool wide = true) : q_(q), mem_(q), f_(path), wide_(wide) {
         f_.prefix = f_.find("embed_tokens.weight") ? "" : "model."; auto* t = f_.find("embed_tokens.weight"); if (!t || t->type != "BF16" || t->dims.size() != 2 || t->dims[1] != WIDE || t->dims[0] < FIRST_CODE + CODES || !f_.find("layers.27.mlp.up_proj.weight") || f_.find("layers.28.mlp.up_proj.weight")) throw std::runtime_error(path + " is not ACE-Step's planner of 1.7B");
         vocab_ = int(t->dims[0]); stack_ = std::make_unique<Stack<WIDE, DEEP>>(mem_, f_, "", LAYERS, wide); head_ = big_matrix(mem_, f_, {{"embed_tokens", size_t(vocab_)}}, WIDE, wide); one_ = mem_.put<float>(std::vector<float>(WIDE, 1.0f)); back_ = mem_.put<float>(std::vector<float>(WIDE, BACK));
         x_ = mem_.dev<float>(2 * WIDE); z_ = mem_.dev<int8_t>(8 * DEEP * 2); s_ = mem_.dev<float>(8); y_ = mem_.dev<half>(2 * DEEP); a_ = mem_.dev<half>(2 * QW); score_ = mem_.dev<float>(2 * size_t(head_.N)); in_ = sycl::aligned_alloc_host<float>(4096, SLOTS * 2 * WIDE, q_); seen_ = sycl::aligned_alloc_host<float>(4096, 2 * size_t(head_.N), q_); if (!in_ || !seen_) throw std::runtime_error("no pinned system RAM");

@@ -4,19 +4,19 @@ Each model runs as a separate process (balrog.exe --serve), so a GPU failure nev
 offers several. A request for one that is not loaded waits for the running reply, then the models swap. Conversations go to files meanwhile.
 Needs Python 3.10+ and jinja2, and Pillow to read images. Nothing here talks to any other machine.
 """
-import argparse, base64, codecs, collections, contextlib, ctypes, datetime, email.parser, email.policy, hashlib, hmac, html, http.client, json, os, pathlib, queue, random, re, select, signal, socket, subprocess, sys, threading, time, types, uuid, webbrowser
+import argparse, base64, codecs, collections, contextlib, ctypes, datetime, email.parser, email.policy, hashlib, hmac, html, http.client, json, os, pathlib, queue, random, re, select, shutil, signal, socket, subprocess, sys, threading, time, types, uuid, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import image_files, images, link, memory, omni, options, pictures, relay, tunnel, workspace
+import image_files, images, link, memory, music, music_files, omni, options, pictures, relay, tunnel, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 JS, CSS, FONT = "text/javascript; charset=utf-8", "text/css; charset=utf-8", "font/woff2"
-WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS),
+WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/audio.js": ("audio.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS),
        "/web/favicon.svg": ("favicon.svg", "image/svg+xml"), "/web/fonts/outfit-latin-wght.woff2": ("fonts/outfit-latin-wght.woff2", FONT), "/web/fonts/outfit-latin-ext-wght.woff2": ("fonts/outfit-latin-ext-wght.woff2", FONT)}
 BODY_LIMIT = 64 << 20
 QUIET = ":no-think"  # added to the model name: answer without thinking. Harnesses can use it for titles and summaries
@@ -548,8 +548,63 @@ class Guest(Engine):
             c.close()
 
 
-class Painter(Engine):
-    """MOSS-Image, which makes pictures from words (bin/moss.exe). Same life as an Engine, but it does not chat."""
+class Maker(Engine):
+    """A model that makes something from words, in a program of its own. Same life as an Engine, but it does not chat."""
+    MAKES, AT = "pictures", "/v1/images/generations"
+
+    def seat(self): return {"cpu": "cpu", "xe": "igpu"}.get(getattr(self.args, self.OPTIONS.DEVICE), "card")
+
+    def pending(self): return any(getattr(self.args, k) != getattr(self.options.args(), k) for k in self.KEYS)
+
+    def count(self, text): raise ApiError(400, f"this model makes {self.MAKES} and has no use for tokens")
+
+    def begun(self, module, vram):
+        """The engine is ready."""
+        self.info, self.template = {"name": self.name, "module": module, "trained_context": None}, True
+        self.status = {"pos": 0, "context": 4096, "resident": 4096, "vram_gib": vram, "dense_gib": vram} | dict.fromkeys(("experts", "experts_in_ram", "lodging", "runtime_gib", "experts_gib", "free_gib", "marks", "marks_mib", "parked", "parked_gib", "expert_uses", "expert_uses_ram", "experts_copied", "experts_cpu"), 0)
+        with self.lock:
+            if self.state == "loading": self.state = "ready"
+
+    def ask(self, words, end, gone, rec):
+        """One piece of work. words(id): the line for the program. Yields its events up to `end`; ends early if nobody waits any more."""
+        i, q, sent, done, beat = next(self.ids), queue.Queue(), False, False, time.time()
+        try:
+            if self.state != "ready": raise self.down()
+            rec["state"], self.live[i] = "reading", q
+            rec.setdefault("begun", time.time())
+            try: self.send(words(i))
+            except OSError: raise ApiError(503, "the engine stopped")
+            sent = True
+            while not done:
+                try: m = q.get(timeout=0.25)
+                except queue.Empty: m = None
+                if gone(): return
+                if m is None:
+                    if time.time() - beat > 8:
+                        beat = time.time()
+                        yield {"ev": "beat"}
+                    continue
+                beat, ev = time.time(), m["ev"]
+                if ev == "step": rec["state"] = "writing"
+                else: done = True
+                if ev == "fatal": raise ApiError(500, "the engine failed: " + self.error if self.error else "the engine was unloaded", "engine_failed")
+                if ev == "failed": raise ApiError(400, bytes.fromhex(m["hex"]).decode("utf8", "replace"))
+                if ev == "stopped": return
+                yield m
+        finally:
+            if sent and not done:  # make sure the engine is idle before the next request gets its turn
+                try:
+                    self.send(b"stop %d\n" % i)
+                    while self.state == "ready":
+                        try: m = q.get(timeout=1)
+                        except queue.Empty: continue
+                        if m["ev"] in (end, "stopped", "failed", "fatal"): break
+                except OSError: pass
+            self.live.pop(i, None)
+
+
+class Painter(Maker):
+    """MOSS-Image, which makes pictures from words (bin/moss.exe)."""
 
     KEYS = ("image_encoder", "image_tokenizer", "image_device", "load_timeout")  # what a running engine cannot change. Model, VAE and LoRAs come with every request
     OPTIONS = options.PictureOptions
@@ -566,8 +621,6 @@ class Painter(Engine):
         self.shelves = {k: image_files.Shelf(getattr(a, k), part) for k, part in image_files.FOLDERS.items()}
         for k in old: self.shelves[k].last = old[k].last
         self.set_up = self.options.complete()
-
-    def pending(self): return any(getattr(self.args, k) != getattr(self.options.args(), k) for k in self.KEYS)
 
     def order(self, b):
         """A request with everything filled in. Names are looked up in the folders as they are now."""
@@ -592,54 +645,63 @@ class Painter(Engine):
                 m["rgb"] = p.stdout.read(m["width"] * m["height"] * 3)
                 self.status = self.status | {"vram_gib": m["vram_gib"], "dense_gib": m["vram_gib"]}
             if ev == "ready":
-                self.info, self.template = {"name": self.name, "module": "MOSS-Image", "trained_context": None}, True
-                self.status = {"pos": 0, "context": 4096, "resident": 4096, "vram_gib": m["vram_gib"], "dense_gib": m["vram_gib"]} | dict.fromkeys(("experts", "experts_in_ram", "lodging", "runtime_gib", "experts_gib", "free_gib", "marks", "marks_mib", "parked", "parked_gib", "expert_uses", "expert_uses_ram", "experts_copied", "experts_cpu"), 0)
-                with self.lock:
-                    if self.state == "loading": self.state = "ready"
+                self.begun("MOSS-Image", m["vram_gib"])
             elif ev == "fatal": why = bytes.fromhex(m["hex"]).decode("utf8", "replace"); continue
             if q := self.live.get(m.get("id")): q.put(m)
         self.ended(p, too_slow(self.args) if self.late is p else why)
 
-    def count(self, text): raise ApiError(400, "this model makes pictures and has no use for tokens")
-
     def generate(self, r, p, more, gone, rec):
         """Yields {"ev": "step"} for each step and {"ev": "image", "rgb"} for each picture. r: from images.request()."""
         for k in range(r["n"]):
-            i, q, sent, done, beat, seed = next(self.ids), queue.Queue(), False, False, time.time(), (r["seed"] + k) % (1 << 32)
-            try:
-                if self.state != "ready": raise self.down()
-                rec["state"], self.live[i] = "reading", q
-                rec.setdefault("begun", time.time())
-                try: self.send(images.line(i, r, seed))
-                except OSError: raise ApiError(503, "the engine stopped")
-                sent = True
-                while not done:
-                    try: m = q.get(timeout=0.25)
-                    except queue.Empty: m = None
-                    if gone(): return
-                    if m is None:
-                        if time.time() - beat > 8:
-                            beat = time.time()
-                            yield {"ev": "beat"}
-                        continue
-                    beat, ev = time.time(), m["ev"]
-                    if ev == "step": rec["state"] = "writing"
-                    else: done = True
-                    if ev == "fatal": raise ApiError(500, "the engine failed: " + self.error if self.error else "the engine was unloaded", "engine_failed")
-                    if ev == "failed": raise ApiError(400, bytes.fromhex(m["hex"]).decode("utf8", "replace"))
-                    if ev == "stopped": return
-                    if ev == "image" and r["edit"]: m["rgb"] = r["edit"].finish(m["rgb"])
-                    yield m | {"picture": k, "seed": seed}
-            finally:
-                if sent and not done:  # make sure the engine is idle before the next request gets its turn
-                    try:
-                        self.send(b"stop %d\n" % i)
-                        while self.state == "ready":
-                            try: m = q.get(timeout=1)
-                            except queue.Empty: continue
-                            if m["ev"] in ("image", "stopped", "failed", "fatal"): break
-                    except OSError: pass
-                self.live.pop(i, None)
+            seed = (r["seed"] + k) % (1 << 32)
+            for m in self.ask(lambda i: images.line(i, r, seed), "image", gone, rec):
+                if m["ev"] == "image" and r["edit"]: m["rgb"] = r["edit"].finish(m["rgb"])
+                yield m if m["ev"] == "beat" else m | {"picture": k, "seed": seed}
+
+
+class Musician(Maker):
+    """ACE-Step 1.5, which makes songs from a description and lyrics (bin/music.exe)."""
+
+    KEYS = ("model", "music_encoder", "music_vae", "music_planner", "music_device", "load_timeout")
+    OPTIONS, MAKES, AT = options.MusicOptions, "songs", "/v1/audio/music"
+
+    def __init__(self, args):
+        super().__init__(args)
+        self.on = None
+        self.arrange()
+
+    def arrange(self): self.set_up = self.options.complete()
+
+    def plans(self): return bool(self.options.args().music_planner)
+
+    def order(self, b): return music.request(b, self.plans())
+
+    def command(self):
+        a = self.args
+        self.began_with = self.margin()
+        c = [str(ROOT / "bin" / ("music_xe.exe" if a.music_device == "xe" else "music.exe")), "--serve", "--device", a.music_device]
+        for name, key in (("--model", "model"), ("--encoder", "music_encoder"), ("--vae", "music_vae"), ("--planner", "music_planner")):
+            if v := getattr(a, key): c += [name, str(music_files.place(key, v))]
+        return c
+
+    def listen(self, p):
+        why = ""
+        for raw in p.stdout:
+            try: m = json.loads(raw)
+            except ValueError: continue
+            ev = m["ev"]
+            if ev == "song":
+                m["pcm"] = p.stdout.read(m["bytes"])
+                for k in ("key", "language", "caption"): m[k] = bytes.fromhex(m[k]).decode("utf8", "replace")
+                self.status = self.status | {"vram_gib": m["vram_gib"], "dense_gib": m["vram_gib"]}
+            if ev == "ready": self.begun("ACE-Step 1.5", m["vram_gib"])
+            elif ev == "fatal": why = bytes.fromhex(m["hex"]).decode("utf8", "replace"); continue
+            if q := self.live.get(m.get("id")): q.put(m)
+        self.ended(p, too_slow(self.args) if self.late is p else why)
+
+    def generate(self, r, p, more, gone, rec):
+        """Yields {"ev": "step", "part", "at", "of"} and at last {"ev": "song", "pcm"}. r: from music.request()."""
+        yield from self.ask(lambda i: music.line(i, r), "song", gone, rec)
 
 
 class Sorted:
@@ -1174,9 +1236,9 @@ def helper_args(a):
 
 class App:
     def __init__(self, args, models):
-        self.tapes, self.days = {}, {}
+        self.tapes, self.days, self.songs = {}, {}, {}
         shared["store"] = options.Store(pathlib.Path(args.keep_dir) / "model-options.json")
-        self.args, self.all, self.records, self.sensors = args, [Painter(m) if m.paints else Guest(m) if m.guest else Engine(m) for m in models], collections.deque(maxlen=100), Sensors()
+        self.args, self.all, self.records, self.sensors = args, [Painter(m) if m.paints else Musician(m) if m.sings else Guest(m) if m.guest else Engine(m) for m in models], collections.deque(maxlen=100), Sensors()
         self.leaving = None  # "restart" or "shutdown", once asked for
         self.cpu = Cpu()
         self.tunnel, self.link, self.guard = None, None, tunnel.Guard()
@@ -1204,19 +1266,19 @@ class App:
 
     @property
     def engines(self):
-        """The models that can be used. An image model whose files are not all there is left out, until they are set on the page."""
-        return [e for e in self.all if not isinstance(e, Painter) or e.set_up or e.state in ("loading", "ready", "unloading")]
+        """The models that can be used. An image or music model whose files are not all there is left out, until they are set on the page."""
+        return [e for e in self.all if not isinstance(e, Maker) or e.set_up or e.state in ("loading", "ready", "unloading")]
 
-    def studio(self): return next(e for e in self.all if isinstance(e, Painter))
+    def studio(self, kind=Painter): return next(e for e in self.all if isinstance(e, kind))
 
     def pick(self, name):
         """The engine for the model a request names. With one model to talk to, any name will do."""
         name = str(name or "").removesuffix(QUIET)
         for e in self.engines:
             if name == e.name: return e
-        if not name and isinstance(self.engine, Painter): return next((e for e in self.engines if not isinstance(e, Painter)), self.engine)  # whoever names no model wants to talk
+        if not name and isinstance(self.engine, Maker): return next((e for e in self.engines if not isinstance(e, Maker)), self.engine)  # whoever names no model wants to talk
         if not name or len(self.engines) == 1: return self.engine
-        if len(talk := [e for e in self.engines if not isinstance(e, Painter)]) == 1: return talk[0]
+        if len(talk := [e for e in self.engines if not isinstance(e, Maker)]) == 1: return talk[0]
         raise ApiError(404, f"there is no model named {name}. There is: " + ", ".join(e.name for e in self.engines), "model_not_found")
 
     def painter(self, name):
@@ -1224,6 +1286,19 @@ class App:
         found = [e for e in self.engines if isinstance(e, Painter)]
         if not found: raise ApiError(501, "no image model is set up, so this server cannot make pictures: name its files on the page, under Image model", "no_image_model")
         return next((e for e in found if e.name == name), None) or (self.pick(name) if name and any(e.name == name for e in self.engines) else found[0])
+
+    def musician(self, name):
+        """The engine for a request for a song."""
+        found = [e for e in self.engines if isinstance(e, Musician)]
+        if not found: raise ApiError(501, "no music model is set up, so this server cannot make songs: name its files on the page, under Audio model", "no_music_model")
+        if name and (e := next((e for e in self.engines if e.name == name), None)) and e not in found: raise ApiError(400, f"{name} does not make music")
+        return next((e for e in found if e.name == name), found[0])
+
+    SONGS = 6  # the newest songs stay in memory, for the page and for other formats
+
+    def keep_song(self, song):
+        self.songs[song["id"]] = song
+        while len(self.songs) > self.SONGS: self.songs.pop(next(iter(self.songs)), None)
 
     def report(self):
         """What a relay is told about this computer."""
@@ -1717,7 +1792,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def get(self, path):
         app, e = self.app, self.app.engine
-        if path in ("/pictures", "/monitor", "/model", "/image-model"): path = "/"
+        if path in ("/pictures", "/monitor", "/model", "/image-model", "/audio", "/audio-model"): path = "/"
         if path in WEB:
             name, kind = WEB[path]
             policy = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
@@ -1726,7 +1801,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/v1/models", "/models"):
             row = lambda o, name: {"id": name, "object": "model", "created": int(o.started), "owned_by": "balrog4arc", "state": "loaded" if o.state == "ready" else "not-loaded", "context_length": o.args.context, "max_model_len": o.args.context,
                                    "meta": {"n_ctx": o.args.context, "n_ctx_train": o.info.get("trained_context")}}
-            return self.reply(200, {"object": "list", "data": [row(o, name) for o in app.engines for name in ((o.name,) if isinstance(o, Painter) else (o.name, o.name + QUIET))]})
+            return self.reply(200, {"object": "list", "data": [row(o, name) for o in app.engines for name in ((o.name,) if isinstance(o, Maker) else (o.name, o.name + QUIET))]})
         if path == "/api/images":
             p = app.painter(None)
             a, there = p.options.args(), {k: x.files() for k, x in p.shelves.items()}
@@ -1735,6 +1810,14 @@ class Handler(BaseHTTPRequestHandler):
                                     "used": {"model": p.shelves["model"].usual(there["model"]), "vae": p.shelves["image_vae"].usual(there["image_vae"])}, "fast": quick(images.FAST, a.fast_lora), "fast4": quick(images.FAST4, a.fast4_lora), "mask": quick({}, a.mask_lora), "full": images.FULL,
                                     "sizes": [f"{w}x{h}" for w, h in images.SIZES if w * h <= images.MOST[a.image_device]], "size": images.USUAL[a.image_device]})
         if path == "/api/image-model": return self.reply(200, self.about_studio())
+        if path == "/api/audio-model": return self.reply(200, self.about_studio(Musician))
+        if path == "/api/audio":  # what the Audio tab can offer
+            m = next((x for x in app.engines if isinstance(x, Musician)), None)
+            return self.reply(200, {"music": {"engine": m.name, "state": m.state, "planner": m.plans(), "seconds": music.SECONDS, "bpm": music.BPM, "beats": music.BEATS, "keys": music.KEYS, "languages": music.LANGUAGES} if m else None,
+                                    "voice": {"voices": ["female", "male"]} if app.omni else None, "formats": list(music.FORMATS) if shutil.which("ffmpeg") else ["wav"]})
+        if path.startswith("/v1/audio/music/"):
+            if not (song := app.songs.get(path.rsplit("/", 1)[1])): raise ApiError(404, "this song is no longer here: only the newest ones are kept, until the server closes")
+            return self.song(song, next(iter(parse_qs(urlsplit(self.path).query).get("format", [])), "wav"))
         if path == "/api/memory": return self.reply(200, app.memory.about() if app.memory else {"conversations": 0, "bytes": 0, "kb": 0})
         if path == "/api/tools": return self.reply(200, self.app.space.about() if self.app.space and not self.outside else {"folder": None, "tools": [], "system": ""})
         if path == "/api/model": return self.reply(200, self.about(app.pick(next(iter(parse_qs(urlsplit(self.path).query).get("model", [])), ""))))
@@ -1743,7 +1826,7 @@ class Handler(BaseHTTPRequestHandler):
             since = float(m[1]) if m and m[1].count(".") < 2 and m[1] != "." else 0
             rows = [{k: v for k, v in r.items() if k not in ("input", "output")} for r in reversed(list(app.records))]
             return self.reply(200, {"now": time.time(), "model": e.name, "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
-                                    "kv": "–" if isinstance(e, Painter) else "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "paints": isinstance(o, Painter), "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.space.root) if app.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
+                                    "kv": "–" if isinstance(e, Maker) else "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "paints": isinstance(o, Painter), "sings": isinstance(o, Musician), "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.space.root) if app.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
         if path.startswith("/api/replies/"): return self.replay(path)
         if path.startswith("/api/requests/"):
             for r in list(app.records):
@@ -1755,31 +1838,32 @@ class Handler(BaseHTTPRequestHandler):
         """A model's settings for the Model tab. pending: it runs, but with others than those."""
         o = e.options
         return {"model": e.name, "state": e.state, "error": e.error, "trained_context": o.facts()["trained"], "spills": o.facts()["spills"], "files": o.files(), "fields": o.fields(), "values": o.values(), "changed": sorted(o.changes),
-                "pending": e.state in ("loading", "ready") and (e.pending() if isinstance(e, Painter) else o.args() != e.args)}
+                "pending": e.state in ("loading", "ready") and (e.pending() if isinstance(e, Maker) else o.args() != e.args)}
 
     def at_home(self):
         """Whether the request comes from this computer's own browser: not from the network, a tunnel or a relay."""
         far = self.outside or self.relayed or any(k.lower().startswith(("cf-", "x-forwarded", "x-real-ip", "forwarded")) for k in self.headers)
         return not far and self.client_address[0] in ("127.0.0.1", "::1") and urlsplit("//" + self.headers.get("Host", "")).hostname in ("127.0.0.1", "localhost", "::1")
 
-    def about_studio(self):
-        """The image model's settings, for the tab of that name."""
-        e = self.app.studio()
-        return {"families": [{"id": k, "name": v} for k, v in image_files.KINDS.items()], "family": "moss-image", "engine": e.name, "state": e.state, "error": e.error, "set_up": e.set_up, "here": self.at_home(), "parts": e.options.parts(),
-                "device": e.options.args().image_device, "devices": [[k, v] for k, v in e.options.DEVICES.items() if k != "xe" or (ROOT / "bin" / "moss_xe.exe").is_file()], "load_timeout": e.options.values()["load_timeout"], "pending": e.state in ("loading", "ready") and e.pending()}
+    def about_studio(self, kind=Painter):
+        """The image or music model's settings, for the tab of that name."""
+        e, o = self.app.studio(kind), kind.OPTIONS
+        return {"families": [{"id": k, "name": v} for k, v in o.FILES.KINDS.items()], "family": o.ARCH, "engine": e.name, "state": e.state, "error": e.error, "set_up": e.set_up, "here": self.at_home(), "parts": e.options.parts(),
+                "device": getattr(e.options.args(), o.DEVICE), "device_key": o.DEVICE, "devices": [[k, v] for k, v in e.options.DEVICES.items() if k != "xe" or (ROOT / "bin" / ("moss_xe.exe" if kind is Painter else "music_xe.exe")).is_file()], "load_timeout": e.options.values()["load_timeout"], "pending": e.state in ("loading", "ready") and e.pending()}
 
     choosing = threading.Lock()  # one window at a time
 
-    def browse(self, b):
+    def browse(self, b, kind=Painter):
         """Lets the person at this computer choose a file or folder in the system's own window. Nothing is saved yet."""
         if not self.at_home(): raise ApiError(403, "where the files are can only be changed at the computer itself", "only_at_the_computer")
         key, value = b.get("key"), b.get("value") or ""
-        label = next((n for k, n, _ in image_files.PARTS if k == key), None)
-        if not label or not isinstance(value, str) or len(value) > 4096 or any(ord(c) < 32 for c in value): raise ApiError(400, "key must be one of the image model's files, and value a path")
+        files = kind.OPTIONS.FILES
+        label, folder = next((n for k, n, _ in files.PARTS if k == key), None), key in files.FOLDERS or key == "image_tokenizer" or files is music_files
+        if not label or not isinstance(value, str) or len(value) > 4096 or any(ord(c) < 32 for c in value): raise ApiError(400, "key must be one of the model's files, and value a path")
         if not Handler.choosing.acquire(blocking=False): raise ApiError(409, "a window to choose a file is open already: look behind the browser")
         p = None
         try:
-            p = subprocess.Popen([sys.executable, str(HERE / "choose.py"), "folder" if key in image_files.FOLDERS or key == "image_tokenizer" else "file", label, value.strip().strip('"')],
+            p = subprocess.Popen([sys.executable, str(HERE / "choose.py"), "folder" if folder else "file", label, value.strip().strip('"')],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=HIDDEN)
             while p.poll() is None:
                 if self.hung_up():  # the page was closed or loaded again
@@ -1791,14 +1875,14 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             if p and p.poll() is None: p.kill()
             Handler.choosing.release()
-        self.reply(200, {"path": path, "wrong": image_files.wrong(key, path) if path else None})
+        self.reply(200, {"path": path, "wrong": files.wrong(key, path) if path else None})
 
-    def set_studio(self, b):
-        e, new = self.app.studio(), b.get("options", {})
+    def set_studio(self, b, kind=Painter):
+        e, new = self.app.studio(kind), b.get("options", {})
         if not isinstance(new, dict): raise ApiError(400, "options must be an object")
         new = dict(new)
         rest = {k: new.pop(k) for k in ("load_timeout",) if k in new}
-        if new.keys() - {"image_device"} and not self.at_home(): raise ApiError(403, "where the files are can only be changed at the computer itself", "only_at_the_computer")
+        if new.keys() - {kind.OPTIONS.DEVICE} and not self.at_home(): raise ApiError(403, "where the files are can only be changed at the computer itself", "only_at_the_computer")
         try:
             with e.lock:
                 if new: e.options.place(new)
@@ -1815,7 +1899,7 @@ class Handler(BaseHTTPRequestHandler):
             self.app.reload_engine(e)
         elif do == "unload": e.stop(hold=True)
         elif do is not None: raise ApiError(400, "do can be load, reload or unload")
-        return self.reply(200, self.about_studio())
+        return self.reply(200, self.about_studio(kind))
 
     def body(self):
         if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
@@ -1908,6 +1992,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"state": path[5:]})
         if path == "/api/image-model": return self.set_studio(b)
         if path == "/api/image-model/browse": return self.browse(b)
+        if path == "/api/audio-model": return self.set_studio(b, Musician)
+        if path == "/api/audio-model/browse": return self.browse(b, Musician)
+        if path == "/v1/audio/music": return self.sing(path, b)
         e = self.app.painter(b.get("model")) if path == "/v1/images/generations" else self.app.pick(b.get("model"))
         if path in ("/v1/chat/completions", "/chat/completions"): return self.complete(path, b, True)
         if path in ("/v1/completions", "/completions"): return self.complete(path, b, False)
@@ -2026,10 +2113,57 @@ class Handler(BaseHTTPRequestHandler):
             if rec["state"] not in ("completed", "failed"): rec["state"] = "cancelled"
             rec["ended"] = time.time()
 
+    def song(self, s, kind, extra=()):
+        """A song as a file."""
+        if kind not in music.FORMATS: raise ApiError(400, "the format can be " + ", ".join(music.FORMATS))
+        what, how = music.FORMATS[kind]
+        try: data = omni.convert(s["wav"], how) if how else s["wav"]
+        except omni.OmniError as x: raise ApiError(501, str(x))
+        self.reply(200, data, what, (("Content-Disposition", f'inline; filename="song-{s["info"]["seed"]}.{kind}"'), *extra))
+
+    def sing(self, path, b):
+        """A song from a description and lyrics. Replies with the file, or with JSON for "response_format": "b64_json". With "stream": true each step is told as an event, and the last one says where the song is."""
+        app, stream, kind = self.app, bool(b.get("stream")), b.get("response_format") or "wav"
+        e = app.musician(b.get("model"))
+        if kind != "b64_json" and kind not in music.FORMATS: raise ApiError(400, "response_format can be b64_json, " + ", ".join(music.FORMATS))
+        try: r = e.order(b)
+        except music.BadRequest as x: raise ApiError(400, str(x))
+        rid, song = "song-" + uuid.uuid4().hex[:24], None
+        rec = {"id": rid, "t": time.time(), "path": path, "state": "queued", "model": e.name, "stream": stream, "tools": 0, "input": json.dumps(b, ensure_ascii=False, indent=1)[:400000], "output": ""}
+        app.records.append(rec)
+        run = app.generate(e, lambda: (r, {"max": 1}, None), self.gone, rec)
+        try:
+            for m in run:
+                if stream and not self.streaming: self.begin_stream()
+                if m["ev"] == "beat" and stream: self.chunk(": working\n\n")
+                elif m["ev"] == "step" and stream: self.event({"type": "music.progress", "part": m["part"], "at": m["at"], "of": m["of"]})
+                elif m["ev"] == "song":
+                    t = {k: m[k] for k in ("plan_s", "prompt_s", "steps_s", "decode_s")}
+                    info = {"seed": r["seed"], "duration": m["seconds"], "bpm": m["bpm"] or None, "key": m["key"] or None, "time_signature": m["beats"] or None, "language": m["language"] or None, "caption": m["caption"], "timings": t}
+                    song = {"id": rid, "info": info, "wav": music.wav(m["pcm"], m["rate"])}
+                    app.keep_song(song)
+                    rec["output"] = json.dumps(info, ensure_ascii=False, indent=1)
+            if not song:
+                rec["state"], self.close_connection = "cancelled", True
+                return
+            rec["state"] = "completed"
+            if stream:
+                self.event({"type": "music.completed", "id": rid, "url": "/v1/audio/music/" + rid} | info)
+                self.finish_stream()
+            elif kind == "b64_json": self.reply(200, {"created": int(time.time()), "data": [{"id": rid, "b64_json": base64.b64encode(song["wav"]).decode()} | info], "output_format": "wav"})
+            else: self.song(song, kind, (("X-Song", json.dumps({"id": rid} | info)),))
+        except ApiError as x:
+            rec.update(state="failed", error=x.message)
+            raise
+        finally:
+            run.close()
+            if rec["state"] not in ("completed", "failed"): rec["state"] = "cancelled"
+            rec["ended"] = time.time()
+
     def complete(self, path, b, chat):
         app, stream = self.app, bool(b.get("stream"))
         e, stops = app.pick(b.get("model")), app.stops(b)
-        if isinstance(e, Painter): raise ApiError(400, f"{e.name} makes pictures and does not chat: send it a prompt at /v1/images/generations")
+        if isinstance(e, Maker): raise ApiError(400, f"{e.name} makes {e.MAKES} and does not chat: send it a prompt at {e.AT}")
         app.sampling(b, e)  # finds mistakes before the request has to wait
         go = b.pop("_go_on", None)
         go = (go["text"], go["made"]) if self.relayed and go else None
@@ -2176,18 +2310,18 @@ def read_models(a):
         rows = listed["models"]
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
-    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "image_device": "image_device"}
+    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "image_device": "image_device", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
         m = argparse.Namespace(**vars(a))
-        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "loras", "fast_lora", "fast4_lora", "mask_lora") else v)
+        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "loras", "fast_lora", "fast4_lora", "mask_lora", "music_encoder", "music_vae", "music_planner") else v)
         if "llama_server" in r:
             m.guest, m.vram_gib = m.guest or "llama-server.exe", m.vram_gib or 3  # beside another model only if there is room for it
             m.kv, m.mtp = "llama.cpp", None
-        m.paints = "image_encoder" in r
-        if m.paints and m.name:  # its files can also be set on the page, so it stays without them
-            for k, _, _ in image_files.PARTS:
+        m.paints, m.sings = "image_encoder" in r, "music_encoder" in r
+        if (m.paints or m.sings) and m.name:  # its files can also be set on the page, so it stays without them
+            for k, _, _ in (image_files if m.paints else music_files).PARTS:
                 if (f := getattr(m, k)) and not pathlib.Path(f).exists():
                     if "%" not in f: print(f"{m.name}: cannot find {f}", file=sys.stderr, flush=True)  # else its line in local-paths.bat is not set
                     setattr(m, k, None)
@@ -2198,7 +2332,7 @@ def read_models(a):
         if lost: print(f"left out {m.name}: cannot find {lost[0]}", file=sys.stderr, flush=True)
         elif any(m.name == o.name for o in out): sys.exit(f"{a.models}: two models are called {m.name}")
         else: out.append(m)
-    if all(m.paints for m in out): sys.exit(f"none of the models in {a.models} was found")
+    if all(m.paints or m.sings for m in out): sys.exit(f"none of the models in {a.models} was found")
     return out
 
 
@@ -2235,6 +2369,10 @@ def main():
     o("--fast4-lora", metavar="FILE", help="with --image-encoder: the LoRA for pictures in 4 steps")
     o("--mask-lora", metavar="FILE", help="with --image-encoder: AnyPaint's LoRA, used when only marked places of a picture change")
     o("--image-device", choices=("arc", "xe", "cpu"), help="what makes the pictures: the graphics card (default), the Iris Xe in the processor, or the processor. On the last two a chat model can stay on the card")
+    o("--music-encoder", metavar="PATH", help="the model is ACE-Step 1.5 (its folder), which makes songs: the folder of its text encoder, Qwen3-Embedding-0.6B")
+    o("--music-vae", metavar="PATH", help="with --music-encoder: the folder of its sound decoder")
+    o("--music-planner", metavar="PATH", help="with --music-encoder: the folder of its song planner with 1.7B, which chooses tempo and key and sketches the song")
+    o("--music-device", choices=("arc",), help="what makes the songs: the graphics card (default)")
     o("--omni", help="GGUF of LFM3-Omni: describes images for models without a vision encoder, hears, speaks and watches videos")
     o("--omni-mmproj", help="its mmproj file")
     o("--in-llama", dest="guest", metavar="LLAMA_SERVER", help="run the model in this llama-server program of llama.cpp instead of balrog4arc's engine, for a model that has no module here")
@@ -2278,7 +2416,8 @@ def main():
     except link.LinkError as x: sys.exit(str(x))
     if bool(a.model) == bool(a.models): sys.exit("give one model file, or --models with a list")
     if a.keep_gib is None: a.keep_gib = 8
-    a.paints = bool(a.image_encoder)
+    a.paints, a.sings = bool(a.image_encoder), bool(a.music_encoder)
+    if a.paints and a.sings: sys.exit("one model cannot make both pictures and songs: use --models")
     listed = read_models(a) if a.models else [a]
     for m in listed:
         if m.reserve_vram is not None and not (isinstance(m.reserve_vram, (int, float)) and VRAM_MARGIN[0] <= m.reserve_vram <= VRAM_MARGIN[1]): sys.exit("the video memory to leave free must be {} to {} MiB".format(*VRAM_MARGIN))
@@ -2288,13 +2427,14 @@ def main():
             if (f := getattr(m, k)) and not pathlib.Path(f).is_file():
                 print(f"{m.name}: cannot find {f}", file=sys.stderr, flush=True)
                 setattr(m, k, None)
-    if not any(m.paints for m in listed):  # an image model without files, to be set up on the page
+    for sings, files, name in ((False, image_files, "moss-image"), (True, music_files, "ace-step")):  # an image and a music model without files, to be set up on the page
+        if any(m.sings if sings else m.paints for m in listed): continue
         m = argparse.Namespace(**vars(a))
-        vars(m).update({k: None for k, _, _ in image_files.PARTS} | {"name": "moss-image", "paints": True, "mtp": None, "mmproj": None, "guest": None, "loop": None, "tokenizer": None, "igpu": False, "takes": None})
+        vars(m).update({k: None for f in (image_files, music_files) for k, _, _ in f.PARTS} | {"image_device": None, "music_device": None, "name": name, "paints": not sings, "sings": sings, "mtp": None, "mmproj": None, "guest": None, "loop": None, "tokenizer": None, "igpu": False, "takes": None})
         if not any(o.name == m.name for o in listed): listed.append(m)
     if a.tune is not None:  # not a server this time: one model finds its best settings and ends
-        found = [m for m in listed if not m.paints and not a.tune or m.name == a.tune]
-        if not found or found[0].guest or found[0].paints: sys.exit(f"--tune: no such model here: {a.tune}")
+        found = [m for m in listed if not (m.paints or m.sings) and not a.tune or m.name == a.tune]
+        if not found or found[0].guest or found[0].paints or found[0].sings: sys.exit(f"--tune: no such model here: {a.tune}")
         shared["store"] = options.Store(pathlib.Path(a.keep_dir) / "model-options.json")
         e = Engine(found[0])
         c = e.command()
@@ -2312,9 +2452,9 @@ def main():
     back.unlink(missing_ok=True)
     try: Handler.app = app = App(a, listed)
     except workspace.ToolError as x: sys.exit(str(x))
-    if not app.engines: sys.exit("the image model cannot start: " + "; ".join(f"{p['label']}: {p['wrong']}" for p in app.all[0].options.parts() if p["wrong"]))
+    if not app.engines: sys.exit(f"{app.all[0].name} cannot start: " + "; ".join(f"{p['label']}: {p['wrong']}" for p in app.all[0].options.parts() if p["wrong"]))
     for m in app.engines:
-        if not m.args.paints and not pathlib.Path(m.args.model).is_file(): sys.exit(f"cannot find {m.args.model}")
+        if not isinstance(m, Maker) and not pathlib.Path(m.args.model).is_file(): sys.exit(f"cannot find {m.args.model}")
     try: web = Listener((a.host, a.port), Handler)
     except OSError as x: sys.exit(f"cannot use port {a.port}: {x}")
     journal.open(ROOT / "cache" / f"server-{a.port}.log")

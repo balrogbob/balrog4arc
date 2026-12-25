@@ -152,27 +152,22 @@ template <int K, Tail F> sycl::event matrix16(sycl::queue& q, const half* w, int
 
 // ---- Two tokens at a time: the planner writes a song with its description and one without, and compares them. Each thread takes 32 rows for the feed-forward's
 // way up and 16 otherwise. WIDE: fp16 instead of int8. Rows from `first` on; Tail::Situ stands for plain float numbers here, [token][rows].
-template <class R, class T, int N, int M> MOSS_FN es::simd<R, 16> macs2(es::simd<R, 16> acc, es::simd<T, N> w, es::simd<T, M> x) {
-#ifndef MOSS_XE
-    return es::xmx::dpas<8, 2, R>(acc, w, x);
-#else
-    es::simd<R, 64> a = 0; a.template select<16, 1>(0) = acc; es::simd<T, N> y = 0; y.template select<M, 1>(0) = x; a = macs<R>(a, w, y); return a.template select<16, 1>(0);
-#endif
-}
+// The matrix unit still gets 8 tokens, 6 of them zeros: asked for 1 or 2 alone (dpas<8, 2>) it gives wrong sums, without any error.
+template <class T, int M> MOSS_FN es::simd<T, 4 * M> eight(es::simd<T, M> x) { es::simd<T, 4 * M> y = 0; y.template select<M, 1>(0) = x; return y; }
 template <int K, Tail F, bool WIDE> sycl::event few(sycl::queue& q, const void* w, const float* ws, int rows, const void* x, const float* xs, void* out, const float* gate = nullptr) {
     constexpr int ROWS = F == Tail::Swish ? 32 : 16, STEPS = K / (WIDE ? 16 : 32); using T = std::conditional_t<WIDE, half, int8_t>; using R = std::conditional_t<WIDE, float, int32_t>; constexpr int E = 256 / sizeof(T);
     static_assert(STEPS % 4 == 0); if (rows % ROWS) throw std::runtime_error("a matrix of this size has no kernel");
     return launch<1, 0>(q, size_t(rows / ROWS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        const int row0 = int(it.get_global_linear_id()) * ROWS; es::simd<R, ROWS * 2> acc = 0; const uint32_t *W = static_cast<const uint32_t*>(w) + size_t(row0 / 8) * STEPS * 64, *X = static_cast<const uint32_t*>(x);  // acc[8 rows][token][row]
+        const int row0 = int(it.get_global_linear_id()) * ROWS; es::simd<R, ROWS * 8> acc = 0; const uint32_t *W = static_cast<const uint32_t*>(w) + size_t(row0 / 8) * STEPS * 64, *X = static_cast<const uint32_t*>(x);  // acc[8 rows][token][row]
         for (int k = 0; k < STEPS; k += 4)
 #pragma unroll
-            for (int j = 0; j < 4; j++) { es::simd<uint32_t, 16> v = es::block_load<uint32_t, 16>(X + size_t(k + j) * 64);
+            for (int j = 0; j < 4; j++) { es::simd<uint32_t, 64> v = eight(es::simd<uint32_t, 16>(es::block_load<uint32_t, 16>(X + size_t(k + j) * 64)));
 #pragma unroll
-                for (int n = 0; n < ROWS / 8; n++) { es::simd<uint32_t, 64> a = es::block_load<uint32_t, 64>(W + (size_t(n) * STEPS + k + j) * 64); acc.template select<16, 1>(n * 16) = macs2<R>(es::simd<R, 16>(acc.template select<16, 1>(n * 16)), es::simd<T, E>(a.template bit_cast_view<T>()), es::simd<T, E / 4>(v.template bit_cast_view<T>())); } }
+                for (int n = 0; n < ROWS / 8; n++) { es::simd<uint32_t, 64> a = es::block_load<uint32_t, 64>(W + (size_t(n) * STEPS + k + j) * 64); acc.template select<64, 1>(n * 64) = macs<R>(es::simd<R, 64>(acc.template select<64, 1>(n * 64)), es::simd<T, E>(a.template bit_cast_view<T>()), es::simd<T, E>(v.template bit_cast_view<T>())); } }
 #pragma unroll
         for (int t = 0; t < 2; t++) { es::simd<float, ROWS> y;
 #pragma unroll
-            for (int n = 0; n < ROWS / 8; n++) y.template select<8, 1>(n * 8) = es::convert<float>(es::simd<R, 8>(acc.template select<8, 1>(n * 16 + t * 8)));
+            for (int n = 0; n < ROWS / 8; n++) y.template select<8, 1>(n * 8) = es::convert<float>(es::simd<R, 8>(acc.template select<8, 1>(n * 64 + t * 8)));
             if constexpr (!WIDE) { y *= loadf<ROWS>(ws + row0); es::simd<float, 1> s = es::block_load<float, 1>(xs + t, es::properties{es::alignment<4>}); const float f = s[0]; y *= f; }
             if constexpr (F == Tail::Swish) finish<F>(y, out, gate, size_t(t), rows, row0);
             else if constexpr (F == Tail::Store) store_half(static_cast<half*>(out) + size_t(t) * rows + row0, y);
@@ -230,19 +225,24 @@ inline sycl::event look_back(sycl::queue& q, const half* y, int stride, const fl
 #pragma unroll
             for (int d = 0; d < 8; d++) qq.template select<8, 1>(d * 16 + e * 8) = r.template select<8, 1>(d * 8); }
         es::simd<float, 256> acc = 0.0f; es::simd<float, 2> S = 0.0f, best = -1e30f; es::simd<int, 16> num(0, 1);  // acc[c / 8][head][8]
-        for (int b = me * 16; b < n; b += 256) { es::simd<float, 32> sc = 0.0f;  // [8 keys][head][key]
+        for (int b = me * 16; b < n; b += 256) { es::simd<float, 128> sc = 0.0f;  // [8 keys][head, of 8][key]
+#pragma nounroll
+            for (int d0 = 0; d0 < 8; d0 += 4)  // in two rounds, or all keys are loaded before the first is used, and the registers run out
 #pragma unroll
-            for (int j = 0; j < 2; j++)
+              for (int d = d0; d < d0 + 4; d++)
 #pragma unroll
-                for (int d = 0; d < 8; d++) { es::simd<half, 32> qd = qq.template select<16, 1>(d * 16).template bit_cast_view<half>(); sc.template select<16, 1>(j * 16) = macs2<float>(es::simd<float, 16>(sc.template select<16, 1>(j * 16)), loadh<128>(K + size_t(b + j * 8) * HD + d * 128), qd); }
+                for (int j = 0; j < 2; j++) { es::simd<half, 32> qd = qq.template select<16, 1>(d * 16).template bit_cast_view<half>(); sc.template select<64, 1>(j * 64) = macs<float>(es::simd<float, 64>(sc.template select<64, 1>(j * 64)), loadh<128>(K + size_t(b + j * 8) * HD + d * 128), eight(qd)); }
             es::simd<bf16, 32> we; es::simd_mask<16> hid = num + b >= n;
 #pragma unroll
-            for (int e = 0; e < 2; e++) { es::simd<float, 16> r; r.template select<8, 1>(0) = sc.template select<8, 1>(e * 8); r.template select<8, 1>(8) = sc.template select<8, 1>(16 + e * 8); r.merge(-1e30f, hid); const float old = best[e], m = es::hmax<float>(r), top = m > old ? m : old;
+            for (int e = 0; e < 2; e++) { es::simd<float, 16> r; r.template select<8, 1>(0) = sc.template select<8, 1>(e * 8); r.template select<8, 1>(8) = sc.template select<8, 1>(64 + e * 8); r.merge(-1e30f, hid); const float old = best[e], m = es::hmax<float>(r), top = m > old ? m : old;
                 es::simd<float, 1> d = old - top; d = es::exp(es::max(d, es::simd<float, 1>(-86.0f))); const float less = d[0]; best[e] = top; r -= top; es::simd_mask<16> low = r < -86.0f; r = es::exp(es::max(r, es::simd<float, 16>(-86.0f))); r.merge(0.0f, low); S[e] = S[e] * less + es::reduce<float>(r, std::plus<>()); we.template select<16, 1>(e * 16) = es::convert<bf16>(r);
 #pragma unroll
                 for (int c = 0; c < 16; c++) acc.template select<8, 1>(c * 16 + e * 8) *= less; }
+            es::simd<bf16, 128> w8 = eight(we);
+#pragma nounroll
+            for (int c0 = 0; c0 < 16; c0 += 4)
 #pragma unroll
-            for (int c = 0; c < 16; c++) { es::simd<half, 128> raw = loadh<128>(reinterpret_cast<const half*>(V + size_t(b) * HD + c * 128)); acc.template select<16, 1>(c * 16) = macs2<float>(es::simd<float, 16>(acc.template select<16, 1>(c * 16)), es::simd<bf16, 128>(raw.template bit_cast_view<bf16>()), we); } }
+              for (int c = c0; c < c0 + 4; c++) { es::simd<half, 128> raw = loadh<128>(reinterpret_cast<const half*>(V + size_t(b) * HD + c * 128)); es::simd<float, 64> sum = 0.0f; sum = macs<float>(sum, es::simd<bf16, 128>(raw.template bit_cast_view<bf16>()), w8); acc.template select<16, 1>(c * 16) += sum.template select<16, 1>(0); } }
 #pragma unroll
         for (int p = 0; p < 4; p++) es::slm_block_store<float, 64>(me * 1024 + p * 256, es::simd<float, 64>(acc.template select<64, 1>(p * 64)));
         es::simd<float, 4> note; note.template select<2, 1>(0) = best; note.template select<2, 1>(2) = S; es::slm_block_store<float, 4>(16384 + me * 16, note); es::barrier(); es::simd<float, 64> all = es::slm_block_load<float, 64>(16384);

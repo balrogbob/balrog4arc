@@ -1,0 +1,17 @@
+/* The Audio tab. Its form looks like the one for pictures. */
+#audio { flex: 1; min-height: 0; overflow: auto; }
+#sound { flex: 1; overflow: auto; }
+#audio .ask-picture .ask-picture { min-width: 0; }
+#audio .ask-picture[hidden] { display: none; }
+#audio label.check { flex-direction: row; align-items: center; gap: 8px; font-size: var(--st-fs-md); }
+#audio label.check input { width: 18px; height: 18px; }
+#audio label[hidden] { display: none; }
+#audio input[type="number"] { width: 150px; }
+#audio p { margin: 0; }
+.tracks { display: flex; flex-direction: column; gap: var(--st-s-3); }
+.track { display: flex; flex-direction: column; gap: 8px; padding: var(--st-s-4); background: var(--st-surface); border: 1px solid var(--st-line); border-radius: var(--st-r-md); }
+.track audio { width: 100%; }
+.track-name { font-size: var(--st-fs-md); overflow-wrap: anywhere; }
+.track a.btn { color: var(--st-ink); text-decoration: none; }
+.track pre { margin: 6px 0 0; white-space: pre-wrap; font-family: inherit; font-size: var(--st-fs-sm); }
+@media (min-width: 960px) { #audio { overflow: hidden; } }

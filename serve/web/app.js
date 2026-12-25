@@ -11,13 +11,15 @@ theme(store.get("theme", matchMedia("(prefers-color-scheme: dark)").matches ? "d
 $("theme").onclick = () => { const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; theme(t); store.set("theme", t); };
 
 function tab(name) {
-  for (const t of ["chat", "images", "monitor", "options", "studio"]) { $(t).hidden = t !== name; $("tab-" + t).setAttribute("aria-selected", t === name); }
+  for (const t of ["chat", "images", "audio", "monitor", "options", "studio", "sound"]) { $(t).hidden = t !== name; $("tab-" + t).setAttribute("aria-selected", t === name); }
   $("machines").hidden = true;
-  history.replaceState(null, "", { chat: "/", images: "/pictures", monitor: "/monitor", options: "/model", studio: "/image-model" }[name]);
+  history.replaceState(null, "", { chat: "/", images: "/pictures", audio: "/audio", monitor: "/monitor", options: "/model", studio: "/image-model", sound: "/audio-model" }[name]);
   if (state?.relay && name !== "chat") return machines();
   if (name === "options") options(true);
   if (name === "images") painting();
-  if (name === "studio") studio();
+  if (name === "audio") Sounds.show();
+  if (name === "studio") imageStudio.show();
+  if (name === "sound") audioStudio.show();
   if (name === "monitor" && state) monitor(); else if (name === "chat") $("input").focus();
 }
 $("tab-chat").onclick = () => tab("chat");
@@ -25,6 +27,8 @@ $("tab-images").onclick = () => tab("images");
 $("tab-monitor").onclick = () => tab("monitor");
 $("tab-options").onclick = () => tab("options");
 $("tab-studio").onclick = () => tab("studio");
+$("tab-audio").onclick = () => tab("audio");
+$("tab-sound").onclick = () => tab("sound");
 
 const headers = () => ({ "Content-Type": "application/json", ...(settings.key ? { Authorization: "Bearer " + settings.key } : {}) });
 async function api(path, body, signal) {
@@ -449,10 +453,11 @@ $("margin").onchange = () => { const v = $("margin").value.trim(); $("margin").d
 $("revive").onchange = () => { const on = $("revive").checked; $("revive").disabled = true; api("/api/settings", { auto_restart: on }).then(poll, e => { notice(e.message); poll(); }); };
 
 // With several models, the chosen one answers. The server loads it when a message needs it.
-const wanted = () => state?.models.some(m => m.id === store.get("model", "") && (!m.paints || state.models.every(o => o.paints))) ? store.get("model", "") : (state?.models.find(m => m.id === state.model && !m.paints) || state?.models.find(m => !m.paints))?.id || state?.model;
+const talks = m => !m.paints && !m.sings;
+const wanted = () => state?.models.some(m => m.id === store.get("model", "") && (talks(m) || !state.models.some(talks))) ? store.get("model", "") : (state?.models.find(m => m.id === state.model && talks(m)) || state?.models.find(talks))?.id || state?.model;
 function models() {
   $("mic").hidden = !state.omni || !navigator.mediaDevices?.getUserMedia || !window.MediaRecorder;
-  const box = $("model"), talk = state.models.filter(m => !m.paints), all = talk.length ? talk : state.models; box.hidden = all.length < 2; if (document.activeElement === box) return;
+  const box = $("model"), talk = state.models.filter(talks), all = talk.length ? talk : state.models; box.hidden = all.length < 2; if (document.activeElement === box) return;
   box.replaceChildren(...all.map(m => { const o = el("option", "", m.id + (m.state === "ready" ? " (loaded)" : "")); o.value = m.id; o.selected = m.id === wanted(); return o; }));
 }
 $("model").onchange = () => { store.set("model", $("model").value); $("model").blur(); poll(); };
@@ -510,38 +515,48 @@ $("o-reset").onclick = () => { for (const f of opt.fields) { const b = $("o-" + 
 
 // ---------------------------------------------------------------- image model: where its files are. They can be changed at the computer itself only
 const pick = (v, t) => { const o = el("option", "", t); o.value = v; return o; };
-let stu = null, stuAsk = 0;
-const stuEdits = () => { const o = {}; if (!stu) return o; for (const p of stu.parts) { const v = $("i-" + p.key).value.trim(); if (v !== p.value) o[p.key] = v || null; } if ($("i-device").value !== stu.device) o.image_device = $("i-device").value; return o; };
-async function studio() { const ask = ++stuAsk; try { const v = await api("/api/image-model"); if (ask === stuAsk) stuDraw(v, stu ? stuEdits() : {}); } catch (e) { $("i-error").hidden = false; $("i-error").textContent = e.message; } }
-function studioState() { const m = state.models.find(m => m.paints)?.state; if (stu && m && m !== stu.state) studio(); }
-function stuDraw(v, keep) {
-  const focus = document.activeElement?.id; stu = v; $("i-family").replaceChildren(...v.families.map(f => pick(f.id, f.name))); $("i-family").value = v.family; $("i-title").textContent = v.families.find(f => f.id === v.family).name + " files";
-  $("i-device").replaceChildren(...v.devices.map(([k, t]) => pick(k, t))); $("i-device").value = keep.image_device ?? v.device; $("i-where").textContent = v.here ? "Model, VAE and LoRA are folders: you choose from their files for every picture. A single file works too." : "The files can only be changed in a browser on the computer itself.";
-  $("i-parts").replaceChildren(...v.parts.map(p => {
-    const row = el("div", "option place"), l = el("label", "", p.label + (p.needed ? "" : " (optional)")), b = el("input"), n = el("p", "small " + (p.wrong ? "error-text" : "muted")); l.htmlFor = b.id = "i-" + p.key; b.type = "text"; b.spellcheck = false; b.readOnly = !v.here; b.value = p.key in keep ? keep[p.key] ?? "" : p.value; b.oninput = () => { stuWrong(p.key, null); stuNotes(); };
-    n.id = "in-" + p.key; b.setAttribute("aria-describedby", n.id); row.append(l, b);
-    if (v.here) { const f = el("button", "btn browse", "Browse…"); f.type = "button"; f.setAttribute("aria-label", "Browse: " + p.label); f.onclick = () => stuBrowse(p.key); row.append(f); }
-    row.append(n); setTimeout(() => stuWrong(p.key, p.wrong)); return row;
-  }));
-  if (focus?.startsWith("i-")) $(focus)?.focus({ preventScroll: true }); stuNotes();
+// One settings tab. x: how the ids of its elements begin; flag: the model's mark in the server's state
+function Studio(x, path, flag, words) {
+  const at = n => $(x + "-" + n); let stu = null, stuAsk = 0;
+  const stuEdits = () => { const o = {}; if (!stu) return o; for (const p of stu.parts) { const v = $(x + "-" + p.key).value.trim(); if (v !== p.value) o[p.key] = v || null; } if (at("device").value !== stu.device) o[stu.device_key] = at("device").value; return o; };
+  async function show() { const ask = ++stuAsk; try { const v = await api(path); if (ask === stuAsk) stuDraw(v, stu ? stuEdits() : {}); } catch (e) { at("error").hidden = false; at("error").textContent = e.message; } }
+  function check() { const m = state.models.find(m => m[flag])?.state; if (stu && m && m !== stu.state) show(); }
+  function stuDraw(v, keep) {
+    const focus = document.activeElement?.id; stu = v; at("family").replaceChildren(...v.families.map(f => pick(f.id, f.name))); at("family").value = v.family; at("title").textContent = v.families.find(f => f.id === v.family).name + " files";
+    at("device").replaceChildren(...v.devices.map(([k, t]) => pick(k, t))); at("device").value = keep[v.device_key] ?? v.device; at("where").textContent = v.here ? words.files : "The files can only be changed in a browser on the computer itself.";
+    at("parts").replaceChildren(...v.parts.map(p => {
+      const row = el("div", "option place"), l = el("label", "", p.label + (p.needed ? "" : " (optional)")), b = el("input"), n = el("p", "small " + (p.wrong ? "error-text" : "muted")); l.htmlFor = b.id = x + "-" + p.key; b.type = "text"; b.spellcheck = false; b.readOnly = !v.here; b.value = p.key in keep ? keep[p.key] ?? "" : p.value; b.oninput = () => { stuWrong(p.key, null); stuNotes(); };
+      n.id = x + "n-" + p.key; b.setAttribute("aria-describedby", n.id); row.append(l, b);
+      if (v.here) { const f = el("button", "btn browse", "Browse…"); f.type = "button"; f.setAttribute("aria-label", "Browse: " + p.label); f.onclick = () => stuBrowse(p.key); row.append(f); }
+      row.append(n); setTimeout(() => stuWrong(p.key, p.wrong)); return row;
+    }));
+    if (focus?.startsWith(x + "-")) $(focus)?.focus({ preventScroll: true }); stuNotes();
+  }
+  function stuWrong(key, why) { const n = $(x + "n-" + key); if (!n) return; n.className = "small " + (why ? "error-text" : "muted"); n.textContent = why ? why[0].toUpperCase() + why.slice(1) + "." : ""; }
+  async function stuBrowse(key) {  // the window opens on the computer, which is where this page is, too
+    const all = on => document.querySelectorAll(`#${x}-parts .browse`).forEach(b => { b.disabled = !on; }), note = at("note"); all(false); note.textContent = "Choose in the window that has opened. It may be behind the browser."; at("error").hidden = true; let said = "";
+    try { const r = await api(path + "/browse", { key, value: $(x + "-" + key).value }); if (r.path) { $(x + "-" + key).value = r.path; stuWrong(key, r.wrong); } } catch (e) { said = e.message; }
+    all(true); stuNotes(); if (said) { at("error").hidden = false; at("error").textContent = said; }
+  }
+  function stuNotes() {
+    const v = stu, n = Object.keys(stuEdits()).length, on = v.state === "ready" || v.state === "loading", busy = v.state === "unloading";
+    at("sub").textContent = !v.set_up ? words.empty : { ready: "Loaded.", loading: "Loading…", unloading: "Unloading…", failed: "Stopped by an error.", stopped: words.asleep }[v.state];
+    at("error").hidden = v.state !== "failed" || !v.error; at("error").textContent = v.error;
+    at("device-note").textContent = words.devices[at("device").value];
+    at("save").disabled = !n; at("load").textContent = on ? "Reload" : "Load"; at("load").disabled = !v.set_up || busy || !!n || (on && !v.pending); at("unload").disabled = v.state !== "ready";
+    at("note").textContent = n ? n + (n > 1 ? " changes" : " change") + " not saved yet." : v.pending ? "Saved, but the model still runs with the earlier settings. Reload it to use these." : "";
+  }
+  async function stuSend(body) { for (const id of ["save", "load", "unload"].map(n => x + "-" + n)) $(id).disabled = true; try { const v = await api(path, body); stuAsk++; stuDraw(v, {}); at("note").textContent ||= body.options ? "Saved." : ""; poll(); } catch (e) { stuNotes(); at("error").hidden = false; at("error").textContent = e.message; } }
+  at("form").onsubmit = e => { e.preventDefault(); if (!at("save").disabled) stuSend({ options: stuEdits() }); };
+  at("load").onclick = () => stuSend({ do: "reload" }); at("unload").onclick = () => stuSend({ do: "unload" }); at("device").onchange = stuNotes;
+  return { show, check };
 }
-function stuWrong(key, why) { const n = $("in-" + key); if (!n) return; n.className = "small " + (why ? "error-text" : "muted"); n.textContent = why ? why[0].toUpperCase() + why.slice(1) + "." : ""; }
-async function stuBrowse(key) {  // the window opens on the computer, which is where this page is, too
-  const all = on => document.querySelectorAll("#i-parts .browse").forEach(b => { b.disabled = !on; }), note = $("i-note"); all(false); note.textContent = "Choose in the window that has opened. It may be behind the browser."; $("i-error").hidden = true; let said = "";
-  try { const r = await api("/api/image-model/browse", { key, value: $("i-" + key).value }); if (r.path) { $("i-" + key).value = r.path; stuWrong(key, r.wrong); } } catch (e) { said = e.message; }
-  all(true); stuNotes(); if (said) { $("i-error").hidden = false; $("i-error").textContent = said; }
-}
-function stuNotes() {
-  const v = stu, n = Object.keys(stuEdits()).length, on = v.state === "ready" || v.state === "loading", busy = v.state === "unloading";
-  $("i-sub").textContent = !v.set_up ? "Not set up yet: name the files below, then the Pictures tab appears." : { ready: "Loaded.", loading: "Loading…", unloading: "Unloading…", failed: "Stopped by an error.", stopped: "Not loaded. It loads by itself when a picture is asked for." }[v.state];
-  $("i-error").hidden = v.state !== "failed" || !v.error; $("i-error").textContent = v.error;
-  $("i-device-note").textContent = { arc: "Fastest. The chat model leaves the card while pictures are made.", xe: "Much slower. The chat model can stay on the card; about 13 GB of system RAM are used.", cpu: "Slowest, up to 1024 × 1024. The chat model can stay on the card; about 13 GB of system RAM are used." }[$("i-device").value];
-  $("i-save").disabled = !n; $("i-load").textContent = on ? "Reload" : "Load"; $("i-load").disabled = !v.set_up || busy || !!n || (on && !v.pending); $("i-unload").disabled = v.state !== "ready";
-  $("i-note").textContent = n ? n + (n > 1 ? " changes" : " change") + " not saved yet." : v.pending ? "Saved, but the model still runs with the earlier settings. Reload it to use these." : "";
-}
-async function stuSend(body) { for (const id of ["i-save", "i-load", "i-unload"]) $(id).disabled = true; try { const v = await api("/api/image-model", body); stuAsk++; stuDraw(v, {}); $("i-note").textContent ||= body.options ? "Saved." : ""; poll(); } catch (e) { stuNotes(); $("i-error").hidden = false; $("i-error").textContent = e.message; } }
-$("i-form").onsubmit = e => { e.preventDefault(); if (!$("i-save").disabled) stuSend({ options: stuEdits() }); };
-$("i-load").onclick = () => stuSend({ do: "reload" }); $("i-unload").onclick = () => stuSend({ do: "unload" }); $("i-device").onchange = stuNotes;
+const imageStudio = Studio("i", "/api/image-model", "paints", {
+  files: "Model, VAE and LoRA are folders: you choose from their files for every picture. A single file works too.", empty: "Not set up yet: name the files below, then the Pictures tab appears.", asleep: "Not loaded. It loads by itself when a picture is asked for.",
+  devices: { arc: "Fastest. The chat model leaves the card while pictures are made.", xe: "Much slower. The chat model can stay on the card; about 13 GB of system RAM are used.", cpu: "Slowest, up to 1024 × 1024. The chat model can stay on the card; about 13 GB of system RAM are used." } });
+const audioStudio = Studio("u", "/api/audio-model", "sings", {
+  files: "Each is a folder of ACE-Step 1.5, or the .safetensors file in it. Without the planner, songs are made sooner, but you choose tempo and key.", empty: "Not set up yet: name the folders below, then the Audio tab can make songs.", asleep: "Not loaded. It loads by itself when a song is asked for.",
+  devices: { arc: "The chat model leaves the card while a song is made." } });
 
 // ---------------------------------------------------------------- pictures
 let paint = null, drawing = null;
@@ -622,13 +637,13 @@ async function poll() {
   try {
     const s = await api("/api/state?since=" + (last ? last.toFixed(2) : 0)); if (state && s.now < last) samples = []; const met = !state; state = s; if (met && chat && !chat.msgs.length) draw(); samples.push(...s.samples); if (samples.length > 900) samples = samples.slice(-900); if (samples.length) last = samples[samples.length - 1].t;
     if (pageError.startsWith("Cannot reach") || pageError.startsWith("This server needs")) pageError = "";
-    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints); $("draw-box").hidden = $("tab-images").hidden; $("tab-studio").hidden = !!s.relay;
-    $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && r.path === "/v1/images/generations" ? "Making a picture" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) + " tok/s" : r.state === "remembering" ? "Taking notes" : "Writing, " + one(now.write) + " tok/s") : "Ready";
+    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints); $("draw-box").hidden = $("tab-images").hidden; $("tab-studio").hidden = $("tab-sound").hidden = !!s.relay; $("tab-audio").hidden = s.relay || !(s.omni || s.models?.some(m => m.sings));
+    $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && r.path === "/v1/images/generations" ? "Making a picture" : r && r.path === "/v1/audio/music" ? "Making a song" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) + " tok/s" : r.state === "remembering" ? "Taking notes" : "Writing, " + one(now.write) + " tok/s") : "Ready";
     $("revive").checked = s.auto_restart; $("revive").disabled = false; $("spare").disabled = false; if (document.activeElement !== $("spare")) $("spare").value = s.reserve_ram ?? ""; $("margin").disabled = false; if (document.activeElement !== $("margin")) $("margin").value = s.reserve_vram ?? ""; $("cool").checked = s.max_temp > 0; $("cool").disabled = $("coolat").disabled = false; if (s.max_temp > 0 && document.activeElement !== $("coolat")) $("coolat").value = s.max_temp; { const w = s.samples.at(-1)?.pause_ms; $("cooling").textContent = w ? ` It is cooling now: ${w} ms after every step.` : ""; } $("again").disabled = $("off").disabled = s.leaving || s.state === "loading" || s.state === "unloading";
-    showNotice(); if (chat) meter(); if (s.relay) { machines(); $("pill-text").textContent = s.state === "ready" ? "Ready" : "No computer"; } else if (!$("monitor").hidden) monitor(); if (!s.relay && !$("options").hidden) options(); if (!s.relay && !$("studio").hidden) studioState();
+    showNotice(); if (chat) meter(); if (s.relay) { machines(); $("pill-text").textContent = s.state === "ready" ? "Ready" : "No computer"; } else if (!$("monitor").hidden) monitor(); if (!s.relay && !$("options").hidden) options(); if (!s.relay && !$("studio").hidden) imageStudio.check(); if (!s.relay && !$("sound").hidden) audioStudio.check();
   } catch (e) { $("pill").dataset.state = "failed"; $("pill-text").textContent = "No connection"; notice(e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message); }
   polling = false; pollTimer = setTimeout(poll, document.hidden ? 5000 : 1000);
 }
 addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 addEventListener("resize", () => { if (state && !$("monitor").hidden) CHARTS.forEach(plot); });
-{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/pictures") tab("images"); if (location.pathname === "/model") tab("options"); if (location.pathname === "/image-model") tab("studio"); poll(); tools(); setTimeout(() => Art.clean(), 5000); $("s-key").addEventListener("change", tools);
+{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/pictures") tab("images"); if (location.pathname === "/model") tab("options"); if (location.pathname === "/image-model") tab("studio"); if (location.pathname === "/audio") tab("audio"); if (location.pathname === "/audio-model") tab("sound"); poll(); tools(); setTimeout(() => Art.clean(), 5000); $("s-key").addEventListener("change", tools);
