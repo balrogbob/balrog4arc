@@ -9,6 +9,9 @@ PICTURES, 1024 x 1024
   512 x 512, 8 steps, same LoRA                  0       0.14 s    2.8 s      0.35 s     0.14 s      3.1 s (4.4 s with the end of a cancelled one before it)
   CFG above 1 runs the model twice per step: 1.03 s per run. The LoRA (252 matrices, applied beside the int8 weights) adds 0.24 s per run.
   Through the server and its API: the same times. Highest temperature 74 C, highest power 116 W, no driver resets.
+  Other files for the next picture, 512 x 512: a new image model 7 to 9 s, a new decoder 0.3 s, and its LoRA 2.5 s again. From the page at 1024 x 1024,
+    8 steps with another model: 20 s. Going back gives the first picture again, bit for bit. A file that is missing fails that picture only.
+  4 steps with the 4-step LoRA: 1.4 s for all steps at 512 x 512; 8.4 s for a whole picture at 1024 x 1024 with the first use of the LoRA.
 
 ONE BLOCK, 4,224 tokens (bench_moss), ms
   normalize and round 0.60, qkv 2.77, heads 1.00, attention 9.00, round 0.29, o 1.22, normalize and round 0.56, up and gate 4.71, round 0.71, down 3.41
