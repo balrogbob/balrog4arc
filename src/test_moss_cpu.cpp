@@ -18,6 +18,7 @@ int main(int argc, char** argv) try {
     SafeTensors c(argv[3]); auto want = c.floats("want");
     if (what == "model") { auto d = c.at("latent").dims; const int h = int(d.at(1)), w = int(d.at(2)), n = int(c.at("context").dims.at(0)); moss::cpu::Engine e(th, argv[2], h * w + n); lap("loaded"); auto p = e.prompt(c.floats("context").data(), n, h, w); lap("prompt"); e.times(c.floats("time")); std::vector<float> o(want.size()); auto l = c.floats("latent"); for (int i = 0; i < 2; i++) { e.step(l.data(), p, 0, o.data()); lap("step"); } return compare(o, want, 0.998); }
     if (what == "text") { auto f = c.floats("ids"); moss::cpu::TextEncoder e(th, argv[2]); lap("loaded"); std::vector<int> ids(f.begin(), f.end()); auto x = e.run(ids); lap("prompt"); x = e.run(ids); lap("prompt"); return compare(x, want, 0.99); }
+    if (what == "encoder") { auto d = c.at("encoded").dims; const auto from = c.floats("rgb"); std::vector<uint8_t> px(from.begin(), from.end()); moss::cpu::Encoder e(th, argv[2]); lap("loaded"); auto l = e.encode(px.data(), int(d.at(1)), int(d.at(2))); lap("encoded"); return compare(l, c.floats("encoded"), 0.999); }
     if (what == "vae") { auto d = c.at("latent").dims; moss::cpu::Decoder e(th, argv[2]); lap("loaded"); auto p = e.decode(c.floats("latent").data(), int(d.at(1)), int(d.at(2))); lap("decoded"); return compare(std::vector<float>(p.begin(), p.end()), want, 0.999); }
     return 2;
 } catch (const std::exception& e) { fprintf(stderr, "error: %s\n", e.what()); return 1; }

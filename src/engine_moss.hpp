@@ -26,7 +26,7 @@ private:
 };
 
 // A prompt after its own two blocks, with the positions of a picture of h x w tokens beside it.
-struct Prompt { int n = 0, padded = 0, h = 0, w = 0; std::unique_ptr<Memory> mem; float *rows = nullptr, *rope = nullptr; };
+struct Prompt { int n = 0, padded = 0, h = 0, w = 0, rh = 0, rw = 0; std::unique_ptr<Memory> mem; float *rows = nullptr, *rope = nullptr; };
 
 class Engine {
     struct Int8 { int8_t* w; float* s; }; struct Fp16 { half* w; float* b; };
@@ -65,10 +65,10 @@ public:
             if (!w.empty()) { auto h = pack_half(w.data(), m.N, m.K, m.pairs); q_.memcpy(m.w, h.data(), h.size() * 2).wait_and_throw(); if (name.rfind("text_", 0) == 0) text = true; } m.changed = m.now; m.now = false; }
         steps_.clear(); return text;
     }
-    // rows: the text encoder's output, [n][4096].
-    Prompt prompt(const float* rows, int n, int h, int w) {
-        const int T = pad(n), P = h * w; if (n < 1 || h < 1 || w < 1 || pad(P + n) > most_) throw std::runtime_error("the picture and its prompt take " + std::to_string(P + n) + " tokens, more than the " + std::to_string(most_) + " there is room for");
-        Prompt p; p.n = n; p.padded = T; p.h = h; p.w = w; p.mem = std::make_unique<Memory>(q_); p.rows = p.mem->dev<float>(size_t(T) * DIM); p.rope = p.mem->put<float>(positions(h, w, n, pad(P + n)));
+    // rows: the text encoder's output, [n][4096]. rh, rw: the size of the reference() that the steps will look at, if there is one.
+    Prompt prompt(const float* rows, int n, int h, int w, int rh = 0, int rw = 0) {
+        const int T = pad(n), P = h * w + rh * rw; if (n < 1 || h < 1 || w < 1 || pad(P + n) > most_) throw std::runtime_error("the picture and its prompt take " + std::to_string(P + n) + " tokens, more than the " + std::to_string(most_) + " there is room for");
+        Prompt p; p.n = n; p.padded = T; p.h = h; p.w = w; p.rh = rh; p.rw = rw; p.mem = std::make_unique<Memory>(q_); p.rows = p.mem->dev<float>(size_t(T) * DIM); p.rope = p.mem->put<float>(positions(h, w, n, pad(P + n), rh, rw));
         std::vector<sycl::half> in(size_t(T) * TEXT, sycl::half(0.0f)); for (size_t i = 0; i < size_t(n) * TEXT; i++) in[i] = rows[i]; q_.memcpy(y_, in.data(), in.size() * 2).wait_and_throw();
         dense<Out::Float>(q_, text_in_.w, text_in_.b, y_, TEXT, DIM, T, p.rows); float* rope = p.mem->put<float>(positions(0, 0, n, T));
         for (auto& b : blocks_) {
@@ -89,27 +89,49 @@ public:
             for (size_t i = 0; i < k; i++) { auto& o = steps_[first + i]; o.assign(&m[i * 6 * DIM], &m[i * 6 * DIM] + 6 * DIM); o.insert(o.end(), &h[i * 2 * DIM], &h[i * 2 * DIM] + 2 * DIM); }
         }
     }
+    // A small picture, [128][rh][rw], that the steps of a picture of h x w look at while they fill its marked places, as AnyPaint does it: it passes the layers once,
+    // on its own and as if it were finished (which: the step with time 0). Its rows before each attention are kept in system RAM and join the picture's in every step.
+    void reference(const float* latent, int rh, int rw, int h, int w, size_t which) {
+        const int R = rh * rw, S = pad(R); if (R < 16 || R % 16 || S > most_) throw std::runtime_error("the reference picture has no fitting size"); const size_t D = DIM, L = size_t(R) * 3 * D;
+        if (kept_ && held_ < L * LAYERS) { sycl::free(kept_, q_); kept_ = nullptr; } if (!kept_) { kept_ = sycl::malloc_host<half>(L * LAYERS, q_); held_ = L * LAYERS; if (!kept_) throw std::runtime_error("out of system RAM"); }
+        Memory m(q_); const float* rope = m.put<float>(positions(h, w, 0, S, rh, rw, true)); shifts(which); begin(latent, R, S); layers(rope, R, S, [&](int i) { q_.memcpy(kept_ + size_t(i) * L, y_, L * 2); }); q_.wait_and_throw(); rows_ = R;
+    }
     // latent, out: [128][h][w].
     void step(const float* latent, const Prompt& p, size_t which, float* out) {
-        const int P = p.h * p.w, n = P + p.n, S = pad(n); const auto& m = steps_.at(which); const size_t D = DIM;
-        std::vector<float> c(TURN); float* c0 = c.data();  // [layer][4][DIM] of factors and shifts, then the two gates, then the way out
-        for (int i = 0; i < LAYERS; i++) for (size_t k = 0; k < D; k++) { float* o = c0 + size_t(i) * 2 * D; o[k] = layers_[i].n1[k] * (1 + m[D + k]); o[D + k] = layers_[i].n2[k] * (1 + m[4 * D + k]); }
-        const size_t R = size_t(LAYERS) * 2 * D; std::copy_n(&m[0], D, c0 + R); std::copy_n(&m[3 * D], D, c0 + R + D); std::copy_n(&m[2 * D], D, c0 + R + 2 * D); std::copy_n(&m[5 * D], D, c0 + R + 3 * D);
-        for (size_t k = 0; k < D; k++) { c0[R + 4 * D + k] = out_norm_[k] * (1 + m[7 * D + k]); c0[R + 5 * D + k] = m[6 * D + k]; }
-        const int Q = (P + 15) / 16 * 16; std::vector<sycl::half> in(size_t(Q) * LATENT, sycl::half(0.0f)); for (int t = 0; t < P; t++) for (int k = 0; k < LATENT; k++) in[size_t(t) * LATENT + k] = latent[size_t(k) * P + t];
-        q_.memcpy(turn_, c0, (R + 6 * D) * 4); q_.memcpy(a_, in.data(), in.size() * 2); q_.fill(x_, 0.0f, size_t(S) * D);
-        dense<Out::Float>(q_, picture_in_.w, picture_in_.b, a_, LATENT, DIM, Q, x_); q_.memcpy(x_ + size_t(P) * D, p.rows, size_t(p.n) * D * 4);
-        const float *sa = turn_ + R, *sf = sa + D, *ga = sf + D, *gf = ga + D;
-        for (int i = 0; i < LAYERS; i++) { auto& l = layers_[i]; const float *ma = turn_ + size_t(i) * 2 * D, *mf = ma + D;
-            quantize<DIM, true, float>(q_, x_, ma, sa, S, bytes_, scale_); if (l.lqkv.rank) to_half<true>(q_, x_, ma, sa, DIM, S, plain_); mat<DIM, Tail::Store>(l.qkv, l.lqkv, plain_, 3 * DIM, S, y_); heads(q_, y_, l.qw, l.kw, p.rope, S, qs_, ks_, vs_); attend(l.bound, n, S);
-            quantize<DIM, false, half>(q_, a_, nullptr, nullptr, S, bytes_, scale_); mat<DIM, Tail::Add>(l.o, l.lo, a_, DIM, S, x_, ga);
-            quantize<DIM, true, float>(q_, x_, mf, sf, S, bytes_, scale_); if (l.lup.rank) to_half<true>(q_, x_, mf, sf, DIM, S, plain_); mat<DIM, Tail::Situ>(l.up, l.lup, plain_, 2 * FF, S, y_);
-            quantize<FF, false, half>(q_, y_, nullptr, nullptr, S, bytes_, scale_); mat<FF, Tail::Add>(l.down, l.ldown, y_, DIM, S, x_, gf); }
+        const int P = p.h * p.w, R = p.rh * p.rw, n = P + R + p.n, S = pad(n); const size_t D = DIM, L = size_t(R) * 3 * D; if (R && R != rows_) throw std::runtime_error("the reference picture is missing"); shifts(which);
+        const int Q = begin(latent, P, S); q_.memcpy(x_ + size_t(P + R) * D, p.rows, size_t(p.n) * D * 4);
+        layers(p.rope, n, S, [&](int i) { if (R) q_.memcpy(y_ + size_t(P) * 3 * D, kept_ + size_t(i) * L, L * 2); }); const float* gf = turn_ + size_t(LAYERS) * 2 * D + 3 * D;
         to_half<true>(q_, x_, gf + D, gf + 2 * D, DIM, Q, a_); dense<Out::Float>(q_, picture_out_.w, nullptr, a_, DIM, LATENT, Q, latent_);
         std::vector<float> o(size_t(Q) * LATENT); q_.memcpy(o.data(), latent_, o.size() * 4).wait_and_throw(); q_.throw_asynchronous();
         for (int t = 0; t < P; t++) for (int k = 0; k < LATENT; k++) out[size_t(k) * P + t] = o[size_t(t) * LATENT + k];
     }
+    ~Engine() { if (kept_) { q_.wait(); sycl::free(kept_, q_); } }
+    Engine(const Engine&) = delete; Engine& operator=(const Engine&) = delete;
 private:
+    // The factors and shifts of one step go to the card.
+    void shifts(size_t which) {
+        const size_t D = DIM; const auto& m = steps_.at(which);
+        std::vector<float> c(TURN); float* c0 = c.data();  // [layer][4][DIM] of factors and shifts, then the two gates, then the way out
+        for (int i = 0; i < LAYERS; i++) for (size_t k = 0; k < D; k++) { float* o = c0 + size_t(i) * 2 * D; o[k] = layers_[i].n1[k] * (1 + m[D + k]); o[D + k] = layers_[i].n2[k] * (1 + m[4 * D + k]); }
+        const size_t R = size_t(LAYERS) * 2 * D; std::copy_n(&m[0], D, c0 + R); std::copy_n(&m[3 * D], D, c0 + R + D); std::copy_n(&m[2 * D], D, c0 + R + 2 * D); std::copy_n(&m[5 * D], D, c0 + R + 3 * D);
+        for (size_t k = 0; k < D; k++) { c0[R + 4 * D + k] = out_norm_[k] * (1 + m[7 * D + k]); c0[R + 5 * D + k] = m[6 * D + k]; }
+        q_.memcpy(turn_, c0, (R + 6 * D) * 4).wait_and_throw();
+    }
+    // A picture's tokens become the first rows of S, the rest is empty.
+    int begin(const float* latent, int P, int S) {
+        const size_t D = DIM; const int Q = (P + 15) / 16 * 16; std::vector<sycl::half> in(size_t(Q) * LATENT, sycl::half(0.0f)); for (int t = 0; t < P; t++) for (int k = 0; k < LATENT; k++) in[size_t(t) * LATENT + k] = latent[size_t(k) * P + t];
+        q_.memcpy(a_, in.data(), in.size() * 2).wait_and_throw(); q_.fill(x_, 0.0f, size_t(S) * D);
+        dense<Out::Float>(q_, picture_in_.w, picture_in_.b, a_, LATENT, DIM, Q, x_); return Q;
+    }
+    // All layers for S rows, of which n count. between(i) may read or change the rows y_ of layer i before its attention.
+    template <class F> void layers(const float* rope, int n, int S, const F& between) {
+        const size_t D = DIM; const float *sa = turn_ + size_t(LAYERS) * 2 * D, *sf = sa + D, *ga = sf + D, *gf = ga + D;
+        for (int i = 0; i < LAYERS; i++) { auto& l = layers_[i]; const float *ma = turn_ + size_t(i) * 2 * D, *mf = ma + D;
+            quantize<DIM, true, float>(q_, x_, ma, sa, S, bytes_, scale_); if (l.lqkv.rank) to_half<true>(q_, x_, ma, sa, DIM, S, plain_); mat<DIM, Tail::Store>(l.qkv, l.lqkv, plain_, 3 * DIM, S, y_); between(i); heads(q_, y_, l.qw, l.kw, rope, S, qs_, ks_, vs_); attend(l.bound, n, S);
+            quantize<DIM, false, half>(q_, a_, nullptr, nullptr, S, bytes_, scale_); mat<DIM, Tail::Add>(l.o, l.lo, a_, DIM, S, x_, ga);
+            quantize<DIM, true, float>(q_, x_, mf, sf, S, bytes_, scale_); if (l.lup.rank) to_half<true>(q_, x_, mf, sf, DIM, S, plain_); mat<DIM, Tail::Situ>(l.up, l.lup, plain_, 2 * FF, S, y_);
+            quantize<FF, false, half>(q_, y_, nullptr, nullptr, S, bytes_, scale_); mat<FF, Tail::Add>(l.down, l.ldown, y_, DIM, S, x_, gf); }
+    }
     static constexpr size_t TURN = std::max<size_t>(size_t(LAYERS) * 2 * DIM + 6 * DIM, 16 * 6 * DIM);
     static int pad(int n) { return (n + PAD - 1) / PAD * PAD; }
     std::vector<float> vec(const std::string& n, size_t size) const { auto v = f_.floats(n); if (v.size() != size) throw std::runtime_error(n + " has an unexpected size"); return v; }
@@ -134,13 +156,14 @@ private:
     bool norms(const std::string& p, float*& qw, float*& kw) { auto a = vec(p + "q_norm.weight", HD), b = vec(p + "k_norm.weight", HD); float x = 0, y = 0; for (float v : a) x = std::max(x, std::fabs(v)); for (float v : b) y = std::max(y, std::fabs(v)); for (auto& v : a) v *= 0.08838834764831845f; qw = mem_.put<float>(a); kw = mem_.put<float>(b); return double(x) * y * std::sqrt(double(HD)) < 60; }
     void attend(bool bound, int n, int S) { if (bound && XMX) attention<true>(q_, qs_, ks_, vs_, n, S, a_, room_); else attention<false>(q_, qs_, ks_, vs_, n, S, a_, room_); }
     // The picture's tokens stand after the prompt on the second axis, their rows and columns count from the middle on the third and fourth. 16 frequencies per axis.
-    static std::vector<float> positions(int h, int w, int text, int S) {
+    // A reference stands between the two, spread over the same area, with 1 on the first axis. alone: only the reference.
+    static std::vector<float> positions(int h, int w, int text, int S, int rh = 0, int rw = 0, bool alone = false) {
         std::vector<float> r(size_t(S) * HD, 0.0f); double f[16]; for (int b = 0; b < 16; b++) f[b] = std::pow(10000.0, -b / 16.0);
-        for (int t = 0; t < S; t++) { double c[4] = {0, 0, 0, 0}; if (t < h * w) { c[1] = text; c[2] = t / w - (h - 1) / 2.0; c[3] = t % w - (w - 1) / 2.0; } else c[1] = t - h * w;
+        for (int t = 0; t < S; t++) { double c[4] = {0, 0, 0, 0}; const int k = alone ? t : t - h * w, R = rh * rw; if (!alone && t < h * w) { c[1] = text; c[2] = t / w - (h - 1) / 2.0; c[3] = t % w - (w - 1) / 2.0; } else if (k < R) { c[0] = 1; c[1] = text; c[2] = (k / rw + 0.5) * h / rh - h / 2.0; c[3] = (k % rw + 0.5) * w / rw - w / 2.0; } else c[1] = k - R;
             for (int a = 0; a < 4; a++) for (int b = 0; b < 16; b++) { r[size_t(t) * HD + a * 16 + b] = float(std::cos(c[a] * f[b])); r[size_t(t) * HD + 64 + a * 16 + b] = float(std::sin(c[a] * f[b])); } }
         return r;
     }
     sycl::queue q_; Memory mem_; SafeTensors f_; int most_; std::vector<Layer> layers_; std::vector<Block> blocks_; Fp16 text_in_, picture_in_, picture_out_, time0_, time2_, shared_, head_; std::vector<float> out_norm_; std::vector<std::vector<float>> steps_;
-    float *x_, *scale_, *turn_, *latent_; half *y_, *qs_, *ks_, *a_, *plain_, *lx_ = nullptr, *room_ = nullptr; std::map<std::string, Float> floats_; std::unique_ptr<Memory> low_; bf16* vs_; int8_t* bytes_;
+    float *x_, *scale_, *turn_, *latent_; half *y_, *qs_, *ks_, *a_, *plain_, *lx_ = nullptr, *room_ = nullptr, *kept_ = nullptr; size_t held_ = 0; int rows_ = 0; std::map<std::string, Float> floats_; std::unique_ptr<Memory> low_; bf16* vs_; int8_t* bytes_;
 };
 } // namespace b4a::moss

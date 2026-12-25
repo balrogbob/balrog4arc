@@ -1,0 +1,29 @@
+/* Cards for pictures and the large view. The downloaded catalog carries this file, too. */
+.shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); gap: var(--st-s-4); align-items: start; }
+.shot { margin: 0; background: var(--st-surface); border: 1px solid var(--st-line); border-radius: var(--st-r-md); overflow: hidden; animation: shot-in .25s var(--st-ease); }
+.shot-open { display: block; width: 100%; padding: 0; border: 0; background: var(--st-line-soft); cursor: zoom-in; }
+.shot .shot-open img { aspect-ratio: 1; object-fit: cover; }
+.shot-open img { display: block; width: 100%; height: auto; transition: opacity var(--st-dur); }
+.shot-open:hover img { opacity: .85; }
+.shot figcaption { display: flex; flex-direction: column; gap: 6px; padding: var(--st-s-3); }
+.shot-prompt { margin: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-size: var(--st-fs-md); }
+.shot figcaption p { margin: 0; }
+.shot a.btn, .viewer a.btn { text-decoration: none; }
+.shot a.btn { color: var(--st-ink); }
+@keyframes shot-in { from { opacity: 0; transform: translateY(16px); } }
+@media (prefers-reduced-motion: reduce) { .shot { animation: none; } }
+.viewer { width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; background: #101214; color: #eef1f3; }
+.viewer[open] { display: flex; flex-direction: column; }
+.viewer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 14px; }
+.viewer .btn:not(.primary) { background: #1f2428; border-color: #3a424a; color: #eef1f3; }
+.viewer-bar .btn { min-height: 36px; }
+.viewer-whole { min-width: 66px; }
+.viewer-stage { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; user-select: none; cursor: zoom-out; }
+.viewer-stage img { position: absolute; top: 50%; left: 50%; max-width: none; cursor: zoom-in; }
+.viewer-stage.zoomed, .viewer-stage.zoomed img { cursor: grab; }
+.viewer-stage.zoomed:active, .viewer-stage.zoomed:active img { cursor: grabbing; }
+.viewer-turn { position: absolute; top: 50%; transform: translateY(-50%); width: 44px; height: 44px; padding: 0; font-size: 24px; line-height: 1; }
+.viewer-prev { left: 12px; } .viewer-next { right: 12px; }
+.viewer-text { max-height: 24vh; overflow: auto; padding: 10px 16px 14px; }
+.viewer-text p { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.viewer-text .small { margin-top: 4px; color: #a9b2ba; }

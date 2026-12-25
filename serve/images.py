@@ -1,5 +1,6 @@
 """Pictures made by MOSS-Image: what a request may ask for, and PNG files. The engine is bin/moss.exe, run by server.py's Painter."""
-import os, random, struct, zlib
+import math, os, random, struct, zlib
+import edits, pictures
 
 SIZES = ((1024, 1024), (1152, 896), (896, 1152), (1216, 832), (832, 1216), (1344, 768), (768, 1344), (768, 768), (512, 512))
 MOST = {"arc": 1088 * 1088, "xe": 1088 * 1088, "cpu": 1024 * 1024}  # pixels
@@ -34,15 +35,22 @@ def number(b, key, default, lo, hi, whole=False):
     return int(v) if whole else float(v)
 
 
-def request(b, shelves, fast, fast4=None, device="arc"):
+def request(b, shelves, fast, fast4=None, device="arc", masks=None):
     """Checks a request and fills in what it leaves out. shelves: the models, VAEs and LoRAs there are, by the names "model", "image_vae" and "loras" (image_files.Shelf).
     fast, fast4: the LoRA files for 8 and 4 steps, or None. "fast": true or 8, 4, or false. Without that, steps, cfg and sampler, a request gets 8 steps if it can.
+    image: a data URL of a picture to start from; strength: how much of it is made anew, 0.05 to 1; mask (white: may change) or areas: only there. masks: AnyPaint's LoRA or None, used with every mask unless "anypaint" is false.
     "ignored": the LoRAs that were left out because "fast" is the way to use them."""
     text, no = b.get("prompt"), b.get("negative_prompt") or ""
     if not isinstance(text, str) or not text.strip() or len(text) > 32000: raise BadRequest("prompt must be a text of up to 32,000 characters")
     if not isinstance(no, str) or len(no) > 32000: raise BadRequest("negative_prompt must be a text of up to 32,000 characters")
-    size = b.get("size") or "auto"
-    if size == "auto": size = USUAL[device]
+    image, size = b.get("image"), b.get("size") or "auto"
+    if image is None and any(b.get(k) is not None for k in ("mask", "areas", "strength")): raise BadRequest("mask, areas and strength need an image to start from")
+    if b.get("mask") is not None and b.get("areas") is not None: raise BadRequest("give a mask or areas, not both")
+    try: image = None if image is None else edits.read(image, "image")
+    except pictures.BadImage as x: raise BadRequest(str(x))
+    if size == "auto":
+        size = USUAL[device]
+        if image: size = "%dx%d" % edits.near(*image.size, MOST[device], math.prod(int(v) for v in size.split("x")))
     try: w, h = (int(x) for x in str(size).split("x"))
     except ValueError: raise BadRequest("size must be WIDTHxHEIGHT, such as 1024x1024")
     if not all(256 <= x <= 2048 and x % 64 == 0 for x in (w, h)) or w * h > MOST[device]: raise BadRequest(f"both sides must be multiples of 64, at least 256, and together at most {MOST[device] / 1e6:.2f} megapixels")
@@ -55,7 +63,7 @@ def request(b, shelves, fast, fast4=None, device="arc"):
     base = {0: FULL, 4: FAST4, 8: FAST}[quick]
     sampler = b.get("sampler") or base["sampler"]
     if sampler not in ("euler", "er_sde"): raise BadRequest("sampler can be euler or er_sde")
-    chosen, ignored, own = [], [], {os.path.normcase(os.path.abspath(p)) for p in (fast, fast4) if p}
+    chosen, ignored, own = [], [], {os.path.normcase(os.path.abspath(p)) for p in (fast, fast4, masks) if p}
     there = {k: s.files() for k, s in shelves.items()}
     rows = b.get("loras") or []
     if not isinstance(rows, list) or len(rows) > 16: raise BadRequest("loras must be a list of up to 16")
@@ -67,6 +75,12 @@ def request(b, shelves, fast, fast4=None, device="arc"):
         if os.path.normcase(os.path.abspath(p)) in own: ignored.append(r["name"])
         else: chosen.append((str(p), k))
     if quick: chosen.insert(0, (str(fast if quick == 8 else fast4), 1.0))
+    try: edit = image and edits.Edit(image, b.get("mask"), b.get("areas"), w, h)
+    except pictures.BadImage as x: raise BadRequest(str(x))
+    paint = bool(masks and edit and edit.mask and b.get("anypaint") is not False)
+    if paint:
+        chosen.append((str(masks), 1.0))
+        edit.look()
     files = {}
     for key, part, what in (("checkpoint", "model", "image model"), ("vae", "image_vae", "VAE")):
         name = b.get(key)
@@ -74,12 +88,12 @@ def request(b, shelves, fast, fast4=None, device="arc"):
         if name and name not in there[part]: raise BadRequest(f"there is no {what} named {name}")
         files[part] = str(there[part][name or shelves[part].usual(there[part])])
     return {"prompt": text, "negative": no, "width": w, "height": h, "steps": number(b, "steps", base["steps"], 1, 100, True), "cfg": number(b, "cfg", base["cfg"], 0, 30), "sampler": sampler,
-            "seed": number(b, "seed", random.randrange(1 << 32), 0, (1 << 32) - 1, True), "loras": chosen, "ignored": ignored, **files, "n": number(b, "n", 1, 1, 8, True)}
+            "seed": number(b, "seed", random.randrange(1 << 32), 0, (1 << 32) - 1, True), "edit": edit, "strength": number(b, "strength", 1.0 if edit and edit.mask else 0.7, 0.05, 1), "loras": chosen, "ignored": ignored, **files, "n": number(b, "n", 1, 1, 8, True)}
 
 
 def line(i, r, seed):
     """The request as moss.exe reads it."""
     a, b, m, v = (r[k].encode("utf8", "replace") for k in ("prompt", "negative", "model", "image_vae"))
-    out = b"make %d %d %d %d %g %d %d %d %d %d %d %d\n" % (i, r["width"], r["height"], r["steps"], r["cfg"], r["sampler"] == "er_sde", seed, len(a), len(b), len(r["loras"]), len(m), len(v)) + a + b + m + v
+    out = b"make %d %d %d %d %g %d %d %d %d %d %d %d %g %d %d %d %d\n" % (i, r["width"], r["height"], r["steps"], r["cfg"], r["sampler"] == "er_sde", seed, len(a), len(b), len(r["loras"]), len(m), len(v), r["strength"], bool(r["edit"]), bool(r["edit"] and r["edit"].mask), *(r["edit"].small_size if r["edit"] else (0, 0))) + a + b + m + v
     for path, strength in r["loras"]: out += b"%g %d\n" % (strength, len(path.encode("utf8"))) + path.encode("utf8")
-    return out
+    return out + r["edit"].source + r["edit"].mask + r["edit"].small if r["edit"] else out
