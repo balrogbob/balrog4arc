@@ -2,7 +2,7 @@
 
 File tools check every path themselves. Commands run in the sandbox (sandbox.py). Whatever is changed or deleted is copied to the undo folder first.
 """
-import datetime, fnmatch, json, os, pathlib, re, shutil, sys, threading
+import base64, datetime, fnmatch, json, os, pathlib, re, shutil, sys, threading
 
 MOST, SKIP = 20_000, {".git", "node_modules", "__pycache__", ".venv", "venv", ".balrog"}
 READ_ONLY_GIT = {"status", "diff", "log", "show", "blame", "ls-files", "shortlog", "rev-parse"}
@@ -195,6 +195,19 @@ class Workspace:
         full.parent.mkdir(parents=True, exist_ok=True)
         full.write_bytes(text.encode("utf8", "replace"))
         return f"{'Replaced' if old else 'Created'} {self.name(full)}, {len(text.splitlines())} lines."
+
+    def do_save_file(self, a, _):
+        """A picture or a song from the chat. The page calls this for its own save_file tool, so it is not among tools()."""
+        full = self.path(a["path"], change=True)
+        try: data = base64.b64decode(a["data"], validate=True)
+        except (TypeError, ValueError): raise ToolError("the data is not base64")
+        if not data: raise ToolError("there is nothing to save")
+        if full.is_dir(): raise ToolError(f"{a['path']} is a folder: add a file name")
+        old = full.is_file()
+        if old: self.keep(full)
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_bytes(data)
+        return f"{'Replaced' if old else 'Created'} {self.name(full)}, {len(data):,} bytes."
 
     def do_edit_file(self, a, _):
         full, old, new = self.path(a["path"], change=True), str(a["old"]).replace("\r\n", "\n"), str(a["new"]).replace("\r\n", "\n")

@@ -101,11 +101,11 @@ function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a
   box.append(foot);
 }
 // One use of a tool: what was asked for, what came back, and the question when it needs the user's consent.
-const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", run: "Ran", git: "Ran git", skill: "Read the skill" };
+const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", save_file: "Saved", run: "Ran", git: "Ran git", skill: "Read the skill" };
 function callBox(k, m) {
   if (PAINTS.includes(k.name)) return drawBox(k, m);
   if (k.name === "make_song") return Sounds.songBox(k);
-  const box = el("div", "tool"), d = el("details"), a = k.args || {}, what = a.command || a.arguments || a.path || a.pattern || a.name || "";
+  const box = el("div", "tool"), d = el("details"), a = k.args || {}, what = a.command || a.arguments || a.path || a.pattern || a.name || a.what || "";
   d.append(el("summary", "", (k.state === "failed" ? "Failed: " : k.state === "refused" ? "Not allowed: " : k.output === undefined ? "Wants: " : "") + (TELL[k.name] || k.name) + " " + String(what).split("\n")[0].slice(0, 160)));
   const more = Object.entries(a).filter(([n, v]) => v !== what || String(v).includes("\n")).map(([n, v]) => n + ": " + (typeof v === "string" ? v : JSON.stringify(v))).join("\n\n"); if (more) d.append(el("pre", "", more)); if (k.output !== undefined) d.append(el("pre", "", k.output));
   box.append(d);
@@ -140,6 +140,7 @@ $("ws").checked = !!settings.ws; $("ws").onchange = () => { settings.ws = $("ws"
 async function useTool(c, m, k, stop) {
   if (PAINTS.includes(k.name)) return draw1(c, m, k, stop);
   if (k.name === "make_song") return Sounds.sing(c, m, k, stop);
+  if (k.name === "save_file") return saveFile(c, m, k, stop);
   const folder = space?.folder, call = approved => api("/api/tools/call", { name: k.name, arguments: k.args, approved, folder }, stop.signal), redraw = () => { if (c === chat) fill(m); };
   let r = await call($("free").checked);
   if (r.ask) {
@@ -235,6 +236,29 @@ async function draw1(c, m, k, stop) {
     end("done", `Picture ${n} is ready: ${got.w} x ${got.h}, seed ${got.seed}${edits || larger ? ", made from picture " + a.picture : ""}. The user has not seen it. ` + (sees() ? "It is attached: compare it with what was asked for (subject, numbers of things, words, hands and faces). If it is right, " : "You cannot see pictures, so trust it, and ") + `show it by writing ![short description](picture:${n}) on a line of its own in your reply.` + (sees() ? " If something that matters is wrong, put it right with edit_picture, or make a new one with a better prompt." : ""), id);
   } catch (e) { if (e.name === "AbortError") throw e; end("failed", "Error: no picture was made. " + (e instanceof TypeError ? "The server cannot be reached." : e.message)); }
   finally { clearInterval(timer); delete k.note; }
+}
+// Pictures and songs live in this browser, so the page itself gives them out: into the workspace if the model works in one, otherwise as a download.
+const SAVE = (work, draws, sings) => ({ type: "function", function: { name: "save_file", description: `Saves ${[draws && "a picture", sings && "a song"].filter(Boolean).join(" or ")} made in this chat as a file, ` + (work ? "in the workspace, where the other tools can then use it." : "as a download on the user's device.") + " Use it when the user wants the file" + (work ? ", or when the work needs it, such as a picture for a web page." : ", not for every result: they can also download it themselves."),
+  parameters: { type: "object", properties: {
+    what: { type: "string", description: "What to save, with its number: " + [draws && '"picture 2"', sings && '"song 1"'].filter(Boolean).join(" or ") + (draws ? '. "user 1" is the first picture the user attached' : "") },
+    path: { type: "string", description: (work ? "Path inside the workspace, for example images/beach.png" : "File name, for example beach.png") + "." + (draws ? " Pictures: .png (exact), .jpg or .webp (smaller)." : "") + (sings ? " Songs: leave the ending out, the right one is added." : "") } }, required: ["what", "path"] } } });
+const unpacked = url => new Blob([Uint8Array.from(atob(url.slice(url.indexOf(",") + 1)), x => x.charCodeAt(0))], { type: /^data:([^;,]+)/.exec(url)?.[1] });  // fetch() may not read data URLs here
+async function saveFile(c, m, k, stop) {
+  const a = k.args || {}, end = (state, text) => { k.state = state; k.output = text; c.msgs.push({ role: "tool", id: k.id, content: text }); if (c === chat) fill(m); if (chats.includes(c)) save(); };
+  const calls = c.msgs.flatMap(x => x.calls || []), pictures = inChat(c), songs = calls.map(x => x.song).filter(Boolean), what = String(a.what ?? ""), n = Number(what.match(/\d+/)?.[0]), given = /user|attach/i.test(what), sung = !given && (/song|music/i.test(what) || !pictures.length), it = given ? await original(c, what) : (sung ? songs : pictures).find(x => x.n === n);
+  if (!it) return end("failed", `Error: there is no "${what}". Made in this chat: ${[...pictures.map(p => "picture " + p.n), ...songs.map(s => "song " + s.n)].join(", ") || "nothing yet"}.`);
+  try {
+    const v = given ? { png: unpacked(it) } : await Art.get(it.id); if (!v) throw new Error("it is no longer in this browser.");
+    const own = sung ? it.kind : given ? "jpg" : "png", kinds = sung ? { [own]: 0 } : { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp" }, asked = String(a.path || "").trim().replace(/\\/g, "/"); let path = asked && !asked.endsWith("/") ? asked : asked + (sung ? "song-" : given ? "attached-" : "picture-") + (n || 1), blob = v.png;
+    let ending = /\.(png|jpe?g|webp|gif|bmp|tiff?|svg|avif|heic|pdf|mp3|wav|flac|ogg|m4a|aac|opus)$/i.exec(path)?.[1].toLowerCase(); if (!ending) path += "." + (ending = own); else if (!(ending in kinds)) throw new Error(`this can be saved as ${Object.keys(kinds).map(x => "." + x).join(", ")}, not as .${ending}.`);
+    if (kinds[ending] && kinds[ending] !== blob.type) {
+      const b = await createImageBitmap(blob), s = el("canvas"); s.width = b.width; s.height = b.height; s.getContext("2d").drawImage(b, 0, 0); b.close();
+      blob = await new Promise(ok => s.toBlob(ok, kinds[ending], 0.95)); if (blob?.type !== kinds[ending]) throw new Error(`this browser cannot make .${ending} files. Use .png.`);
+    }
+    if (settings.ws && space?.folder) { const r = await api("/api/tools/call", { name: "save_file", arguments: { path, data: await base64(blob) }, folder: space.folder }, stop.signal); return end(r.ok ? "done" : "failed", r.output); }
+    const name = path.split("/").pop().replace(/[<>:"|?*\x00-\x1f]/g, "_"), l = el("a"), url = URL.createObjectURL(blob); l.href = url; l.download = name; document.body.append(l); l.click(); l.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
+    end("done", `The user's browser was told to download it as ${name}. It goes to their usual folder for downloads; the browser may ask them first.`);
+  } catch (e) { if (e.name === "AbortError") throw e; end("failed", "Error: it was not saved: " + (e instanceof TypeError ? "the server cannot be reached." : e.message)); }
 }
 const hung = new WeakMap();  // the elements of the pictures in a message: made once, so that they do not flicker while the text grows
 function pictureNode(m, key, p, list) {
@@ -355,7 +379,7 @@ async function turn(c, stop, back) {  // back: a message whose reply went on wit
   const messages = [...(system ? [{ role: "system", content: system }] : []), ...c.msgs.filter(x => !x.error || x.content || x.calls).map(x => x.role === "tool" ? { role: "tool", tool_call_id: x.id, content: views.has(x.picture) ? [{ type: "text", text: x.content }, { type: "image_url", image_url: { url: views.get(x.picture) } }] : x.content } : ({ role: x.role, ...(x.calls ? { reasoning_content: x.think || "", tool_calls: x.calls.map(k => ({ id: k.id, type: "function", function: { name: k.name, arguments: JSON.stringify(k.args) } })) } : {}), content: x.images ? [...x.images.map(url => ({ type: "image_url", image_url: { url } })), ...(x.content ? [{ type: "text", text: x.content }] : [])] : x.content }))];
   const body = { model: wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think } };
   if (settings.temp !== "") body.temperature = Number(settings.temp); if (settings.max !== "") body.max_tokens = Number(settings.max);
-  if (work || draws || sings) body.tools = [...(work ? space.tools : []), ...(draws ? [DRAW, EDIT, ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.TOOL] : [])];
+  if (work || draws || sings) body.tools = [...(work ? space.tools : []), ...(draws ? [DRAW, EDIT, ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.TOOL] : []), ...(draws || sings ? [SAVE(work, draws, sings)] : [])];
   if (back) { m.content = m.think = ""; delete m.error; delete m.calls; } else { c.msgs.push(m); if (c === chat) $("log").append(message(m)); } m.note = "Waiting…";
   const scroll = $("scroll"), show = () => { if (!dirty) return; dirty = false; const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m, true); if (end) scroll.scrollTop = scroll.scrollHeight; };
   timer = setInterval(show, 100); show(); scroll.scrollTop = scroll.scrollHeight;
