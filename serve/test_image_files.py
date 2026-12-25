@@ -1,0 +1,39 @@
+"""python serve/test_image_files.py [FOLDER ...]   Checks image_files.py with made-up headers; with folders, also tells what it takes the files there for."""
+import json, pathlib, struct, sys, tempfile
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import image_files as f
+
+I, S, B = "I8", "F32", "BF16"
+MOSS = {"shared_block_modulation.weight": (B, [18432, 3072]), "layers.41.proj.qkv.weight": (I, [9216, 3072]), "layers.41.proj.qkv.weight_scale": (S, [9216, 1])}
+TEXT = {"model.language_model.embed_tokens.weight": (I, [248320, 4096]), "model.language_model.layers.31.mlp.up_proj.weight": (I, [12288, 4096]), "model.language_model.layers.31.mlp.up_proj.weight_scale": (S, [12288, 1])}
+VAE = {"decoder.conv_in.weight": (S, [512, 32, 3, 3]), "bn.running_var": (S, [128])}
+CASES = [("model", MOSS, None), ("image_encoder", TEXT, None), ("image_vae", VAE, None), ("fast_lora", {"layers.0.proj.ffn_up_gate.lora_A.weight": (B, [16, 3072])}, None),
+         ("model", {**MOSS, "layers.41.proj.qkv.weight": (B, [9216, 3072])}, "not in int8"), ("model", {**MOSS, "layers.42.proj.qkv.weight": (I, [9216, 3072])}, "other layers"), ("model", VAE, "is a VAE, not an image model"),
+         ("image_vae", {"decoder.conv_in.weight": (S, [512, 4, 3, 3])}, "another image model"), ("image_encoder", {"model.embed_tokens.weight": (B, [32000, 4096])}, "another language model"),
+         ("fast_lora", {"unet.down.lora_down.weight": (B, [16, 320])}, "does not belong"), ("model", {"x": (B, [1])}, "not an image model that is known")]
+bad = 0
+with tempfile.TemporaryDirectory() as d:
+    p = pathlib.Path(d) / "a.safetensors"
+    def check(key, path, want):
+        global bad
+        got = f.wrong(key, path); ok = got is None if want is None else bool(got) and want in got; bad += not ok
+        print("ok   " if ok else "WRONG", key, "->", got)
+    for key, h, want in CASES:
+        t = json.dumps({"__metadata__": {"format": "pt"}, **{k: {"dtype": a, "shape": s, "data_offsets": [0, 0]} for k, (a, s) in h.items()}}).encode(); p.write_bytes(struct.pack("<Q", len(t)) + t); check(key, p, want)
+    for junk in (b"", b"GGUF", b"\xff" * 64, struct.pack("<Q", 4) + b"[1,2", struct.pack("<Q", 6) + b"[1, 2]", struct.pack("<Q", 7) + b'{"a":1}'): p.write_bytes(junk); check("model", p, "not a .safetensors file")
+    check("model", "a.safetensors", "whole path"); check("model", pathlib.Path(d) / "none", "there is no such"); check("loras", d, None); check("loras", p, "no such folder"); check("image_tokenizer", d, "no vocab.json")
+    def write(q, h): t = json.dumps({k: {"dtype": a, "shape": s, "data_offsets": [0, 0]} for k, (a, s) in h.items()}).encode(); q.parent.mkdir(exist_ok=True); q.write_bytes(struct.pack("<Q", len(t)) + t)
+    def same(what, got, want):
+        global bad
+        bad += got != want; print("ok   " if got == want else "WRONG", what, "->", got)
+    home = pathlib.Path(d) / "models"; write(home / "b.safetensors", MOSS); write(home / "A.safetensors", MOSS); write(home / "sub/c.safetensors", MOSS) if (home / "sub").mkdir() is None else 0; write(home / "v.safetensors", VAE); (home / "x.txt").write_text("x"); write(pathlib.Path(d) / "outside.safetensors", MOSS)
+    shelf = f.Shelf(home, "model"); same("models", shelf.names(), ["A.safetensors", "b.safetensors", "sub/c.safetensors"]); same("VAEs", f.Shelf(home, "image_vae").names(), ["v.safetensors"]); same("no folder", f.Shelf(None, "lora").names(), [])
+    same("in a folder below", shelf.find("sub/c.safetensors"), home / "sub" / "c.safetensors")
+    for n in ("../outside.safetensors", str(pathlib.Path(d) / "outside.safetensors"), "v.safetensors", "none", "", None, 3, ["b.safetensors"]): same(f"find {n!r}"[:40], shelf.find(n), None)
+    (home / "b.safetensors").unlink(); write(home / "A.safetensors", VAE); (home / "A.safetensors").open("ab").write(b"  "); same("after changes", shelf.names(), ["sub/c.safetensors"]); same("one file", f.Shelf(home / "v.safetensors", "image_vae").names(), ["v.safetensors"])
+    check("model", home, None); check("loras", home, None); check("image_vae", home / "sub", "no file that is a VAE for MOSS-Image")
+for folder in sys.argv[1:]:
+    for p in sorted(pathlib.Path(folder).glob("*.safetensors")):
+        try: print(p.name, "->", f.role(f.header(p)))
+        except ValueError as x: print(p.name, "->", x)
+print("all right" if not bad else f"{bad} WRONG"); sys.exit(bool(bad))

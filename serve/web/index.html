@@ -18,6 +18,7 @@
     <button role="tab" id="tab-images" aria-controls="images" aria-selected="false" hidden>Pictures</button>
     <button role="tab" id="tab-monitor" aria-controls="monitor" aria-selected="false">Monitor</button>
     <button role="tab" id="tab-options" aria-controls="options" aria-selected="false">Model</button>
+    <button role="tab" id="tab-studio" aria-controls="studio" aria-selected="false" hidden>Image model</button>
   </nav>
   <span class="grow"></span>
   <select class="btn" id="model" aria-label="Model" hidden></select>
@@ -65,13 +66,20 @@
     <section class="card ask-picture">
       <label>What the picture shows<textarea id="p-prompt" rows="5" placeholder="A red fox in fresh snow at sunrise"></textarea></label>
       <div class="row">
-        <label>Way<select class="btn" id="p-way"></select></label>
+        <label>Model<select class="btn" id="p-model"></select></label>
+        <label>VAE<select class="btn" id="p-vae"></select></label>
+      </div>
+      <div class="row">
         <label>Size<select class="btn" id="p-size"></select></label>
         <label>Pictures<input id="p-n" type="number" min="1" max="8" step="1" value="1"></label>
         <label>Seed<input id="p-seed" type="number" min="0" max="4294967295" step="1" placeholder="Random"></label>
       </div>
-      <div id="p-loras" class="loras"></div>
-      <div class="row"><select class="btn" id="p-add" aria-label="Add a LoRA" hidden></select></div>
+      <fieldset class="ways"><legend>Speed</legend>
+        <label class="check"><input type="checkbox" id="p-fast8"> 8 steps</label>
+        <label class="check"><input type="checkbox" id="p-fast4"> 4 steps</label>
+        <span class="muted small" id="p-way"></span>
+      </fieldset>
+      <fieldset class="loras" id="p-lora-box"><legend>LoRAs</legend><div id="p-loras"></div></fieldset>
       <details><summary>More settings</summary>
         <label id="p-no-box">What to avoid<textarea id="p-no" rows="2" placeholder="Nothing"></textarea></label>
         <p class="muted small">This only works with a guidance above 1.</p>
@@ -145,6 +153,29 @@
   </div>
 </main>
 
+<main id="studio" role="tabpanel" aria-labelledby="tab-studio" hidden>
+  <form class="page narrow" id="i-form" novalidate>
+    <div><h1>Image model</h1><p class="muted" id="i-sub"></p></div>
+    <p class="error-text" id="i-error" role="alert" hidden></p>
+    <section class="card">
+      <div class="option"><label for="i-family">Model family</label><select class="btn" id="i-family"></select></div>
+      <div class="option"><label for="i-device">Runs on</label><select class="btn" id="i-device"></select><p class="muted small" id="i-device-note"></p></div>
+    </section>
+    <section class="card"><h2 id="i-title">Files</h2>
+      <p class="muted small" id="i-where"></p>
+      <div id="i-parts"></div>
+    </section>
+    <div class="actions">
+      <div class="row">
+        <button class="btn primary" id="i-save" type="submit" disabled>Save</button>
+        <button class="btn" id="i-load" type="button" disabled>Load</button>
+        <button class="btn" id="i-unload" type="button" disabled>Unload</button>
+      </div>
+      <p class="muted small" id="i-note" role="status"></p>
+    </div>
+  </form>
+</main>
+
 <main id="options" role="tabpanel" aria-labelledby="tab-options" hidden>
   <form class="page narrow" id="o-form" novalidate>
     <div><h1 id="o-model">–</h1><p class="muted" id="o-sub"></p></div>
@@ -162,5 +193,6 @@
     </div>
   </form>
 </main>
+<div class="toast" id="toast" role="status" hidden></div>
 </body>
 </html>

@@ -1,8 +1,11 @@
-"""Pictures made by MOSS-Image: what a request may ask for, the list of LoRAs, and PNG files. The engine is bin/moss.exe, run by server.py's Painter."""
-import json, os, pathlib, random, struct, threading, zlib
+"""Pictures made by MOSS-Image: what a request may ask for, and PNG files. The engine is bin/moss.exe, run by server.py's Painter."""
+import os, random, struct, zlib
 
-SIZES = ((1024, 1024), (1152, 896), (896, 1152), (1216, 832), (832, 1216), (1344, 768), (768, 1344), (512, 512))
+SIZES = ((1024, 1024), (1152, 896), (896, 1152), (1216, 832), (832, 1216), (1344, 768), (768, 1344), (768, 768), (512, 512))
+MOST = {"arc": 1088 * 1088, "xe": 1088 * 1088, "cpu": 1024 * 1024}  # pixels
+USUAL = {"arc": "1024x1024", "xe": "512x512", "cpu": "512x512"}  # what a request without a size gets: the slower ones still make a picture in a minute or two
 FAST = {"steps": 8, "cfg": 1.0, "sampler": "euler"}  # with the 8-step LoRA
+FAST4 = FAST | {"steps": 4}  # with the 4-step LoRA: coherent, but plainer
 FULL = {"steps": 25, "cfg": 2.5, "sampler": "er_sde"}
 
 
@@ -24,35 +27,6 @@ def png(rgb, w, h):
     return b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(bytes(out), 4)) + part(b"IEND", b"")
 
 
-class Loras:
-    """The LoRA files of a folder that fit MOSS-Image. Requests name them by their path inside it; no other file can be asked for."""
-
-    def __init__(self, folder): self.folder, self.known, self.lock = pathlib.Path(folder) if folder else None, {}, threading.Lock()
-
-    @staticmethod
-    def fits(path):
-        try:
-            with open(path, "rb") as f:
-                n = struct.unpack("<Q", f.read(8))[0]
-                return n < 1 << 26 and any("ffn_up_gate" in k and "lora" in k for k in json.loads(f.read(n)))
-        except (OSError, ValueError, struct.error): return False
-
-    def names(self):
-        if not self.folder: return []
-        with self.lock:
-            out = []
-            for d, _, files in os.walk(self.folder):
-                for n in files:
-                    if not n.lower().endswith(".safetensors"): continue
-                    p = pathlib.Path(d) / n
-                    try: s = p.stat()
-                    except OSError: continue
-                    key = (str(p), s.st_size, s.st_mtime_ns)
-                    if key not in self.known: self.known[key] = self.fits(p)
-                    if self.known[key]: out.append(p.relative_to(self.folder).as_posix())
-            return sorted(out, key=str.lower)
-
-
 def number(b, key, default, lo, hi, whole=False):
     v = b.get(key)
     if v is None: return default
@@ -60,38 +34,52 @@ def number(b, key, default, lo, hi, whole=False):
     return int(v) if whole else float(v)
 
 
-def request(b, loras, fast):
-    """Checks a request and fills in what it leaves out. fast: the LoRA file for 8 steps, or None. Without steps, cfg and sampler, a request gets the fast way if there is one."""
+def request(b, shelves, fast, fast4=None, device="arc"):
+    """Checks a request and fills in what it leaves out. shelves: the models, VAEs and LoRAs there are, by the names "model", "image_vae" and "loras" (image_files.Shelf).
+    fast, fast4: the LoRA files for 8 and 4 steps, or None. "fast": true or 8, 4, or false. Without that, steps, cfg and sampler, a request gets 8 steps if it can.
+    "ignored": the LoRAs that were left out because "fast" is the way to use them."""
     text, no = b.get("prompt"), b.get("negative_prompt") or ""
     if not isinstance(text, str) or not text.strip() or len(text) > 32000: raise BadRequest("prompt must be a text of up to 32,000 characters")
     if not isinstance(no, str) or len(no) > 32000: raise BadRequest("negative_prompt must be a text of up to 32,000 characters")
-    size = b.get("size") or "1024x1024"
-    if size == "auto": size = "1024x1024"
+    size = b.get("size") or "auto"
+    if size == "auto": size = USUAL[device]
     try: w, h = (int(x) for x in str(size).split("x"))
     except ValueError: raise BadRequest("size must be WIDTHxHEIGHT, such as 1024x1024")
-    if not all(256 <= x <= 2048 and x % 64 == 0 for x in (w, h)) or w * h > 1088 * 1088: raise BadRequest("both sides must be multiples of 64, at least 256, and together at most about 1.18 megapixels")
+    if not all(256 <= x <= 2048 and x % 64 == 0 for x in (w, h)) or w * h > MOST[device]: raise BadRequest(f"both sides must be multiples of 64, at least 256, and together at most {MOST[device] / 1e6:.2f} megapixels")
     mode = b.get("quality")
-    quick = bool(fast) and mode not in ("high", "hd", "full") and b.get("fast") is not False
-    base = FAST if quick else FULL
+    quick = b.get("fast")
+    if quick is None: quick = bool(fast) and mode not in ("high", "hd", "full")
+    if quick not in (True, False, 4, 8): raise BadRequest("fast can be true, false, 8 or 4")
+    quick = 0 if not quick else 4 if quick == 4 and quick is not True else 8
+    if quick and not (fast if quick == 8 else fast4): raise BadRequest(f"the LoRA for {quick} steps is not set up on this server")
+    base = {0: FULL, 4: FAST4, 8: FAST}[quick]
     sampler = b.get("sampler") or base["sampler"]
     if sampler not in ("euler", "er_sde"): raise BadRequest("sampler can be euler or er_sde")
-    chosen, there = [], None
+    chosen, ignored, own = [], [], {os.path.normcase(os.path.abspath(p)) for p in (fast, fast4) if p}
+    there = {k: s.files() for k, s in shelves.items()}
     rows = b.get("loras") or []
     if not isinstance(rows, list) or len(rows) > 16: raise BadRequest("loras must be a list of up to 16")
     for r in rows:
         r = {"name": r} if isinstance(r, str) else r
         if not isinstance(r, dict): raise BadRequest("each LoRA needs a name")
-        there = there if there is not None else set(loras.names())
-        if r.get("name") not in there: raise BadRequest(f"there is no LoRA named {r.get('name')}")
-        chosen.append((str(loras.folder / r["name"]), number(r, "strength", 1.0, -4, 4)))
-    if quick: chosen.insert(0, (str(fast), 1.0))
+        if not (p := there["loras"].get(str(r.get("name")))): raise BadRequest(f"there is no LoRA named {r.get('name')}")
+        k = number(r, "strength", 1.0, -4, 4)
+        if os.path.normcase(os.path.abspath(p)) in own: ignored.append(r["name"])
+        else: chosen.append((str(p), k))
+    if quick: chosen.insert(0, (str(fast if quick == 8 else fast4), 1.0))
+    files = {}
+    for key, part, what in (("checkpoint", "model", "image model"), ("vae", "image_vae", "VAE")):
+        name = b.get(key)
+        if not there[part]: raise BadRequest(f"there is no {what} in the folder that is set for them")
+        if name and name not in there[part]: raise BadRequest(f"there is no {what} named {name}")
+        files[part] = str(there[part][name or shelves[part].usual(there[part])])
     return {"prompt": text, "negative": no, "width": w, "height": h, "steps": number(b, "steps", base["steps"], 1, 100, True), "cfg": number(b, "cfg", base["cfg"], 0, 30), "sampler": sampler,
-            "seed": number(b, "seed", random.randrange(1 << 32), 0, (1 << 32) - 1, True), "loras": chosen, "n": number(b, "n", 1, 1, 8, True)}
+            "seed": number(b, "seed", random.randrange(1 << 32), 0, (1 << 32) - 1, True), "loras": chosen, "ignored": ignored, **files, "n": number(b, "n", 1, 1, 8, True)}
 
 
 def line(i, r, seed):
     """The request as moss.exe reads it."""
-    a, b = r["prompt"].encode("utf8", "replace"), r["negative"].encode("utf8", "replace")
-    out = b"make %d %d %d %d %g %d %d %d %d %d\n" % (i, r["width"], r["height"], r["steps"], r["cfg"], r["sampler"] == "er_sde", seed, len(a), len(b), len(r["loras"])) + a + b
+    a, b, m, v = (r[k].encode("utf8", "replace") for k in ("prompt", "negative", "model", "image_vae"))
+    out = b"make %d %d %d %d %g %d %d %d %d %d %d %d\n" % (i, r["width"], r["height"], r["steps"], r["cfg"], r["sampler"] == "er_sde", seed, len(a), len(b), len(r["loras"]), len(m), len(v)) + a + b + m + v
     for path, strength in r["loras"]: out += b"%g %d\n" % (strength, len(path.encode("utf8"))) + path.encode("utf8")
     return out

@@ -11,18 +11,20 @@ theme(store.get("theme", matchMedia("(prefers-color-scheme: dark)").matches ? "d
 $("theme").onclick = () => { const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; theme(t); store.set("theme", t); };
 
 function tab(name) {
-  for (const t of ["chat", "images", "monitor", "options"]) { $(t).hidden = t !== name; $("tab-" + t).setAttribute("aria-selected", t === name); }
+  for (const t of ["chat", "images", "monitor", "options", "studio"]) { $(t).hidden = t !== name; $("tab-" + t).setAttribute("aria-selected", t === name); }
   $("machines").hidden = true;
-  history.replaceState(null, "", { chat: "/", images: "/pictures", monitor: "/monitor", options: "/model" }[name]);
+  history.replaceState(null, "", { chat: "/", images: "/pictures", monitor: "/monitor", options: "/model", studio: "/image-model" }[name]);
   if (state?.relay && name !== "chat") return machines();
   if (name === "options") options(true);
   if (name === "images") painting();
+  if (name === "studio") studio();
   if (name === "monitor" && state) monitor(); else if (name === "chat") $("input").focus();
 }
 $("tab-chat").onclick = () => tab("chat");
 $("tab-images").onclick = () => tab("images");
 $("tab-monitor").onclick = () => tab("monitor");
 $("tab-options").onclick = () => tab("options");
+$("tab-studio").onclick = () => tab("studio");
 
 const headers = () => ({ "Content-Type": "application/json", ...(settings.key ? { Authorization: "Bearer " + settings.key } : {}) });
 async function api(path, body, signal) {
@@ -32,6 +34,8 @@ async function api(path, body, signal) {
 }
 let pageError = "";
 function notice(text) { pageError = text || ""; showNotice(); }
+let toastTimer = 0;
+function toast(text) { const t = $("toast"); t.textContent = text; t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, 7000); }
 function showNotice() { const t = pageError || (state?.state === "failed" ? "The engine stopped: " + state.error : ""); $("notice").hidden = !t; $("notice").textContent = t; }
 
 // ---------------------------------------------------------------- settings
@@ -352,10 +356,10 @@ $("margin").onchange = () => { const v = $("margin").value.trim(); $("margin").d
 $("revive").onchange = () => { const on = $("revive").checked; $("revive").disabled = true; api("/api/settings", { auto_restart: on }).then(poll, e => { notice(e.message); poll(); }); };
 
 // With several models, the chosen one answers. The server loads it when a message needs it.
-const wanted = () => state?.models.some(m => m.id === store.get("model", "")) ? store.get("model", "") : (state?.models.find(m => m.id === state.model && !m.paints) || state?.models.find(m => !m.paints))?.id || state?.model;
+const wanted = () => state?.models.some(m => m.id === store.get("model", "") && (!m.paints || state.models.every(o => o.paints))) ? store.get("model", "") : (state?.models.find(m => m.id === state.model && !m.paints) || state?.models.find(m => !m.paints))?.id || state?.model;
 function models() {
   $("mic").hidden = !state.omni || !navigator.mediaDevices?.getUserMedia || !window.MediaRecorder;
-  const box = $("model"), all = state.models; box.hidden = all.length < 2; if (document.activeElement === box) return;
+  const box = $("model"), talk = state.models.filter(m => !m.paints), all = talk.length ? talk : state.models; box.hidden = all.length < 2; if (document.activeElement === box) return;
   box.replaceChildren(...all.map(m => { const o = el("option", "", m.id + (m.state === "ready" ? " (loaded)" : "")); o.value = m.id; o.selected = m.id === wanted(); return o; }));
 }
 $("model").onchange = () => { store.set("model", $("model").value); $("model").blur(); poll(); };
@@ -411,33 +415,69 @@ $("o-form").onsubmit = e => { e.preventDefault(); if (!$("o-reload").disabled) o
 $("o-save").onclick = () => optSave(false);
 $("o-reset").onclick = () => { for (const f of opt.fields) { const b = $("o-" + f.key); if (f.kind === "switch") b.checked = f.suggested; else b.value = f.suggested ?? ""; } optNotes(); };
 
+// ---------------------------------------------------------------- image model: where its files are. They can be changed at the computer itself only
+const pick = (v, t) => { const o = el("option", "", t); o.value = v; return o; };
+let stu = null, stuAsk = 0;
+const stuEdits = () => { const o = {}; if (!stu) return o; for (const p of stu.parts) { const v = $("i-" + p.key).value.trim(); if (v !== p.value) o[p.key] = v || null; } if ($("i-device").value !== stu.device) o.image_device = $("i-device").value; return o; };
+async function studio() { const ask = ++stuAsk; try { const v = await api("/api/image-model"); if (ask === stuAsk) stuDraw(v, stu ? stuEdits() : {}); } catch (e) { $("i-error").hidden = false; $("i-error").textContent = e.message; } }
+function studioState() { const m = state.models.find(m => m.paints)?.state; if (stu && m && m !== stu.state) studio(); }
+function stuDraw(v, keep) {
+  const focus = document.activeElement?.id; stu = v; $("i-family").replaceChildren(...v.families.map(f => pick(f.id, f.name))); $("i-family").value = v.family; $("i-title").textContent = v.families.find(f => f.id === v.family).name + " files";
+  $("i-device").replaceChildren(...v.devices.map(([k, t]) => pick(k, t))); $("i-device").value = keep.image_device ?? v.device; $("i-where").textContent = v.here ? "Model, VAE and LoRA are folders: you choose from their files for every picture. A single file works too." : "The files can only be changed in a browser on the computer itself.";
+  $("i-parts").replaceChildren(...v.parts.map(p => {
+    const row = el("div", "option place"), l = el("label", "", p.label + (p.needed ? "" : " (optional)")), b = el("input"), n = el("p", "small " + (p.wrong ? "error-text" : "muted")); l.htmlFor = b.id = "i-" + p.key; b.type = "text"; b.spellcheck = false; b.readOnly = !v.here; b.value = p.key in keep ? keep[p.key] ?? "" : p.value; b.oninput = stuNotes;
+    n.id = "in-" + p.key; b.setAttribute("aria-describedby", n.id); n.textContent = p.wrong ? p.wrong[0].toUpperCase() + p.wrong.slice(1) + "." : ""; row.append(l, b, n); return row;
+  }));
+  if (focus?.startsWith("i-")) $(focus)?.focus({ preventScroll: true }); stuNotes();
+}
+function stuNotes() {
+  const v = stu, n = Object.keys(stuEdits()).length, on = v.state === "ready" || v.state === "loading", busy = v.state === "unloading";
+  $("i-sub").textContent = !v.set_up ? "Not set up yet: name the files below, then the Pictures tab appears." : { ready: "Loaded.", loading: "Loading…", unloading: "Unloading…", failed: "Stopped by an error.", stopped: "Not loaded. It loads by itself when a picture is asked for." }[v.state];
+  $("i-error").hidden = v.state !== "failed" || !v.error; $("i-error").textContent = v.error;
+  $("i-device-note").textContent = { arc: "Fastest. The chat model leaves the card while pictures are made.", xe: "Much slower. The chat model can stay on the card; about 13 GB of system RAM are used.", cpu: "Slowest, up to 1024 × 1024. The chat model can stay on the card; about 13 GB of system RAM are used." }[$("i-device").value];
+  $("i-save").disabled = !n; $("i-load").textContent = on ? "Reload" : "Load"; $("i-load").disabled = !v.set_up || busy || !!n || (on && !v.pending); $("i-unload").disabled = v.state !== "ready";
+  $("i-note").textContent = n ? n + (n > 1 ? " changes" : " change") + " not saved yet." : v.pending ? "Saved, but the model still runs with the earlier settings. Reload it to use these." : "";
+}
+async function stuSend(body) { for (const id of ["i-save", "i-load", "i-unload"]) $(id).disabled = true; try { const v = await api("/api/image-model", body); stuAsk++; stuDraw(v, {}); $("i-note").textContent ||= body.options ? "Saved." : ""; poll(); } catch (e) { stuNotes(); $("i-error").hidden = false; $("i-error").textContent = e.message; } }
+$("i-form").onsubmit = e => { e.preventDefault(); if (!$("i-save").disabled) stuSend({ options: stuEdits() }); };
+$("i-load").onclick = () => stuSend({ do: "reload" }); $("i-unload").onclick = () => stuSend({ do: "unload" }); $("i-device").onchange = stuNotes;
+
 // ---------------------------------------------------------------- pictures
 let paint = null, drawing = null;
+const plainName = n => n.replace(/\.safetensors$/i, "");
+const fastNow = () => $("p-fast8").checked ? 8 : $("p-fast4").checked ? 4 : 0;
 async function painting() {  // what the server offers, read when the tab is opened
   try { paint = await api("/api/images"); } catch (e) { $("p-error").hidden = false; $("p-error").textContent = e.message; return; }
-  const way = $("p-way"), size = $("p-size"), old = way.value, was = size.value, option = (v, t) => { const o = el("option", "", t); o.value = v; return o; };
-  way.replaceChildren(...(paint.fast ? [option("fast", `Fast, ${paint.fast.steps} steps`)] : []), option("full", `Full quality, ${paint.full.steps} steps`)); if (old && [...way.options].some(o => o.value === old)) way.value = old;
-  size.replaceChildren(...paint.sizes.map(x => option(x, x.replace("x", " × ")))); if (was) size.value = was;
-  const add = $("p-add"); add.hidden = !paint.loras.length; add.replaceChildren(option("", "Add a LoRA…"), ...paint.loras.map(n => option(n, n.replace(/\.safetensors$/i, ""))));
-  if (!old) usual();
+  const kept = store.get("paint", {}), first = !$("p-size").options.length, fill = (id, names, want) => { $(id).replaceChildren(...names.map(n => pick(n, id === "p-size" ? n.replace("x", " × ") : plainName(n)))); if (names.includes(want)) $(id).value = want; };
+  fill("p-model", paint.models, kept.model || paint.used.model); fill("p-vae", paint.vaes, kept.vae || paint.used.vae); fill("p-size", paint.sizes, kept.device === paint.device && kept.size || paint.size);
+  const slots = first ? kept.loras || [] : lorasNow(true);
+  $("p-lora-box").hidden = !paint.loras.length;
+  $("p-loras").replaceChildren(...Array.from({ length: paint.slots }, (_, i) => {
+    const row = el("div", "row"), s = el("select", "btn"), n = el("input"), old = slots[i]; s.setAttribute("aria-label", "LoRA " + (i + 1)); n.setAttribute("aria-label", "Strength of LoRA " + (i + 1));
+    s.append(pick("", "None"), ...paint.loras.map(l => pick(l, plainName(l)))); n.type = "number"; n.min = -4; n.max = 4; n.step = 0.05; n.value = old?.strength ?? 1; if (old && paint.loras.includes(old.name)) s.value = old.name; n.disabled = !s.value;
+    s.onchange = () => { const k = s.value && (s.value === paint.fast?.lora ? 8 : s.value === paint.fast4?.lora ? 4 : 0); if (k) { s.value = ""; toast(`That is the LoRA for ${k} steps. Tick “${k} steps” to use it.`); } n.disabled = !s.value; paintKeep(); }; n.onchange = paintKeep;
+    row.append(s, n); return row;
+  }));
+  if (first) { const want = kept.fast ?? 8; $("p-fast8").checked = want === 8; $("p-fast4").checked = want === 4; }
+  for (const [id, has] of [["p-fast8", paint.fast], ["p-fast4", paint.fast4]]) { $(id).disabled = !has; if (!has) $(id).checked = false; $(id).parentElement.title = has ? "" : "Set its LoRA under Image model"; }
+  if (first) usual(); else wayNote();
 }
-function usual() { const d = $("p-way").value === "fast" ? paint.fast : paint.full; $("p-steps").value = d.steps; $("p-cfg").value = d.cfg; $("p-sampler").value = d.sampler; }
-$("p-way").onchange = usual;
-$("p-add").onchange = () => {
-  const name = $("p-add").value; $("p-add").value = ""; if (!name || [...$("p-loras").children].some(r => r.dataset.name === name)) return;
-  const row = el("div", "row"), n = el("input"), off = el("button", "btn small", "Remove"); row.dataset.name = name; n.type = "number"; n.min = -4; n.max = 4; n.step = 0.05; n.value = 1; n.setAttribute("aria-label", "Strength of " + name); off.type = "button"; off.onclick = () => row.remove();
-  row.append(el("span", "", name.replace(/\.safetensors$/i, "")), n, off); $("p-loras").append(row);
-};
+const lorasNow = all => [...$("p-loras").children].map(r => ({ name: r.children[0].value, strength: Number(r.children[1].value) })).filter(l => all || l.name);
+function paintKeep() { store.set("paint", { model: $("p-model").value, vae: $("p-vae").value, size: $("p-size").value, device: paint?.device, fast: fastNow(), loras: lorasNow(true) }); }
+for (const id of ["p-model", "p-vae", "p-size"]) $(id).onchange = paintKeep;
+function wayNote() { const f = fastNow(), off = [!paint.fast && "8", !paint.fast4 && "4"].filter(Boolean); $("p-way").textContent = (f === 4 ? "Quickest, and plainer." : f === 8 ? "" : `Full quality, ${paint.full.steps} steps.`) + (off.length ? ` ${off.join(" and ")} steps: set the LoRA under Image model first.` : ""); }
+function usual() { const f = fastNow(), d = f === 8 ? paint.fast : f === 4 ? paint.fast4 : paint.full; $("p-steps").value = d.steps; $("p-cfg").value = d.cfg; $("p-sampler").value = d.sampler; wayNote(); }
+for (const [id, other] of [["p-fast8", "p-fast4"], ["p-fast4", "p-fast8"]]) $(id).onchange = () => { if ($(id).checked) $(other).checked = false; usual(); paintKeep(); };
 function shot(v, prompt) {
   const f = el("figure"), i = el("img"), c = el("figcaption"), save = el("a", "", "Save"), again = el("button", "", "Use this seed"), t = v.timings, [w, h] = v.size.split("x");
   i.src = "data:image/png;base64," + v.b64_json; i.alt = prompt; i.width = w; i.height = h; save.href = i.src; save.download = "picture-" + v.seed + ".png"; again.type = "button"; again.onclick = () => { $("p-seed").value = v.seed; };
-  c.append(el("span", "", "Seed " + v.seed + ", " + secs(t.loras_s + t.prompt_s + t.steps_s + t.decode_s)), save, again); f.append(i, c); return f;
+  c.append(el("span", "", "Seed " + v.seed + ", " + secs(t.load_s + t.loras_s + t.prompt_s + t.steps_s + t.decode_s)), save, again); f.append(i, c); return f;
 }
 $("p-form").onsubmit = async e => {
   e.preventDefault(); if (drawing) return drawing.abort(); if (!paint) return;
   const prompt = $("p-prompt").value.trim(), bar = $("p-bar"), note = $("p-note"), error = $("p-error"), n = Number($("p-n").value) || 1; error.hidden = true;
   if (!prompt) { error.textContent = "Describe the picture first."; error.hidden = false; $("p-prompt").focus(); return; }
-  const body = { prompt, negative_prompt: $("p-no").value.trim(), size: $("p-size").value, n, fast: $("p-way").value === "fast", sampler: $("p-sampler").value, stream: true, loras: [...$("p-loras").children].map(r => ({ name: r.dataset.name, strength: Number(r.querySelector("input").value) })) };
+  const body = { prompt, negative_prompt: $("p-no").value.trim(), size: $("p-size").value, n, fast: fastNow() || false, sampler: $("p-sampler").value, stream: true, checkpoint: $("p-model").value, vae: $("p-vae").value, loras: lorasNow() };
   for (const [id, k] of [["p-steps", "steps"], ["p-cfg", "cfg"], ["p-seed", "seed"]]) if ($(id).value !== "") body[k] = Number($(id).value);
   const stop = drawing = new AbortController(), begun = performance.now(); $("p-go").textContent = "Stop"; bar.hidden = false; bar.firstElementChild.style.width = "0%"; let made = 0, words = "Waiting for its turn";
   const tick = setInterval(() => { note.textContent = (state?.state === "loading" && !made ? "Loading the model" : words) + ", " + secs((performance.now() - begun) / 1000); }, 200);
@@ -465,13 +505,13 @@ async function poll() {
   try {
     const s = await api("/api/state?since=" + (last ? last.toFixed(2) : 0)); if (state && s.now < last) samples = []; const met = !state; state = s; if (met && chat && !chat.msgs.length) draw(); samples.push(...s.samples); if (samples.length > 900) samples = samples.slice(-900); if (samples.length) last = samples[samples.length - 1].t;
     if (pageError.startsWith("Cannot reach") || pageError.startsWith("This server needs")) pageError = "";
-    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints);
+    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints); $("tab-studio").hidden = !!s.relay;
     $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && r.path === "/v1/images/generations" ? "Making a picture" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) + " tok/s" : r.state === "remembering" ? "Taking notes" : "Writing, " + one(now.write) + " tok/s") : "Ready";
     $("revive").checked = s.auto_restart; $("revive").disabled = false; $("spare").disabled = false; if (document.activeElement !== $("spare")) $("spare").value = s.reserve_ram ?? ""; $("margin").disabled = false; if (document.activeElement !== $("margin")) $("margin").value = s.reserve_vram ?? ""; $("cool").checked = s.max_temp > 0; $("cool").disabled = $("coolat").disabled = false; if (s.max_temp > 0 && document.activeElement !== $("coolat")) $("coolat").value = s.max_temp; { const w = s.samples.at(-1)?.pause_ms; $("cooling").textContent = w ? ` It is cooling now: ${w} ms after every step.` : ""; } $("again").disabled = $("off").disabled = s.leaving || s.state === "loading" || s.state === "unloading";
-    showNotice(); if (chat) meter(); if (s.relay) { machines(); $("pill-text").textContent = s.state === "ready" ? "Ready" : "No computer"; } else if (!$("monitor").hidden) monitor(); if (!s.relay && !$("options").hidden) options();
+    showNotice(); if (chat) meter(); if (s.relay) { machines(); $("pill-text").textContent = s.state === "ready" ? "Ready" : "No computer"; } else if (!$("monitor").hidden) monitor(); if (!s.relay && !$("options").hidden) options(); if (!s.relay && !$("studio").hidden) studioState();
   } catch (e) { $("pill").dataset.state = "failed"; $("pill-text").textContent = "No connection"; notice(e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message); }
   polling = false; pollTimer = setTimeout(poll, document.hidden ? 5000 : 1000);
 }
 addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 addEventListener("resize", () => { if (state && !$("monitor").hidden) CHARTS.forEach(plot); });
-{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/pictures") tab("images"); if (location.pathname === "/model") tab("options"); poll(); tools(); $("s-key").addEventListener("change", tools);
+{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/pictures") tab("images"); if (location.pathname === "/model") tab("options"); if (location.pathname === "/image-model") tab("studio"); poll(); tools(); $("s-key").addEventListener("change", tools);

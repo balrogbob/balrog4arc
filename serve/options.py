@@ -2,6 +2,7 @@
 The model list (models.json) or the command line holds the suggested values and is never written. Paths can only be seen: whoever may use the page over
 the network must not be able to choose which files are opened or which program is started."""
 import argparse, json, os, pathlib, struct, threading
+import image_files
 
 KV = {"int8": "int8 (most exact)", "int8/int4": "int8/int4", "int4": "int4 (half the size)", "tq4": "tq4 (TurboQuant, half the size)", "tq4/tq3": "tq4/tq3", "tq3": "tq3", "tq4/tq2": "tq4/tq2", "tq3/tq2": "tq3/tq2", "tq2": "tq2 (smallest, least exact)"}
 ROWS16 = "16-bit floats (most exact)"
@@ -85,9 +86,6 @@ class Options:
         b, f, out = self.base, self.facts(), []
         def add(key, group, label, kind, help="", **more): out.append({"key": key, "group": group, "label": label, "kind": kind, "help": help, "suggested": self.suggested(key), **more})
         own = not b.guest
-        if b.image_encoder:  # MOSS-Image: what else there is to choose comes with each request
-            add("load_timeout", "Memory", "Stop loading after, in minutes", "number", "0: no limit.", min=0, max=1440, step="any")
-            return out
         add("context", "Context", "Context length, in tokens", "number", min=256, max=1048576, step=1, whole=True)
         if own and f["spills"]:
             add("kv", "Context", "Cache format", "choice", "Smaller formats fit more context into video memory and are less exact.", choices=[[k, v] for k, v in KV.items()])
@@ -159,7 +157,55 @@ class Options:
 
     def files(self):
         b = self.base
-        return [[n, str(p)] for n, p in (("Model", b.model), ("Drafter", b.mtp), ("Loop adapter", b.loop), ("Vision encoder", b.mmproj), ("Chat template", b.template), ("Runs in", b.guest), ("Prompt reader", b.image_encoder), ("Image decoder", b.image_vae), ("LoRAs", b.loras), ("LoRA for 8 steps", b.fast_lora)) if p]
+        return [[n, str(p)] for n, p in (("Model", b.model), ("Drafter", b.mtp), ("Loop adapter", b.loop), ("Vision encoder", b.mmproj), ("Chat template", b.template), ("Runs in", b.guest)) if p]
+
+
+class PictureOptions(Options):
+    """An image model's: where its files are, and what it runs on. Everything else comes with each request. Its files can be missing, until someone names them on the page."""
+    DEVICES = {"arc": "Graphics card (Arc)", "xe": "Graphics unit in the processor (Iris Xe)", "cpu": "Processor"}
+
+    def __init__(self, base, store, name):
+        super().__init__(base, store, name)
+        keys = {k for k, _, _ in image_files.PARTS}
+        self.places = {k: v for k, v in store.get(name + " files").items() if k in keys and isinstance(v, str) or k == "image_device" and v in self.DEVICES}
+
+    def facts(self): return {"arch": "moss-image", "trained": None, "spills": False, "fixed": None, "steps": False}
+
+    def fields(self): return [{"key": "load_timeout", "group": "Memory", "label": "Stop loading after, in minutes", "kind": "number", "help": "0: no limit.", "suggested": self.suggested("load_timeout"), "min": 0, "max": 1440, "step": "any"}]
+
+    def args(self):
+        a = super().args()
+        for k, v in self.places.items(): setattr(a, k, v)
+        a.image_device = a.image_device or "arc"
+        a.igpu = a.image_device == "xe"
+        return a
+
+    def parts(self):
+        """For the page: every file or folder, and what is wrong with it."""
+        a = self.args()
+        value = lambda k: str(getattr(a, k) or "")
+        return [{"key": k, "label": label, "needed": needed, "value": value(k), "own": k in self.places,
+                 "wrong": image_files.wrong(k, value(k)) if value(k) else "this is needed before pictures can be made" if needed else None} for k, label, needed in image_files.PARTS]
+
+    def complete(self): return not any(p["needed"] and p["wrong"] for p in self.parts())
+
+    def place(self, new):
+        """new: paths to change; None or an empty one goes back to what the start file says. All or none of them."""
+        labels, now = {k: label for k, label, _ in image_files.PARTS}, dict(self.places)
+        for k, v in new.items():
+            if k == "image_device":
+                if v not in self.DEVICES: raise ValueError("the device can be " + ", ".join(self.DEVICES))
+            elif k not in labels: raise ValueError(f"there is no setting named {k}")
+            elif v is not None and (not isinstance(v, str) or len(v) > 4096 or any(ord(c) < 32 for c in v)): raise ValueError(f"{labels[k]}: this is not a path")
+            now.pop(k, None)
+            v = v and v.strip().strip('"').strip()  # Windows copies paths in quotes
+            if not v: continue
+            if k != "image_device" and (why := image_files.wrong(k, v)): raise ValueError(f"{labels[k]}: {why}")
+            if v != getattr(self.base, k): now[k] = v
+        self.store.put(self.name + " files", now)
+        self.places = now
+
+    def files(self): return [[p["label"], p["value"]] for p in self.parts() if p["value"]]
 
 
 class Store:

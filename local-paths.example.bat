@@ -50,13 +50,15 @@ set "LING=C:\models\Ling-3.2-Air\Ling-3.2-Air-SQ-96.strata"
 set "HY4_VISION=C:\models\Hy4-Flash\Hy4-Flash-Vision.strata"
 set "LING_VISION=C:\models\Ling-3.2-Air\Ling-3.2-Air-Vision.strata"
 rem MOSS-Image makes pictures from words. Both int8 files are the "int8_convrot" kind made for ComfyUI. MOSS_TOKENIZER is the folder with vocab.json, merges.txt and
-rem tokenizer_config.json of Qwen3.5. MOSS_LORAS (a folder) and MOSS_FAST_LORA (the LoRA for 8 steps) are optional.
+rem tokenizer_config.json of Qwen3.5. MOSS_LORAS (a folder), MOSS_FAST_LORA and MOSS_FAST4_LORA (the LoRAs for 8 and
+rem 4 steps) are optional. MOSS and MOSS_VAE can also be folders, to choose from their files for every picture. All of this can be set on the page, too: tab Image model.
 set "MOSS=C:\models\moss_image_sft_int8_convrot.safetensors"
 set "MOSS_ENCODER=C:\models\qwen3.5_9b_int8_convrot.safetensors"
 set "MOSS_VAE=C:\models\flux2-vae.safetensors"
 set "MOSS_TOKENIZER=C:\models\qwen35_tokenizer"
 set "MOSS_LORAS=C:\models\loras"
 set "MOSS_FAST_LORA=C:\models\loras\8-steps-dmd2-lora.safetensors"
+set "MOSS_FAST4_LORA=C:\models\loras\moss_image_sft_4step_v2.0.safetensors"
 rem Runs on the graphics unit inside the processor (Iris Xe):
 set "VIBETHINKER=C:\models\VibeThinker-3B\VibeThinker-3B.i1-Q5_K_M.gguf"
 rem Cloudflare's program, for --tunnel, if it is not on the PATH:

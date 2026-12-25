@@ -346,7 +346,7 @@ Build the encoders once with `build_vision.bat` and give the server the model's 
 
 ### Make pictures
 
-[MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) makes pictures from words, with its weights in int8 through the card's XMX units. Build it once with `build.bat moss`, put the paths of its files in `local-paths.bat` and start `start-moss-image.bat`. The page then has a **Pictures** tab. In `start-all-models.bat` it takes turns with the chat models.
+[MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) makes pictures from words, with its weights in int8 through the card's XMX units. Build it once with `build.bat moss`, then name its files on the page, under **Image model**, or in `local-paths.bat` for `start-moss-image.bat`. The page then has a **Pictures** tab. In `start-all-models.bat` it takes turns with the chat models.
 
 | 1024 x 1024 on the A770M | Time |
 |---|---|
@@ -355,13 +355,22 @@ Build the encoders once with `build_vision.bat` and give the server the model's 
 | First use of a LoRA of 1.1 GB | about 3 s more |
 
 - **Memory:** 11.9 GiB of VRAM for the image model, its text encoder (Qwen3.5-9B) and the image decoder together. Nothing is swapped between steps.
+- **Files:** the tab **Image model** takes folders for the image models, VAEs and LoRAs, and the paths of the text encoder, its tokenizer and the LoRAs for 8 and 4 steps. It checks that each file is the right kind. These paths can only be changed in a browser on the computer itself.
+- **For every picture:** choose the model, the VAE and up to five LoRAs with their strengths. A new model or VAE is loaded with the first picture that uses it. The boxes **8 steps** and **4 steps** apply their LoRAs; with neither, a picture takes 25 steps.
 - **LoRAs:** applied beside the int8 weights, so these are not rounded again. Several can be combined, each with its strength. DoRA files are refused.
-- **API:** `/v1/images/generations`, like OpenAI's, with `prompt`, `size` and `n`. It also takes `negative_prompt`, `steps`, `cfg`, `sampler` (`euler` or `er_sde`), `seed`, `loras` (`[{"name": ..., "strength": ...}]`), and `quality: "high"` for the 25 steps. Pictures come back as PNG in base64; the server keeps none.
+- **API:** `/v1/images/generations`, like OpenAI's, with `prompt`, `size` and `n`. It also takes `negative_prompt`, `steps`, `cfg`, `sampler` (`euler` or `er_sde`), `seed`, `loras` (`[{"name": ..., "strength": ...}]`), `checkpoint` and `vae` (names from `GET /api/images`), and `fast`: 8, 4, or false for the 25 steps. Pictures come back as PNG in base64; the server keeps none.
 - **Sizes:** both sides in multiples of 64, from 256, up to about 1.18 megapixels together.
 
 Measurements: [results-moss-a770m.txt](results-moss-a770m.txt).
 
-**Without the graphics card:** `run.bat moss --device cpu ...` makes the same pictures on the processor alone (AVX2, faster with VNNI) and needs about 12.3 GiB of system RAM for the models. On an i7-12700H, 512 x 512 in 8 steps with the 8-step LoRA takes 98 s. That size is the default there, and 1024 x 1024 is the most. The server makes pictures only on the card so far.
+**Without the graphics card:** the same pictures can be made by the Iris Xe in the processor or by the processor alone, while a chat model stays on the card. Choose it under **Image model** as "Runs on", or with `--image-device xe` or `cpu`. The Xe has a program of its own, built with `build_xe.bat moss`. Both need about 12 GiB of system RAM, and their usual size is 512 x 512.
+
+| i7-12700H, 512 x 512, 8 steps with the 8-step LoRA | Per step | Whole picture |
+|---|---|---|
+| Iris Xe (96 units) | 3.0 s | 42 s with the first use of the LoRA |
+| Processor (AVX2, faster with VNNI) | 10.6 s | 98 s |
+
+At 1024 x 1024 the Xe takes 17 s per step. The processor makes at most that size.
 
 ### Hearing, speaking, video, and images for models without vision
 

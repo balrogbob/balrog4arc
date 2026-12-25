@@ -9,7 +9,7 @@
 #include "pipeline_moss.hpp"
 using namespace b4a; using namespace b4a::moss;
 
-// In: "make ID WIDTH HEIGHT STEPS CFG SAMPLER SEED PROMPT_BYTES NEGATIVE_BYTES LORAS", then the two texts, then per LoRA "STRENGTH PATH_BYTES" and the path; "stop ID"; "pace MS";
+// In: "make ID WIDTH HEIGHT STEPS CFG SAMPLER SEED PROMPT_BYTES NEGATIVE_BYTES LORAS MODEL_BYTES VAE_BYTES", then the two texts, the paths of the image model and the decoder (0 bytes: those of the start), then per LoRA "STRENGTH PATH_BYTES" and the path; "stop ID"; "pace MS";
 // "quit". Out: one JSON object per line. After {"ev":"image"} come its width x height x 3 bytes.
 static std::string hex(const std::string& s) { std::string o; char b[3]; for (unsigned char c : s) { snprintf(b, 3, "%02x", c); o += b; } return o; }
 static int serve(const Files& f) {
@@ -19,7 +19,7 @@ static int serve(const Files& f) {
         auto line = [](std::string& s) { s.clear(); for (int c; (c = getchar()) != EOF;) { if (c == '\n') return true; s += char(c); } return false; }; auto text = [](size_t n) { std::string s(n, 0); if (n && fread(s.data(), 1, n, stdin) != n) throw std::runtime_error("cut off"); return s; };
         try { for (std::string s; line(s);) { std::istringstream in(s); std::string what; in >> what; long long id = 0;
             if (what == "quit") break; if (what == "pace") { int v = 0; in >> v; pace = v; } else if (what == "stop") { in >> id; stop = id; }
-            else if (what == "make") { Request r; int sampler = 0; size_t a = 0, b = 0, n = 0; in >> id >> r.width >> r.height >> r.steps >> r.cfg >> sampler >> r.seed >> a >> b >> n; if (!in || a > 1 << 20 || b > 1 << 20 || n > 64) break; r.er_sde = sampler == 1; r.prompt = text(a); r.negative = text(b);
+            else if (what == "make") { Request r; int sampler = 0; size_t a = 0, b = 0, n = 0, c = 0, d = 0; in >> id >> r.width >> r.height >> r.steps >> r.cfg >> sampler >> r.seed >> a >> b >> n >> c >> d; if (!in || a > 1 << 20 || b > 1 << 20 || n > 64 || c > 32768 || d > 32768) break; r.er_sde = sampler == 1; r.prompt = text(a); r.negative = text(b); r.model = text(c); r.vae = text(d);
                 for (size_t i = 0; i < n; i++) { std::string h; if (!line(h)) throw std::runtime_error("cut off"); std::istringstream l(h); float k = 0; size_t c = 0; l >> k >> c; if (!l || c > 32768) throw std::runtime_error("bad request"); r.loras.push_back({text(c), k}); } std::lock_guard<std::mutex> l(m); jobs.emplace_back(id, std::move(r)); cv.notify_one(); } } }
         catch (const std::exception&) {} { std::lock_guard<std::mutex> l(m); quit = true; } cv.notify_one(); }).detach();
     try {
@@ -27,7 +27,7 @@ static int serve(const Files& f) {
         while (true) { std::pair<long long, Request> j; { std::unique_lock<std::mutex> l(m); cv.wait(l, [&] { return quit || !jobs.empty(); }); if (quit) break; j = std::move(jobs.front()); jobs.erase(jobs.begin()); } const long long id = j.first;
             try { Times t; auto rgb = p.make(j.second, [&](int i, int n) { snprintf(b, sizeof b, "{\"ev\":\"step\",\"id\":%lld,\"at\":%d,\"of\":%d}", id, i, n); say(b); if (int w = pace) std::this_thread::sleep_for(std::chrono::milliseconds(w)); return !quit && stop != id; }, &t);
                 if (rgb.empty()) { say("{\"ev\":\"stopped\",\"id\":" + std::to_string(id) + "}"); continue; } std::lock_guard<std::mutex> l(out);
-                printf("{\"ev\":\"image\",\"id\":%lld,\"width\":%d,\"height\":%d,\"loras_s\":%.3f,\"prompt_s\":%.3f,\"steps_s\":%.3f,\"decode_s\":%.3f}\n", id, j.second.width, j.second.height, t.loras, t.read, t.steps, t.decode); fwrite(rgb.data(), 1, rgb.size(), stdout); fflush(stdout); }
+                printf("{\"ev\":\"image\",\"id\":%lld,\"width\":%d,\"height\":%d,\"vram_gib\":%.3f,\"load_s\":%.3f,\"loras_s\":%.3f,\"prompt_s\":%.3f,\"steps_s\":%.3f,\"decode_s\":%.3f}\n", id, j.second.width, j.second.height, double(p.vram()) / (1 << 30), t.load, t.loras, t.read, t.steps, t.decode); fwrite(rgb.data(), 1, rgb.size(), stdout); fflush(stdout); }
             catch (const sycl::exception&) { throw; }
             catch (const std::exception& e) { say("{\"ev\":\"failed\",\"id\":" + std::to_string(id) + ",\"hex\":\"" + hex(e.what()) + "\"}"); } }
     } catch (const std::exception& e) { fprintf(stderr, "ERROR: %s\n", e.what()); say("{\"ev\":\"fatal\",\"hex\":\"" + hex(e.what()) + "\"}"); std::_Exit(1); }
