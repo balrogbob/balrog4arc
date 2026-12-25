@@ -107,6 +107,18 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       ds4 by antirez, https://github.com/antirez/ds4, and its fork by iamwavecut, https://github.com/iamwavecut/ds4 (144 experts), MIT.
       The code is our own. The file we test with is the REAM144 quant by WaveCut.
 
+  MOSS-Image, Apache-2.0 (code)    https://github.com/OpenMOSS/MOSS-Image
+      The forward pass (engine_moss.hpp, kernels_moss.hpp), the prompt template and the recommended settings follow its model code.
+      Its text encoder is Qwen3.5-9B (text_qwen35.hpp), after modeling_qwen3_5.py in Hugging Face transformers, Apache-2.0.
+      Its image decoder is FLUX.2's by Black Forest Labs (vae_flux2.hpp): the layers were worked out from the file's tensors and that family's
+      published design. The code is our own. The models keep their own licences.
+      The int8 files with rotated weights ("int8_convrot"): the rotation is described by comfy_kitchen, Apache-2.0.
+      ComfyUI (GPL-3.0) was only run, to compare results. None of its code was copied.
+  ER-SDE, arXiv 2309.06169
+      The er_sde sampler (sample_moss.hpp), written from the paper's formulas.
+  PyTorch, BSD-3-Clause
+      sample_moss.hpp makes the same random numbers from a seed as torch.randn on the CPU. The code is our own.
+
 DATA
 
   src/unicode_ranges.hpp

@@ -143,3 +143,26 @@ dt { color: var(--st-ink-muted); } dd { margin: 0; overflow-wrap: anywhere; }
 #o-files dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .actions { position: sticky; bottom: 0; background: var(--st-bg); border-top: 1px solid var(--st-line); padding: var(--st-s-3) 0 var(--st-s-4); display: flex; flex-direction: column; gap: 6px; }
 @media (max-width: 600px) { .top { flex-wrap: wrap; gap: 8px var(--st-s-3); padding: 10px var(--st-s-4); } #model { flex: 1 1 100%; order: 1; min-width: 0; } .option { grid-template-columns: 1fr; } #o-files { grid-template-columns: 1fr; } }
+
+/* pictures */
+.paint label { display: flex; flex-direction: column; gap: 4px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.paint label > * { color: var(--st-ink); font-size: var(--st-fs-md); }
+.ask-picture { display: flex; flex-direction: column; gap: var(--st-s-3); }
+.ask-picture .row { align-items: flex-end; }
+.ask-picture select { font-family: inherit; height: 40px; }
+.ask-picture input[type="number"] { height: 40px; }
+.ask-picture .row:has(#p-go) { align-items: center; }
+.ask-picture details > * + * { margin-top: var(--st-s-3); }
+.ask-picture details summary { cursor: pointer; font-size: var(--st-fs-md); }
+.ask-picture input[type="number"] { width: 130px; }
+#p-add { max-width: 100%; }
+.loras { display: flex; flex-direction: column; gap: 6px; }
+.loras:empty { display: none; }
+.loras .row { align-items: center; }
+.loras .row span { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: var(--st-fs-md); }
+.loras input { max-width: 90px; }
+.shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: var(--st-s-4); }
+.shots figure { margin: 0; }
+.shots img { width: 100%; height: auto; display: block; border-radius: var(--st-r-sm); }
+.shots figcaption { display: flex; gap: var(--st-s-3); flex-wrap: wrap; margin-top: 6px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.shots a, .shots button { background: none; border: 0; padding: 0; cursor: pointer; color: inherit; font: inherit; text-decoration: underline; text-underline-offset: 3px; }

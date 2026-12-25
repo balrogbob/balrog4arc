@@ -334,6 +334,23 @@ Build the encoder once with `build_vision.bat` and give the server the model's `
 - **Once per image:** later questions about the same image find it in the context.
 - **Data URLs only.** The server does not fetch images from the web.
 
+### Make pictures
+
+[MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) makes pictures from words, with its weights in int8 through the card's XMX units. Build it once with `build.bat moss`, put the paths of its files in `local-paths.bat` and start `start-moss-image.bat`. The page then has a **Pictures** tab. In `start-all-models.bat` it takes turns with the chat models.
+
+| 1024 x 1024 on the A770M | Time |
+|---|---|
+| 8 steps, with the 8-step LoRA | 11.8 s |
+| 25 steps, er_sde, CFG 2.5 | 52 s |
+| First use of a LoRA of 1.1 GB | about 3 s more |
+
+- **Memory:** 11.9 GiB of VRAM for the image model, its text encoder (Qwen3.5-9B) and the image decoder together. Nothing is swapped between steps.
+- **LoRAs:** applied beside the int8 weights, so these are not rounded again. Several can be combined, each with its strength. DoRA files are refused.
+- **API:** `/v1/images/generations`, like OpenAI's, with `prompt`, `size` and `n`. It also takes `negative_prompt`, `steps`, `cfg`, `sampler` (`euler` or `er_sde`), `seed`, `loras` (`[{"name": ..., "strength": ...}]`), and `quality: "high"` for the 25 steps. Pictures come back as PNG in base64; the server keeps none.
+- **Sizes:** both sides in multiples of 64, from 256, up to about 1.18 megapixels together.
+
+Measurements: [results-moss-a770m.txt](results-moss-a770m.txt).
+
 ### Hearing, speaking, video, and images for models without vision
 
 A small second model, LFM3-Omni-2B, gives these to every model. It runs in llama.cpp's server (b13368 or newer) as a process of its own. Put the three paths in `local-paths.bat`, and have `ffmpeg` in the PATH.
@@ -913,6 +930,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - [Mistral5-NemoChonk-Preview](https://github.com/mistral/Mistral5-NemoChonk-Preview) by Mistral (Apache-2.0): a reference for Mistral 5 Nano's forward pass, beside llama.cpp's.
 - [MemKernel](https://github.com/flufy3d/MemKernel) by the MemKernel Contributors (MIT): the idea of a small, fixed store of facts beside the context, the ranks for who said something, and some rules for noting facts. The code in `serve/memory.py` is our own.
 - [ds4](https://github.com/antirez/ds4) by antirez, its [fork](https://github.com/iamwavecut/ds4) by iamwavecut (both MIT), and the model code of [DeepSeek-V4-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash) by deepseek-ai (MIT): references for DeepSeek V4 Flash.
+- [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) by OpenMOSS (Apache-2.0): the model code the forward pass follows. Its text encoder follows Hugging Face transformers (Apache-2.0), its decoder is FLUX.2's by Black Forest Labs, and the er_sde sampler comes from [ER-SDE](https://arxiv.org/abs/2309.06169).
 - PrismML: the ternary formats, and the build that produced Bonsai's reference outputs.
 - [Outfit](https://github.com/Outfitio/Outfit-Fonts) (SIL Open Font License 1.1): the font of the web page.
 

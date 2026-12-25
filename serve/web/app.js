@@ -11,14 +11,16 @@ theme(store.get("theme", matchMedia("(prefers-color-scheme: dark)").matches ? "d
 $("theme").onclick = () => { const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; theme(t); store.set("theme", t); };
 
 function tab(name) {
-  for (const t of ["chat", "monitor", "options"]) { $(t).hidden = t !== name; $("tab-" + t).setAttribute("aria-selected", t === name); }
+  for (const t of ["chat", "images", "monitor", "options"]) { $(t).hidden = t !== name; $("tab-" + t).setAttribute("aria-selected", t === name); }
   $("machines").hidden = true;
-  history.replaceState(null, "", { chat: "/", monitor: "/monitor", options: "/model" }[name]);
+  history.replaceState(null, "", { chat: "/", images: "/pictures", monitor: "/monitor", options: "/model" }[name]);
   if (state?.relay && name !== "chat") return machines();
   if (name === "options") options(true);
+  if (name === "images") painting();
   if (name === "monitor" && state) monitor(); else if (name === "chat") $("input").focus();
 }
 $("tab-chat").onclick = () => tab("chat");
+$("tab-images").onclick = () => tab("images");
 $("tab-monitor").onclick = () => tab("monitor");
 $("tab-options").onclick = () => tab("options");
 
@@ -350,7 +352,7 @@ $("margin").onchange = () => { const v = $("margin").value.trim(); $("margin").d
 $("revive").onchange = () => { const on = $("revive").checked; $("revive").disabled = true; api("/api/settings", { auto_restart: on }).then(poll, e => { notice(e.message); poll(); }); };
 
 // With several models, the chosen one answers. The server loads it when a message needs it.
-const wanted = () => state?.models.some(m => m.id === store.get("model", "")) ? store.get("model", "") : state?.model;
+const wanted = () => state?.models.some(m => m.id === store.get("model", "")) ? store.get("model", "") : (state?.models.find(m => m.id === state.model && !m.paints) || state?.models.find(m => !m.paints))?.id || state?.model;
 function models() {
   $("mic").hidden = !state.omni || !navigator.mediaDevices?.getUserMedia || !window.MediaRecorder;
   const box = $("model"), all = state.models; box.hidden = all.length < 2; if (document.activeElement === box) return;
@@ -409,14 +411,62 @@ $("o-form").onsubmit = e => { e.preventDefault(); if (!$("o-reload").disabled) o
 $("o-save").onclick = () => optSave(false);
 $("o-reset").onclick = () => { for (const f of opt.fields) { const b = $("o-" + f.key); if (f.kind === "switch") b.checked = f.suggested; else b.value = f.suggested ?? ""; } optNotes(); };
 
+// ---------------------------------------------------------------- pictures
+let paint = null, drawing = null;
+async function painting() {  // what the server offers, read when the tab is opened
+  try { paint = await api("/api/images"); } catch (e) { $("p-error").hidden = false; $("p-error").textContent = e.message; return; }
+  const way = $("p-way"), size = $("p-size"), old = way.value, was = size.value, option = (v, t) => { const o = el("option", "", t); o.value = v; return o; };
+  way.replaceChildren(...(paint.fast ? [option("fast", `Fast, ${paint.fast.steps} steps`)] : []), option("full", `Full quality, ${paint.full.steps} steps`)); if (old && [...way.options].some(o => o.value === old)) way.value = old;
+  size.replaceChildren(...paint.sizes.map(x => option(x, x.replace("x", " × ")))); if (was) size.value = was;
+  const add = $("p-add"); add.hidden = !paint.loras.length; add.replaceChildren(option("", "Add a LoRA…"), ...paint.loras.map(n => option(n, n.replace(/\.safetensors$/i, ""))));
+  if (!old) usual();
+}
+function usual() { const d = $("p-way").value === "fast" ? paint.fast : paint.full; $("p-steps").value = d.steps; $("p-cfg").value = d.cfg; $("p-sampler").value = d.sampler; }
+$("p-way").onchange = usual;
+$("p-add").onchange = () => {
+  const name = $("p-add").value; $("p-add").value = ""; if (!name || [...$("p-loras").children].some(r => r.dataset.name === name)) return;
+  const row = el("div", "row"), n = el("input"), off = el("button", "btn small", "Remove"); row.dataset.name = name; n.type = "number"; n.min = -4; n.max = 4; n.step = 0.05; n.value = 1; n.setAttribute("aria-label", "Strength of " + name); off.type = "button"; off.onclick = () => row.remove();
+  row.append(el("span", "", name.replace(/\.safetensors$/i, "")), n, off); $("p-loras").append(row);
+};
+function shot(v, prompt) {
+  const f = el("figure"), i = el("img"), c = el("figcaption"), save = el("a", "", "Save"), again = el("button", "", "Use this seed"), t = v.timings, [w, h] = v.size.split("x");
+  i.src = "data:image/png;base64," + v.b64_json; i.alt = prompt; i.width = w; i.height = h; save.href = i.src; save.download = "picture-" + v.seed + ".png"; again.type = "button"; again.onclick = () => { $("p-seed").value = v.seed; };
+  c.append(el("span", "", "Seed " + v.seed + ", " + secs(t.loras_s + t.prompt_s + t.steps_s + t.decode_s)), save, again); f.append(i, c); return f;
+}
+$("p-form").onsubmit = async e => {
+  e.preventDefault(); if (drawing) return drawing.abort(); if (!paint) return;
+  const prompt = $("p-prompt").value.trim(), bar = $("p-bar"), note = $("p-note"), error = $("p-error"), n = Number($("p-n").value) || 1; error.hidden = true;
+  if (!prompt) { error.textContent = "Describe the picture first."; error.hidden = false; $("p-prompt").focus(); return; }
+  const body = { prompt, negative_prompt: $("p-no").value.trim(), size: $("p-size").value, n, fast: $("p-way").value === "fast", sampler: $("p-sampler").value, stream: true, loras: [...$("p-loras").children].map(r => ({ name: r.dataset.name, strength: Number(r.querySelector("input").value) })) };
+  for (const [id, k] of [["p-steps", "steps"], ["p-cfg", "cfg"], ["p-seed", "seed"]]) if ($(id).value !== "") body[k] = Number($(id).value);
+  const stop = drawing = new AbortController(), begun = performance.now(); $("p-go").textContent = "Stop"; bar.hidden = false; bar.firstElementChild.style.width = "0%"; let made = 0, words = "Waiting for its turn";
+  const tick = setInterval(() => { note.textContent = (state?.state === "loading" && !made ? "Loading the model" : words) + ", " + secs((performance.now() - begun) / 1000); }, 200);
+  try {
+    const r = await fetch("/v1/images/generations", { method: "POST", headers: headers(), body: JSON.stringify(body), signal: stop.signal });
+    if (!r.ok) { const v = await r.json().catch(() => ({})); throw new Error(r.status === 401 ? "This server needs an API key. Enter it under Settings on the Chat tab." : v.error?.message || "HTTP " + r.status); }
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader(); let buf = "", done = false;
+    while (!done) {
+      const x = await reader.read(); if (x.done) break; buf += x.value;
+      for (let k; (k = buf.indexOf("\n\n")) >= 0; buf = buf.slice(k + 2)) {
+        const line = buf.slice(0, k); if (!line.startsWith("data: ")) continue; if (line === "data: [DONE]") { done = true; break; }
+        const v = JSON.parse(line.slice(6)); if (v.error) throw new Error(v.error.message);
+        if (v.type === "image_generation.progress") { words = (n > 1 ? `Picture ${v.index + 1} of ${n}, step ` : "Step ") + v.step + " of " + v.steps; bar.firstElementChild.style.width = (v.index + v.step / v.steps) / n * 100 + "%"; }
+        if (v.type === "image_generation.completed") { made++; $("p-out").prepend(shot(v, prompt)); }
+      }
+    }
+    if (!done) throw new Error("The connection to the server was lost.");
+  } catch (e) { if (e.name !== "AbortError") { error.textContent = e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message; error.hidden = false; } }
+  clearInterval(tick); drawing = null; bar.hidden = true; $("p-go").textContent = "Make picture"; note.textContent = stop.signal.aborted ? "Stopped" : made ? "Done in " + secs((performance.now() - begun) / 1000) : "";
+};
+
 let pollTimer = 0, polling = false;
 async function poll() {
   if (polling) return; polling = true; clearTimeout(pollTimer);
   try {
     const s = await api("/api/state?since=" + (last ? last.toFixed(2) : 0)); if (state && s.now < last) samples = []; const met = !state; state = s; if (met && chat && !chat.msgs.length) draw(); samples.push(...s.samples); if (samples.length > 900) samples = samples.slice(-900); if (samples.length) last = samples[samples.length - 1].t;
     if (pageError.startsWith("Cannot reach") || pageError.startsWith("This server needs")) pageError = "";
-    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models();
-    $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) + " tok/s" : r.state === "remembering" ? "Taking notes" : "Writing, " + one(now.write) + " tok/s") : "Ready";
+    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints);
+    $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && r.path === "/v1/images/generations" ? "Making a picture" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) + " tok/s" : r.state === "remembering" ? "Taking notes" : "Writing, " + one(now.write) + " tok/s") : "Ready";
     $("revive").checked = s.auto_restart; $("revive").disabled = false; $("spare").disabled = false; if (document.activeElement !== $("spare")) $("spare").value = s.reserve_ram ?? ""; $("margin").disabled = false; if (document.activeElement !== $("margin")) $("margin").value = s.reserve_vram ?? ""; $("cool").checked = s.max_temp > 0; $("cool").disabled = $("coolat").disabled = false; if (s.max_temp > 0 && document.activeElement !== $("coolat")) $("coolat").value = s.max_temp; { const w = s.samples.at(-1)?.pause_ms; $("cooling").textContent = w ? ` It is cooling now: ${w} ms after every step.` : ""; } $("again").disabled = $("off").disabled = s.leaving || s.state === "loading" || s.state === "unloading";
     showNotice(); if (chat) meter(); if (s.relay) { machines(); $("pill-text").textContent = s.state === "ready" ? "Ready" : "No computer"; } else if (!$("monitor").hidden) monitor(); if (!s.relay && !$("options").hidden) options();
   } catch (e) { $("pill").dataset.state = "failed"; $("pill-text").textContent = "No connection"; notice(e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message); }
@@ -424,4 +474,4 @@ async function poll() {
 }
 addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 addEventListener("resize", () => { if (state && !$("monitor").hidden) CHARTS.forEach(plot); });
-{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/model") tab("options"); poll(); tools(); $("s-key").addEventListener("change", tools);
+{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/pictures") tab("images"); if (location.pathname === "/model") tab("options"); poll(); tools(); $("s-key").addEventListener("change", tools);

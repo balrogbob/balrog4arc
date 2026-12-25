@@ -85,6 +85,9 @@ class Options:
         b, f, out = self.base, self.facts(), []
         def add(key, group, label, kind, help="", **more): out.append({"key": key, "group": group, "label": label, "kind": kind, "help": help, "suggested": self.suggested(key), **more})
         own = not b.guest
+        if b.image_encoder:  # MOSS-Image: what else there is to choose comes with each request
+            add("load_timeout", "Memory", "Stop loading after, in minutes", "number", "0: no limit.", min=0, max=1440, step="any")
+            return out
         add("context", "Context", "Context length, in tokens", "number", min=256, max=1048576, step=1, whole=True)
         if own and f["spills"]:
             add("kv", "Context", "Cache format", "choice", "Smaller formats fit more context into video memory and are less exact.", choices=[[k, v] for k, v in KV.items()])
@@ -156,7 +159,7 @@ class Options:
 
     def files(self):
         b = self.base
-        return [[n, str(p)] for n, p in (("Model", b.model), ("Drafter", b.mtp), ("Loop adapter", b.loop), ("Vision encoder", b.mmproj), ("Chat template", b.template), ("Runs in", b.guest)) if p]
+        return [[n, str(p)] for n, p in (("Model", b.model), ("Drafter", b.mtp), ("Loop adapter", b.loop), ("Vision encoder", b.mmproj), ("Chat template", b.template), ("Runs in", b.guest), ("Prompt reader", b.image_encoder), ("Image decoder", b.image_vae), ("LoRAs", b.loras), ("LoRA for 8 steps", b.fast_lora)) if p]
 
 
 class Store:

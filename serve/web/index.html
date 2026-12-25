@@ -15,6 +15,7 @@
   <span class="brand">balrog4arc</span>
   <nav class="tabs" role="tablist" aria-label="Views">
     <button role="tab" id="tab-chat" aria-controls="chat" aria-selected="true">Chat</button>
+    <button role="tab" id="tab-images" aria-controls="images" aria-selected="false" hidden>Pictures</button>
     <button role="tab" id="tab-monitor" aria-controls="monitor" aria-selected="false">Monitor</button>
     <button role="tab" id="tab-options" aria-controls="options" aria-selected="false">Model</button>
   </nav>
@@ -57,6 +58,36 @@
       </div>
     </form>
   </section>
+</main>
+
+<main id="images" role="tabpanel" aria-labelledby="tab-images" hidden>
+  <form class="page paint" id="p-form">
+    <section class="card ask-picture">
+      <label>What the picture shows<textarea id="p-prompt" rows="5" placeholder="A red fox in fresh snow at sunrise"></textarea></label>
+      <div class="row">
+        <label>Way<select class="btn" id="p-way"></select></label>
+        <label>Size<select class="btn" id="p-size"></select></label>
+        <label>Pictures<input id="p-n" type="number" min="1" max="8" step="1" value="1"></label>
+        <label>Seed<input id="p-seed" type="number" min="0" max="4294967295" step="1" placeholder="Random"></label>
+      </div>
+      <div id="p-loras" class="loras"></div>
+      <div class="row"><select class="btn" id="p-add" aria-label="Add a LoRA" hidden></select></div>
+      <details><summary>More settings</summary>
+        <label id="p-no-box">What to avoid<textarea id="p-no" rows="2" placeholder="Nothing"></textarea></label>
+        <p class="muted small">This only works with a guidance above 1.</p>
+        <div class="row">
+          <label>Steps<input id="p-steps" type="number" min="1" max="100" step="1"></label>
+          <label>Guidance (CFG)<input id="p-cfg" type="number" min="0" max="30" step="0.1"></label>
+          <label>Sampler<select class="btn" id="p-sampler"><option value="euler">euler</option><option value="er_sde">er_sde</option></select></label>
+        </div>
+      </details>
+      <div class="row"><button class="btn primary" id="p-go" type="submit">Make picture</button><span class="muted small" id="p-note" role="status"></span></div>
+      <div class="bar" id="p-bar" hidden><i></i></div>
+      <p class="error-text" id="p-error" role="alert" hidden></p>
+    </section>
+    <div id="p-out" class="shots"></div>
+    <p class="muted small">Pictures are not stored anywhere. Save the ones you want to keep before you close this page.</p>
+  </form>
 </main>
 
 <main id="monitor" role="tabpanel" aria-labelledby="tab-monitor" hidden>

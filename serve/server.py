@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import link, memory, omni, options, pictures, relay, tunnel, workspace
+import images, link, memory, omni, options, pictures, relay, tunnel, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -517,6 +517,75 @@ class Guest(Engine):
                 if c.sock: c.sock.shutdown(socket.SHUT_RDWR)
             except OSError: pass
             c.close()
+
+
+class Painter(Engine):
+    """MOSS-Image, which makes pictures from words (bin/moss.exe). Same life as an Engine, but it does not chat."""
+
+    def __init__(self, args):
+        super().__init__(args)
+        self.loras = images.Loras(args.loras)
+
+    def command(self):
+        a = self.args
+        self.began_with = self.margin()
+        return [str(ROOT / "bin" / "moss.exe"), "--serve", "--model", a.model, "--encoder", a.image_encoder, "--vae", a.image_vae, "--tokenizer", a.image_tokenizer]
+
+    def listen(self, p):
+        why = ""
+        for raw in p.stdout:
+            try: m = json.loads(raw)
+            except ValueError: continue
+            ev = m["ev"]
+            if ev == "image": m["rgb"] = p.stdout.read(m["width"] * m["height"] * 3)
+            if ev == "ready":
+                self.info, self.template = {"name": self.name, "module": "MOSS-Image", "trained_context": None}, True
+                self.status = {"pos": 0, "context": 4096, "resident": 4096, "vram_gib": m["vram_gib"], "dense_gib": m["vram_gib"]} | dict.fromkeys(("experts", "experts_in_ram", "lodging", "runtime_gib", "experts_gib", "free_gib", "marks", "marks_mib", "parked", "parked_gib", "expert_uses", "expert_uses_ram", "experts_copied", "experts_cpu"), 0)
+                with self.lock:
+                    if self.state == "loading": self.state = "ready"
+            elif ev == "fatal": why = bytes.fromhex(m["hex"]).decode("utf8", "replace"); continue
+            if q := self.live.get(m.get("id")): q.put(m)
+        self.ended(p, too_slow(self.args) if self.late is p else why)
+
+    def count(self, text): raise ApiError(400, "this model makes pictures and has no use for tokens")
+
+    def generate(self, r, p, more, gone, rec):
+        """Yields {"ev": "step"} for each step and {"ev": "image", "rgb"} for each picture. r: from images.request()."""
+        for k in range(r["n"]):
+            i, q, sent, done, beat, seed = next(self.ids), queue.Queue(), False, False, time.time(), (r["seed"] + k) % (1 << 32)
+            try:
+                if self.state != "ready": raise self.down()
+                rec["state"], self.live[i] = "reading", q
+                rec.setdefault("begun", time.time())
+                try: self.send(images.line(i, r, seed))
+                except OSError: raise ApiError(503, "the engine stopped")
+                sent = True
+                while not done:
+                    try: m = q.get(timeout=0.25)
+                    except queue.Empty: m = None
+                    if gone(): return
+                    if m is None:
+                        if time.time() - beat > 8:
+                            beat = time.time()
+                            yield {"ev": "beat"}
+                        continue
+                    beat, ev = time.time(), m["ev"]
+                    if ev == "step": rec["state"] = "writing"
+                    else: done = True
+                    if ev == "fatal": raise ApiError(500, "the engine failed: " + self.error if self.error else "the engine was unloaded", "engine_failed")
+                    if ev == "failed": raise ApiError(400, bytes.fromhex(m["hex"]).decode("utf8", "replace"))
+                    if ev == "stopped": return
+                    yield m | {"picture": k, "seed": seed}
+            finally:
+                if sent and not done:  # make sure the engine is idle before the next request gets its turn
+                    try:
+                        self.send(b"stop %d\n" % i)
+                        while self.state == "ready":
+                            try: m = q.get(timeout=1)
+                            except queue.Empty: continue
+                            if m["ev"] in ("image", "stopped", "failed", "fatal"): break
+                    except OSError: pass
+                self.live.pop(i, None)
 
 
 class Sorted:
@@ -1041,7 +1110,7 @@ class App:
     def __init__(self, args, models):
         self.tapes = {}
         shared["store"] = options.Store(pathlib.Path(args.keep_dir) / "model-options.json")
-        self.args, self.engines, self.records, self.sensors = args, [Guest(m) if m.guest else Engine(m) for m in models], collections.deque(maxlen=100), Sensors()
+        self.args, self.engines, self.records, self.sensors = args, [Painter(m) if m.image_encoder else Guest(m) if m.guest else Engine(m) for m in models], collections.deque(maxlen=100), Sensors()
         self.leaving = None  # "restart" or "shutdown", once asked for
         self.cpu = Cpu()
         self.tunnel, self.link, self.guard = None, None, tunnel.Guard()
@@ -1072,8 +1141,15 @@ class App:
         name = str(name or "").removesuffix(QUIET)
         for e in self.engines:
             if name == e.name: return e
+        if not name and isinstance(self.engine, Painter): return next((e for e in self.engines if not isinstance(e, Painter)), self.engine)  # whoever names no model wants to talk
         if not name or len(self.engines) == 1: return self.engine
         raise ApiError(404, f"there is no model named {name}. There is: " + ", ".join(e.name for e in self.engines), "model_not_found")
+
+    def painter(self, name):
+        """The engine for a request for pictures. Without a name, the first that makes them."""
+        found = [e for e in self.engines if isinstance(e, Painter)]
+        if not found: raise ApiError(501, "no image model is set up, so this server cannot make pictures", "no_image_model")
+        return next((e for e in found if e.name == name), None) or (self.pick(name) if name and any(e.name == name for e in self.engines) else found[0])
 
     def report(self):
         """What a relay is told about this computer."""
@@ -1242,9 +1318,9 @@ class App:
                                 yield {"ev": "beat"}
                         if gone(): return
                     job = job or build()
-                    text, p, images = job
+                    text, p, seen = job
                     # After a crash the reply so far becomes part of the prompt, and the model goes on from there.
-                    for m in e.generate(text + said if said else text, dict(p, max=max(1, p["max"] - made)) if made else p, images, gone, rec):
+                    for m in e.generate(text + said if said else text, dict(p, max=max(1, p["max"] - made)) if made else p, seen, gone, rec):
                         if m["ev"] in ("text", "end"): said += m["text"]
                         if m["ev"] == "text": made += m["n"]
                         elif m["ev"] == "start" and again and before: rec["prompt"], rec["cached"] = before, min(before, rec["cached"])
@@ -1522,7 +1598,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def get(self, path):
         app, e = self.app, self.app.engine
-        if path in ("/monitor", "/model"): path = "/"
+        if path in ("/pictures", "/monitor", "/model"): path = "/"
         if path in WEB:
             name, kind = WEB[path]
             policy = "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
@@ -1531,7 +1607,10 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/v1/models", "/models"):
             row = lambda o, name: {"id": name, "object": "model", "created": int(o.started), "owned_by": "balrog4arc", "state": "loaded" if o.state == "ready" else "not-loaded", "context_length": o.args.context, "max_model_len": o.args.context,
                                    "meta": {"n_ctx": o.args.context, "n_ctx_train": o.info.get("trained_context")}}
-            return self.reply(200, {"object": "list", "data": [row(o, name) for o in app.engines for name in (o.name, o.name + QUIET)]})
+            return self.reply(200, {"object": "list", "data": [row(o, name) for o in app.engines for name in ((o.name,) if isinstance(o, Painter) else (o.name, o.name + QUIET))]})
+        if path == "/api/images":
+            a = app.painter(None).args
+            return self.reply(200, {"models": [o.name for o in app.engines if isinstance(o, Painter)], "loras": app.painter(None).loras.names(), "fast": images.FAST if a.fast_lora else None, "full": images.FULL, "sizes": [f"{w}x{h}" for w, h in images.SIZES]})
         if path == "/api/memory": return self.reply(200, app.memory.about() if app.memory else {"conversations": 0, "bytes": 0, "kb": 0})
         if path == "/api/tools": return self.reply(200, self.app.space.about() if self.app.space and not self.outside else {"folder": None, "tools": [], "system": ""})
         if path == "/api/model": return self.reply(200, self.about(app.pick(next(iter(parse_qs(urlsplit(self.path).query).get("model", [])), ""))))
@@ -1540,7 +1619,7 @@ class Handler(BaseHTTPRequestHandler):
             since = float(m[1]) if m and m[1].count(".") < 2 and m[1] != "." else 0
             rows = [{k: v for k, v in r.items() if k not in ("input", "output")} for r in reversed(list(app.records))]
             return self.reply(200, {"now": time.time(), "model": e.name, "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
-                                    "kv": "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.space.root) if app.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
+                                    "kv": "–" if isinstance(e, Painter) else "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "paints": isinstance(o, Painter), "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.space.root) if app.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
         if path.startswith("/api/replies/"): return self.replay(path)
         if path.startswith("/api/requests/"):
             for r in list(app.records):
@@ -1643,9 +1722,10 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/api/restart", "/api/shutdown"):
             self.app.exit(path[5:])
             return self.reply(200, {"state": path[5:]})
-        e = self.app.pick(b.get("model"))
+        e = self.app.painter(b.get("model")) if path == "/v1/images/generations" else self.app.pick(b.get("model"))
         if path in ("/v1/chat/completions", "/chat/completions"): return self.complete(path, b, True)
         if path in ("/v1/completions", "/completions"): return self.complete(path, b, False)
+        if path == "/v1/images/generations": return self.paint(path, b)
         if path == "/api/model":
             new = b.get("options", {})
             if not isinstance(new, dict): raise ApiError(400, "options must be an object")
@@ -1725,9 +1805,45 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
         finally: tape.listen(-1)
 
+    def paint(self, path, b):
+        """Pictures from words, as OpenAI's images API. With "stream": true each step is told as an event."""
+        app, stream = self.app, bool(b.get("stream"))
+        e = app.painter(b.get("model"))
+        if b.get("response_format") not in (None, "b64_json"): raise ApiError(400, "response_format can only be b64_json: this server keeps no pictures")
+        try: r = images.request(b, e.loras, e.args.fast_lora)
+        except images.BadRequest as x: raise ApiError(400, str(x))
+        rid, done, m = "img-" + uuid.uuid4().hex[:24], [], None
+        rec = {"id": rid, "t": time.time(), "path": path, "state": "queued", "model": e.name, "stream": stream, "tools": 0, "input": json.dumps(b, ensure_ascii=False, indent=1)[:400000], "output": ""}
+        app.records.append(rec)
+        run = app.generate(e, lambda: (r, {"max": 1}, None), self.gone, rec)
+        try:
+            for m in run:
+                if stream and not self.streaming: self.begin_stream()
+                if m["ev"] == "beat" and stream: self.chunk(": working\n\n")
+                elif m["ev"] == "step" and stream: self.event({"type": "image_generation.progress", "index": m["picture"], "step": m["at"], "steps": m["of"]})
+                elif m["ev"] == "image" and m["picture"] == len(done):  # after a crash the first ones may come again
+                    t = {k: m[k] for k in ("loras_s", "prompt_s", "steps_s", "decode_s")}
+                    done.append({"b64_json": base64.b64encode(images.png(m["rgb"], m["width"], m["height"])).decode(), "seed": m["seed"], "timings": t})
+                    rec["output"] += f"{m['width']} x {m['height']}, seed {m['seed']}, {r['steps']} steps: " + ", ".join(f"{k[:-2]} {v:.2f} s" for k, v in t.items()) + "\n"
+                    if stream: self.event({"type": "image_generation.completed", "index": m["picture"], "size": f"{m['width']}x{m['height']}", "output_format": "png"} | done[-1])
+            if len(done) < r["n"]:
+                rec["state"], self.close_connection = "cancelled", True
+                return
+            rec["state"] = "completed"
+            if stream: self.finish_stream()
+            else: self.reply(200, {"created": int(time.time()), "data": done, "size": f"{r['width']}x{r['height']}", "output_format": "png"})
+        except ApiError as x:
+            rec.update(state="failed", error=x.message)
+            raise
+        finally:
+            run.close()
+            if rec["state"] not in ("completed", "failed"): rec["state"] = "cancelled"
+            rec["ended"] = time.time()
+
     def complete(self, path, b, chat):
         app, stream = self.app, bool(b.get("stream"))
         e, stops = app.pick(b.get("model")), app.stops(b)
+        if isinstance(e, Painter): raise ApiError(400, f"{e.name} makes pictures and does not chat: send it a prompt at /v1/images/generations")
         app.sampling(b, e)  # finds mistakes before the request has to wait
         go = b.pop("_go_on", None)
         go = (go["text"], go["made"]) if self.relayed and go else None
@@ -1873,17 +1989,17 @@ def read_models(a):
         rows = listed["models"]
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.llama_server, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision", "server")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
-    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes"}
+    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
         m = argparse.Namespace(**vars(a))
-        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "tokenizer", "loop", "llama_server") else v)
+        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "loras", "fast_lora") else v)
         if "llama_server" in r:
             m.guest, m.vram_gib = m.guest or "llama-server.exe", m.vram_gib or 3  # beside another model only if there is room for it
             m.kv, m.mtp = "llama.cpp", None
         if not m.name or not m.model: sys.exit(f"{a.models}: each model needs an id and a file")
-        lost = [f for f in (m.model, m.mtp, m.mmproj, m.template, m.tokenizer, m.loop, m.guest) if f and not pathlib.Path(f).is_file()]
+        lost = [f for f in (m.model, m.mtp, m.mmproj, m.template, m.tokenizer, m.loop, m.guest, m.image_encoder, m.image_vae) if f and not pathlib.Path(f).is_file()]
         if lost: print(f"left out {m.name}: cannot find {lost[0]}", file=sys.stderr, flush=True)
         elif any(m.name == o.name for o in out): sys.exit(f"{a.models}: two models are called {m.name}")
         else: out.append(m)
@@ -1916,6 +2032,11 @@ def main():
     o("--image-tokens", type=int, default=1024, help="most tokens for one image, 16 to 4096; 1024 is about one megapixel (default 1024)")
     o("--workspace", help="a project folder the chat page may work in: the model gets tools to read, change and search files and to run commands there")
     o("--skills", help="a folder of skills (name/SKILL.md), besides the ones in skills/ and in the workspace's .balrog/skills")
+    o("--image-encoder", metavar="FILE", help="the model is MOSS-Image, which makes pictures: its prompt reader, Qwen3.5-9B in int8 (.safetensors)")
+    o("--image-vae", metavar="FILE", help="with --image-encoder: FLUX.2's image decoder (.safetensors)")
+    o("--image-tokenizer", metavar="FOLDER", help="with --image-encoder: the folder with vocab.json, merges.txt and tokenizer_config.json of Qwen3.5")
+    o("--loras", metavar="FOLDER", help="with --image-encoder: LoRAs that requests may use")
+    o("--fast-lora", metavar="FILE", help="with --image-encoder: the LoRA for pictures in 8 steps")
     o("--omni", help="GGUF of LFM3-Omni: describes images for models without a vision encoder, hears, speaks and watches videos")
     o("--omni-mmproj", help="its mmproj file")
     o("--llama-server", help="llama.cpp's llama-server program, which runs the omni model")
@@ -1963,9 +2084,15 @@ def main():
     listed = read_models(a) if a.models else [a]
     for m in listed:
         if m.reserve_vram is not None and not (isinstance(m.reserve_vram, (int, float)) and VRAM_MARGIN[0] <= m.reserve_vram <= VRAM_MARGIN[1]): sys.exit("the video memory to leave free must be {} to {} MiB".format(*VRAM_MARGIN))
+    for m in listed:
+        if not m.image_encoder: continue
+        if not m.image_vae or not m.image_tokenizer: sys.exit("--image-encoder also needs --image-vae and --image-tokenizer")
+        if m.fast_lora and not pathlib.Path(m.fast_lora).is_file():
+            print(f"no pictures in 8 steps: cannot find {m.fast_lora}", file=sys.stderr, flush=True)
+            m.fast_lora = None
     if a.tune is not None:  # not a server this time: one model finds its best settings and ends
         found = [m for m in listed if not a.tune or m.name == a.tune]
-        if not found or found[0].guest: sys.exit(f"--tune: no such model here: {a.tune}")
+        if not found or found[0].guest or found[0].image_encoder: sys.exit(f"--tune: no such model here: {a.tune}")
         shared["store"] = options.Store(pathlib.Path(a.keep_dir) / "model-options.json")
         e = Engine(found[0])
         c = e.command()

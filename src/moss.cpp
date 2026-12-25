@@ -1,0 +1,47 @@
+// MOSS-Image from the command line: one prompt, one picture.
+// Usage: moss --model M --encoder E --vae V --tokenizer FOLDER --prompt TEXT --out picture.ppm [--size 1024x1024] [--steps 8] [--cfg 1] [--sampler euler|er_sde]
+//             [--negative TEXT] [--seed N] [--lora FILE[=strength]] ... [--limit seconds] [--latent FILE]
+//        moss --serve --model M --encoder E --vae V --tokenizer FOLDER     for serve/images.py; the protocol stands above serve() below.
+#include <condition_variable>
+#include <cstdio>
+#include <fcntl.h>
+#include <io.h>
+#include "pipeline_moss.hpp"
+using namespace b4a; using namespace b4a::moss;
+
+// In: "make ID WIDTH HEIGHT STEPS CFG SAMPLER SEED PROMPT_BYTES NEGATIVE_BYTES LORAS", then the two texts, then per LoRA "STRENGTH PATH_BYTES" and the path; "stop ID"; "pace MS";
+// "quit". Out: one JSON object per line. After {"ev":"image"} come its width x height x 3 bytes.
+static std::string hex(const std::string& s) { std::string o; char b[3]; for (unsigned char c : s) { snprintf(b, 3, "%02x", c); o += b; } return o; }
+static int serve(const Files& f) {
+    _setmode(_fileno(stdin), _O_BINARY); _setmode(_fileno(stdout), _O_BINARY); std::mutex m, out; std::condition_variable cv; std::vector<std::pair<long long, Request>> jobs; std::atomic<bool> quit{false}; std::atomic<long long> stop{-1}; std::atomic<int> pace{0};
+    auto say = [&](const std::string& s) { std::lock_guard<std::mutex> l(out); fputs((s + "\n").c_str(), stdout); fflush(stdout); };
+    std::thread([&] {
+        auto line = [](std::string& s) { s.clear(); for (int c; (c = getchar()) != EOF;) { if (c == '\n') return true; s += char(c); } return false; }; auto text = [](size_t n) { std::string s(n, 0); if (n && fread(s.data(), 1, n, stdin) != n) throw std::runtime_error("cut off"); return s; };
+        try { for (std::string s; line(s);) { std::istringstream in(s); std::string what; in >> what; long long id = 0;
+            if (what == "quit") break; if (what == "pace") { int v = 0; in >> v; pace = v; } else if (what == "stop") { in >> id; stop = id; }
+            else if (what == "make") { Request r; int sampler = 0; size_t a = 0, b = 0, n = 0; in >> id >> r.width >> r.height >> r.steps >> r.cfg >> sampler >> r.seed >> a >> b >> n; if (!in || a > 1 << 20 || b > 1 << 20 || n > 64) break; r.er_sde = sampler == 1; r.prompt = text(a); r.negative = text(b);
+                for (size_t i = 0; i < n; i++) { std::string h; if (!line(h)) throw std::runtime_error("cut off"); std::istringstream l(h); float k = 0; size_t c = 0; l >> k >> c; if (!l || c > 32768) throw std::runtime_error("bad request"); r.loras.push_back({text(c), k}); } std::lock_guard<std::mutex> l(m); jobs.emplace_back(id, std::move(r)); cv.notify_one(); } } }
+        catch (const std::exception&) {} { std::lock_guard<std::mutex> l(m); quit = true; } cv.notify_one(); }).detach();
+    try {
+        const auto t0 = std::chrono::steady_clock::now(); Pipeline p(f, 4096 + 512, [](const std::string& s) { fprintf(stderr, "%s\n", s.c_str()); fflush(stderr); }); char b[400]; snprintf(b, sizeof b, "{\"ev\":\"ready\",\"vram_gib\":%.3f,\"seconds\":%.1f}", double(p.vram()) / (1 << 30), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()); say(b);
+        while (true) { std::pair<long long, Request> j; { std::unique_lock<std::mutex> l(m); cv.wait(l, [&] { return quit || !jobs.empty(); }); if (quit) break; j = std::move(jobs.front()); jobs.erase(jobs.begin()); } const long long id = j.first;
+            try { Times t; auto rgb = p.make(j.second, [&](int i, int n) { snprintf(b, sizeof b, "{\"ev\":\"step\",\"id\":%lld,\"at\":%d,\"of\":%d}", id, i, n); say(b); if (int w = pace) std::this_thread::sleep_for(std::chrono::milliseconds(w)); return !quit && stop != id; }, &t);
+                if (rgb.empty()) { say("{\"ev\":\"stopped\",\"id\":" + std::to_string(id) + "}"); continue; } std::lock_guard<std::mutex> l(out);
+                printf("{\"ev\":\"image\",\"id\":%lld,\"width\":%d,\"height\":%d,\"loras_s\":%.3f,\"prompt_s\":%.3f,\"steps_s\":%.3f,\"decode_s\":%.3f}\n", id, j.second.width, j.second.height, t.loras, t.read, t.steps, t.decode); fwrite(rgb.data(), 1, rgb.size(), stdout); fflush(stdout); }
+            catch (const sycl::exception&) { throw; }
+            catch (const std::exception& e) { say("{\"ev\":\"failed\",\"id\":" + std::to_string(id) + ",\"hex\":\"" + hex(e.what()) + "\"}"); } }
+    } catch (const std::exception& e) { fprintf(stderr, "ERROR: %s\n", e.what()); say("{\"ev\":\"fatal\",\"hex\":\"" + hex(e.what()) + "\"}"); std::_Exit(1); }
+    fflush(stdout); return 0;
+}
+int main(int argc, char** argv) try {
+    Files f; Request r; std::string out, latent; int limit = 300; bool serving = false; for (int i = 1; i < argc; i++) { const std::string a = argv[i]; if (a == "--serve") { serving = true; continue; } if (i + 1 >= argc) throw std::runtime_error(a + " needs a value"); const std::string v = argv[++i];
+        if (a == "--model") f.model = v; else if (a == "--encoder") f.encoder = v; else if (a == "--vae") f.vae = v; else if (a == "--tokenizer") f.tokenizer = v; else if (a == "--prompt") r.prompt = v; else if (a == "--negative") r.negative = v; else if (a == "--out") out = v; else if (a == "--steps") r.steps = std::stoi(v); else if (a == "--cfg") r.cfg = std::stof(v); else if (a == "--seed") r.seed = std::stoull(v); else if (a == "--limit") limit = std::stoi(v); else if (a == "--latent") latent = v;
+        else if (a == "--sampler") { if (v != "euler" && v != "er_sde") throw std::runtime_error("samplers: euler, er_sde"); r.er_sde = v == "er_sde"; } else if (a == "--size") { if (sscanf(v.c_str(), "%dx%d", &r.width, &r.height) != 2) throw std::runtime_error("--size is WIDTHxHEIGHT"); }
+        else if (a == "--lora") { const size_t e = v.rfind('='); const bool s = e != std::string::npos && v.find_first_not_of("0123456789.-", e + 1) == std::string::npos && e + 1 < v.size(); r.loras.push_back({s ? v.substr(0, e) : v, s ? std::stof(v.substr(e + 1)) : 1.0f}); } else throw std::runtime_error("unknown option " + a); }
+    if (f.model.empty() || f.encoder.empty() || f.vae.empty() || f.tokenizer.empty() || (out.empty() && !serving)) throw std::runtime_error("--model, --encoder, --vae, --tokenizer and --out are needed"); if (serving) return serve(f);
+    std::thread([limit] { std::this_thread::sleep_for(std::chrono::seconds(limit)); fputs("stopped: over the time limit\n", stderr); std::_Exit(3); }).detach();
+    auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }; double t0 = now(); Pipeline p(f, 4096 + 512, [](const std::string& s) { printf("%s\n", s.c_str()); fflush(stdout); }); printf("loaded in %.1f s, %.2f GiB of video memory\n", now() - t0, double(p.vram()) / (1 << 30)); fflush(stdout); t0 = now();
+    Times t; auto rgb = p.make(r, [&](int i, int n) { printf("step %d of %d, %.2f s\n", i, n, now() - t0); fflush(stdout); return true; }, &t); printf("LoRAs %.2f s, prompt %.2f s, steps %.2f s (%.2f each), decoding %.2f s, together %.2f s\n", t.loras, t.read, t.steps, t.steps / r.steps, t.decode, now() - t0);
+    std::ofstream o(out, std::ios::binary); o << "P6\n" << r.width << " " << r.height << "\n255\n"; o.write(reinterpret_cast<char*>(rgb.data()), std::streamsize(rgb.size())); if (!o) throw std::runtime_error("cannot write " + out);
+    if (!latent.empty()) { std::ofstream l(latent, std::ios::binary); l.write(reinterpret_cast<const char*>(p.last.data()), std::streamsize(p.last.size() * 4)); } return 0;
+} catch (const std::exception& e) { fprintf(stderr, "error: %s\n", e.what()); return 1; }

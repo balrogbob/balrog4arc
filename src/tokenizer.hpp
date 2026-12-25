@@ -103,7 +103,7 @@ class Tokenizer {
 
 public:
     int eos = -1; std::string chat_template;
-    explicit Tokenizer(const Gguf& g) {
+    template <class Source> explicit Tokenizer(const Source& g) {
         if (!g.str_arrays.count("tokenizer.ggml.tokens") && !g.made.empty()) throw std::runtime_error("this model file has no tokenizer: set B4A_TOKENIZER to a GGUF of the same model, or to its tokenizer.json"); auto it = g.strs.find("tokenizer.ggml.pre"); if (it == g.strs.end() || (it->second != "qwen2" && it->second != "qwen35" && it->second != "qwen4" && it->second != "inkling2" && it->second != "llama4" && it->second != "tekken-num3" && it->second != "hy_v4_flash" && it->second != "joyai-llm" && it->second.rfind("bailing", 0) != 0)) throw std::runtime_error("unsupported tokenizer"); hy4_ = it->second == "hy_v4_flash" || it->second == "joyai-llm" /* DeepSeek: the same rules */; qwen2_ = it->second == "qwen2"; ling_ = it->second.rfind("bailing", 0) == 0; gpt4o_ = it->second == "inkling2" || it->second == "llama4"; tekken_ = it->second == "tekken-num3"; whole_ = it->second != "qwen35" && !qwen2_ && !hy4_ && !ling_;
         text_ = g.str_arrays.at("tokenizer.ggml.tokens"); type_ = g.int_arrays.at("tokenizer.ggml.token_type"); auto& mr = g.str_arrays.at("tokenizer.ggml.merges"); for (size_t i = 0; i < mr.size(); i++) rank_.emplace(mr[i], int(i));
         for (size_t i = 0; i < text_.size(); i++) { id_.emplace(text_[i], int(i)); if (type_[i] == 3 || type_[i] == 4) special_.push_back({text_[i], int(i)}); } std::sort(special_.begin(), special_.end(), [](auto& a, auto& b) { return a.first.size() > b.first.size(); });
