@@ -694,7 +694,7 @@ class Painter(Maker):
 class Musician(Maker):
     """ACE-Step 1.5, which makes songs from a description and lyrics (bin/music.exe)."""
 
-    KEYS = ("model", "music_encoder", "music_vae", "music_planner", "music_device", "load_timeout")
+    KEYS = ("model", "music_full", "music_encoder", "music_vae", "music_planner", "music_device", "load_timeout")
     OPTIONS, MAKES, AT = options.MusicOptions, "songs", "/v1/audio/music"
 
     def __init__(self, args):
@@ -702,17 +702,25 @@ class Musician(Maker):
         self.on = None
         self.arrange()
 
-    def arrange(self): self.set_up = self.options.complete()
+    def arrange(self):
+        self.set_up = self.options.complete()
+        self.quality = self.qualities() if self.set_up else ("fast",)
 
     def plans(self): return bool(self.options.args().music_planner)
 
-    def order(self, b): return music.request(b, self.plans())
+    def qualities(self):
+        """"fast": the turbo model; "full": the base model, slower and better. The first is used unless a request says otherwise."""
+        a = self.options.args()
+        first = "fast" if music_files.turbo(a.model) else "full"
+        return (first, "full") if first == "fast" and a.music_full and not music_files.wrong("music_full", str(a.music_full)) else (first,)
+
+    def order(self, b): return music.request(b, self.plans(), self.quality)
 
     def command(self):
         a = self.args
         self.began_with = self.margin()
         c = [str(ROOT / "bin" / ("music_xe.exe" if a.music_device == "xe" else "music.exe")), "--serve", "--device", a.music_device]
-        for name, key in (("--model", "model"), ("--encoder", "music_encoder"), ("--vae", "music_vae"), ("--planner", "music_planner")):
+        for name, key in (("--model", "model"), ("--full", "music_full"), ("--encoder", "music_encoder"), ("--vae", "music_vae"), ("--planner", "music_planner")):
             if v := getattr(a, key): c += [name, str(music_files.place(key, v))]
         return c
 
@@ -1847,7 +1855,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/audio-model": return self.reply(200, self.about_studio(Musician))
         if path == "/api/audio":  # what the Audio tab can offer
             m = next((x for x in app.engines if isinstance(x, Musician) and x.set_up), None)
-            return self.reply(200, {"music": {"engine": m.name, "state": m.state, "planner": m.plans(), "seconds": music.SECONDS, "bpm": music.BPM, "beats": music.BEATS, "keys": music.KEYS, "languages": music.LANGUAGES} if m else None,
+            return self.reply(200, {"music": {"engine": m.name, "state": m.state, "planner": m.plans(), "qualities": m.quality, "seconds": music.SECONDS, "bpm": music.BPM, "beats": music.BEATS, "keys": music.KEYS, "languages": music.LANGUAGES} if m else None,
                                     "voice": {"voices": ["female", "male"]} if app.omni else None, "formats": list(music.FORMATS) if shutil.which("ffmpeg") else ["wav"]})
         if path.startswith("/v1/audio/music/"):
             if not (song := app.songs.get(path.rsplit("/", 1)[1])): raise ApiError(404, "this song is no longer here: only the newest ones are kept, until the server closes")
@@ -1861,7 +1869,7 @@ class Handler(BaseHTTPRequestHandler):
             since = float(m[1]) if m and m[1].count(".") < 2 and m[1] != "." else 0
             rows = [{k: v for k, v in r.items() if k not in ("input", "output")} for r in reversed(list(app.records))]
             return self.reply(200, {"now": time.time(), "chats": app.chats.token if app.chats and self.may_switch() else None, "model": e.name, "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
-                                    "kv": "–" if isinstance(e, Maker) else "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "paints": isinstance(o, Painter), "makes": isinstance(o, Painter) and o.set_up, "enlarges": isinstance(o, Painter) and o.enlarges, "sings": isinstance(o, Musician), "composes": isinstance(o, Musician) and o.set_up, "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.folders.space.root) if app.folders.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
+                                    "kv": "–" if isinstance(e, Maker) else "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "paints": isinstance(o, Painter), "makes": isinstance(o, Painter) and o.set_up, "enlarges": isinstance(o, Painter) and o.enlarges, "sings": isinstance(o, Musician), "composes": isinstance(o, Musician) and o.set_up, "qualities": o.quality if isinstance(o, Musician) else (), "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.folders.space.root) if app.folders.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
         if path.startswith("/api/replies/"): return self.replay(path)
         if path.startswith("/api/requests/"):
             for r in list(app.records):
@@ -2237,8 +2245,8 @@ class Handler(BaseHTTPRequestHandler):
                 if m["ev"] == "beat" and stream: self.chunk(": working\n\n")
                 elif m["ev"] == "step" and stream: self.event({"type": "music.progress", "part": m["part"], "at": m["at"], "of": m["of"]})
                 elif m["ev"] == "song":
-                    t = {k: m[k] for k in ("plan_s", "prompt_s", "steps_s", "decode_s")}
-                    info = {"seed": r["seed"], "duration": m["seconds"], "bpm": m["bpm"] or None, "key": m["key"] or None, "time_signature": m["beats"] or None, "language": m["language"] if m["language"] != "unknown" else None, "caption": m["caption"], "timings": t}
+                    t = {k: m[k] for k in ("load_s", "plan_s", "prompt_s", "steps_s", "decode_s")}
+                    info = {"seed": r["seed"], "quality": "full" if m["full"] else "fast", "duration": m["seconds"], "bpm": m["bpm"] or None, "key": m["key"] or None, "time_signature": m["beats"] or None, "language": m["language"] if m["language"] != "unknown" else None, "caption": m["caption"], "timings": t}
                     song = {"id": rid, "info": info, "wav": music.wav(m["pcm"], m["rate"])}
                     app.keep_song(song)
                     rec["output"] = json.dumps(info, ensure_ascii=False, indent=1)
@@ -2409,12 +2417,12 @@ def read_models(a):
         rows = listed["models"]
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
-    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device"}
+    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
         m = argparse.Namespace(**vars(a))
-        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "loras", "fast_lora", "fast4_lora", "mask_lora", "upscaler", "upscaler_vae", "music_encoder", "music_vae", "music_planner") else v)
+        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "loras", "fast_lora", "fast4_lora", "mask_lora", "upscaler", "upscaler_vae", "music_full", "music_encoder", "music_vae", "music_planner") else v)
         if "llama_server" in r:
             m.guest, m.vram_gib = m.guest or "llama-server.exe", m.vram_gib or 3  # beside another model only if there is room for it
             m.kv, m.mtp = "llama.cpp", None
@@ -2471,6 +2479,7 @@ def main():
     o("--upscaler-vae", metavar="FILE", help="with --upscaler: its VAE (.safetensors)")
     o("--image-device", choices=("arc", "xe", "cpu"), help="what makes the pictures: the graphics card (default), the Iris Xe in the processor, or the processor. On the last two a chat model can stay on the card")
     o("--music-encoder", metavar="PATH", help="the model is ACE-Step 1.5 (its folder), which makes songs: the folder of its text encoder, Qwen3-Embedding-0.6B")
+    o("--music-full", metavar="PATH", help="with --music-encoder: the folder of the full music model, acestep-v15-base, beside the fast one (turbo). Each request can then choose; the full one is slower and better")
     o("--music-vae", metavar="PATH", help="with --music-encoder: the folder of its sound decoder")
     o("--music-planner", metavar="PATH", help="with --music-encoder: the folder of its song planner with 1.7B, which chooses tempo and key and sketches the song")
     o("--music-device", choices=("arc", "xe", "cpu"), help="what makes the songs: the graphics card (default), the Iris Xe graphics unit or the processor")

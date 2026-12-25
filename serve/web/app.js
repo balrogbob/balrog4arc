@@ -104,7 +104,7 @@ function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a
 const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", save_file: "Saved", run: "Ran", git: "Ran git", skill: "Read the skill" };
 function callBox(k, m) {
   if (PAINTS.includes(k.name)) return drawBox(k, m);
-  if (k.name === "make_song") return Sounds.songBox(k);
+  if (k.name === "make_song") return Sounds.songBox(k, m);
   const box = el("div", "tool"), d = el("details"), a = k.args || {}, what = a.command || a.arguments || a.path || a.pattern || a.name || a.what || "";
   d.append(el("summary", "", (k.state === "failed" ? "Failed: " : k.state === "refused" ? "Not allowed: " : k.output === undefined ? "Wants: " : "") + (TELL[k.name] || k.name) + " " + String(what).split("\n")[0].slice(0, 160)));
   const more = Object.entries(a).filter(([n, v]) => v !== what || String(v).includes("\n")).map(([n, v]) => n + ": " + (typeof v === "string" ? v : JSON.stringify(v))).join("\n\n"); if (more) d.append(el("pre", "", more)); if (k.output !== undefined) d.append(el("pre", "", k.output));
@@ -379,7 +379,7 @@ async function turn(c, stop, back) {  // back: a message whose reply went on wit
   const messages = [...(system ? [{ role: "system", content: system }] : []), ...c.msgs.filter(x => !x.error || x.content || x.calls).map(x => x.role === "tool" ? { role: "tool", tool_call_id: x.id, content: views.has(x.picture) ? [{ type: "text", text: x.content }, { type: "image_url", image_url: { url: views.get(x.picture) } }] : x.content } : ({ role: x.role, ...(x.calls ? { reasoning_content: x.think || "", tool_calls: x.calls.map(k => ({ id: k.id, type: "function", function: { name: k.name, arguments: JSON.stringify(k.args) } })) } : {}), content: x.images ? [...x.images.map(url => ({ type: "image_url", image_url: { url } })), ...(x.content ? [{ type: "text", text: x.content }] : [])] : x.content }))];
   const body = { model: wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think } };
   if (settings.temp !== "") body.temperature = Number(settings.temp); if (settings.max !== "") body.max_tokens = Number(settings.max);
-  if (work || draws || sings) body.tools = [...(work ? space.tools : []), ...(draws ? [DRAW, EDIT, ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.TOOL] : []), ...(draws || sings ? [SAVE(work, draws, sings)] : [])];
+  if (work || draws || sings) body.tools = [...(work ? space.tools : []), ...(draws ? [DRAW, EDIT, ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(draws || sings ? [SAVE(work, draws, sings)] : [])];
   if (back) { m.content = m.think = ""; delete m.error; delete m.calls; } else { c.msgs.push(m); if (c === chat) $("log").append(message(m)); } m.note = "Waiting…";
   const scroll = $("scroll"), show = () => { if (!dirty) return; dirty = false; const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m, true); if (end) scroll.scrollTop = scroll.scrollHeight; };
   timer = setInterval(show, 100); show(); scroll.scrollTop = scroll.scrollHeight;
@@ -617,7 +617,7 @@ const imageStudio = Studio("i", "/api/image-model", "paints", {
   files: "Model, VAE and LoRA are folders: you choose from their files for every picture. A single file works too.", empty: "Not set up yet: name the files below, then the Pictures tab appears.", asleep: "Not loaded. It loads by itself when a picture is asked for.",
   devices: { arc: "Fastest. The chat model leaves the card while pictures are made.", xe: "Much slower. The chat model can stay on the card; about 13 GB of system RAM are used.", cpu: "Slowest, up to 1024 × 1024. The chat model can stay on the card; about 13 GB of system RAM are used." } });
 const audioStudio = Studio("u", "/api/audio-model", "sings", {
-  files: "Each is a folder of ACE-Step 1.5, or the .safetensors file in it. Without the planner, songs are made sooner, but you choose tempo and key.", empty: "Not set up yet: name the folders below, then the Audio tab can make songs.", asleep: "Not loaded. It loads by itself when a song is asked for.",
+  files: "Each is a folder of ACE-Step 1.5, or the .safetensors file in it. Without the planner, songs are made sooner, but you choose tempo and key. With the full music model beside the fast one, every song can be made either way.", empty: "Not set up yet: name the folders below, then the Audio tab can make songs.", asleep: "Not loaded. It loads by itself when a song is asked for.",
   devices: { arc: "Fastest. The chat model leaves the card while a song is made.", xe: "Much slower. The chat model can stay on the card; about 10 GB of system RAM are used.", cpu: "Slowest. The chat model can stay on the card; about 10 GB of system RAM are used." } });
 
 // ---------------------------------------------------------------- pictures

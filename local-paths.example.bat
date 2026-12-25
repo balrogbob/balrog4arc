@@ -60,8 +60,9 @@ set "MOSS_LORAS=C:\models\loras"
 set "MOSS_FAST_LORA=C:\models\loras\8-steps-dmd2-lora.safetensors"
 set "MOSS_FAST4_LORA=C:\models\loras\moss_image_sft_4step_v2.0.safetensors"
 set "MOSS_MASK_LORA=C:\models\loras\moss_anypaint_rank32.safetensors"
-rem ACE-Step 1.5 makes songs. These are folders of its checkpoints; the planner is optional. All of this can be set on the page, too: tab Audio model.
+rem ACE-Step 1.5 makes songs. These are folders of its checkpoints; the full model (slower, better) and the planner are optional. All of this can be set on the page, too: tab Audio model.
 set "ACE=C:\models\ACE-Step-1.5\acestep-v15-turbo"
+set "ACE_FULL=C:\models\ACE-Step-1.5\acestep-v15-base"
 set "ACE_ENCODER=C:\models\ACE-Step-1.5\Qwen3-Embedding-0.6B"
 set "ACE_VAE=C:\models\ACE-Step-1.5\vae"
 set "ACE_PLANNER=C:\models\ACE-Step-1.5\acestep-5Hz-lm-1.7B"

@@ -1,6 +1,7 @@
 // What ACE-Step's engines on the card and on the processor have in common: sizes, positions, words, the planner's codes, and what a moment of the way from noise to music
 // means for the layers. The forward pass follows ACE-Step's modeling_acestep_v15_turbo.py (MIT). The code is our own.
 #pragma once
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -63,5 +64,18 @@ private:
         spread(t.size(), [&](size_t i) { std::vector<float> f(256), y(WIDE); float* e = &o[i * 7 * WIDE]; for (int j = 0; j < 128; j++) { const double a = double(t[i]) * 1000.0 * std::pow(10000.0, -j / 128.0); f[j] = float(std::cos(a)); f[128 + j] = float(std::sin(a)); } mul(w1, b1, f.data(), WIDE, 256, y.data()); for (auto& v : y) v = swish(v); mul(w2, b2, y.data(), WIDE, WIDE, e); for (int k = 0; k < WIDE; k++) y[k] = swish(e[k]); mul(w3, b3, y.data(), 6 * WIDE, WIDE, e + WIDE); });
         return o;
     }
+};
+
+// The full model's guidance: every step is computed with the condition and without it, and what sets the two apart is made stronger. As in ACE-Step's apg_guidance.py (MIT; "adaptive
+// projected guidance"): the difference carries on from step to step, may not grow past 2.5 for a channel, and only its part at right angles to the step itself counts.
+class Guide {
+    std::vector<double> past_;
+public:
+    // with, without: [rows][64]. The guided step takes the place of `with`.
+    void apply(std::vector<float>& with, const std::vector<float>& without, double strength) {
+        past_.resize(with.size(), 0.0);
+        for (size_t c = 0; c < CH; c++) { double size = 0, own = 0, along = 0;
+            for (size_t i = c; i < with.size(); i += CH) { double& p = past_[i]; p = double(with[i]) - without[i] - 0.75 * p; size += p * p; own += double(with[i]) * with[i]; along += p * with[i]; }
+            const double less = std::min(1.0, 2.5 / std::max(std::sqrt(size), 1e-12)); along /= std::max(own, 1e-24); for (size_t i = c; i < with.size(); i += CH) with[i] = float(with[i] + (strength - 1) * less * (past_[i] - along * with[i])); } }
 };
 } // namespace b4a::ace

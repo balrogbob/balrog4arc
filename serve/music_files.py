@@ -3,11 +3,11 @@ import json, os, pathlib
 from image_files import header
 
 # (key, label, whether it is needed). The keys are the names of server.py's options. A folder will do where the file in it has its usual name.
-PARTS = (("model", "Music model", True), ("music_encoder", "Text encoder", True), ("music_vae", "Sound decoder", True), ("music_planner", "Song planner", False))
+PARTS = (("model", "Music model", True), ("music_full", "Full music model", False), ("music_encoder", "Text encoder", True), ("music_vae", "Sound decoder", True), ("music_planner", "Song planner", False))
 FOLDERS = {}  # nothing to choose anew for every song
-WHOLE = ("model", "music_encoder", "music_vae", "music_planner")  # what stands in a folder of its own, so that a folder is chosen in the window
+WHOLE = ("model", "music_full", "music_encoder", "music_vae", "music_planner")  # what stands in a folder of its own, so that a folder is chosen in the window
 KINDS = {"ace-step": "ACE-Step 1.5"}
-NAMES = {"model": "a music model", "music_encoder": "a text encoder", "music_vae": "a sound decoder", "music_planner": "a song planner"}
+NAMES = {"model": "a music model", "music_full": "a music model", "music_encoder": "a text encoder", "music_vae": "a sound decoder", "music_planner": "a song planner"}
 WORDS = ("vocab.json", "merges.txt", "added_tokens.json")
 FILE = {"music_vae": "diffusion_pytorch_model.safetensors"}
 
@@ -16,6 +16,12 @@ def place(key, path):
     """The file meant by a path, which may be its folder."""
     p = pathlib.Path(os.path.expandvars(str(path)))
     return p / FILE.get(key, "model.safetensors") if p.is_dir() else p
+
+
+def turbo(path):
+    """Whether a music model is the fast one with 8 steps. The files themselves look alike."""
+    try: return json.loads((place("model", path).parent / "config.json").read_text("utf8")).get("is_turbo", True) is not False
+    except (OSError, ValueError, AttributeError): return True
 
 
 def role(h):
@@ -40,12 +46,10 @@ def wrong(key, path, kind="ace-step"):
     try: part, why = role(header(f))
     except ValueError as x: return str(x)
     if part is None: return f"this file is not {NAMES[key]} that is known here"
-    if part != key: return f"this file is {NAMES[part]}, not {NAMES[key]}"
+    if part != ("model" if key == "music_full" else key): return f"this file is {NAMES[part]}, not {NAMES[key]}"
     if why: return why
-    if key == "model":
+    if part == "model":
         if not (f.parent / "silence_latent.pt").is_file(): return "silence_latent.pt is missing beside it"
-        try: turbo = json.loads((f.parent / "config.json").read_text("utf8")).get("is_turbo", True)  # the files themselves look alike
-        except (OSError, ValueError, AttributeError): turbo = True
-        if not turbo: return "this is not the turbo model: only that one, with 8 steps, is supported so far"
+        if key == "music_full" and turbo(f): return "this is the fast turbo model: it belongs under Music model. The full one is acestep-v15-base"
     if key in ("music_encoder", "music_planner") and (lost := [n for n in WORDS if not (f.parent / n).is_file()]): return f"{' and '.join(lost)} {'are' if len(lost) > 1 else 'is'} missing beside it"
     return None

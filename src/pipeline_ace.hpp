@@ -1,5 +1,6 @@
 // From a description and lyrics to a song with ACE-Step 1.5. The planner first completes the description (tempo, key, length, a fuller caption) and writes a sketch of
-// the song as codes; the music model fills it in from noise in 8 steps; the decoder turns the result into sound. Prompts, the planner's rules and the
+// the song as codes; the music model fills it in from noise in 8 steps, or the
+// full model does so in 50 with guidance; the decoder turns the result into sound. Prompts, the planner's rules and the
 // sampler's times follow ACE-Step 1.5 (MIT), acestep/llm_inference.py, constrained_logits_processor.py and handler.py.
 #pragma once
 #include <chrono>
@@ -13,10 +14,10 @@
 #include "vae_oobleck.hpp"
 
 namespace b4a::ace {
-struct Files { std::string model, encoder, vae, planner, silence, device = XMX ? "arc" : "xe"; };  // planner may be empty; silence: silence_latent.pt, from the music model's folder
+struct Files { std::string model, full, encoder, vae, planner, silence, device = XMX ? "arc" : "xe"; };  // model: turbo, full: the base model; one of them and the planner may be empty; silence: silence_latent.pt, from the music model's folder
 struct Plan { std::string caption, key, language; int bpm = 0, beats = 0, seconds = 0; };  // empty or 0: not known
-struct Request { Plan plan; std::string lyrics; bool planner = true, fuller = true; int shift = 3; uint64_t seed = 0; };  // fuller: the planner may write a longer caption
-struct Times { double plan = 0, read = 0, steps = 0, decode = 0; };
+struct Request { Plan plan; std::string lyrics; bool planner = true, fuller = true, full = false; int shift = 3, steps = 50; float guidance = 7; uint64_t seed = 0; };  // fuller: the planner may write a longer caption. full: the full model, with so many steps and guidance
+struct Times { double load = 0, plan = 0, read = 0, steps = 0, decode = 0; };
 inline const std::vector<std::string>& languages() { static const std::vector<std::string> l{"ar", "az", "bg", "bn", "ca", "cs", "da", "de", "el", "en", "es", "fa", "fi", "fr", "he", "hi", "hr", "ht", "hu", "id", "is", "it", "ja", "ko", "la", "lt", "ms", "ne", "nl", "no", "pa", "pl", "pt", "ro", "ru", "sa", "sk", "sr", "sv", "sw", "ta", "te", "th", "tl", "tr", "uk", "ur", "vi", "yue", "zh", "unknown"}; return l; }
 inline const std::vector<std::string>& song_keys() { static const std::vector<std::string> k = [] { std::vector<std::string> v; for (char n = 'A'; n <= 'G'; n++) for (const char* a : {"", "#", "b", "\xE2\x99\xAF", "\xE2\x99\xAD"}) for (const char* m : {" major", " minor"}) v.push_back(std::string(1, n) + a + m); return v; }(); return k; }
 
@@ -51,7 +52,7 @@ private:
 
 class Pipeline {
 public:
-    // What is going on, and how far: part "plan" (words), "sketch" (codes), "step", "decode" (percent). May return false to stop; the song is then empty.
+    // What is going on, and how far: part "load" (the other music model), "plan" (words), "sketch" (codes), "step", "decode" (percent). May return false to stop; the song is then empty.
     using Progress = std::function<bool(const char* part, int at, int of)>;
     virtual ~Pipeline() = default;
     virtual size_t vram() const = 0;  // bytes of the weights and working memory: on the CPU, of system RAM and without the working memory
@@ -65,28 +66,33 @@ template <class On> class PipelineOn : public Pipeline {
     using Room = typename On::Room; using Reader = typename On::Reader; using Engine = typename On::Engine; using Planner = typename On::Planner; using Sound = typename On::Sound;
 public:
     PipelineOn(const Files& f, std::function<void(const std::string&)> say) : say_(say ? say : [](const std::string&) {}), words_(moss::TokenFiles(f.encoder.substr(0, f.encoder.find_last_of("/\\")))) {
-        silence_ = read_silence(f.silence); say_("loading the text reader"); reader_ = std::make_unique<Reader>(q_, f.encoder); say_("loading the music model"); engine_ = std::make_unique<Engine>(q_, f.model); say_("loading the sound decoder"); decoder_ = std::make_unique<Sound>(q_, f.vae);
+        silence_ = read_silence(f.silence); say_("loading the text reader"); reader_ = std::make_unique<Reader>(q_, f.encoder); fast_ = f.model; full_ = f.full; if (fast_.empty() || full_.empty()) music(fast_.empty()); say_("loading the sound decoder"); decoder_ = std::make_unique<Sound>(q_, f.vae);
         if (!f.planner.empty()) { say_("loading the song planner"); planner_ = std::make_unique<Planner>(q_, f.planner); plan_words_ = std::make_unique<Tokenizer>(moss::TokenFiles(f.planner.substr(0, f.planner.find_last_of("/\\")))); if (plan_words_->find("<|audio_code_0|>") != Planner::FIRST_CODE) throw std::runtime_error("the planner's vocabulary is not the expected one"); }
     }
-    size_t vram() const override { return reader_->vram() + engine_->vram() + decoder_->vram() + (planner_ ? planner_->vram() : 0) + (room_ ? room_->mem.used : 0); }
+    size_t vram() const override { return reader_->vram() + (engine_ ? engine_->vram() : 0) + decoder_->vram() + (planner_ ? planner_->vram() : 0) + (room_ ? room_->mem.used : 0); }
     std::vector<float> make(const Request& r, const Progress& progress, Times* times) override {
         plan = r.plan; plan.caption = trim(plan.caption); codes.clear(); std::string lyrics = trim(r.lyrics); if (lyrics.empty()) lyrics = "[Instrumental]"; if (plan.caption.empty()) throw std::runtime_error("a description of the music is needed");
         if ((plan.seconds && (plan.seconds < 10 || plan.seconds > 600)) || (plan.bpm && (plan.bpm < 30 || plan.bpm > 300)) || (plan.beats && plan.beats != 2 && plan.beats != 3 && plan.beats != 4 && plan.beats != 6)) throw std::runtime_error("a song has 10 to 600 seconds, 30 to 300 beats per minute and 2, 3, 4 or 6 beats to the bar");
-        for (auto& [v, l] : {std::pair(&plan.key, &song_keys()), std::pair(&plan.language, &languages())}) if (!v->empty() && std::find(l->begin(), l->end(), *v) == l->end()) throw std::runtime_error("unknown key or language: " + *v); if (r.shift < 1 || r.shift > 3) throw std::runtime_error("the shift is 1, 2 or 3");
+        for (auto& [v, l] : {std::pair(&plan.key, &song_keys()), std::pair(&plan.language, &languages())}) if (!v->empty() && std::find(l->begin(), l->end(), *v) == l->end()) throw std::runtime_error("unknown key or language: " + *v); if (r.shift < 1 || r.shift > 3) throw std::runtime_error("the shift is 1, 2 or 3"); if (r.steps < 1 || r.steps > 200 || !(r.guidance >= 1 && r.guidance <= 15)) throw std::runtime_error("1 to 200 steps and a guidance from 1 to 15 are possible");
+        if ((r.full ? full_ : fast_).empty()) throw std::runtime_error(r.full ? "the full music model is not set up" : "the fast music model is not set up");
         Times t; double at = now(); auto lap = [&](double& to) { const double n = now(); to += n - at; at = n; };
+        if (!engine_ || is_full_ != r.full) { if (!progress("load", 0, 1)) return {}; music(r.full); } lap(t.load);
         if (r.planner) { if (!planner_) throw std::runtime_error("the song planner is not loaded"); if (!write(r, lyrics, progress)) return {}; } if (!plan.seconds) plan.seconds = 60; lap(t.plan);
         const int rows = plan.seconds * 25; auto or_na = [](int v) { return v ? std::to_string(v) : std::string("N/A"); };
         auto ids = words_.encode("# Instruction\nFill the audio semantic mask based on the given conditions:\n\n# Caption\n" + plan.caption + "\n\n# Metas\n- bpm: " + or_na(plan.bpm) + "\n- timesignature: " + or_na(plan.beats) + "\n- keyscale: " + (plan.key.empty() ? "N/A" : plan.key) + "\n- duration: " + std::to_string(plan.seconds) + " seconds\n<|endoftext|>\n"); if (ids.size() > 256) ids.resize(256);
         auto lids = words_.encode("# Languages\n" + (plan.language.empty() ? "unknown" : plan.language) + "\n\n# Lyric\n" + lyrics + "<|endoftext|>"); if (lids.size() > 2048) throw std::runtime_error("the lyrics are too long: " + std::to_string(lids.size()) + " tokens, at most 2048 are possible");
-        Room& R = room(std::max(rows / 2 + 1, int(lids.size() + ids.size()) + 1)); const auto cond = engine_->condition(R, reader_->run(R, ids), reader_->words(lids), {silence_.begin(), silence_.begin() + 750 * CH}); const auto song = engine_->song(R, cond);
+        Room& R = room(std::max(rows / 2 + 1, int(lids.size() + ids.size()) + 1)); const auto cond = engine_->condition(R, reader_->run(R, ids), reader_->words(lids), {silence_.begin(), silence_.begin() + 750 * CH}); const auto song = engine_->song(R, cond); const auto plain = r.full ? engine_->song(R, engine_->nothing()) : decltype(engine_->song(R, cond))();
         std::vector<float> sketch(silence_.begin(), silence_.begin() + size_t(rows) * CH), context(size_t(rows) * 2 * CH, 1.0f); if (!codes.empty()) { const auto h = engine_->decode(R, codes); std::copy_n(h.begin(), std::min(h.size(), sketch.size()), sketch.begin()); } for (int i = 0; i < rows; i++) std::copy_n(&sketch[size_t(i) * CH], CH, &context[size_t(i) * 2 * CH]);
-        std::vector<float> s; for (int i = 0; i < 8; i++) { const double u = 1 - i / 8.0; s.push_back(float(r.shift * u / (1 + (r.shift - 1) * u))); } engine_->times(s); engine_->length(rows); s.push_back(0.0f); lap(t.read);
-        std::vector<float> x(size_t(rows) * CH), v; moss::Noise(r.seed).fill(x); for (int i = 0; i < 8; i++) { if (!progress("step", i, 8)) return {}; engine_->step(R, context, x, song, size_t(i), v); const float d = s[i] - s[i + 1]; for (size_t k = 0; k < x.size(); k++) x[k] -= v[k] * d; } latent = x; lap(t.steps);
+        std::vector<float> s; const int steps = r.full ? r.steps : 8; for (int i = 0; i < steps; i++) { const double u = 1 - double(i) / steps; s.push_back(float(r.shift * u / (1 + (r.shift - 1) * u))); } engine_->times(s); engine_->length(rows); s.push_back(0.0f); lap(t.read);
+        std::vector<float> x(size_t(rows) * CH), v, w; Guide guide; moss::Noise(r.seed).fill(x);
+        for (int i = 0; i < steps; i++) { if (!progress("step", i, steps)) return {}; engine_->step(R, context, x, song, size_t(i), v); if (r.full && r.guidance > 1) { engine_->step(R, context, x, plain, size_t(i), w); guide.apply(v, w, r.guidance); } const float d = s[i] - s[i + 1]; for (size_t k = 0; k < x.size(); k++) x[k] -= v[k] * d; } latent = x; lap(t.steps);
         auto sound = decoder_->decode(x, [&](float share) { return progress("decode", int(share * 100), 100); }); lap(t.decode); float top = 0; for (float a : sound) top = std::max(top, std::fabs(a)); if (top > 0.99f) for (float& a : sound) a *= 0.99f / top; if (times) *times = t; return sound;
     }
 private:
     static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-    Room& room(int tokens) { tokens = std::max(tokens, 1024); if (!room_ || room_->most < pad(tokens)) { room_.reset(); room_ = std::make_unique<Room>(q_, tokens); } return *room_; }
+    // One of the two music models at a time: both would leave a long song too little room on the card.
+    void music(bool full) { engine_.reset(); say_(full ? "loading the full music model" : "loading the music model"); engine_ = std::make_unique<Engine>(q_, full ? full_ : fast_); is_full_ = full; }
+    Room& room(int tokens) { tokens = std::max(tokens, 1024); if (!room_ || room_->most < pad(tokens)) { if (planner_) planner_->rest(); room_.reset(); room_ = std::make_unique<Room>(q_, tokens); } return *room_; }
     // The rows of silence, [15000][64]: the one block of numbers in a PyTorch file, which is an uncompressed ZIP.
     static std::vector<float> read_silence(const std::string& path) {
         std::ifstream f(std::filesystem::path(reinterpret_cast<const char8_t*>(path.c_str())), std::ios::binary); if (!f) throw std::runtime_error("cannot read " + path); const std::string s(std::istreambuf_iterator<char>(f), {}); constexpr size_t N = 15000 * 64; const size_t name = s.find("/data/0"); if (name == std::string::npos || name < 30) throw std::runtime_error(path + " is not ACE-Step's silence");
@@ -112,7 +118,7 @@ private:
         if (!go) return false; const int n = plan.seconds * 5; { std::vector<int> p[2] = {T.encode(ask(user, "<think>\n" + trim(plan_text(plan)) + "\n</think>\n\n<|im_end|>\n")), T.encode(ask(user, "<think>\n\n</think>\n\n<|im_end|>\n"))}; P.begin(room(int(std::max(p[0].size(), p[1].size()))), p, n + 8); }
         for (int i = 0; i < n; i++) { if (i % 25 == 0 && !progress("sketch", i, n)) return false; P.scores(Planner::FIRST_CODE, Planner::CODES, s); codes.push_back(chance.pick(s)); if (i + 1 < n) P.step(Planner::FIRST_CODE + codes.back()); } return progress("sketch", n, n);
     }
-    std::function<void(const std::string&)> say_; typename On::Device q_ = On::open(); Tokenizer words_; std::vector<float> silence_; std::unique_ptr<Reader> reader_; std::unique_ptr<Engine> engine_; std::unique_ptr<Sound> decoder_; std::unique_ptr<Planner> planner_; std::unique_ptr<Tokenizer> plan_words_; std::unique_ptr<Room> room_;
+    std::function<void(const std::string&)> say_; typename On::Device q_ = On::open(); Tokenizer words_; std::vector<float> silence_; std::string fast_, full_; bool is_full_ = false; std::unique_ptr<Reader> reader_; std::unique_ptr<Engine> engine_; std::unique_ptr<Sound> decoder_; std::unique_ptr<Planner> planner_; std::unique_ptr<Tokenizer> plan_words_; std::unique_ptr<Room> room_;
 };
 // f.device: "arc" (the graphics card), "xe" (a graphics unit without XMX, only in music_xe.exe, which has no "arc") or "cpu".
 inline std::unique_ptr<Pipeline> open_pipeline(const Files& f, std::function<void(const std::string&)> say = {}) {

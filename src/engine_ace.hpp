@@ -99,6 +99,7 @@ public:
     }
     size_t vram() const { return mem_.used; }
     void spell(int code, float* to) const { codebook_.spell(code, to); }
+    std::vector<float> nothing() const { return checked(f_, "null_condition_emb", WIDE); }  // the condition's row for "without a description", for the full model's guidance; one is enough, since all would be alike
     // The planner's codes as rows of music, five for each, [5 n][64].
     std::vector<float> decode(Room& R, const std::vector<int>& codes) const {
         std::vector<float> out; const int most = R.most / 5 / 128 * 128;

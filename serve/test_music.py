@@ -14,12 +14,14 @@ def refused(what, b, want, planner=True):
     bad += not ok; print("ok   " if ok else "WRONG", what, "->", got)
 
 r = m.request({"prompt": " Folk ", "lyrics": "[Verse]\nHé", "duration": 40, "bpm": 95.6, "key": "f# Minor", "time_signature": "3/4", "language": "fr", "seed": 5}, True)
-same("request", r, {"prompt": "Folk", "lyrics": "[Verse]\nHé", "seconds": 40, "bpm": 96, "beats": 3, "key": "F# minor", "language": "fr", "seed": 5, "planner": True, "enhance": True})
-same("line", m.line(7, r), "make 7 40 96 3 3 5 1 1 4 11 8 2\nFolk[Verse]\nHéF# minorfr".encode())
+same("request", r, {"prompt": "Folk", "lyrics": "[Verse]\nHé", "seconds": 40, "bpm": 96, "beats": 3, "key": "F# minor", "language": "fr", "seed": 5, "planner": True, "enhance": True, "full": False})
+same("line", m.line(7, r), "make 7 40 96 3 3 5 1 1 0 4 11 8 2\nFolk[Verse]\nHéF# minorfr".encode())
 same("B flat", m.request({"prompt": "x", "key": "Bb major"}, False)["key"], "Bb major"); same("B", m.request({"prompt": "x", "key": "b minor"}, False)["key"], "B minor"); same("no planner", m.request({"prompt": "x"}, False)["planner"], False)
 same("keys", all(m.request({"prompt": "x", "key": k}, True)["key"] == k for k in m.KEYS), True)
 for what, b, want in (("no prompt", {"prompt": " "}, "prompt"), ("long prompt", {"prompt": "x" * 4001}, "prompt"), ("lyrics", {"lyrics": 3}, "lyrics"), ("short", {"duration": 9}, "10 to 600"), ("text as a number", {"bpm": "90"}, "bpm"), ("true as a number", {"bpm": True}, "bpm"), ("not a number", {"duration": float("nan")}, "duration"),
                       ("key", {"key": "H major"}, "key"), ("key list", {"key": ["C"]}, "key"), ("language", {"language": "xx"}, "language"), ("beats", {"time_signature": 5}, "time_signature"), ("seed", {"seed": -1}, "seed"), ("planner", {"planner": "yes"}, "planner"), ("enhance", {"enhance": 2}, "enhance")): refused(what, b, want)
+same("quality", [m.request({"prompt": "x"} | b, True, q)["full"] for b, q in (({}, ("fast", "full")), ({"quality": "full"}, ("fast", "full")), ({}, ("full",)), ({"quality": "fast"}, ("fast",)))], [False, True, True, False])
+refused("quality", {"quality": "best"}, "fast or full"); refused("full model that is not there", {"quality": "full"}, "only quality fast")
 refused("planner that is not there", {"planner": True}, "not set up", False)
 w = wave.open(io.BytesIO(m.wav(struct.pack("<4h", 1, -1, 32767, -32768)))); same("wav", (w.getnchannels(), w.getframerate(), w.getsampwidth(), w.readframes(9)), (2, 48000, 2, struct.pack("<4h", 1, -1, 32767, -32768)))
 
@@ -32,11 +34,11 @@ with tempfile.TemporaryDirectory() as d:
     def write(q, h): t = json.dumps({k: {"dtype": a, "shape": s, "data_offsets": [0, 0]} for k, (a, s) in h.items()}).encode(); q.parent.mkdir(exist_ok=True); q.write_bytes(struct.pack("<Q", len(t)) + t)
     def check(key, path, want): global bad; got = f.wrong(key, path); ok = got is None if want is None else bool(got) and want in got; bad += not ok; print("ok   " if ok else "WRONG", key, "->", got)
     write(d / "a/model.safetensors", DIT); check("model", d / "a", "silence"); (d / "a/silence_latent.pt").write_bytes(b""); check("model", d / "a", None); check("model", d / "a/model.safetensors", None)
-    (d / "a/config.json").write_text('{"is_turbo": false}'); check("model", d / "a", "not the turbo"); check("music_vae", d / "a/model.safetensors", "is a music model, not a sound decoder"); check("music_vae", d / "a", "has no diffusion")
+    (d / "a/config.json").write_text('{"is_turbo": false}'); check("model", d / "a", None); check("music_full", d / "a", None); same("which", (f.turbo(d / "a"), f.turbo(d / "none")), (False, True)); check("music_vae", d / "a/model.safetensors", "is a music model, not a sound decoder"); check("music_vae", d / "a", "has no diffusion"); (d / "a/config.json").write_text('{"is_turbo": true}'); check("music_full", d / "a", "fast turbo"); check("music_full", d / "v", "no such")
     write(d / "v/diffusion_pytorch_model.safetensors", VAE); check("music_vae", d / "v", None); check("model", "a/model.safetensors", "whole path"); check("model", d / "none", "no such")
     write(d / "t/model.safetensors", TEXT); check("music_encoder", d / "t", "missing beside"); [(d / "t" / n).write_text("") for n in f.WORDS]; check("music_encoder", d / "t", None); check("music_planner", d / "t", "is a text encoder")
     write(d / "t/model.safetensors", PLAN); check("music_planner", d / "t", None); write(d / "t/model.safetensors", LARGE); check("music_planner", d / "t", "1.7B"); (d / "t/model.safetensors").write_bytes(b"GGUF"); check("music_planner", d / "t", "not a .safetensors")
     if len(sys.argv) > 1:
         c = pathlib.Path(sys.argv[1]).resolve()
-        for key, n, want in (("model", "acestep-v15-turbo", None), ("model", "acestep-v15-base", "not the turbo"), ("music_encoder", "Qwen3-Embedding-0.6B", None), ("music_vae", "vae", None), ("music_planner", "acestep-5Hz-lm-1.7B", None), ("music_planner", "acestep-5Hz-lm-4B", "1.7B")): check(key, c / n, want)
+        for key, n, want in (("model", "acestep-v15-turbo", None), ("model", "acestep-v15-base", None), ("music_full", "acestep-v15-base", None), ("music_full", "acestep-v15-turbo", "fast turbo"), ("music_encoder", "Qwen3-Embedding-0.6B", None), ("music_vae", "vae", None), ("music_planner", "acestep-5Hz-lm-1.7B", None), ("music_planner", "acestep-5Hz-lm-4B", "1.7B")): check(key, c / n, want)
 print("all right" if not bad else f"{bad} WRONG"); sys.exit(bool(bad))

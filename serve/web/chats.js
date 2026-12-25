@@ -95,6 +95,6 @@ const Keep = (() => {
   }
   const take = m => { held.delete(m.rid); m.by = me(); notice(""); reply(m); };
   // The numbers of the pictures and songs in use, or null while that is not known
-  const used = () => on === null || on && first ? null : new Set([...chats.flatMap(c => c.msgs.map(m => m.picture || m.song)), ...rows.flatMap(r => r.media)]);
+  const used = () => on === null || on && first ? null : new Set([...chats.flatMap(c => c.msgs.flatMap(m => [m.picture || m.song, ...(m.calls || []).flatMap(k => (k.takes || []).map(s => s.id))])), ...rows.flatMap(r => r.media)]);
   return { save, open: c => c.stub ? load(c) : resume(c), tick, remove, media, used, sort, me, elsewhere, take, shared: () => !!on };
 })();

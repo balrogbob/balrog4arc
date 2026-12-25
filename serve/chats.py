@@ -29,7 +29,7 @@ def media_of(msgs):
     for m in msgs:
         got = [m.get("picture"), m.get("song")]
         for k in m.get("calls") or []:
-            if isinstance(k, dict): got += [v.get("id") for v in (k.get("picture"), k.get("song")) if isinstance(v, dict)]
+            if isinstance(k, dict): got += [v.get("id") for v in (k.get("picture"), k.get("song"), *(k["takes"] if isinstance(k.get("takes"), list) else ())) if isinstance(v, dict)]
         out |= {x for x in got if isinstance(x, str) and MEDIA.fullmatch(x)}
     return out
 

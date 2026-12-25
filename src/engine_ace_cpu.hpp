@@ -105,6 +105,7 @@ public:
     }
     size_t vram() const { return bytes_; }
     void spell(int code, float* to) const { codebook_.spell(code, to); }
+    std::vector<float> nothing() const { return checked(f_, "null_condition_emb", WIDE); }  // the condition's row for "without a description", for the full model's guidance; one is enough, since all would be alike
     std::vector<float> decode(Room&, const std::vector<int>& codes) const {
         std::vector<float> out; constexpr size_t MOST = 400;
         for (size_t at = 0; at < codes.size(); at += MOST) { const size_t n = std::min(MOST, codes.size() - at); std::vector<float> x(n * WIDE), z(n * 5 * WIDE); for (size_t i = 0; i < n; i++) spell(codes[at + i], &x[i * WIDE]); const auto y = through(code_in_, x); for (size_t i = 0; i < n; i++) for (int j = 0; j < 5; j++) for (int k = 0; k < WIDE; k++) z[(i * 5 + j) * WIDE + k] = y[i * WIDE + k] + fives_[j * WIDE + k];
@@ -143,6 +144,7 @@ public:
     static constexpr int LAYERS = 28, FIRST_CODE = ace::FIRST_CODE, CODES = ace::CODES, WORDS = FIRST_CODE;
     Planner(Threads& q, const std::string& path, bool = true) : q_(q), f_(path), table_(f_, path, WIDE, LAYERS), stack_(f_, "", LAYERS), head_(wide_matrix(f_, {{"embed_tokens", size_t(table_.count())}}, WIDE)), x_(2 * WIDE) { if (table_.count() < FIRST_CODE + CODES) throw std::runtime_error(path + " is not ACE-Step's planner"); }
     size_t vram() const { return stack_.bytes + head_.bytes() + (past_[0].empty() ? 0 : past_[0][0].k.n * 4 * 4 * LAYERS); }
+    void rest() {}  // nothing is ever left at work here
     void begin(Room&, const std::vector<int> prompt[2], int more) {
         const size_t room = std::max(prompt[0].size(), prompt[1].size()) + more; if (room > room_) { for (auto& p : past_) { p.clear(); for (int i = 0; i < LAYERS; i++) p.emplace_back(room); } room_ = room; turns_ = rope(int(room)); }
         for (int s = 0; s < 2; s++) { auto x = table_.rows(prompt[s]); const size_t n = prompt[s].size(); if (!n) throw std::runtime_error("the prompt is empty"); stack_.run(q_, x.data(), n, turns_.data(), See::Past, See::Past, [&](int i) -> Past& { return past_[s][i]; }); std::copy_n(&x[(n - 1) * WIDE], WIDE, &x_[s * WIDE]); n_[s] = n; }

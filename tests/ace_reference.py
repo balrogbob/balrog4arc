@@ -1,9 +1,9 @@
 """Reference values for the ACE-Step 1.5 music engine: the authors' own model code in 32-bit floats on the CPU.
 
-    PYTHON tests/ace_reference.py CHECKPOINTS OUT_FOLDER text|model|vae|planner [--seconds 40] [--threads 8]
+    PYTHON tests/ace_reference.py CHECKPOINTS OUT_FOLDER text|model|full|vae|planner [--seconds 40] [--threads 8]
 
 CHECKPOINTS is the folder with acestep-v15-turbo, vae, Qwen3-Embedding-0.6B and acestep-5Hz-lm-1.7B. PYTHON needs torch, transformers, diffusers and
-vector_quantize_pytorch, as in ACE-Step's own environment. Run "text" first: "model" reads what it wrote. test_ace compares our engine with the files.
+vector_quantize_pytorch, as in ACE-Step's own environment. Run "text" first: "model" and "full" read what it wrote. "full" is the base model with guidance, 50 steps; it needs acestep-v15-base, and --seconds 10 will do. test_ace compares our engine with the files.
 """
 import argparse, pathlib, sys, time, types
 import torch
@@ -29,19 +29,19 @@ def text(a):
     (a.out / "text.txt").write_bytes(one.encode()); (a.out / "lyric.txt").write_bytes(two.encode())
 
 
-def turbo(a):
+def music(a, kind="turbo"):
     """The model class out of the checkpoint's own files, without Hugging Face's machinery for remote code."""
     import importlib
-    pack = types.ModuleType("acestep_model"); pack.__path__ = [str(a.checkpoints / "acestep-v15-turbo")]; sys.modules["acestep_model"] = pack
-    conf = importlib.import_module("acestep_model.configuration_acestep_v15").AceStepConfig.from_pretrained(str(a.checkpoints / "acestep-v15-turbo")); conf._attn_implementation = "sdpa"
-    m = importlib.import_module("acestep_model.modeling_acestep_v15_turbo").AceStepConditionGenerationModel(conf)
-    w = load_file(str(a.checkpoints / "acestep-v15-turbo" / "model.safetensors")); lost = m.load_state_dict({k: v.float() for k, v in w.items()}, strict=False); print("not matched:", lost)
+    pack = types.ModuleType("acestep_model"); pack.__path__ = [str(a.checkpoints / f"acestep-v15-{kind}")]; sys.modules["acestep_model"] = pack
+    conf = importlib.import_module("acestep_model.configuration_acestep_v15").AceStepConfig.from_pretrained(str(a.checkpoints / f"acestep-v15-{kind}")); conf._attn_implementation = "sdpa"
+    m = importlib.import_module(f"acestep_model.modeling_acestep_v15_{kind}").AceStepConditionGenerationModel(conf)
+    w = load_file(str(a.checkpoints / f"acestep-v15-{kind}" / "model.safetensors")); lost = m.load_state_dict({k: v.float() for k, v in w.items()}, strict=False); print("not matched:", lost)
     return m.float().eval()
 
 
 @torch.inference_mode()
 def model(a):
-    t = load_file(str(a.out / "text.safetensors")); m = turbo(a); T = a.seconds * 25; d = {}
+    t = load_file(str(a.out / "text.safetensors")); m = music(a); T = a.seconds * 25; d = {}
     silence = torch.load(str(a.checkpoints / "acestep-v15-turbo" / "silence_latent.pt"), weights_only=True).float(); print("silence", tuple(silence.shape)); silence = silence if silence.shape[-1] == 64 else silence.transpose(1, 2)
     codes = torch.randint(0, 64000, (T // 5,), generator=torch.Generator().manual_seed(7)); fsq = m.tokenizer.quantizer.get_output_from_indices(codes[None, :, None]).float(); hints = m.detokenizer(fsq)
     ones = lambda n: torch.ones(1, n, dtype=torch.long); n, k = len(t["rows"]), len(t["lyric_rows"])
@@ -56,6 +56,28 @@ def model(a):
         if i in (0, 5): d |= {f"in{i}": x[0], f"out{i}": v[0]}
         x = x - v * (s - (times[i + 1] if i < 7 else 0.0)); print(f"step {i + 1}: {time.time() - at:.1f} s", flush=True)
     keep(a.out / "model.safetensors", d | {"latent": x[0]})
+
+
+@torch.inference_mode()
+def full(a):
+    t = load_file(str(a.out / "text.safetensors")); m = music(a, "base"); T = a.seconds * 25; from acestep_model.apg_guidance import MomentumBuffer, apg_forward
+    silence = torch.load(str(a.checkpoints / "acestep-v15-base" / "silence_latent.pt"), weights_only=True).float(); silence = silence if silence.shape[-1] == 64 else silence.transpose(1, 2)
+    codes = torch.randint(0, 64000, (T // 5,), generator=torch.Generator().manual_seed(7)); hints = m.detokenizer(m.tokenizer.quantizer.get_output_from_indices(codes[None, :, None]).float())
+    ones = lambda n: torch.ones(1, n, dtype=torch.long); n, k = len(t["rows"]), len(t["lyric_rows"])
+    enc, mask = m.encoder(text_hidden_states=t["rows"][None], text_attention_mask=ones(n), lyric_hidden_states=t["lyric_rows"][None], lyric_attention_mask=ones(k),
+                          refer_audio_acoustic_hidden_states_packed=silence[:, :750], refer_audio_order_mask=torch.zeros(1, dtype=torch.long))
+    ctx = torch.cat([hints[:, :T], torch.ones(1, T, 64)], -1); x = torch.randn(1, T, 64, generator=torch.Generator().manual_seed(3))
+    d = {"codes": codes, "hints": hints[0], "silence": silence[0, :750], "condition": enc[0], "noise": x[0]}
+    from transformers.cache_utils import DynamicCache, EncoderDecoderCache
+    s = torch.linspace(1.0, 0.0, 51); s = 3 * s / (1 + 2 * s); cache = EncoderDecoderCache(DynamicCache(), DynamicCache()); past = MomentumBuffer(); both = lambda v: torch.cat([v, v]); enc = torch.cat([enc, m.null_condition_emb.expand_as(enc)]); at = time.time()
+    for i in range(50):  # as in generate_audio
+        u = s[i] * torch.ones(2); v, cache = m.decoder(hidden_states=both(x), timestep=u, timestep_r=u, attention_mask=None, encoder_hidden_states=enc, encoder_attention_mask=None, context_latents=both(ctx), use_cache=True, past_key_values=cache)[:2]
+        yes, no = v.chunk(2); g = apg_forward(pred_cond=yes, pred_uncond=no, guidance_scale=7.0, momentum_buffer=past, dims=[1])
+        if i in (0, 30): d |= {f"in{i}": x[0], f"yes{i}": yes[0], f"no{i}": no[0]}
+        if i == 1: d |= {"guided1": g[0], "yes1": yes[0], "no1": no[0]}
+        x = x - g * (s[i] - s[i + 1])
+        if i % 10 == 9: print(f"step {i + 1}: {time.time() - at:.1f} s", flush=True)
+    keep(a.out / "full.safetensors", d | {"latent": x[0], "times": s[:50]})
 
 
 @torch.inference_mode()
@@ -83,5 +105,5 @@ def planner(a):
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(); p.add_argument("checkpoints", type=pathlib.Path); p.add_argument("out", type=pathlib.Path); p.add_argument("part", choices=("text", "model", "vae", "planner")); p.add_argument("--seconds", type=int, default=40); p.add_argument("--threads", type=int, default=8)
+    p = argparse.ArgumentParser(); p.add_argument("checkpoints", type=pathlib.Path); p.add_argument("out", type=pathlib.Path); p.add_argument("part", choices=("text", "model", "full", "vae", "planner")); p.add_argument("--seconds", type=int, default=40); p.add_argument("--threads", type=int, default=8)
     a = p.parse_args(); torch.set_num_threads(a.threads); a.out.mkdir(parents=True, exist_ok=True); globals()[a.part](a)
