@@ -166,7 +166,8 @@ dt { color: var(--st-ink-muted); } dd { margin: 0; overflow-wrap: anywhere; }
 .loras .row { flex-wrap: nowrap; }
 .loras select { flex: 1; min-width: 0; }
 #studio { flex: 1; overflow: auto; }
-.place { grid-template-columns: minmax(0, 1fr); }
+.place { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; }
+.place label { grid-column: 1 / -1; }
 .place input { width: 100%; }
 .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 20; max-width: min(92vw, 520px); padding: 12px 18px; border-radius: 10px; background: var(--st-ink); color: var(--st-bg); font-size: var(--st-fs-md); }
 .loras .row { align-items: center; }

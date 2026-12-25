@@ -1767,6 +1767,31 @@ class Handler(BaseHTTPRequestHandler):
         return {"families": [{"id": k, "name": v} for k, v in image_files.KINDS.items()], "family": "moss-image", "engine": e.name, "state": e.state, "error": e.error, "set_up": e.set_up, "here": self.at_home(), "parts": e.options.parts(),
                 "device": e.options.args().image_device, "devices": [[k, v] for k, v in e.options.DEVICES.items() if k != "xe" or (ROOT / "bin" / "moss_xe.exe").is_file()], "load_timeout": e.options.values()["load_timeout"], "pending": e.state in ("loading", "ready") and e.pending()}
 
+    choosing = threading.Lock()  # one window at a time
+
+    def browse(self, b):
+        """Lets the person at this computer choose a file or folder in the system's own window. Nothing is saved yet."""
+        if not self.at_home(): raise ApiError(403, "where the files are can only be changed at the computer itself", "only_at_the_computer")
+        key, value = b.get("key"), b.get("value") or ""
+        label = next((n for k, n, _ in image_files.PARTS if k == key), None)
+        if not label or not isinstance(value, str) or len(value) > 4096 or any(ord(c) < 32 for c in value): raise ApiError(400, "key must be one of the image model's files, and value a path")
+        if not Handler.choosing.acquire(blocking=False): raise ApiError(409, "a window to choose a file is open already: look behind the browser")
+        p = None
+        try:
+            p = subprocess.Popen([sys.executable, str(HERE / "choose.py"), "folder" if key in image_files.FOLDERS or key == "image_tokenizer" else "file", label, value.strip().strip('"')],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=HIDDEN)
+            while p.poll() is None:
+                if self.hung_up():  # the page was closed or loaded again
+                    self.close_connection = True
+                    return
+                time.sleep(0.1)
+            try: path = json.loads(p.stdout.read())
+            except ValueError: raise ApiError(500, "the window could not be opened: type the path instead")
+        finally:
+            if p and p.poll() is None: p.kill()
+            Handler.choosing.release()
+        self.reply(200, {"path": path, "wrong": image_files.wrong(key, path) if path else None})
+
     def set_studio(self, b):
         e, new = self.app.studio(), b.get("options", {})
         if not isinstance(new, dict): raise ApiError(400, "options must be an object")
@@ -1881,6 +1906,7 @@ class Handler(BaseHTTPRequestHandler):
             self.app.exit(path[5:])
             return self.reply(200, {"state": path[5:]})
         if path == "/api/image-model": return self.set_studio(b)
+        if path == "/api/image-model/browse": return self.browse(b)
         e = self.app.painter(b.get("model")) if path == "/v1/images/generations" else self.app.pick(b.get("model"))
         if path in ("/v1/chat/completions", "/chat/completions"): return self.complete(path, b, True)
         if path in ("/v1/completions", "/completions"): return self.complete(path, b, False)

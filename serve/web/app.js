@@ -425,10 +425,18 @@ function stuDraw(v, keep) {
   const focus = document.activeElement?.id; stu = v; $("i-family").replaceChildren(...v.families.map(f => pick(f.id, f.name))); $("i-family").value = v.family; $("i-title").textContent = v.families.find(f => f.id === v.family).name + " files";
   $("i-device").replaceChildren(...v.devices.map(([k, t]) => pick(k, t))); $("i-device").value = keep.image_device ?? v.device; $("i-where").textContent = v.here ? "Model, VAE and LoRA are folders: you choose from their files for every picture. A single file works too." : "The files can only be changed in a browser on the computer itself.";
   $("i-parts").replaceChildren(...v.parts.map(p => {
-    const row = el("div", "option place"), l = el("label", "", p.label + (p.needed ? "" : " (optional)")), b = el("input"), n = el("p", "small " + (p.wrong ? "error-text" : "muted")); l.htmlFor = b.id = "i-" + p.key; b.type = "text"; b.spellcheck = false; b.readOnly = !v.here; b.value = p.key in keep ? keep[p.key] ?? "" : p.value; b.oninput = stuNotes;
-    n.id = "in-" + p.key; b.setAttribute("aria-describedby", n.id); n.textContent = p.wrong ? p.wrong[0].toUpperCase() + p.wrong.slice(1) + "." : ""; row.append(l, b, n); return row;
+    const row = el("div", "option place"), l = el("label", "", p.label + (p.needed ? "" : " (optional)")), b = el("input"), n = el("p", "small " + (p.wrong ? "error-text" : "muted")); l.htmlFor = b.id = "i-" + p.key; b.type = "text"; b.spellcheck = false; b.readOnly = !v.here; b.value = p.key in keep ? keep[p.key] ?? "" : p.value; b.oninput = () => { stuWrong(p.key, null); stuNotes(); };
+    n.id = "in-" + p.key; b.setAttribute("aria-describedby", n.id); row.append(l, b);
+    if (v.here) { const f = el("button", "btn browse", "Browse…"); f.type = "button"; f.setAttribute("aria-label", "Browse: " + p.label); f.onclick = () => stuBrowse(p.key); row.append(f); }
+    row.append(n); setTimeout(() => stuWrong(p.key, p.wrong)); return row;
   }));
   if (focus?.startsWith("i-")) $(focus)?.focus({ preventScroll: true }); stuNotes();
+}
+function stuWrong(key, why) { const n = $("in-" + key); if (!n) return; n.className = "small " + (why ? "error-text" : "muted"); n.textContent = why ? why[0].toUpperCase() + why.slice(1) + "." : ""; }
+async function stuBrowse(key) {  // the window opens on the computer, which is where this page is, too
+  const all = on => document.querySelectorAll("#i-parts .browse").forEach(b => { b.disabled = !on; }), note = $("i-note"); all(false); note.textContent = "Choose in the window that has opened. It may be behind the browser."; $("i-error").hidden = true; let said = "";
+  try { const r = await api("/api/image-model/browse", { key, value: $("i-" + key).value }); if (r.path) { $("i-" + key).value = r.path; stuWrong(key, r.wrong); } } catch (e) { said = e.message; }
+  all(true); stuNotes(); if (said) { $("i-error").hidden = false; $("i-error").textContent = said; }
 }
 function stuNotes() {
   const v = stu, n = Object.keys(stuEdits()).length, on = v.state === "ready" || v.state === "loading", busy = v.state === "unloading";
