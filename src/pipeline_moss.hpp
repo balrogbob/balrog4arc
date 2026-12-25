@@ -20,7 +20,7 @@ struct TokenFiles {
         auto& m = str_arrays["tokenizer.ggml.merges"]; std::istringstream in(text("merges.txt")); for (std::string l; std::getline(in, l);) { if (!l.empty() && l.back() == '\r') l.pop_back(); if (!l.empty() && l.rfind("#version", 0) != 0) m.push_back(l); }
     }
 };
-struct Files { std::string model, encoder, vae, tokenizer, device = "arc"; };
+struct Files { std::string model, encoder, vae, tokenizer, device = XMX ? "arc" : "xe"; };
 struct Request { std::string prompt, negative; int width = 1024, height = 1024, steps = 8; float cfg = 1.0f; uint64_t seed = 0; bool er_sde = false; std::vector<std::pair<std::string, float>> loras; };
 struct Times { double loras = 0, read = 0, steps = 0, decode = 0; };
 
@@ -33,7 +33,7 @@ public:
     virtual std::vector<uint8_t> make(const Request& r, const std::function<bool(int, int)>& step, Times* times = nullptr) = 0;
     std::vector<float> last;  // the latent picture of the last run
 };
-struct OnCard { static constexpr int MOST = 0; using Device = sycl::queue; using Reader = TextEncoder; using Image = Engine; using Pixels = Decoder; using Words = Prompt; static Device open() { return Device{sycl::gpu_selector_v, sycl::property::queue::in_order()}; } };
+struct OnCard { static constexpr int MOST = 0; using Device = sycl::queue; using Reader = TextEncoder; using Image = Engine; using Pixels = Decoder; using Words = Prompt; static Device open() { return open_unit(); } };
 struct OnCpu { static constexpr int MOST = 1024 * 1024;  // at 47 s per step
     using Device = cpu::Threads; using Reader = cpu::TextEncoder; using Image = cpu::Engine; using Pixels = cpu::Decoder; using Words = cpu::Engine::Prompt; static Device open() { return Device(); } };
 
@@ -58,8 +58,8 @@ private:
     static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
     std::function<void(const std::string&)> say_; Tokenizer words_; typename On::Device q_ = On::open(); std::unique_ptr<typename On::Reader> reader_; std::unique_ptr<typename On::Image> engine_; std::unique_ptr<typename On::Pixels> decoder_; std::vector<std::pair<std::string, float>> set_;
 };
-// f.device: "arc" (the graphics card) or "cpu".
+// f.device: "arc" (the graphics card), "xe" (a graphics unit without XMX, only in moss_xe.exe, which has no "arc") or "cpu".
 inline std::unique_ptr<Pipeline> open_pipeline(const Files& f, int most_tokens = 4096 + 512, std::function<void(const std::string&)> say = {}) {
-    if (f.device == "cpu") return std::make_unique<PipelineOn<OnCpu>>(f, most_tokens, say); if (f.device == "arc") return std::make_unique<PipelineOn<OnCard>>(f, most_tokens, say); throw std::runtime_error("the device can be arc or cpu, not " + f.device);
+    if (f.device == "cpu") return std::make_unique<PipelineOn<OnCpu>>(f, most_tokens, say); if (f.device == (XMX ? "arc" : "xe")) return std::make_unique<PipelineOn<OnCard>>(f, most_tokens, say); throw std::runtime_error(f.device == "xe" ? "for the Iris Xe there is a program of its own, moss_xe.exe" : "the device can be " + std::string(XMX ? "arc" : "xe") + " or cpu, not " + f.device);
 }
 } // namespace b4a::moss

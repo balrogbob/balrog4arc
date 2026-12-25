@@ -13,7 +13,7 @@ static void check(const char* what, double err, double limit) { const bool ok = 
 // The largest difference, divided by the reference's root mean square.
 static double apart(const std::vector<float>& a, const std::vector<double>& b) { double m = 0, s = 0; for (size_t i = 0; i < b.size(); i++) { const double d = std::fabs(a[i] - b[i]); if (!(d <= m)) m = d; s += b[i] * b[i]; } return m / std::sqrt(s / b.size() + 1e-300); }
 struct Rig {
-    sycl::queue q{sycl::gpu_selector_v, sycl::property::queue::in_order()}; std::vector<void*> all;
+    sycl::queue q = open_unit(); std::vector<void*> all;
     template <class T> T* dev(size_t n) { T* p = sycl::aligned_alloc_device<T>(256, n, q); if (!p) throw std::runtime_error("out of video memory"); all.push_back(p); return p; }
     template <class T> T* put(const std::vector<T>& v) { T* p = dev<T>(v.size()); q.memcpy(p, v.data(), v.size() * sizeof(T)).wait_and_throw(); return p; }
     template <class T> std::vector<T> get(const T* p, size_t n) { std::vector<T> v(n); q.memcpy(v.data(), p, n * sizeof(T)).wait_and_throw(); return v; }
@@ -58,7 +58,7 @@ template <int K, Tail F> static void check_matrix(Rig& R, const SafeTensors& f, 
 template <bool BOUND> static void check_attention(Rig& R, const char* name, const Layer& l, int n, int PS) {
     auto x = noise(size_t(PS) * 3 * DIM, 2, 9); for (int t = 1; t < PS; t++) for (int k = 0; k < 2 * DIM; k++) x[size_t(t) * 3 * DIM + k] = 0.6f * x[size_t(t) * 3 * DIM + k] + 0.8f * x[size_t(t - 1) * 3 * DIM + (k + DIM) % (2 * DIM)];  // keys resemble the queries before them, so that some scores are large
     std::vector<half> xh(x.begin(), x.end()); auto r = rope(8, 8, PS - 64, PS); auto *xd = R.put(xh); auto *qw = R.put(l.qn), *kw = R.put(l.kn), *rd = R.put(r); const size_t m = size_t(PS) * DIM; auto *qs = R.dev<half>(m), *ks = R.dev<half>(m), *out = R.dev<half>(m); auto* vs = R.dev<bf16>(m);
-    heads(R.q, xd, qw, kw, rd, PS, qs, ks, vs); attention<BOUND>(R.q, qs, ks, vs, n, PS, out); R.q.wait_and_throw(); auto got = R.floats(out, size_t(n) * DIM); std::vector<double> want(size_t(n) * DIM); double worst = 0; std::mutex mu;
+    heads(R.q, xd, qw, kw, rd, PS, qs, ks, vs); attention<BOUND && XMX>(R.q, qs, ks, vs, n, PS, out, XMX ? nullptr : R.dev<half>(attention_room(PS))); R.q.wait_and_throw(); auto got = R.floats(out, size_t(n) * DIM); std::vector<double> want(size_t(n) * DIM); double worst = 0; std::mutex mu;
     spread(HEADS, [&](size_t h) { std::vector<double> Q(size_t(PS) * HD), K(size_t(PS) * HD), e(PS); double top = 0;
         for (int w = 0; w < 2; w++) for (int t = 0; t < PS; t++) { double* d = (w ? K : Q).data() + size_t(t) * HD; double s = 0; for (int c = 0; c < HD; c++) { d[c] = double(float(xh[size_t(t) * 3 * DIM + w * DIM + h * HD + c])); s += d[c] * d[c]; } s = 1 / std::sqrt(s / HD + 1e-6); for (int c = 0; c < HD; c++) d[c] *= s * (w ? l.kn : l.qn)[c];
             for (int c = 0; c < 64; c++) { const double a = d[c], b = d[c + 64], co = r[size_t(t) * 128 + c], si = r[size_t(t) * 128 + 64 + c]; d[c] = a * co - b * si; d[c + 64] = b * co + a * si; } }
@@ -72,7 +72,7 @@ int main(int argc, char** argv) try {
     if (argc < 2) { puts("bench_moss model.safetensors [check | speed]"); return 2; }
     const std::string mode = argc > 2 ? argv[2] : "all"; SafeTensors f(argv[1]); Rig R; auto d = R.q.get_device(); printf("%s\n", d.get_info<sycl::info::device::name>().c_str()); fflush(stdout);
     if (d.get_info<sycl::info::device::max_work_group_size>() < 64 || d.get_info<sycl::info::device::local_mem_size>() < 65536) throw std::runtime_error("this GPU allows too little local memory");
-    std::thread([] { std::this_thread::sleep_for(std::chrono::seconds(60)); fputs("stopped: longer than 60 s\n", stderr); std::_Exit(3); }).detach();
+    std::thread([] { std::this_thread::sleep_for(std::chrono::seconds(100)); fputs("stopped: longer than 100 s\n", stderr); std::_Exit(3); }).detach();
     Layer l = load(R, f, 0); printf("layer 0 loaded, scores bounded by %.0f\n", l.bound); fflush(stdout);
     if (mode != "speed") {
         const int PS = 128; std::vector<float> mul = l.n1, add = noise(DIM, 0.3f, 3); auto sc = noise(DIM, 0.4f, 4); for (int k = 0; k < DIM; k++) mul[k] *= 1 + sc[k];
@@ -83,16 +83,16 @@ int main(int argc, char** argv) try {
     }
     if (mode != "check") {
         const int n = 4096 + 120, PS = 4224; const size_t S = PS; auto x = R.put(noise(S * DIM, 1, 1)); auto *mul = R.put(l.n1), *add = R.put(std::vector<float>(DIM, 0.1f)), *gate = R.put(std::vector<float>(DIM, 1e-3f)), *qw = R.put(l.qn), *kw = R.put(l.kn), *rd = R.put(rope(64, 64, 120, PS));
-        auto* z = R.dev<int8_t>(S * FF); auto* s = R.dev<float>(S); auto *y = R.dev<half>(S * 3 * DIM), *qs = R.dev<half>(S * DIM), *ks = R.dev<half>(S * DIM), *a = R.dev<half>(S * DIM); auto* vs = R.dev<bf16>(S * DIM); double sum = 0;
+        auto* z = R.dev<int8_t>(S * FF); auto* s = R.dev<float>(S); auto *y = R.dev<half>(S * 3 * DIM), *qs = R.dev<half>(S * DIM), *ks = R.dev<half>(S * DIM), *a = R.dev<half>(S * DIM); auto* vs = R.dev<bf16>(S * DIM); double sum = 0; half* room = XMX ? nullptr : R.dev<half>(attention_room(PS));
         auto time = [&](const char* what, double tmac, const std::function<void()>& run) { run(); R.q.wait_and_throw(); double best = 1e9; for (int i = 0; i < 5; i++) { const double t = now(); run(); R.q.wait_and_throw(); best = std::min(best, now() - t); } printf("  %-32s %8.3f ms", what, best * 1e3); if (tmac > 0) printf("  %6.1f T multiplications/s", tmac * 1e-12 / best); puts(""); fflush(stdout); sum += best; };
         const double T = double(S); printf("one block, %d tokens:\n", PS);
         time("normalize, round (attention)", 0, [&] { quantize<DIM, true, float>(R.q, x, mul, add, PS, z, s); }); time("qkv", T * DIM * 3 * DIM, [&] { matrix<DIM, Tail::Store>(R.q, l.qkv, l.sqkv, 3 * DIM, z, s, PS, y); });
-        time("heads", 0, [&] { heads(R.q, y, qw, kw, rd, PS, qs, ks, vs); }); time("attention", 2 * T * T * DIM, [&] { attention<true>(R.q, qs, ks, vs, n, PS, a); });
+        time("heads", 0, [&] { heads(R.q, y, qw, kw, rd, PS, qs, ks, vs); }); time("attention", 2 * T * T * DIM, [&] { attention<XMX>(R.q, qs, ks, vs, n, PS, a, room); });
         time("round", 0, [&] { quantize<DIM, false, half>(R.q, a, nullptr, nullptr, PS, z, s); }); time("o", T * DIM * DIM, [&] { matrix<DIM, Tail::Add>(R.q, l.o, l.so, DIM, z, s, PS, x, gate); });
         time("normalize, round (feed-forward)", 0, [&] { quantize<DIM, true, float>(R.q, x, mul, add, PS, z, s); }); time("up and gate", T * DIM * 2 * FF, [&] { matrix<DIM, Tail::Situ>(R.q, l.up, l.sup, 2 * FF, z, s, PS, y); });
         time("round, 8192 wide", 0, [&] { quantize<FF, false, half>(R.q, y, nullptr, nullptr, PS, z, s); }); time("down", T * DIM * FF, [&] { matrix<FF, Tail::Add>(R.q, l.down, l.sdown, DIM, z, s, PS, x, gate); });
         printf("  one block %.2f ms, 42 blocks %.2f s\n", sum * 1e3, sum * 42);
-        const double b0 = sum; sum = 0; time("attention, unbounded", 2 * T * T * DIM, [&] { attention<false>(R.q, qs, ks, vs, n, PS, a); }); (void)b0;
+        const double b0 = sum; sum = 0; time("attention, unbounded", 2 * T * T * DIM, [&] { attention<false>(R.q, qs, ks, vs, n, PS, a, room); }); (void)b0;
     }
     return fails ? 1 : 0;
 } catch (const std::exception& e) { fprintf(stderr, "error: %s\n", e.what()); return 1; }

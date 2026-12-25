@@ -46,7 +46,7 @@ public:
             b.n1 = mem_.put<float>(vec(p + "norm1.weight", DIM)); b.n2 = mem_.put<float>(vec(p + "norm2.weight", DIM)); b.bound = norms(p, b.qw, b.kw); blocks_.push_back(b); }
         text_in_ = fp16("text_embedder.proj", DIM, TEXT); picture_in_ = fp16("video_embedder", DIM, LATENT); picture_out_ = fp16("final_linear_video", LATENT, DIM, false); out_norm_ = vec("final_norm_video.weight", DIM);
         time0_ = fp16("time_embedding.0", DIM, 256); time2_ = fp16("time_embedding.2", DIM, DIM); shared_ = fp16("shared_block_modulation", 6 * DIM, DIM); head_ = fp16("video_head_modulation", 2 * DIM, DIM);
-        const size_t S = size_t(most_); x_ = mem_.dev<float>(S * DIM); y_ = mem_.dev<half>(S * 3 * DIM); bytes_ = mem_.dev<int8_t>(S * FF); scale_ = mem_.dev<float>(S); qs_ = mem_.dev<half>(S * DIM); ks_ = mem_.dev<half>(S * DIM); a_ = mem_.dev<half>(S * DIM); vs_ = mem_.dev<bf16>(S * DIM);
+        const size_t S = size_t(most_); x_ = mem_.dev<float>(S * DIM); y_ = mem_.dev<half>(S * 3 * DIM); bytes_ = mem_.dev<int8_t>(S * FF); scale_ = mem_.dev<float>(S); qs_ = mem_.dev<half>(S * DIM); ks_ = mem_.dev<half>(S * DIM); a_ = mem_.dev<half>(S * DIM); vs_ = mem_.dev<bf16>(S * DIM); if (!XMX) room_ = mem_.dev<half>(attention_room(most_));
         turn_ = mem_.dev<float>(TURN); plain_ = mem_.dev<half>(S * DIM); latent_ = mem_.dev<float>(S * LATENT);
         q_.wait_and_throw();
     }
@@ -132,7 +132,7 @@ private:
     }
     // The factors of the queries and keys, and whether they keep every score below 60 (attention<true>).
     bool norms(const std::string& p, float*& qw, float*& kw) { auto a = vec(p + "q_norm.weight", HD), b = vec(p + "k_norm.weight", HD); float x = 0, y = 0; for (float v : a) x = std::max(x, std::fabs(v)); for (float v : b) y = std::max(y, std::fabs(v)); for (auto& v : a) v *= 0.08838834764831845f; qw = mem_.put<float>(a); kw = mem_.put<float>(b); return double(x) * y * std::sqrt(double(HD)) < 60; }
-    void attend(bool bound, int n, int S) { if (bound) attention<true>(q_, qs_, ks_, vs_, n, S, a_); else attention<false>(q_, qs_, ks_, vs_, n, S, a_); }
+    void attend(bool bound, int n, int S) { if (bound && XMX) attention<true>(q_, qs_, ks_, vs_, n, S, a_, room_); else attention<false>(q_, qs_, ks_, vs_, n, S, a_, room_); }
     // The picture's tokens stand after the prompt on the second axis, their rows and columns count from the middle on the third and fourth. 16 frequencies per axis.
     static std::vector<float> positions(int h, int w, int text, int S) {
         std::vector<float> r(size_t(S) * HD, 0.0f); double f[16]; for (int b = 0; b < 16; b++) f[b] = std::pow(10000.0, -b / 16.0);
@@ -141,6 +141,6 @@ private:
         return r;
     }
     sycl::queue q_; Memory mem_; SafeTensors f_; int most_; std::vector<Layer> layers_; std::vector<Block> blocks_; Fp16 text_in_, picture_in_, picture_out_, time0_, time2_, shared_, head_; std::vector<float> out_norm_; std::vector<std::vector<float>> steps_;
-    float *x_, *scale_, *turn_, *latent_; half *y_, *qs_, *ks_, *a_, *plain_, *lx_ = nullptr; std::map<std::string, Float> floats_; std::unique_ptr<Memory> low_; bf16* vs_; int8_t* bytes_;
+    float *x_, *scale_, *turn_, *latent_; half *y_, *qs_, *ks_, *a_, *plain_, *lx_ = nullptr, *room_ = nullptr; std::map<std::string, Float> floats_; std::unique_ptr<Memory> low_; bf16* vs_; int8_t* bytes_;
 };
 } // namespace b4a::moss

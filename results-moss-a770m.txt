@@ -31,6 +31,21 @@ WITHOUT A GRAPHICS CARD: i7-12700H, 20 threads, VNNI (moss --device cpu; test_mo
   Image model against the 32-bit reference: cosine 0.998715, rms error 5.07 %. Text encoder: cosine 0.99973. Decoder: the rounding to whole numbers only.
   So the CPU's pictures are 512 x 512 unless asked otherwise, and at most 1024 x 1024.
 
+ON THE IRIS XE IN THE PROCESSOR: i7-12700H, 96 units, no XMX (moss_xe --device xe; build_xe.bat), 2026-12-25
+  Loading 19 s, 11.9 GiB of system RAM. The first run after a build is slower: the driver compiles the kernels and keeps them.
+  8-step LoRA unless said otherwise                LoRA    prompt   all steps   per step   decoding
+  512 x 512, 8 steps, euler, CFG 1               2.7 s   0.45 s     24.2 s      3.03 s      1.6 s
+  512 x 512, 4 steps, 4-step LoRA                2.7 s   0.45 s     12.3 s      3.07 s      1.6 s
+  512 x 512, 25 steps, er_sde, CFG 2.5, no LoRA  0       0.88 s    118.6 s      4.75 s      1.6 s
+  1024 x 1024, 8 steps                           2.8 s   0.45 s    135.2 s     16.90 s      6.9 s
+  So its pictures are 512 x 512 unless asked otherwise. The processor alone needs 3.5 times as long per step (10.6 s).
+  One block, 4,224 tokens (bench_moss): 331 ms. Int8 matrices 2.4 to 3.3 T multiplications/s, attention (half precision) 0.7 T: 154 ms of the 331.
+  Raw speed of the unit (bench_xe_speed): int8 2.9 to 3.1 T multiplications/s, half precision 0.92 T, 32-bit 0.45 T.
+  Kernels: all checks inside their limits. Image model against the 32-bit reference: cosine 0.998631, rms error 5.23 %. Text encoder: cosine 0.99968,
+    worst token 0.99823. Decoder: rms 0.29 of 255, largest difference 0.7. Same seed, same picture, bit for bit, in every run.
+  Same seed as on the card: the same scene, mean difference 13 of 255.
+  The 4-step LoRA: coherent, with the sign's text right. One prompt and one seed only.
+
 NOT TESTED YET
   A whole picture against a 32-bit one. Left for later: the same seed and the time in ComfyUI. Other LoRAs than the 8-step one; other sizes than
   1024 x 1024 and 512 x 512; the base model; long prompts.

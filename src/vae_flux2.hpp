@@ -29,7 +29,7 @@ template <int SIDE, bool ADD> sycl::event convolve(sycl::queue& q, const half* w
 #pragma unroll
                 for (int m = 0; m < 2; m++) { es::simd<half, 128> ww = loadh<128>(W + (size_t(s + m * SIDE * SIDE) * KB + k) * 128);
 #pragma unroll
-                    for (int y = 0; y < 4; y++) acc.template select<64, 1>(m * 256 + y * 64) = es::xmx::dpas<8, 8, float>(es::simd<float, 64>(acc.template select<64, 1>(m * 256 + y * 64)), ww, loadh<128>(in + size_t(y + s / SIDE) * ra + s % SIDE * 16)); } } }
+                    for (int y = 0; y < 4; y++) acc.template select<64, 1>(m * 256 + y * 64) = macs<float>(es::simd<float, 64>(acc.template select<64, 1>(m * 256 + y * 64)), ww, loadh<128>(in + size_t(y + s / SIDE) * ra + s % SIDE * 16)); } } }
         es::simd<float, 16> bi = loadf<16>(bias + n * 16);
 #pragma unroll
         for (int y = 0; y < 4; y++) { half* to = B + size_t(n) * pb + size_t(y0 + y + 1) * rb + (x0 + 1) * 16;
@@ -72,11 +72,11 @@ template <bool BACK> sycl::event rows(sycl::queue& q, Picture a, half* t) {
 constexpr int kMidSlm = 32768 + 16384 + 4096;
 inline sycl::event pack_mid(sycl::queue& q, const half* kr, const half* vr, int T, half* ks, bf16* vs) {  // ks [k / 8][d / 16][pair][k % 8][2], vs [k / 16][c / 8][pair of keys][c % 8][2]
     return launch<1, 0>(q, size_t(T / 16), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { const int t0 = int(it.get_global_linear_id()) * 16; es::simd<uint32_t, 64> i(0u, 1u), in = i & 7u, step = (i >> 3) * 256u;
-        for (int t = t0; t < t0 + 16; t++) for (int d = 0; d < 512; d += 128) { es::simd<half, 128> v = loadh<128>(kr + size_t(t) * 512 + d); es::scatter<uint32_t, 64>(reinterpret_cast<uint32_t*>(ks + size_t(t / 8) * 4096 + d * 8), es::simd<uint32_t, 64>(step + in * 32u + uint32_t(t & 7) * 4u), es::simd<uint32_t, 64>(v.template bit_cast_view<uint32_t>())); }
+        for (int t = t0; t < t0 + 16; t++) for (int d = 0; d < 512; d += 128) { es::simd<half, 128> v = loadh<128>(kr + size_t(t) * 512 + d); scatter64(reinterpret_cast<uint32_t*>(ks + size_t(t / 8) * 4096 + d * 8), es::simd<uint32_t, 64>(step + in * 32u + uint32_t(t & 7) * 4u), es::simd<uint32_t, 64>(v.template bit_cast_view<uint32_t>())); }
         for (int t = t0; t < t0 + 16; t += 2) for (int d = 0; d < 512; d += 64) { es::simd<bf16, 128> z;
 #pragma unroll
             for (int k = 0; k < 2; k++) { es::simd<float, 64> v = es::convert<float>(loadh<64>(vr + size_t(t + k) * 512 + d)); z.template select<64, 2>(k) = es::convert<bf16>(v); }
-            es::scatter<uint32_t, 64>(reinterpret_cast<uint32_t*>(vs + size_t(t0) * 512 + d * 16), es::simd<uint32_t, 64>(step + uint32_t((t & 15) / 2 * 32) + in * 4u), es::simd<uint32_t, 64>(z.template bit_cast_view<uint32_t>())); } });
+            scatter64(reinterpret_cast<uint32_t*>(vs + size_t(t0) * 512 + d * 16), es::simd<uint32_t, 64>(step + uint32_t((t & 15) / 2 * 32) + in * 4u), es::simd<uint32_t, 64>(z.template bit_cast_view<uint32_t>())); } });
 }
 inline sycl::event attend_mid(sycl::queue& q, const half* qr, const half* ks, const bf16* vs, int T, half* out) {
     return launch<64, kMidSlm>(q, size_t(T / 32), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
@@ -92,7 +92,7 @@ inline sycl::event attend_mid(sycl::queue& q, const half* qr, const half* ks, co
 #pragma unroll
                 for (int e = 0; e < 4; e++) { es::simd<half, 128> kk = loadh<128>(K + (d + e) * 128);
 #pragma unroll
-                    for (int b = 0; b < 2; b++) { es::simd<uint32_t, 64> qv = es::slm_block_load<uint32_t, 64>(((part * 2 + b) * 32 + d + e) * 256); s.template select<64, 1>(b * 64) = es::xmx::dpas<8, 8, float>(es::simd<float, 64>(s.template select<64, 1>(b * 64)), kk, es::simd<half, 128>(qv.template bit_cast_view<half>())); } } }
+                    for (int b = 0; b < 2; b++) { es::simd<uint32_t, 64> qv = es::slm_block_load<uint32_t, 64>(((part * 2 + b) * 32 + d + e) * 256); s.template select<64, 1>(b * 64) = macs<float>(es::simd<float, 64>(s.template select<64, 1>(b * 64)), kk, es::simd<half, 128>(qv.template bit_cast_view<half>())); } } }
             s *= 0.044194173824159216f; es::simd<float, 16> top;
 #pragma unroll
             for (int r = 0; r < 16; r++) top[r] = es::hmax<float>(es::simd<float, 8>(s.template select<8, 1>(r * 8)));
@@ -113,7 +113,7 @@ inline sycl::event attend_mid(sycl::queue& q, const half* qr, const half* ks, co
 #pragma unroll
                 for (int e = 0; e < 4; e++) { es::simd<uint32_t, 64> raw = es::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(V + size_t(k + e) * 8192)); es::simd<bf16, 128> vv = raw.template bit_cast_view<bf16>();
 #pragma unroll
-                    for (int b = 0; b < 4; b++) { es::simd<uint32_t, 64> wr = es::slm_block_load<uint32_t, 64>(32768 + (b * 16 + k + e) * 256); acc.template select<64, 1>(b * 64) = es::xmx::dpas<8, 8, float>(es::simd<float, 64>(acc.template select<64, 1>(b * 64)), vv, es::simd<bf16, 128>(wr.template bit_cast_view<bf16>())); } } }
+                    for (int b = 0; b < 4; b++) { es::simd<uint32_t, 64> wr = es::slm_block_load<uint32_t, 64>(32768 + (b * 16 + k + e) * 256); acc.template select<64, 1>(b * 64) = macs<float>(es::simd<float, 64>(acc.template select<64, 1>(b * 64)), vv, es::simd<bf16, 128>(wr.template bit_cast_view<bf16>())); } } }
             es::barrier();
         }
         es::slm_block_store<float, 32>(me * 128, S); es::barrier(); S = 0.0f; for (int k = 0; k < 64; k++) S += es::slm_block_load<float, 32>(k * 128);
