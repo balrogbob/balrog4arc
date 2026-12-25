@@ -4,6 +4,21 @@ balrog4arc is an LLM inference engine written from scratch for the Intel Arc A77
 
 It comes with a chat page, a live monitor and an OpenAI-compatible API, so coding tools can use it.
 
+## 🧊 New: from words to a 3D model, ready for a game or a printer
+
+**Ask for a thing, and get it as a textured 3D model.** The chat model has [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) paint the thing from its four sides, and [Pixal3D](https://github.com/TencentARC/Pixal3D) turns that sheet into a solid model on the same 16 GB card.
+
+![Above: a sheet with four views of a fox with a green scarf. Below: the 3D model made from it with 100,000 triangles, and with 5,000 triangles without and with its relief map](docs/images/pixal3d.jpg)
+
+*The sheet that MOSS-Image painted, and the model made from it: 100,000 triangles, then 5,000 without and with the relief map.*
+
+- **Any number of triangles**, from 500 to 2,000,000, chosen afterwards and as often as you like. One detailed model gives the version for a render and the light one for a game on a phone.
+- **The relief map keeps the detail.** Folds, seams and fur that few triangles cannot hold are baked into a normal map that fits exactly that model.
+- **Closed and clean:** one closed skin, with maps for color, roughness and metal. Download it as `.glb`, `.stl` for printing or `.obj`.
+- **Your pictures, too:** drop a sheet with four views, or one picture of the front, on the **3D** tab.
+
+About a minute and a half for a figure, three minutes for a thing that fills its box, like a chest. How to set it up: [Make 3D models](#make-3d-models). Measurements: [results-pixal3d-a770m.txt](results-pixal3d-a770m.txt).
+
 ## 🎨 New: ask for "make pretty beach", and the chat model paints it, checks it and changes it
 
 **The chat model can show instead of tell.** It turns a few words into a full prompt, has [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) paint the picture on the same card, looks at the result, and only then puts it into its reply. Ask for a change, and it marks the place itself and has only that part painted again.
@@ -428,6 +443,49 @@ Measurements: [results-seedvr2-a770m.txt](results-seedvr2-a770m.txt).
 | Processor (AVX2, faster with VNNI) | 10.6 s | 98 s |
 
 At 1024 x 1024 the Xe takes 17 s per step. The processor makes at most that size.
+
+### Make 3D models
+
+[Pixal3D](https://github.com/TencentARC/Pixal3D) makes textured 3D models from pictures. Build it once with `build.bat pixal`. It needs four files made for ComfyUI:
+
+| File | Size | In `local-paths.bat` |
+|---|---|---|
+| `pixal3d_multiview_int8_convrot.safetensors` | 5.6 GB | `PIXAL3D` |
+| `dino_v3_L_naf_fp32.safetensors` | 1.2 GB | `PIXAL3D_EYES` |
+| `trellis_2_shape_vae_bf16.safetensors` | 1.1 GB | `PIXAL3D_SHAPE` |
+| `trellis_2_texture_vae_bf16.safetensors` | 0.9 GB | `PIXAL3D_COLOUR` |
+
+Name them there, or on the page under **3D model**, on the computer itself. `start-pixal3d.bat` runs it alone. `start-all-models.bat` offers it beside the others; it takes turns with them on the card.
+
+- **The picture:** four views of one thing, in a row or two by two, on a plain grey background: front, side, back, other side. The page finds the views, removes the background and works out which side is which; you can correct it. All views need the same size and the same pose. One picture of the front works, too, but the back and the sides are then made up.
+- **From a picture made here:** on the **Pictures** tab, choose the shape **Sheet** and press **Make 3D** on the finished card.
+- **In a chat:** tick **Make 3D models** and **Make pictures** under the message box. The chat model writes the prompt for the sheet, checks it, makes the model, and sees it from four sides if it has vision. Ask for a file, and it saves the model or one of its maps with the number of triangles you want.
+- **Triangles:** 3,000 to 5,000 suit phones and crowds, 10,000 to 30,000 a main figure, 100,000 and more renders. A new number takes 10 to 40 s, without making the model again. The corners go where the shape needs them.
+- **Kept models:** they stay in the server's `keep` folder until you press **Delete**. The finished files there are limited to 3 GB; older ones are made again when needed.
+- **Memory:** at most 2.4 GiB of VRAM, because its parts take turns. The mesh is made by the processor.
+- **Printing:** the `.stl` is 100 mm tall, with z up.
+
+**Using the relief map.** In a `.glb` it is already connected, and engines use it without further steps. By itself:
+
+1. Take the map made for the same number of triangles. It fits no other version, because it holds the difference between the light and the fine shape.
+2. Import it as a normal map, as linear or non-color data, not sRGB.
+3. Connect it to the normal input of the material, tangent space, strength 1. It uses the model's own UVs.
+4. Unity, Blender, Godot and three.js take **Relief map, OpenGL**. Unreal and other DirectX engines take **Relief map, DirectX**, whose green channel is turned over.
+
+It changes how light falls on the surface, not the outline. For a smoother outline take more triangles.
+
+**API**
+
+| Address | What it does |
+|---|---|
+| `POST /v1/3d/models` | Makes a model from `image` (a data URL). Also takes `title`, `triangles`, `texture` (512 to 4096), `resolution` (512, 1024, 1280 or 1536) and `seed`. With `again` and a model's id, only new triangles. Answers with the `.glb`, or with its id for `response_format` `json` |
+| `GET /v1/3d/models/ID` | The file, with `format` (`glb`, `stl`, `obj`, `color`, `normal`, `normal_dx`, `roughness`, `metallic`), `triangles` and `texture` |
+| `POST /v1/3d/views` | Shows how a sheet would be cut |
+| `POST /v1/3d/models/ID/delete` | Deletes a model |
+
+**Licenses:** Pixal3D and TRELLIS.2 are MIT. DINOv3's weights, in the second file, have [Meta's own license](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md): read it before you pass the file on or use it commercially.
+
+Measurements: [results-pixal3d-a770m.txt](results-pixal3d-a770m.txt).
 
 ### Make songs
 
@@ -1064,6 +1122,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - [MOSS AnyPaint](https://huggingface.co/yijunwang2/moss-anypaint) by yijunwang2 and RealRebelAI, after [krea2-anypaint](https://github.com/alexw5702-afk/krea2-anypaint) by alexw5702-afk (code MIT, LoRA Apache-2.0): how marked places are filled so that they fit the rest.
 - [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) by the ACE-Step team (code and models MIT): the model code, prompts and planner rules the songs follow. Its sound decoder has the Oobleck design by Stability AI, as Hugging Face diffusers describes it (Apache-2.0). Its text reader is Qwen3-Embedding-0.6B by Alibaba's Qwen team.
 - [SeedVR2](https://github.com/ByteDance-Seed/SeedVR) by ByteDance Seed (Apache-2.0): the model code the upscaler follows. The int8 files are Comfy-Org's.
+- [Pixal3D](https://github.com/TencentARC/Pixal3D) by Tencent ARC Lab and Tsinghua University (MIT) and [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) by Microsoft (MIT): the model code the 3D models follow, with parts of [Direct3D-S2](https://github.com/DreamTechAI/Direct3D-S2) by DreamTech (MIT). The pictures are read by [DINOv3](https://github.com/facebookresearch/dinov3) by Meta, after Hugging Face transformers (Apache-2.0), and [NAF](https://github.com/valeoai/NAF) by valeo.ai (Apache-2.0). Fewer triangles are chosen by the method of Garland and Heckbert.
 - PrismML: the ternary formats, and the build that produced Bonsai's reference outputs.
 - [Outfit](https://github.com/Outfitio/Outfit-Fonts) (SIL Open Font License 1.1): the font of the web page.
 

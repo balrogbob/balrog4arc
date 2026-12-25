@@ -26,6 +26,7 @@
   {"id": "qwen3.8-flash-next", "file": "%QWEN38_FLASH%", "drafter": "%FLASH_MTP%", "draft": 3, "context": 65536, "kv": "int8", "batch": 2048, "park_gib": 1, "load_timeout": 30},
   {"id": "moss-image", "file": "%MOSS%", "image_encoder": "%MOSS_ENCODER%", "image_vae": "%MOSS_VAE%", "image_tokenizer": "%MOSS_TOKENIZER%", "loras": "%MOSS_LORAS%", "fast_lora": "%MOSS_FAST_LORA%", "fast4_lora": "%MOSS_FAST4_LORA%", "mask_lora": "%MOSS_MASK_LORA%", "upscaler": "%SEEDVR2%", "upscaler_vae": "%SEEDVR2_VAE%"},
   {"id": "ace-step", "file": "%ACE%", "music_full": "%ACE_FULL%", "music_encoder": "%ACE_ENCODER%", "music_vae": "%ACE_VAE%", "music_planner": "%ACE_PLANNER%"},
+  {"id": "pixal3d", "solid_model": "%PIXAL3D%", "solid_eyes": "%PIXAL3D_EYES%", "solid_shape": "%PIXAL3D_SHAPE%", "solid_colour": "%PIXAL3D_COLOUR%"},
   {"id": "vibethinker-3b", "file": "%VIBETHINKER%", "open_think": true, "igpu": true, "context": 32768, "kv": "int8", "batch": 512, "park_gib": 1},
   {"id": "lfm3-omni-2b", "file": "%OMNI%", "vision": "%OMNI_VISION%", "takes": ["image", "audio"], "context": 32768, "kv": "int8", "batch": 512, "park_gib": 1},
   {"id": "lfm3-audio-2b", "file": "%LFM_AUDIO%", "vision": "%LFM_AUDIO_ENCODER%", "takes": ["audio"], "no_think": true, "context": 32768, "kv": "int8", "batch": 512, "park_gib": 1},

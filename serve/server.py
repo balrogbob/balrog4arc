@@ -11,12 +11,12 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import chats, image_files, images, link, memory, music, music_files, omni, options, pictures, relay, tunnel, workspace
+import chats, image_files, images, link, memory, music, music_files, omni, options, pictures, relay, solid_files, solids, tunnel, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 JS, CSS, FONT = "text/javascript; charset=utf-8", "text/css; charset=utf-8", "font/woff2"
-WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/audio.js": ("audio.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS),
+WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/audio.js": ("audio.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS),
        "/web/favicon.svg": ("favicon.svg", "image/svg+xml"), "/web/fonts/outfit-latin-wght.woff2": ("fonts/outfit-latin-wght.woff2", FONT), "/web/fonts/outfit-latin-ext-wght.woff2": ("fonts/outfit-latin-ext-wght.woff2", FONT)}
 BODY_LIMIT = 64 << 20
 QUIET = ":no-think"  # added to the model name: answer without thinking. Harnesses can use it for titles and summaries
@@ -744,6 +744,40 @@ class Musician(Maker):
         yield from self.ask(lambda i: music.line(i, r), "song", gone, rec)
 
 
+class Sculptor(Maker):
+    """Pixal3D, which makes 3D models from pictures (bin/pixal.exe)."""
+
+    KEYS = ("solid_model", "solid_eyes", "solid_shape", "solid_colour", "load_timeout")
+    OPTIONS, MAKES, AT = options.SolidOptions, "3D models", "/v1/3d/models"
+
+    def __init__(self, args):
+        super().__init__(args)
+        self.on = None
+        self.arrange()
+
+    def arrange(self): self.set_up = self.options.complete()
+
+    def command(self):
+        self.began_with = self.margin()
+        return [str(ROOT / "bin" / "pixal.exe"), "--serve", *sum(([name, os.path.expandvars(str(getattr(self.args, key)))] for name, key in (("--model", "solid_model"), ("--eyes", "solid_eyes"), ("--shape", "solid_shape"), ("--colour", "solid_colour"))), [])]
+
+    def listen(self, p):
+        why = ""
+        for raw in p.stdout:
+            try: m = json.loads(raw)
+            except ValueError: continue
+            ev = m["ev"]
+            if ev == "solid": m["data"] = p.stdout.read(solids.length(m))
+            if ev == "ready": self.begun("Pixal3D", 0)
+            elif ev == "fatal": why = bytes.fromhex(m["hex"]).decode("utf8", "replace"); continue
+            if q := self.live.get(m.get("id")): q.put(m)
+        self.ended(p, too_slow(self.args) if self.late is p else why)
+
+    def generate(self, r, p, more, gone, rec):
+        """Yields {"ev": "step", "stage", "at", "of"} and at last {"ev": "solid", "data"}. r: from solids.request()."""
+        yield from self.ask(lambda i: solids.line(i, r), "solid", gone, rec)
+
+
 class Sorted:
     """Stands in for a Parser where the text has been sorted already."""
     stopped = False
@@ -1278,7 +1312,7 @@ class App:
     def __init__(self, args, models):
         self.tapes, self.days, self.songs = {}, {}, {}
         shared["store"] = options.Store(pathlib.Path(args.keep_dir) / "model-options.json")
-        self.args, self.all, self.records, self.sensors = args, [Painter(m) if m.paints else Musician(m) if m.sings else Guest(m) if m.guest else Engine(m) for m in models], collections.deque(maxlen=100), Sensors()
+        self.args, self.all, self.records, self.sensors = args, [Painter(m) if m.paints else Musician(m) if m.sings else Sculptor(m) if m.sculpts else Guest(m) if m.guest else Engine(m) for m in models], collections.deque(maxlen=100), Sensors()
         self.leaving = None  # "restart" or "shutdown", once asked for
         self.cpu = Cpu()
         self.tunnel, self.link, self.guard = None, None, tunnel.Guard()
@@ -1302,13 +1336,14 @@ class App:
         keep = pathlib.Path(args.keep_dir or HERE.parent / "cache")
         self.folders = workspace.Folders(keep / "workspaces.json", keep / "undo", args.skills, args.workspace)
         self.chats = None if args.no_save_chats else chats.Chats(keep / "chats")
+        self.solids = solids.Shelf(keep / "solids")
         self.memory = memory.Memory(str(pathlib.Path(args.keep_dir) / "memory"), args.memory_kb) if args.memory else None
         self.omni = omni.Omni(Engine(helper_args(args)), args.omni_device, self.sensors.free_gib, plain) if args.omni else None
         threading.Thread(target=self.sample, daemon=True).start()
 
     @property
     def engines(self):
-        """The models that can be used. An image or music model whose files are not all there is left out, until they are set on the page."""
+        """The models that can be used. An image, music or 3D model whose files are not all there is left out, until they are set on the page."""
         return [e for e in self.all if not isinstance(e, Maker) or e.set_up or e.enlarges or e.state in ("loading", "ready", "unloading")]
 
     def studio(self, kind=Painter): return next(e for e in self.all if isinstance(e, kind))
@@ -1334,6 +1369,13 @@ class App:
         found = [e for e in self.engines if isinstance(e, Musician)]
         if not found: raise ApiError(501, "no music model is set up, so this server cannot make songs: name its files on the page, under Audio model", "no_music_model")
         if name and (e := next((e for e in self.engines if e.name == name), None)) and e not in found: raise ApiError(400, f"{name} does not make music")
+        return next((e for e in found if e.name == name), found[0])
+
+    def sculptor(self, name):
+        """The engine for a request for a 3D model."""
+        found = [e for e in self.engines if isinstance(e, Sculptor)]
+        if not found: raise ApiError(501, "Pixal3D is not set up, so this server cannot make 3D models: name its files on the page, under 3D model", "no_3d_model")
+        if name and (e := next((e for e in self.engines if e.name == name), None)) and e not in found: raise ApiError(400, f"{name} does not make 3D models")
         return next((e for e in found if e.name == name), found[0])
 
     SONGS = 6  # the newest songs stay in memory, for the page and for other formats
@@ -1834,7 +1876,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def get(self, path):
         app, e = self.app, self.app.engine
-        if path in ("/pictures", "/monitor", "/model", "/image-model", "/audio", "/audio-model"): path = "/"
+        if path in ("/pictures", "/monitor", "/model", "/image-model", "/audio", "/audio-model", "/3d", "/3d-model"): path = "/"
         if path in WEB:
             name, kind = WEB[path]
             policy = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
@@ -1853,6 +1895,11 @@ class Handler(BaseHTTPRequestHandler):
                                     "sizes": [f"{w}x{h}" for w, h in images.SIZES if w * h <= images.MOST[a.image_device]], "size": images.USUAL[a.image_device], "makes": p.set_up, "enlarges": p.enlarges})
         if path == "/api/image-model": return self.reply(200, self.about_studio())
         if path == "/api/audio-model": return self.reply(200, self.about_studio(Musician))
+        if path == "/api/3d-model": return self.reply(200, self.about_studio(Sculptor))
+        if path == "/api/3d":  # what the 3D tab can offer, and what was made
+            m = next((x for x in app.engines if isinstance(x, Sculptor) and x.set_up), None)
+            return self.reply(200, {"maker": {"engine": m.name, "state": m.state} if m else None, "resolutions": solids.RESOLUTIONS, "triangles": solids.TRIANGLES, "textures": solids.SIZES, "formats": list(solids.FORMATS), "made": app.solids.list()[:200]})
+        if path.startswith("/v1/3d/models/"): return self.solid(path.rsplit("/", 1)[1])
         if path == "/api/audio":  # what the Audio tab can offer
             m = next((x for x in app.engines if isinstance(x, Musician) and x.set_up), None)
             return self.reply(200, {"music": {"engine": m.name, "state": m.state, "planner": m.plans(), "qualities": m.quality, "seconds": music.SECONDS, "bpm": music.BPM, "beats": music.BEATS, "keys": music.KEYS, "languages": music.LANGUAGES} if m else None,
@@ -1869,7 +1916,7 @@ class Handler(BaseHTTPRequestHandler):
             since = float(m[1]) if m and m[1].count(".") < 2 and m[1] != "." else 0
             rows = [{k: v for k, v in r.items() if k not in ("input", "output")} for r in reversed(list(app.records))]
             return self.reply(200, {"now": time.time(), "chats": app.chats.token if app.chats and self.may_switch() else None, "model": e.name, "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
-                                    "kv": "–" if isinstance(e, Maker) else "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "paints": isinstance(o, Painter), "makes": isinstance(o, Painter) and o.set_up, "enlarges": isinstance(o, Painter) and o.enlarges, "sings": isinstance(o, Musician), "composes": isinstance(o, Musician) and o.set_up, "qualities": o.quality if isinstance(o, Musician) else (), "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.folders.space.root) if app.folders.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
+                                    "kv": "–" if isinstance(e, Maker) else "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "paints": isinstance(o, Painter), "makes": isinstance(o, Painter) and o.set_up, "enlarges": isinstance(o, Painter) and o.enlarges, "sings": isinstance(o, Musician), "composes": isinstance(o, Musician) and o.set_up, "sculpts": isinstance(o, Sculptor), "models3d": isinstance(o, Sculptor) and o.set_up, "qualities": o.quality if isinstance(o, Musician) else (), "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.folders.space.root) if app.folders.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
         if path.startswith("/api/replies/"): return self.replay(path)
         if path.startswith("/api/requests/"):
             for r in list(app.records):
@@ -2102,6 +2149,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/audio-model": return self.set_studio(b, Musician)
         if path == "/api/audio-model/browse": return self.browse(b, Musician)
         if path == "/v1/audio/music": return self.sing(path, b)
+        if path == "/api/3d-model": return self.set_studio(b, Sculptor)
+        if path == "/api/3d-model/browse": return self.browse(b, Sculptor)
+        if path == "/v1/3d/models": return self.sculpt(path, b)
+        if path == "/v1/3d/views": return self.cut_views(b)
+        if m := re.fullmatch(r"/v1/3d/models/(3d-[0-9a-f]{24})/delete", path):
+            self.app.solids.delete(m[1])
+            return self.reply(200, {"deleted": m[1]})
         e = self.app.painter(b.get("model")) if path in ("/v1/images/generations", "/v1/images/upscale") else self.app.pick(b.get("model"))
         if path in ("/v1/chat/completions", "/chat/completions"): return self.complete(path, b, True)
         if path in ("/v1/completions", "/completions"): return self.complete(path, b, False)
@@ -2267,6 +2321,78 @@ class Handler(BaseHTTPRequestHandler):
             if rec["state"] not in ("completed", "failed"): rec["state"] = "cancelled"
             rec["ended"] = time.time()
 
+    def solid(self, number):
+        """A 3D model as a file: ?format=glb, stl, obj (a .zip) or one of its pictures. triangles and texture choose between finished ones; others have to be made first, with "again"."""
+        q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        kind = q.get("format", "glb")
+        if kind == "front" and (front := self.app.solids.front(number)): return self.reply(200, front, "image/jpeg")
+        if kind not in solids.FORMATS: raise ApiError(400, "format can be " + ", ".join(solids.FORMATS))
+        try: triangles, size, height = int(q.get("triangles", 0)), int(q.get("texture", 0)), float(q.get("height", 100))
+        except ValueError: raise ApiError(400, "triangles, texture and height must be numbers")
+        if not 1 <= height <= 10000: raise ApiError(400, "height must be 1 to 10,000 mm")
+        got = self.app.solids.get(number, triangles, size)
+        if not got: raise ApiError(404, "this 3D model is not here with these numbers" + (f'. It can be made again: POST /v1/3d/models with "again": "{number}"' if self.app.solids.about(number) else ""), "make_again" if self.app.solids.about(number) else "gone")
+        what, ending = solids.FORMATS[kind]
+        self.reply(200, solids.export(got[0], kind, height), what, (("Content-Disposition", f'inline; filename="{number}-{got[1]}{"" if ending in ("glb", "stl", "zip") else "-" + kind}.{ending}"'),))
+
+    def cut_views(self, b):
+        """What the engine would see of a picture: the sides, and what each seems to show."""
+        views = b.get("views") or "auto"
+        if str(views) not in ("auto", "1", "4"): raise ApiError(400, "views can be auto, 1 or 4")
+        try: p, sides = solids.cut(solids.picture(b.get("image")), 0 if views == "auto" else int(views))
+        except solids.BadRequest as x: raise ApiError(400, str(x))
+        self.reply(200, {"sides": sides, "pictures": ["data:image/jpeg;base64," + base64.b64encode(solids.jpeg(solids.np.asarray(x.resize((256, 256))), 85)).decode() for x in p]})
+
+    def sculpt(self, path, b):
+        """A 3D model from a picture, or one made before with other numbers of triangles ("again"). Replies with the .glb file, or for "response_format": "json" and with "stream": true says where it is."""
+        app, stream, kind = self.app, bool(b.get("stream")), b.get("response_format") or "glb"
+        e = app.sculptor(b.get("model"))
+        if kind not in ("glb", "json"): raise ApiError(400, "response_format can be glb or json")
+        try: r = solids.request(b)
+        except solids.BadRequest as x: raise ApiError(400, str(x))
+        about, done = None, None
+        if r["again"]:
+            about, r["short"] = app.solids.about(r["again"]), app.solids.short(r["again"])
+            if not about or not r["short"]: raise ApiError(404, "this 3D model is no longer here", "gone")
+            r["resolution"] = about["resolution"]
+            if app.solids.get(r["again"], r["triangles"], r["size"]): done = {}
+        rid = r["again"] or "3d-" + uuid.uuid4().hex[:24]
+        where = lambda: {"id": rid, "url": f"/v1/3d/models/{rid}?triangles={r['triangles']}&texture={r['size']}", "triangles": r["triangles"], "texture": r["size"]} | {k: about[k] for k in ("resolution", "sides", "seed", "title") if k in about}
+        if done is None:
+            note = {k: v for k, v in b.items() if k != "image"}
+            rec = {"id": rid + "-" + uuid.uuid4().hex[:6], "t": time.time(), "path": path, "state": "queued", "model": e.name, "stream": stream, "tools": 0, "input": json.dumps(note, ensure_ascii=False, indent=1)[:400000], "output": ""}
+            app.records.append(rec)
+            run = app.generate(e, lambda: (r, {"max": 1}, None), self.gone, rec)
+            try:
+                for m in run:
+                    if stream and not self.streaming: self.begin_stream()
+                    if m["ev"] == "beat" and stream: self.chunk(": working\n\n")
+                    elif m["ev"] == "step" and stream: self.event({"type": "3d.progress", "stage": m["stage"], "at": m["at"], "of": m["of"]})
+                    elif m["ev"] == "solid":
+                        s, t = solids.read(m, m.pop("data")), time.time()
+                        done = {"made": m["triangles"], "corners": m["corners"], "timings": {"make_s": m["make_s"], "mesh_s": m["mesh_s"]}, "vram_gib": m["vram_gib"]}
+                        if not about: about = {"id": rid, "t": t, "title": str(b.get("title") or "")[:200], "resolution": m["resolution"], "voxels": m["voxels"], "sides": [next(k for k, v in solids.SIDES.items() if v == c) for c in m["sides"]], "seed": r["seed"]}
+                        try: app.solids.put(rid, None if r["again"] else about, s["short"] or None, solids.glb(s), r["triangles"], r["size"], None if r["again"] else solids.jpeg(solids.np.asarray(r["pictures"][r["sides"].index("front")].resize((256, 256))), 88))
+                        except OSError as x: raise ApiError(507, f"the 3D model could not be saved: {x.strerror or x}")
+                        rec["output"] = json.dumps(about | done, ensure_ascii=False, indent=1)
+                if done is None:
+                    rec["state"], self.close_connection = "cancelled", True
+                    return
+                rec["state"] = "completed"
+            except ApiError as x:
+                rec.update(state="failed", error=x.message)
+                raise
+            finally:
+                run.close()
+                if rec["state"] not in ("completed", "failed"): rec["state"] = "cancelled"
+                rec["ended"] = time.time()
+        if stream:
+            if not self.streaming: self.begin_stream()
+            self.event({"type": "3d.completed"} | where() | done)
+            self.finish_stream()
+        elif kind == "json": self.reply(200, {"created": int(time.time()), "data": [where() | done]})
+        else: self.reply(200, app.solids.get(rid, r["triangles"], r["size"])[0], "model/gltf-binary", (("X-3D-Model", json.dumps(where() | done)),))
+
     def complete(self, path, b, chat):
         app, stream = self.app, bool(b.get("stream"))
         e, stops = app.pick(b.get("model")), app.stops(b)
@@ -2417,18 +2543,18 @@ def read_models(a):
         rows = listed["models"]
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
-    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device"}
+    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "solid_shape": "solid_shape", "solid_colour": "solid_colour"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
         m = argparse.Namespace(**vars(a))
-        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "loras", "fast_lora", "fast4_lora", "mask_lora", "upscaler", "upscaler_vae", "music_full", "music_encoder", "music_vae", "music_planner") else v)
+        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "loras", "fast_lora", "fast4_lora", "mask_lora", "upscaler", "upscaler_vae", "music_full", "music_encoder", "music_vae", "music_planner", "solid_model", "solid_eyes", "solid_shape", "solid_colour") else v)
         if "llama_server" in r:
             m.guest, m.vram_gib = m.guest or "llama-server.exe", m.vram_gib or 3  # beside another model only if there is room for it
             m.kv, m.mtp = "llama.cpp", None
-        m.paints, m.sings = "image_encoder" in r or "upscaler" in r, "music_encoder" in r
-        if (m.paints or m.sings) and m.name:  # its files can also be set on the page, so it stays without them
-            for k, _, _ in (image_files if m.paints else music_files).PARTS:
+        m.paints, m.sings, m.sculpts = "image_encoder" in r or "upscaler" in r, "music_encoder" in r, "solid_eyes" in r
+        if (m.paints or m.sings or m.sculpts) and m.name:  # its files can also be set on the page, so it stays without them
+            for k, _, _ in (image_files if m.paints else music_files if m.sings else solid_files).PARTS:
                 if (f := getattr(m, k)) and not pathlib.Path(f).exists():
                     if "%" not in f: print(f"{m.name}: cannot find {f}", file=sys.stderr, flush=True)  # else its line in local-paths.bat is not set
                     setattr(m, k, None)
@@ -2439,7 +2565,7 @@ def read_models(a):
         if lost: print(f"left out {m.name}: cannot find {lost[0]}", file=sys.stderr, flush=True)
         elif any(m.name == o.name for o in out): sys.exit(f"{a.models}: two models are called {m.name}")
         else: out.append(m)
-    if all(m.paints or m.sings for m in out): sys.exit(f"none of the models in {a.models} was found")
+    if all(m.paints or m.sings or m.sculpts for m in out): sys.exit(f"none of the models in {a.models} was found")
     return out
 
 
@@ -2483,6 +2609,10 @@ def main():
     o("--music-vae", metavar="PATH", help="with --music-encoder: the folder of its sound decoder")
     o("--music-planner", metavar="PATH", help="with --music-encoder: the folder of its song planner with 1.7B, which chooses tempo and key and sketches the song")
     o("--music-device", choices=("arc", "xe", "cpu"), help="what makes the songs: the graphics card (default), the Iris Xe graphics unit or the processor")
+    o("--solid-model", metavar="FILE", help="Pixal3D multi-view in int8 (.safetensors), which makes 3D models from pictures. Alone, without a model, the server only does that")
+    o("--solid-eyes", metavar="FILE", help="with --solid-model: DINOv3 ViT-L with NAF (.safetensors), which reads the pictures")
+    o("--solid-shape", metavar="FILE", help="with --solid-model: TRELLIS.2's shape decoder (.safetensors)")
+    o("--solid-colour", metavar="FILE", help="with --solid-model: TRELLIS.2's texture decoder (.safetensors)")
     o("--omni", help="GGUF of LFM3-Omni: describes images for models without a vision encoder, hears, speaks and watches videos")
     o("--omni-mmproj", help="its mmproj file")
     o("--in-llama", dest="guest", metavar="LLAMA_SERVER", help="run the model in this llama-server program of llama.cpp instead of balrog4arc's engine, for a model that has no module here")
@@ -2525,9 +2655,11 @@ def main():
     relay_key = os.environ.pop("BALROG_RELAY_KEY", "").strip()  # not handed on to the engines
     try: target = link.check(a.relay, relay_key, a.relay_ca) if a.relay else None
     except link.LinkError as x: sys.exit(str(x))
-    if bool(a.model) == bool(a.models) and not (a.upscaler and not a.model and not a.models): sys.exit("give one model file, or --models with a list")
+    if bool(a.model) == bool(a.models) and not ((a.upscaler or a.solid_model) and not a.model and not a.models): sys.exit("give one model file, or --models with a list")
     if a.keep_gib is None: a.keep_gib = 8
-    a.paints, a.sings = bool(a.image_encoder or a.upscaler), bool(a.music_encoder)
+    a.paints, a.sings, a.solid_device = bool(a.image_encoder or a.upscaler), bool(a.music_encoder), None
+    a.sculpts = bool(a.solid_model and not a.model and not a.models and not a.paints)
+    if a.sculpts: a.name = a.name or "pixal3d"
     if a.paints and a.sings: sys.exit("one model cannot make both pictures and songs: use --models")
     listed = read_models(a) if a.models else [a]
     for m in listed:
@@ -2538,14 +2670,14 @@ def main():
             if (f := getattr(m, k)) and not pathlib.Path(f).is_file():
                 print(f"{m.name}: cannot find {f}", file=sys.stderr, flush=True)
                 setattr(m, k, None)
-    for sings, files, name in ((False, image_files, "moss-image"), (True, music_files, "ace-step")):  # an image and a music model without files, to be set up on the page
-        if any(m.sings if sings else m.paints for m in listed): continue
+    for kind, name in (("paints", "moss-image"), ("sings", "ace-step"), ("sculpts", "pixal3d")):  # an image, a music and a 3D model without files, to be set up on the page
+        if any(getattr(m, kind) for m in listed): continue
         m = argparse.Namespace(**vars(a))
-        vars(m).update({k: None for f in (image_files, music_files) for k, _, _ in f.PARTS} | {"image_device": None, "music_device": None, "name": name, "paints": not sings, "sings": sings, "mtp": None, "mmproj": None, "guest": None, "loop": None, "tokenizer": None, "igpu": False, "takes": None})
+        vars(m).update({k: None for f in (image_files, music_files, solid_files) for k, _, _ in f.PARTS} | {k: getattr(a, k) for k, _, _ in solid_files.PARTS if kind == "sculpts"} | {"image_device": None, "music_device": None, "name": name, "paints": kind == "paints", "sings": kind == "sings", "sculpts": kind == "sculpts", "mtp": None, "mmproj": None, "guest": None, "loop": None, "tokenizer": None, "igpu": False, "takes": None})
         if not any(o.name == m.name for o in listed): listed.append(m)
     if a.tune is not None:  # not a server this time: one model finds its best settings and ends
-        found = [m for m in listed if not (m.paints or m.sings) and not a.tune or m.name == a.tune]
-        if not found or found[0].guest or found[0].paints or found[0].sings: sys.exit(f"--tune: no such model here: {a.tune}")
+        found = [m for m in listed if not (m.paints or m.sings or m.sculpts) and not a.tune or m.name == a.tune]
+        if not found or found[0].guest or found[0].paints or found[0].sings or found[0].sculpts: sys.exit(f"--tune: no such model here: {a.tune}")
         shared["store"] = options.Store(pathlib.Path(a.keep_dir) / "model-options.json")
         e = Engine(found[0])
         c = e.command()

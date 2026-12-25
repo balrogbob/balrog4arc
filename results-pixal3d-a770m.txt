@@ -1,0 +1,42 @@
+Pixal3D on the Arc A770M (16 GB), 2026-12-25
+Model: pixal3d_multiview_int8_convrot, eyes: dino_v3_L_naf_fp32, decoders: trellis_2_shape_vae_bf16 and trellis_2_texture_vae_bf16. The parts take turns:
+at most 1.8 to 2.4 GiB of video memory. The mesh is made by the processor (i7-12700H).
+
+FROM A PICTURE TO A MODEL, detail 1024, through the server
+                                  surface cells   voxels      model     mesh      together
+  Fox, 4 views                     6,896          2,448,583    58.5 s   18.4 s     77.9 s with loading, 100,000 triangles
+  Wizard, 4 views                  6,492          2,296,679    61.6 s   27.1 s     89.4 s, while programs were being compiled, 100,000 triangles
+  Truck, 4 views                                             112.8 s   33.9 s    166.0 s, 30,000 triangles
+  Chest, 1 view                   18,135          5,680,354   159.5 s   33.0 s    193.1 s
+  Chest, 4 views                  19,409          5,758,183   185.2 s   24.9 s    210.6 s, with rests at 80 C
+  The time goes by the surface, not the size of the picture: a chest fills its box and has nearly three times the cells of a standing figure.
+  A new number of triangles from a kept model: 10 to 25 s for the mesh, and about 10 to 15 s more where the fine surface is no longer in memory.
+  The kept form of a model takes 0.9 to 2.6 MB, a .glb with 100,000 triangles and 2048 px maps about 8 MB.
+  No driver resets.
+
+FEWER TRIANGLES (test_mesh; the processor alone)
+               fine skin      100,000    5,000                1,000
+  Fox          3,514,508      100,000    5,000                1,000
+  Robot        5,022,028      100,000    5,000                1,000
+  Chest        9,658,056      100,000    4,999                999
+  At 5,000 with the relief map all three look nearly like the 100,000. At 1,000 the outline turns edgy and some dark patches appear on small parts.
+  Found and fixed here: on flat walls many merges cost exactly the same, and two corners could wait for each other for good; the chest stopped at 22,315.
+    "test_mesh check" has flat boxes for this: before 477,188 triangles left of 480,000, now 100 of 100.
+  Found and fixed here: small gaps in the model's surface let the outside in, seen as pits in fur. Gaps up to 9 voxels are now always closed.
+
+AGAINST A 32-BIT REFERENCE ON THE CPU (tests/pixal_reference.py, test_pixal)
+  Eyes: cosine 0.999996 for one picture's rows (rms error 0.29 %), 0.999999 or better at the 3D points.
+  Transformers, after all 30 blocks: rough form 0.999752, shape at 512 0.998470, shape at 1024 0.999218, colors 0.999531. After one block 0.999993 or better:
+    the rest is the 8-bit rounding of the inputs, block after block.
+
+SHEETS FROM MOSS-IMAGE
+  11 sheets of 6 things (fox, wizard, truck, chest, two robots): right views in the right order in all of the last 8, with the prompt the chat model is given.
+  All four sides were told apart by the engine itself in each of them.
+
+LIMITS
+  Some smooth, round parts show faint flat patches in the relief map. They come from the model, which learned from game models made of flat polygons.
+  Cloth with frayed ends comes out with small holes. Colors are a little darker than in the picture, because the model takes the light out.
+  From one picture the back and the sides are made up.
+
+WHAT SHARES ITS KERNELS (checked again after the changes for 3D)
+  MOSS-Image: cosine 0.998712, rms error 5.08 %, decoder rms 0.29 of 255. SeedVR2: cosine 0.998558, rms error 5.37 %. Both as before.

@@ -6,12 +6,12 @@
 <title>balrog4arc</title>
 <link rel="icon" href="/web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/web/tokens.css">
-<link rel="stylesheet" href="/web/app.css"><link rel="stylesheet" href="/web/audio.css">
+<link rel="stylesheet" href="/web/app.css"><link rel="stylesheet" href="/web/audio.css"><link rel="stylesheet" href="/web/solids.css">
 <link rel="stylesheet" href="/web/gallery.css">
 <script src="/web/markdown.js" defer></script>
 <script src="/web/gallery.js" defer></script>
 <script src="/web/catalog.js" defer></script><script src="/web/edit.js" defer></script>
-<script src="/web/audio.js" defer></script><script src="/web/chats.js" defer></script>
+<script src="/web/viewer.js" defer></script><script src="/web/solids.js" defer></script><script src="/web/audio.js" defer></script><script src="/web/chats.js" defer></script>
 <script src="/web/app.js" defer></script>
 </head>
 <body>
@@ -21,10 +21,12 @@
     <button role="tab" id="tab-chat" aria-controls="chat" aria-selected="true">Chat</button>
     <button role="tab" id="tab-images" aria-controls="images" aria-selected="false" hidden>Pictures</button>
     <button role="tab" id="tab-audio" aria-controls="audio" aria-selected="false" hidden>Audio</button>
+    <button role="tab" id="tab-solids" aria-controls="solids" aria-selected="false" hidden>3D</button>
     <button role="tab" id="tab-monitor" aria-controls="monitor" aria-selected="false">Monitor</button>
     <button role="tab" id="tab-options" aria-controls="options" aria-selected="false">Model</button>
     <button role="tab" id="tab-studio" aria-controls="studio" aria-selected="false" hidden>Image model</button>
     <button role="tab" id="tab-sound" aria-controls="sound" aria-selected="false" hidden>Audio model</button>
+    <button role="tab" id="tab-sculptor" aria-controls="sculptor" aria-selected="false" hidden>3D model</button>
   </nav>
   <span class="grow"></span>
   <select class="btn" id="model" aria-label="Model" hidden></select>
@@ -55,6 +57,7 @@
         <label class="check" id="ws-box" hidden><input type="checkbox" id="ws"> <span id="ws-name">Work in folder</span></label>
         <label class="check" id="draw-box" title="The model may make pictures with the image model and show them in its replies. It uses the model, VAE, speed and LoRAs chosen on the Pictures tab." hidden><input type="checkbox" id="draw"> Make pictures</label>
         <label class="check" id="sing-box" title="The model may make songs with the music model and put them in its replies, each with a player. It uses the song planner if that is ticked on the Audio tab." hidden><input type="checkbox" id="sing"> Make songs</label>
+        <label class="check" id="sculpt-box" title="The model may turn pictures into 3D models and show them in its replies, each in a view that can be turned." hidden><input type="checkbox" id="sculpt"> Make 3D models</label>
         <span class="grow"></span>
         <span class="muted small" id="meter"></span>
         <button class="btn primary" id="send" type="submit">Send</button>
@@ -273,6 +276,64 @@
         <button class="btn" id="u-unload" type="button" disabled>Unload</button>
       </div>
       <p class="muted small" id="u-note" role="status"></p>
+    </div>
+  </form>
+</main>
+
+<main id="solids" role="tabpanel" aria-labelledby="tab-solids" hidden>
+  <div class="page paint">
+    <div class="card ask-picture">
+      <p class="muted" id="d-empty" hidden></p>
+      <form class="ask-picture" id="d-form">
+        <div class="solid-drop" id="d-drop">
+          <p class="small">A sheet with four views of one object: front, side, back, other side, in a row or two by two, on a plain background. One picture of the front works too.</p>
+          <div class="row"><button class="btn" id="d-choose" type="button">Choose a picture</button><input type="file" id="d-file" accept="image/*" hidden>
+            <select class="btn" id="d-ways" aria-label="How many views it has"><option value="auto">Find the views</option><option value="4">Four views</option><option value="1">One view</option></select></div>
+          <div class="solid-sides" id="d-views"></div>
+          <p class="muted small" id="d-hint" hidden></p>
+        </div>
+        <label>Name<input id="d-name" type="text" maxlength="80" placeholder="Optional"></label>
+        <div class="fields">
+          <label>Triangles<select class="btn" id="d-count"></select></label>
+          <label>Maps<select class="btn" id="d-size"><option value="512">512 px</option><option value="1024">1024 px</option><option value="2048" selected>2048 px</option><option value="4096">4096 px</option></select></label>
+        </div>
+        <p class="muted small">Triangles and maps can be changed afterwards. With few triangles, the relief map keeps the fine detail visible.</p>
+        <details><summary>More settings</summary>
+          <label>Detail<select class="btn" id="d-detail"><option value="512">512, quick</option><option value="1024" selected>1024, usual</option><option value="1280">1280, slower</option><option value="1536">1536, slowest</option></select></label>
+          <label>Seed<input id="d-seed" type="number" min="0" max="4294967295" step="1" placeholder="Random"></label>
+        </details>
+        <div class="row"><button class="btn primary" id="d-go" type="submit" disabled>Make 3D model</button><span class="muted small" id="d-note" role="status"></span></div>
+        <div class="bar" id="d-bar" hidden><i></i></div>
+      </form>
+      <p class="error-text" id="d-error" role="alert" hidden></p>
+    </div>
+    <section class="gallery" aria-label="3D models" tabindex="0">
+      <div id="d-view" class="solid"></div>
+      <p class="muted small" id="d-none">Your 3D models appear here. They are kept on the server's computer.</p>
+      <div class="solid-cards" id="d-made"></div>
+    </section>
+  </div>
+</main>
+
+<main id="sculptor" role="tabpanel" aria-labelledby="tab-sculptor" hidden>
+  <form class="page narrow" id="v-form" novalidate>
+    <div><h1>3D model</h1><p class="muted" id="v-sub"></p></div>
+    <p class="error-text" id="v-error" role="alert" hidden></p>
+    <section class="card">
+      <div class="option"><label for="v-family">Kind of model</label><select class="btn" id="v-family"></select></div>
+      <div class="option"><label for="v-device">Runs on</label><select class="btn" id="v-device"></select><p class="muted small" id="v-device-note"></p></div>
+    </section>
+    <section class="card"><h2 id="v-title">Files</h2>
+      <p class="muted small" id="v-where"></p>
+      <div id="v-parts"></div>
+    </section>
+    <div class="actions">
+      <div class="row">
+        <button class="btn primary" id="v-save" type="submit" disabled>Save</button>
+        <button class="btn" id="v-load" type="button" disabled>Load</button>
+        <button class="btn" id="v-unload" type="button" disabled>Unload</button>
+      </div>
+      <p class="muted small" id="v-note" role="status"></p>
     </div>
   </form>
 </main>

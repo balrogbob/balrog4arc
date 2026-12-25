@@ -1,0 +1,28 @@
+/* The 3D tab and 3D models in the chat. The form looks like the one for pictures. */
+#solids { flex: 1; min-height: 0; overflow: auto; }
+#sculptor { flex: 1; overflow: auto; }
+#solids p { margin: 0; }
+#solids .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: var(--st-s-2); align-items: end; }
+#solids .fields > * { min-width: 0; }
+#solids .fields input, #solids .fields select { width: 100%; min-width: 0; }
+.solid-drop { display: flex; flex-direction: column; gap: var(--st-s-3); padding: var(--st-s-4); border: 1px dashed var(--st-line); border-radius: var(--st-r-md); }
+.solid-drop.over { border-color: var(--st-accent); background: var(--st-accent-tint); }
+.solid-sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--st-s-2); }
+.solid-sides:empty { display: none; }
+.solid-sides > p { grid-column: 1 / -1; }
+.solid-side { margin: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.solid-side img { width: 100%; aspect-ratio: 1; object-fit: contain; border-radius: var(--st-r-sm); background: #000; }
+.solid-side select { width: 100%; min-width: 0; }
+.solid { display: flex; flex-direction: column; gap: var(--st-s-3); min-width: 0; }
+.solid canvas { width: 100%; height: min(64vh, 720px); border: 1px solid var(--st-line); border-radius: var(--st-r-md); background: radial-gradient(circle at 50% 40%, #e9edf3, #aeb7c4); touch-action: none; cursor: grab; }
+.solid canvas:active { cursor: grabbing; }
+.solid .row select { max-width: 100%; }
+#solids label.check { flex-direction: row; align-items: center; gap: 8px; font-size: var(--st-fs-md); }
+#solids label.check input { width: 18px; height: 18px; }
+.solid-chat .solid canvas { height: min(56vh, 420px); }
+.solid-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: var(--st-s-2); }
+.solid-card { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; padding: 8px; font: inherit; font-size: var(--st-fs-sm); color: inherit; text-align: left; background: var(--st-surface); border: 1px solid var(--st-line); border-radius: var(--st-r-sm); cursor: pointer; }
+.solid-card[aria-pressed="true"] { border-color: var(--st-accent); }
+.solid-card span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.solid-card img { width: 100%; aspect-ratio: 1; object-fit: contain; border-radius: 6px; background: #000; }
+@media (min-width: 960px) { #solids { overflow: hidden; } }

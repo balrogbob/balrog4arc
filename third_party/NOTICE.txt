@@ -137,6 +137,26 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       The forward pass, the windows and the positions (engine_seedvr.hpp, vae_seedvr.hpp, tests/seedvr_reference.py) follow its model code. The code is our own.
       Tiles, their blending and the color correction (upscale_seedvr.hpp) are our own. The files we test with are Comfy-Org's int8 and fp16 versions of the
       weights; the models keep their own licences. ComfyUI's code (GPL-3.0) was not read or copied for this.
+  Pixal3D, MIT    https://github.com/TencentARC/Pixal3D
+      Copyright (c) 2026 Tencent. By Dong-Yang Li, Wang Zhao, Yuxin Chen, Wenbo Hu, Meng-Hao Guo, Fang-Lue Zhang, Ying Shan and Shi-Min Hu.
+      Its NOTICE asks for responsible use: no sexual content without consent or with minors, no harassment, impersonation or breach of privacy.
+      Parts of it come from Direct3D-S2, Copyright (c) DreamTech, MIT.
+      The forward pass, the views' cameras and how a 3D point looks at the pictures (engine_pixal.hpp, eyes_pixal.hpp, pipeline_pixal.hpp,
+      tests/pixal_reference.py) follow its model code. The code is our own.
+  TRELLIS.2, MIT    https://github.com/microsoft/TRELLIS.2
+      Copyright (c) Microsoft Corporation.
+      Pixal3D is built on it: the sparse latents, the decoders for shape and colour and the meaning of their numbers (decode_pixal.hpp) follow its model code.
+      The code is our own, and so are the closed skin, the reduction and the maps (mesh_pixal.hpp).
+      License: LICENSE-pixal3d-trellis2.txt.
+  NAF, Apache-2.0    https://github.com/valeoai/NAF
+      How the picture's features are sharpened (eyes_pixal.hpp) follows its model code. The code is our own.
+  DINOv3, by Meta    https://github.com/facebookresearch/dinov3
+      What Pixal3D sees with. The forward pass (eyes_pixal.hpp) follows modeling_dinov3_vit.py in Hugging Face transformers, Apache-2.0. The code is our own.
+      The weights have Meta's own DINOv3 License. Read it before you use or pass on the file. They are not part of this repository.
+  The files we test with are made for ComfyUI: Pixal3D in int8, DINOv3 with NAF, and TRELLIS.2's two decoders. ComfyUI (GPL-3.0) was only run, to compare
+      results. None of its code was read or copied for this.
+  Garland and Heckbert, "Surface Simplification Using Quadric Error Metrics", 1997
+      The method behind the choice of triangles (mesh_pixal.hpp). Written from the paper.
   ER-SDE, arXiv 2309.06169
       The er_sde sampler (sample_moss.hpp), written from the paper's formulas.
   PyTorch, BSD-3-Clause

@@ -69,6 +69,11 @@ set "ACE_PLANNER=C:\models\ACE-Step-1.5\acestep-5Hz-lm-1.7B"
 rem SeedVR2-7B makes pictures larger and adds the detail, up to about 4096 x 4096. The model is the "int8_convrot" file made for ComfyUI.
 set "SEEDVR2=C:\models\seedvr2_7b_int8_convrot.safetensors"
 set "SEEDVR2_VAE=C:\models\seedvr2_ema_vae_fp16.safetensors"
+rem Pixal3D makes 3D models from pictures. The files are the ones made for ComfyUI: the multi-view model in int8, DINOv3 ViT-L with NAF, and TRELLIS.2's two decoders. They can be set on the page, too: tab 3D model.
+set "PIXAL3D=C:\models\pixal3d_multiview_int8_convrot.safetensors"
+set "PIXAL3D_EYES=C:\models\dino_v3_L_naf_fp32.safetensors"
+set "PIXAL3D_SHAPE=C:\models\trellis_2_shape_vae_bf16.safetensors"
+set "PIXAL3D_COLOUR=C:\models\trellis_2_texture_vae_bf16.safetensors"
 rem Runs on the graphics unit inside the processor (Iris Xe):
 set "VIBETHINKER=C:\models\VibeThinker-3B\VibeThinker-3B.i1-Q5_K_M.gguf"
 rem Cloudflare's program, for --tunnel, if it is not on the PATH:
