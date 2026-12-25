@@ -113,7 +113,7 @@ You cannot hear the result. The user sees it with a player right away, with the 
     const a = k.args || {}, redraw = () => { if (c === chat) fill(m, true); }, end = (state, text, song) => { delete k.note; k.state = state; k.output = text; c.msgs.push({ role: "tool", id: k.id, content: text, ...(song ? { song } : {}) }); if (c === chat) fill(m); if (chats.includes(c)) save(); };
     const title = String(a.title || "Song").trim().slice(0, 120), prompt = String(a.description || "").trim(); let lyrics = String(a.lyrics || "").trim(); if (/^[[(]?(instrumental|none|no lyrics)[\])]?\.?$/i.test(lyrics)) lyrics = "";
     if (!prompt) return end("failed", "Error: the description is missing. Describe the music.");
-    if (c.msgs.slice(c.msgs.findLastIndex(x => x.role === "user") + 1).filter(x => x.song).length >= 4) return end("failed", "Error: four songs were made for this message already. Ask the user how to go on.");
+    if (c.msgs.slice(c.msgs.findLastIndex(x => x.role === "user") + 1).filter(x => x.song).length >= 20) return end("failed", "Error: 20 songs were made for this message already, the most possible. Stop now and ask the user how to go on: with their next message you can make more.");
     const begun = performance.now(); let doing = "waiting for its turn", moving = false, timer = 0;
     try {
       can = await api("/api/audio"); if (!can.music) throw new Error("The music model is not available.");

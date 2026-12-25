@@ -86,7 +86,7 @@ public:
     }
 private:
     static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-    Room& room(int tokens) { tokens = std::max(tokens, 1024); if (!room_ || room_->most < pad(tokens)) { room_.reset(); room_ = std::make_unique<Room>(q_, tokens); } return *room_; }
+    Room& room(int tokens) { tokens = std::max(tokens, 1024); if (!room_ || room_->most < pad(tokens)) { if (planner_) planner_->rest(); room_.reset(); room_ = std::make_unique<Room>(q_, tokens); } return *room_; }
     // The rows of silence, [15000][64]: the one block of numbers in a PyTorch file, which is an uncompressed ZIP.
     static std::vector<float> read_silence(const std::string& path) {
         std::ifstream f(std::filesystem::path(reinterpret_cast<const char8_t*>(path.c_str())), std::ios::binary); if (!f) throw std::runtime_error("cannot read " + path); const std::string s(std::istreambuf_iterator<char>(f), {}); constexpr size_t N = 15000 * 64; const size_t name = s.find("/data/0"); if (name == std::string::npos || name < 30) throw std::runtime_error(path + " is not ACE-Step's silence");

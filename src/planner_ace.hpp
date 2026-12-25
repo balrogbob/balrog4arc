@@ -18,7 +18,8 @@ public:
     size_t vram() const { return mem_.used + (past_ ? past_->used : 0); }
     // Both songs start again with these prompts; up to `more` tokens will follow.
     void begin(Room& R, const std::vector<int> prompt[2], int more) {
-        if (const int room = pad(int(std::max(prompt[0].size(), prompt[1].size())) + more); room > room_) { room_ = 0; for (int s = 0; s < 2; s++) { k_[s].clear(); v_[s].clear(); } past_.reset(); past_ = std::make_unique<Memory>(q_); turn_ = R.way.put<float>(*past_, rope(room)); for (int s = 0; s < 2; s++) for (int i = 0; i < LAYERS; i++) { k_[s].push_back(past_->dev<half>(size_t(room) * VW)); v_[s].push_back(past_->dev<bf16>(size_t(room) * VW)); } room_ = room; }
+        if (const int room = pad(int(std::max(prompt[0].size(), prompt[1].size())) + more); room > room_) { q_.wait_and_throw(); room_ = 0;  // the last steps may still be at work in the memory that is given back here
+            for (int s = 0; s < 2; s++) { k_[s].clear(); v_[s].clear(); } past_.reset(); past_ = std::make_unique<Memory>(q_); turn_ = R.way.put<float>(*past_, rope(room)); for (int s = 0; s < 2; s++) for (int i = 0; i < LAYERS; i++) { k_[s].push_back(past_->dev<half>(size_t(room) * VW)); v_[s].push_back(past_->dev<bf16>(size_t(room) * VW)); } room_ = room; }
         for (int s = 0; s < 2; s++) { const int n = int(prompt[s].size()), T = pad(n); if (n < 1 || T > room_ || T > R.most) throw std::runtime_error("the lyrics are too long for the planner"); std::vector<float> x(size_t(T) * WIDE, 0.0f); for (int i = 0; i < n; i++) word(prompt[s][i], &x[size_t(i) * WIDE]); R.way.up(x.data(), R.x, x.size() * 4);
             stack_->run(R, n, turn_, See::Past, See::Past, [&](int i) { return Stack<WIDE, DEEP>::Kept{k_[s][i], v_[s][i], room_}; }); carry(q_, R.x + size_t(n - 1) * WIDE, x_ + size_t(s) * WIDE, WIDE * 4).wait_and_throw(); n_[s] = n; }
     }
@@ -49,6 +50,7 @@ public:
     std::vector<float> past(int layer, int t) { std::vector<sycl::half> k(size_t(room_) * VW); std::vector<bf16> v(k.size()); q_.memcpy(k.data(), k_[0][layer], k.size() * 2); q_.memcpy(v.data(), v_[0][layer], v.size() * 2).wait_and_throw(); std::vector<float> o; const size_t plane = size_t(room_) * HD;
         for (int h = 0; h < VH; h++) for (int d = 0; d < HD; d++) o.push_back(k[h * plane + size_t(t / 8) * 8 * HD + d / 16 * 128 + d % 16 / 2 * 16 + t % 8 * 2 + d % 2]); for (int h = 0; h < VH; h++) for (int c = 0; c < HD; c++) o.push_back(float(v[h * plane + size_t(t / 16) * 16 * HD + c / 8 * 128 + t % 16 / 2 * 16 + c % 8 * 2 + t % 2])); return o; }
     int length(int song) const { return n_[song]; }
+    void rest() { q_.wait_and_throw(); }  // until every step is done
 private:
     template <int K, bool NORM, class In> void feed2(const In* x, const float* mul) { if (wide_) prepare<K, NORM, true, In>(q_, x, mul, z_, s_); else prepare<K, NORM, false, In>(q_, x, mul, z_, s_); }
     template <int K, Tail F> void multiply2(const Big& m, void* out, const float* gate = nullptr) { if (wide_) few<K, F, true>(q_, m.w, nullptr, m.N, z_, nullptr, out, gate); else few<K, F, false>(q_, m.w, m.s, m.N, z_, s_, out, gate); }
