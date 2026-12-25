@@ -99,7 +99,7 @@ def session(tokens):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); o = p.add_argument
     o("url", nargs="?", default="http://127.0.0.1:8484"); o("--model", default=""); o("--tokens", type=int, default=100000); o("--no-memory", action="store_true", help="ask without the server's memory"); o("--think", action="store_true")
-    o("--grow", type=int, default=0, metavar="N", help="send the session in N growing requests first, as an agent would, instead of all at once"); o("--show", action="store_true", help="print every answer")
+    o("--grow", type=int, default=0, metavar="N", help="send the session in N growing requests first, as an agent would, instead of all at once"); o("--pause", type=float, default=0, metavar="S", help="seconds between those requests, in which the server can write notes ahead"); o("--show", action="store_true", help="print every answer")
     a = p.parse_args(); url, talk, right = urlsplit(a.url), session(a.tokens), []; sys.stdout.reconfigure(encoding="utf8", errors="replace")
 
     def ask(messages, most):
@@ -109,10 +109,11 @@ def main():
         if r.status != 200: raise SystemExit(f"the server answered {r.status}: {d}")
         return d
 
-    begun, sent = time.time(), 0
+    begun, sent, waits = time.time(), 0, []
     for k in range(1, a.grow):
         at = next((i for i in range(len(talk) * k // a.grow, len(talk)) if talk[i]["role"] == "assistant" and i > 2), None)
-        if at: d = ask(talk[:at], 8); sent += d["usage"]["prompt_tokens"] - d["usage"]["prompt_tokens_details"]["cached_tokens"]
+        if at: t = time.time(); d = ask(talk[:at], 8); waits.append(time.time() - t); time.sleep(a.pause); sent += d["usage"]["prompt_tokens"] - d["usage"]["prompt_tokens_details"]["cached_tokens"]
+    if waits: print("seconds for each growing request:", " ".join(f"{w:.0f}" for w in waits), flush=True)
     for k, (question, good, bad) in enumerate(ASK):
         t = time.time(); d = ask(talk + [{"role": "user", "content": question}], 4000 if a.think else 400); m, u = d["choices"][0]["message"], d["usage"]; text = m.get("content") or ""; sent += u["prompt_tokens"] - u["prompt_tokens_details"]["cached_tokens"]
         ok = bool(re.search(good, text)) and not (bad and re.search(bad, text)); right.append(ok); calls = [c["function"]["name"] for c in m.get("tool_calls") or []]

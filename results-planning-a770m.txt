@@ -1,0 +1,15 @@
+Do models lose themselves in long planning? serve/test_planning.py on an Arc A770M 16 GB, 64 GB of RAM, 50 W CPU limit, 2026-12-24/25
+Three planning tasks for an agent with tools, up to 3 replies each, at most 8,000 tokens a reply, each model's own recommended sampling.
+
+  model                                runs    replies   tokens   tool calls   went in circles   reached 8,000 tokens
+  Muse-Glimmer 1.5 30B                 3 x 2   18        40,848   69           0                 0
+  Qwen4-35B-A3B (GSQ-RCO IQ3_XXS)      3 x 2   14        37,008   39           0                 2 (task 3, both runs)
+  DeepSeek V4 Flash (REAM144)          3 x 1    3        23,825    0           1 (task 3)        2 (tasks 1 and 2)
+
+Qwen4's two long replies were checked with a count and by their endings: hardly any repeated text (0.4% and 2.0% of all runs of 8 words), done with thinking and into the answer.
+DeepSeek's replies 1 and 2 were still thinking at the limit, without repeating themselves (2.0% and 2.2%). In task 3 its thinking stuck on
+"24=3100*24=3100*...". The guard against circles ended the thinking there, and the model went on to a whole answer. It called no tool in any task.
+So DeepSeek needs a higher limit than 8,000 tokens for such work, and the guard left on. Three replies are too few for a rate.
+DeepSeek took 1,907 s for the first reply, while its experts were still being loaded from a slow drive, then 843 and 424 s.
+
+python serve/test_planning.py [address] --model NAME --seeds 2 --save FILE

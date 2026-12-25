@@ -1,6 +1,8 @@
 // The engine as a background process for serve/server.py. Reads commands on stdin, writes one JSON object per line to stdout.
 //   gen ID MAX TEMP TOP_K TOP_P MIN_P PRESENCE FREQUENCY SEED COLD BYTES IMAGES\n<prompt><images>     stop ID\n     tok ID BYTES\n<text>     quit\n
 // Text goes out as hex, since a token can end in the middle of a UTF-8 character.
+// speak ID MAX TEMP SEED BYTES\n<prompt> answers with "sound" events: 16-bit samples, 24,000 a second, MAX steps of 80 ms at most. TEMP < 0: the model's own.
+// A recording among the images is KEY SAMPLES 0\n<32-bit floats, 16,000 a second>, and has <|audio|> in the prompt.
 // An image is KEY WIDTH HEIGHT\n<RGB bytes>. KEY identifies its content. The prompt has one <|image_pad|> (or what the model has in its place) for each.
 #pragma once
 #include "module_api.h"
@@ -28,10 +30,12 @@ namespace b4a {
 inline int (*hint_module)(B4aEngine*, const int*, int) = nullptr;  // a module's b4a_hint, if it has one
 inline void (*cancel_module)(bool (*)()) = nullptr;  // a module's b4a_cancel, if it has one
 inline void (*tell_ahead)(B4aEngine*, const int*, int) = nullptr;  // a module's b4a_ahead, if it has one
-struct ServeOptions { int draft = 1, batch = 1024, marks = 16; double park_gib = 8, keep_gib = 0, resume = 0; std::string keep_dir, key; const B4aVisionModule* eyes = nullptr; B4aVision* vision = nullptr; int image_tokens = 0; Learned learned; bool circles = false; /* circles: let a reply repeat itself without end */ };
+inline int (*state_module)(B4aEngine*, int, const float*, float*, char*, int) = nullptr;  // a module's b4a_state, if it has one
+struct ServeOptions { const B4aSoundModule* sounds = nullptr; int draft = 1, batch = 1024, marks = 16; double park_gib = 8, keep_gib = 0, resume = 0; std::string keep_dir, key; const B4aVisionModule* eyes = nullptr; B4aVision* vision = nullptr; int image_tokens = 0; Learned learned; bool circles = false; /* circles: let a reply repeat itself without end */ };
 
 class Server {
-    struct Picture { std::string key; int w = 0, h = 0; std::vector<uint8_t> rgb; };
+    struct Picture { std::string key; int w = 0, h = 0; std::vector<uint8_t> rgb; /* or, with h = 0, the w samples of a recording */ };
+    static constexpr int LONGEST = 16000 * 320;  // samples in one recording
     struct Job { std::vector<Picture> pictures; std::string kind; long long id = 0; int max = 0, top_k = 20; double temp = 0, top_p = 1, min_p = 0, presence = 0, frequency = 0; unsigned long long seed = 0; bool cold = false; std::string text; };
     // B4A_DRAFTS names a file with a number of drafts, read before every step: for comparing them without loading the model each time.
     int drafts() const { static const char* path = std::getenv("B4A_DRAFTS"); int n = o.draft; if (path) if (FILE* f = std::fopen(path, "r")) { if (std::fscanf(f, "%d", &n) != 1) n = o.draft; std::fclose(f); } return n; }
@@ -63,9 +67,11 @@ class Server {
             if (w[0] == "quit") break; if (w[0] == "stop" && w.size() == 2) { stopped = std::atoll(w[1].c_str()); continue; } if (w[0] == "pace" && w.size() == 2) { pause_ms = std::clamp(std::atoi(w[1].c_str()), 0, 5000); continue; }
             Job j; j.kind = w[0]; size_t bytes = 0;
             if (w[0] == "gen" && w.size() == 13) { j.id = std::atoll(w[1].c_str()); j.max = std::atoi(w[2].c_str()); j.temp = std::atof(w[3].c_str()); j.top_k = std::atoi(w[4].c_str()); j.top_p = std::atof(w[5].c_str()); j.min_p = std::atof(w[6].c_str()); j.presence = std::atof(w[7].c_str()); j.frequency = std::atof(w[8].c_str()); j.seed = std::strtoull(w[9].c_str(), nullptr, 10); j.cold = w[10] == "1"; bytes = std::strtoull(w[11].c_str(), nullptr, 10); j.pictures.resize(std::min(256ull, std::strtoull(w[12].c_str(), nullptr, 10))); }
+            else if (w[0] == "speak" && w.size() == 6) { j.id = std::atoll(w[1].c_str()); j.max = std::atoi(w[2].c_str()); j.temp = std::atof(w[3].c_str()); j.seed = std::strtoull(w[4].c_str(), nullptr, 10); bytes = std::strtoull(w[5].c_str(), nullptr, 10); }
             else if (w[0] == "tok" && w.size() == 3) { j.id = std::atoll(w[1].c_str()); bytes = std::strtoull(w[2].c_str(), nullptr, 10); } else { fprintf(stderr, "bad command\n"); break; }
             j.text.resize(bytes); if (bytes && fread(j.text.data(), 1, bytes, stdin) != bytes) break;
-            bool ok = true; for (auto& p : j.pictures) { std::string h; char k[80] = ""; ok = line(h) && sscanf(h.c_str(), "%79s %d %d", k, &p.w, &p.h) == 3 && o.vision && p.w >= cell && p.h >= cell && p.w % cell == 0 && p.h % cell == 0 && int64_t(p.w / cell) * (p.h / cell) <= o.image_tokens; if (!ok) break; p.key = k; p.rgb.resize(size_t(p.w) * p.h * 3); if (fread(p.rgb.data(), 1, p.rgb.size(), stdin) != p.rgb.size()) { ok = false; break; } }
+            bool ok = true; for (auto& p : j.pictures) { std::string h; char k[80] = ""; ok = line(h) && sscanf(h.c_str(), "%79s %d %d", k, &p.w, &p.h) == 3 && o.vision; if (ok && p.h == 0 && o.sounds && (o.sounds->can(o.vision) & 2) && p.w >= 1 && p.w <= LONGEST) { p.key = k; p.rgb.resize(size_t(p.w) * 4); if (fread(p.rgb.data(), 1, p.rgb.size(), stdin) == p.rgb.size()) continue; ok = false; break; }
+                ok = ok && p.w >= cell && p.h >= cell && p.w % cell == 0 && p.h % cell == 0 && int64_t(p.w / cell) * (p.h / cell) <= o.image_tokens; if (!ok) break; p.key = k; p.rgb.resize(size_t(p.w) * p.h * 3); if (fread(p.rgb.data(), 1, p.rgb.size(), stdin) != p.rgb.size()) { ok = false; break; } }
             if (!ok) { fprintf(stderr, "bad image\n"); break; }
             { std::lock_guard<std::mutex> g(mu); jobs.push_back(std::move(j)); } cv.notify_one();
         }
@@ -161,8 +167,19 @@ class Server {
     // The rows of an image, from the encoder or from the last time it was seen.
     std::shared_ptr<std::vector<float>> look(const Picture& p) {
         for (auto i = seen.begin(); i != seen.end(); ++i) if (i->first == p.key) { auto r = *i; seen.erase(i); seen.push_back(r); return r.second; }
-        int row, cell, extra; uint64_t vram; o.eyes->about(o.vision, &row, &cell, &extra, &vram); auto r = std::make_shared<std::vector<float>>(size_t(p.w / cell + extra) * (p.h / cell) * row); must(o.eyes->encode(o.vision, p.rgb.data(), p.w, p.h, r->data(), err, sizeof err));
+        int row, cell, extra; uint64_t vram; o.eyes->about(o.vision, &row, &cell, &extra, &vram); auto r = std::make_shared<std::vector<float>>(p.h ? size_t(p.w / cell + extra) * (p.h / cell) * row : size_t(o.sounds->hear_rows(o.vision, p.w)) * row); if (!p.h) must(o.sounds->hear(o.vision, reinterpret_cast<const float*>(p.rgb.data()), p.w, r->data(), err, sizeof err)); else must(o.eyes->encode(o.vision, p.rgb.data(), p.w, p.h, r->data(), err, sizeof err));
         seen.push_back({p.key, r}); size_t sum = 0; for (auto& s : seen) sum += s.second->size() * 4; while (seen.size() > 1 && sum > (512u << 20)) { sum -= seen.front().second->size() * 4; seen.pop_front(); } return r;
+    }
+
+    // Says the text of the prompt, which the model's template for speech has made. Every step gives 80 ms of sound and the row that the model reads next.
+    void speak(const Job& j) {
+        const std::vector<int> t = tok.encode(j.text); B4aStatus st{}; M->status(e, &st); const int P = int(t.size()); auto end = [&](const char* why, int made) { say("{\"ev\":\"end\",\"id\":%lld,\"reason\":\"%s\",\"prompt\":%d,\"cached\":0,\"context\":%d,\"made\":%d}", j.id, why, P, st.context, made); };
+        if (!o.sounds || !state_module || !(o.sounds->can(o.vision) & 4)) return end("mute", 0); if (!P) return end("empty", 0); if (P + 16 >= st.context) return end("too_long", 0);
+        rewind(t, true); say("{\"ev\":\"start\",\"id\":%lld,\"prompt\":%d,\"cached\":0}", j.id, P); const char* why = "stop"; int made = 0, at = 0; if (P > 1) { int next; must(M->eval(e, t.data(), at = P - 1, &next, nullptr, err, sizeof err)); }
+        int row, c, x; uint64_t v; o.eyes->about(o.vision, &row, &c, &x, &v); std::vector<float> state(row), back(row), pcm(4096); auto send = [&](int n) { if (!n) return; std::string s(size_t(n) * 2, 0); for (int i = 0; i < n; i++) { const int16_t y = int16_t(std::lround(std::clamp(pcm[i], -1.0f, 1.0f) * 32767)); std::memcpy(&s[size_t(i) * 2], &y, 2); } say("{\"ev\":\"sound\",\"id\":%lld,\"hex\":\"%s\"}", j.id, hex(s).c_str()); };
+        must(o.sounds->start(o.vision, j.temp, unsigned(j.seed), err, sizeof err)); must(state_module(e, t[P - 1], nullptr, state.data(), err, sizeof err));
+        for (;;) { int n = 0, over = 0; if (stopped == j.id) { why = "cancel"; break; } if (made >= j.max || P + made + 1 >= st.context) { why = "length"; break; } must(o.sounds->step(o.vision, state.data(), back.data(), pcm.data(), &n, &over, err, sizeof err)); if (over) break; made++; send(n); breathe(); must(state_module(e, 0, back.data(), state.data(), err, sizeof err)); }
+        int n = 0; must(o.sounds->stop(o.vision, pcm.data(), &n, err, sizeof err)); send(n); M->reset(e); have.clear(); marks.clear(); end(why, made); status();
     }
 
     void generate(const Job& j) {
@@ -170,10 +187,10 @@ class Server {
         // Each image marker becomes one entry per row. at: every token's three positions. base: the position the text has reached there.
         struct Shown { int from, n; const Picture* p; std::shared_ptr<std::vector<float>> rows; }; std::vector<Shown> shown; std::vector<int> at, base;
         if (!j.pictures.empty()) {
-            int pad = tok.find("<|image_pad|>"); if (pad < 0) pad = tok.find("<\xEF\xBD\x9Chy_image\xE2\x96\x81pad:opensource\xEF\xBD\x9C>"); if (pad < 0) pad = tok.find("<|unused_200054|>"); if (pad < 0) pad = tok.find("<|patch|>"); /* Inkling and Muse-Glimmer, whose positions simply count on */ const bool centred = tok.find("<|role_end|>") >= 0;  // Ling: an image takes one position of the text, and its pieces lie around it
+            int pad = tok.find("<|image_pad|>"); if (pad < 0) pad = tok.find("<\xEF\xBD\x9Chy_image\xE2\x96\x81pad:opensource\xEF\xBD\x9C>"); if (pad < 0) pad = tok.find("<|unused_200054|>"); if (pad < 0) pad = tok.find("<|patch|>"); /* Inkling and Muse-Glimmer, whose positions simply count on */ if (pad < 0) pad = tok.find("<|image|>"); /* LFM3 */ const int ear = o.sounds ? tok.find("<|audio|>") : -1; const bool centred = tok.find("<|role_end|>") >= 0;  // Ling: an image takes one position of the text, and its pieces lie around it
             int c0, c1, extra; uint64_t c2; o.eyes->about(o.vision, &c0, &c1, &extra, &c2); std::vector<int> all; int r = 0; size_t k = 0;
-            for (int x : t) { if (x != pad || k == j.pictures.size()) { all.push_back(x); base.push_back(r); at.insert(at.end(), {r, r, r}); r++; continue; }
-                const Picture& p = j.pictures[k++]; const int nx = p.w / cell + extra, ny = p.h / cell, n = nx * ny, up = centred ? (ny - 1) / 2 : 0, left = centred ? (nx - 1) / 2 : 0; uint64_t h = 0xcbf29ce484222325ull; for (unsigned char c : p.key) h = (h ^ c) * 0x100000001b3ull; shown.push_back({int(all.size()), n, &p, nullptr});
+            for (int x : t) { if (k == j.pictures.size() || x != (j.pictures[k].h ? pad : ear)) { all.push_back(x); base.push_back(r); at.insert(at.end(), {r, r, r}); r++; continue; }
+                const Picture& p = j.pictures[k++]; const int nx = p.h ? p.w / cell + extra : o.sounds->hear_rows(o.vision, p.w), ny = p.h ? p.h / cell : 1, n = nx * ny, up = centred ? (ny - 1) / 2 : 0, left = centred ? (nx - 1) / 2 : 0; uint64_t h = 0xcbf29ce484222325ull; for (unsigned char c : p.key) h = (h ^ c) * 0x100000001b3ull; shown.push_back({int(all.size()), n, &p, nullptr});
                 for (int i = 0; i < n; i++) { uint64_t z = h + uint64_t(i) * 0x9e3779b97f4a7c15ull; z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull; z ^= z >> 27; all.push_back(ROW | int(z & (ROW - 1))); base.push_back(r); at.insert(at.end(), {r, r + i / nx - up, r + i % nx - left}); } r += centred ? 1 : std::max(nx, ny); }
             if (k != j.pictures.size() || (!all.empty() && all.back() >= ROW)) { say("{\"ev\":\"end\",\"id\":%lld,\"reason\":\"images\"}", j.id); return; } base.push_back(r); t = std::move(all);
         }
@@ -198,7 +215,7 @@ class Server {
         auto feed_all = [&](int n, bool whole) { if (!shown.empty() && images(int(have.size()), n)) {} else if (whole) must(M->read(e, t.data() + have.size(), n, err, sizeof err)); else { int nx; must(M->eval(e, t.data() + have.size(), n, &nx, nullptr, err, sizeof err)); } const size_t at = have.size(); have.insert(have.end(), t.begin() + at, t.begin() + at + n); };
         auto feed = [&](int n, bool whole) { struct Reading { std::atomic<bool>& r; ~Reading() { r = false; } } now_reading{reading}; reading = true; try { feed_all(n, whole); } catch (std::exception& x) { if (!gone() || std::strcmp(x.what(), "cancelled")) throw; go_back(); } };
         const int big = o.batch; bool stop = gone();
-        auto read_to = [&](int end) { while (big && !stop && end - int(have.size()) >= 32) { const double began = now(); feed(std::min(big, (end - int(have.size())) / 32 * 32), true); if (gone()) { stop = true; break; } if (now() - began > 10) save_mark(); /* slow to read again */ breathe(); say("{\"ev\":\"read\",\"id\":%lld,\"pos\":%zu}", j.id, have.size()); stop = gone(); } };
+        double marked = now(); auto read_to = [&](int end) { while (big && !stop && end - int(have.size()) >= 32) { feed(std::min(big, (end - int(have.size())) / 32 * 32), true); if (gone()) { stop = true; break; } if (now() - marked > 15) { save_mark(); marked = now(); }  /* what a cancelled read may cost, at most */ breathe(); say("{\"ev\":\"read\",\"id\":%lld,\"pos\":%zu}", j.id, have.size()); stop = gone(); } };
         if (tell_ahead && !stop && P - 1 > int(have.size())) tell_ahead(e, t.data() + have.size(), P - 1 - int(have.size()));
         for (int c : cuts) if (c > int(have.size())) { read_to(c); if (!stop) save_mark(); } read_to(P - 1);
         while (!stop && int(have.size()) < P - 1) { feed(std::min(4, P - 1 - int(have.size())), false); stop = gone(); }
@@ -212,7 +229,7 @@ class Server {
         while (go) {
             int got[16], n = 0, k = 0, own_n = 0; const int size = std::min(drafts(), 15);
             if (int(have.size()) + 1 > st.context) { why = "length"; break; }
-            if (hints > 0) { int g[16]; if (const int h = echo.guess(have, next, hints, g)) echo.took(own_n = hint_module(e, g, h)); }
+            if (hints > 0) { int g[16], h = echo.guess(have, next, hints, g); for (int i = 0; i < h; i++) if (g[i] >= ROW) h = i;  /* what followed these words last time was a picture */ if (h > 0) echo.took(own_n = hint_module(e, g, h)); else echo.took(0); }
             if (greedy) { if (size > 0 || own_n) { must(M->draft(e, next, size, got, &n, err, sizeof err)); } else { must(M->eval(e, &next, 1, got, nullptr, err, sizeof err)); n = 1; } have.push_back(next); for (int i = 0; i + 1 < n; i++) have.push_back(got[i]); k = n - 1; }
             else {
                 int g[16]; const float* l = nullptr; must(M->propose(e, next, size, g, &k, &l, err, sizeof err)); for (n = 0; n <= k; n++) { const int x = got[n] = s.pick(l + size_t(n) * vocab, vocab, own); s.seen[x]++; if (n == k || x != g[n + 1] || tok.is_end(x)) { n++; break; } }
@@ -239,10 +256,10 @@ public:
     Server(const B4aModule* m, B4aEngine* en, const Tokenizer& t, int v, ServeOptions op) : M(m), e(en), tok(t), vocab(v), o(op) { files.open(o.keep_dir, o.key, o.keep_gib); if (o.vision) { int row, extra; uint64_t vram; o.eyes->about(o.vision, &row, &cell, &extra, &vram); } }
     int run(const Gguf& g, const char* name) {
         _setmode(_fileno(stdin), _O_BINARY); auto f = [&](const char* k, double d) { auto it = g.floats.find(k); return it == g.floats.end() ? d : double(it->second); }; auto title = g.strs.find("general.name"); auto k = g.ints.find("general.sampling.top_k"); const bool mistral = tok.find("[MODEL_SETTINGS]") >= 0;  // its card asks for temperature 1 and min_p 0.005, and nothing else; the file does not say so
-        say("{\"ev\":\"ready\",\"module\":\"%s\",\"name\":\"%s\",\"trained_context\":%lld,\"draft\":%d,\"batch\":%d,\"image_tokens\":%d,\"cell\":%d,\"temperature\":%g,\"top_p\":%g,\"top_k\":%d,\"min_p\":%g,\"template\":\"%s\"}", name, hex(title == g.strs.end() ? name : title->second).c_str(), (long long)g.arch_int("context_length", 0), o.draft, o.batch, o.image_tokens, cell, f("general.sampling.temp", 1.0), f("general.sampling.top_p", mistral ? 1.0 : 0.95), k == g.ints.end() ? (mistral ? 0 : 20) : int(k->second), f("general.sampling.min_p", mistral ? 0.005 : 0.0), hex(tok.chat_template).c_str()); resume(); status();
+        const auto b = g.ints.find("tokenizer.ggml.bos_token_id"); const int bos = b == g.ints.end() ? -1 : int(b->second); say("{\"ev\":\"ready\",\"module\":\"%s\",\"name\":\"%s\",\"trained_context\":%lld,\"draft\":%d,\"batch\":%d,\"image_tokens\":%d,\"cell\":%d,\"temperature\":%g,\"top_p\":%g,\"top_k\":%d,\"min_p\":%g,\"can\":%d,\"bos\":\"%s\",\"tts\":\"%s\",\"template\":\"%s\"}", name, hex(title == g.strs.end() ? name : title->second).c_str(), (long long)g.arch_int("context_length", 0), o.draft, o.batch, o.image_tokens, cell, f("general.sampling.temp", 1.0), f("general.sampling.top_p", mistral ? 1.0 : 0.95), k == g.ints.end() ? (mistral ? 0 : 20) : int(k->second), f("general.sampling.min_p", mistral ? 0.005 : 0.0), o.sounds ? o.sounds->can(o.vision) : o.vision ? 1 : 0, hex(bos >= 0 ? tok.decode_marked(bos) : "").c_str(), hex(g.strs.count("tokenizer.chat_template.tts") ? g.strs.at("tokenizer.chat_template.tts") : "").c_str(), hex(tok.chat_template).c_str()); resume(); status();
         self = this; if (cancel_module) cancel_module(cancelled); std::thread ear([&] { listen(); });
         for (;;) { Job j; { std::unique_lock<std::mutex> l(mu); cv.wait(l, [&] { return closed || !jobs.empty(); }); if (closed) break; j = std::move(jobs.front()); jobs.pop_front(); }
-            try { if (j.kind == "tok") say("{\"ev\":\"count\",\"id\":%lld,\"n\":%zu}", j.id, tok.encode(j.text).size()); else { current = j.id; generate(j); current = -1; learn(false); } }
+            try { if (j.kind == "tok") say("{\"ev\":\"count\",\"id\":%lld,\"n\":%zu}", j.id, tok.encode(j.text).size()); else { current = j.id; j.kind == "speak" ? speak(j) : generate(j); current = -1; learn(false); } }
             catch (std::exception& x) { say("{\"ev\":\"fatal\",\"id\":%lld,\"hex\":\"%s\"}", j.id, hex(x.what()).c_str()); fprintf(stderr, "ERROR: %s\n", x.what()); fflush(nullptr); std::_Exit(4); } }  // after a GPU error nothing in the engine can be trusted
         ear.join(); learn(true); try { keep_all(); } catch (std::exception& x) { fprintf(stderr, "could not save the conversations: %s\n", x.what()); } return copied ? 0 : 5;
     }

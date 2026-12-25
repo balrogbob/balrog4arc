@@ -24,6 +24,19 @@ Session of about 209,000 tokens, which arrived in one piece
 What it costs: the model writes its notes itself. That took 61 to 111 s each time here, because a whole session arrived at once and had to be read as well.
 The last version stops the notes at 40 facts and 2,400 tokens; the 107,000-token runs above were made before that limit.
 
-Not measured: other models, a session that grows step by step on this card, more than one run of each.
+The same session of about 107,000 tokens arriving in 23 growing requests, as from an agent, 64K context, notes written ahead (2026-12-24/25)
+  Pauses between the requests: 100 s (Muse). Notes are written after a reply, once the conversation fills three quarters of the room.
+
+  Muse-Glimmer 1.5 30B, tq4   23 of 24 right. Notes three times, 22 to 28 s each, all in the pauses. Most requests took 8 to 30 s.
+     Two took longer. 240 s: at midnight the date at the top of its prompt changed, so everything was read again; a conversation now keeps
+     the date it began with. 135 s: a request interrupted the reading of the shortened prompt, and that work was lost; long reads now make a
+     checkpoint every 15 s. The card reached 80 C and was slowed down, so the times are on the high side.
+     The miss: asked whether it may add a library, it asked back "Which library, and for what?".
+
+  Qwen3.6 35B, pauses 45 s    21 of 24 right. Notes three times, 18 to 28 s each. Twice they were put off, because a request came first.
+     The growing requests took 3 to 28 s, 9 s in the middle. (The first took 77 s: it loaded the model.)
+     The misses: how a reading that came in twice is told, who approves a change of the price rules, and a time that had changed (it gave the old one).
+
+Not measured: more than one run of each.
 
 A changed last message: 15,072 of 15,116 prompt tokens came from the cache (a checkpoint now stands before the newest message).

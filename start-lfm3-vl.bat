@@ -1,5 +1,5 @@
 @echo off
-rem LFM3-VL-2B in llama.cpp's llama-server (LLAMA_SERVER, b13368 or newer), behind this server's chat page and API.
+rem LFM3-VL-2B (Q6_K) in our own engine: on the graphics card if 5 GB of its memory are free, otherwise on the unit inside the processor (--igpu: always there)
 rem   It understands text and pictures.
 rem The model paths come from local-paths.bat. Extra options can follow, for example: start-lfm3-vl.bat --port 9000 --no-open
 setlocal
@@ -9,5 +9,5 @@ if not exist "%~dp0local-paths.bat" (
   exit /b 1
 )
 call "%~dp0local-paths.bat"
-python "%~dp0serve\server.py" "%LFM_VL%" --in-llama "%LLAMA_SERVER%" --mmproj "%LFM_VL_VISION%" --takes image -c 32768 --open %*
+python "%~dp0serve\server.py" "%LFM_VL%" --mmproj "%LFM_VL_VISION%" --takes image -c 32768 --batch 512 --park-gib 1 --open %*
 if errorlevel 1 pause

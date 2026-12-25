@@ -5,10 +5,9 @@ set "QWEN36_VISION=C:\models\mmproj-Qwen3.6-35B-A3B.gguf"
 set "LOOP4=C:\models\Ternary-Bonsai-2.5-27B-Loop4-PTQ1_0.gguf"
 set "LOOP4_DFLASH=C:\models\Qwen3.8-27B-ASCII-Condensed-DFlash2-Q2_K_S-MIX.gguf"
 set "LOOP4_VISION=C:\models\mmproj-Ternary-Bonsai-2.5-27B-Loop4-BF16.gguf"
-rem The omni model describes images for models without a vision encoder, hears, speaks and watches videos. It runs in llama.cpp (b13368 or newer).
+rem The omni model describes images for models without a vision encoder, hears, speaks and watches videos. Its two files:
 set "OMNI=C:\models\LFM3-Omni-2B-Q6_K.gguf"
 set "OMNI_VISION=C:\models\mmproj-LFM3-Omni-2B-BF16.gguf"
-set "LLAMA_SERVER=C:\llama.cpp\llama-server.exe"
 set "LFM_AUDIO=C:\models\LFM3-Audio-2B-Q4_K_M.gguf"
 set "LFM_AUDIO_ENCODER=C:\models\mmproj-LFM3-Audio-2B-F16.gguf"
 set "LFM_VL=C:\models\LFM3-VL-2B-Q6_K.gguf"

@@ -296,6 +296,7 @@ Your own tools can do the same: send `"resumable": true` with a streamed request
 With `--memory`, a conversation may outgrow the context instead of ending in an error. When it no longer fits, its older half leaves the prompt. Before that, the model writes down the facts of that half, while it is still in the cache. After that, its facts stay in view while they fit a small budget, and every new message brings back what fits it: up to ten facts, and up to five passages word for word.
 
 - **It keeps the cache useful.** The older half leaves in one step, what is brought back stands only at the end of the newest message, and later requests show it in the same place.
+- **Usually nobody waits.** Once a conversation fills three quarters of the room, the notes are written after a reply, three seconds later if no request has come. A request that arrives meanwhile goes first; the notes then wait for the next pause.
 - **What is stored:** up to 128 KB of facts for each conversation (`--memory-kb`), and its passages, up to 32 times that. The files lie in `memory` inside `--keep-dir`, hold what was said, and are deleted after 60 days without use. `POST /api/memory/forget` deletes all of them.
 - **Who said it counts.** Facts are marked as the user's, a tool's or the model's own. A fact is kept only if its numbers and most of its words occur in the conversation, and one that the user did not say is not stored as the user's.
 - **Nothing is shared.** A conversation is recognised by the exact messages it began with. Other conversations see nothing of it.
@@ -308,7 +309,16 @@ With `--memory`, a conversation may outgrow the context instead of ending in an 
 | 107,000 tokens | 24 of 24 right | 23 of 24 |
 | 209,000 tokens | refused, too long | 19 of 24 |
 
-While the whole session fits, a long context still knows more. The memory is for what comes after that, and for models whose context has to be short. Writing the notes took 61 to 111 seconds each time. Details: [results-memory](results-memory-a770m.txt).
+While the whole session fits, a long context still knows more. The memory is for what comes after that, and for models whose context has to be short. Writing the notes took 61 to 111 seconds each time, because the whole session arrived at once.
+
+An agent's session grows step by step instead. The first one again, in 23 growing requests at 64K, with pauses between them in which the notes get written (one run each):
+
+| Model | Right answers | Pause | Writing the notes | Growing requests |
+|---|---|---|---|---|
+| Muse-Glimmer 1.5 30B | 23 of 24 | 100 s | 22 to 28 s, three times | 8 to 30 s, most of them |
+| Qwen3.6-35B-A3B | 21 of 24 | 45 s | 18 to 28 s, three times | 3 to 28 s |
+
+Muse had two slower requests, 135 and 240 s; what caused them has been changed since: a conversation keeps its date past midnight, and a long read makes a checkpoint every 15 s (cut off after 26 s, a prompt of 40,751 tokens still had 32,768 of them in place). Details: [results-memory](results-memory-a770m.txt).
 
 ### Several models behind one address
 
@@ -323,11 +333,11 @@ Measured with prompts of 14,000 tokens, both models at a 131,072-token context: 
 
 Saved conversations are in `cache/`, up to 8 GiB (`--keep-gib`, 0 turns it off). **They hold what was said**, so treat the folder as private.
 
-**Models that run in llama.cpp.** An entry with `llama_server` runs that model in llama.cpp's server instead of in a module of ours. The three small LFM3 models are listed this way: Omni sees, hears and speaks, Audio hears and speaks, VL sees. `takes` says what the model itself accepts (`image`, `audio`). They write at 91 to 113 tok/s here. Swapping, tool calls, thinking and streaming work as with the others; saving conversations does not. For a single model the same is `--in-llama path\to\llama-server.exe --takes image,audio`, as in `start-lfm3-omni.bat`.
+**A model without a module of ours** can run in llama.cpp's server behind the same page and API: `--in-llama path\to\llama-server.exe --takes image,audio`, or `llama_server` in its entry in `models.json`. `takes` says what the model accepts. Swapping, tool calls, thinking and streaming work as with the others; saving conversations does not. None of the listed models needs this.
 
 ### Images
 
-Build the encoder once with `build_vision.bat` and give the server the model's `mmproj` file. It needs Pillow (`pip install pillow`). Qwen3.6 and Bonsai use the same kind of encoder.
+Build the encoders once with `build_vision.bat` and give the server the model's `mmproj` file. It needs Pillow (`pip install pillow`). Qwen3.6 and Bonsai use the same kind of encoder.
 
 - **Speed:** 0.24 s for 640 x 448 pixels, 0.84 s for a megapixel.
 - **Memory:** 0.21 GiB of VRAM. The weights wait in system RAM and are copied over layer by layer.
@@ -355,7 +365,7 @@ Measurements: [results-moss-a770m.txt](results-moss-a770m.txt).
 
 ### Hearing, speaking, video, and images for models without vision
 
-A small second model, LFM3-Omni-2B, gives these to every model. It runs in llama.cpp's server (b13368 or newer) as a process of its own. Put the three paths in `local-paths.bat`, and have `ffmpeg` in the PATH.
+A small second model, LFM3-Omni-2B, gives these to every model. It runs in this engine, as a process of its own. Put its two paths (`OMNI`, `OMNI_VISION`) in `local-paths.bat`, build it once (`build_module.bat lfm3-2b` and `build_vision.bat`), and have `ffmpeg` in the PATH.
 
 | Message part or endpoint | What happens |
 | --- | --- |
@@ -367,28 +377,18 @@ A small second model, LFM3-Omni-2B, gives these to every model. It runs in llama
 
 The chat page takes recordings and videos as files, has a Speak button, and can read replies aloud.
 
-| Time for | CPU (25 W) | GPU |
+| Time for | Arc A770M | Iris Xe |
 | --- | ---: | ---: |
-| an image, 512 tokens | 7.9 s | 1.1 s |
-| a recording of 6.7 s | 2.0 s | 0.9 s |
-| saying a short sentence (2.6 s and 2.2 s of sound) | 2.6 s | 1.6 s |
-| a video of 10 s | 56 s | 7.1 s |
+| a picture of 1024 x 512, with a description | 4.6 s | 14.3 s |
+| a recording of 16 s | 1.0 s | 2.9 s |
+| a video of 10 s, with a description | 7.7 s | 23.6 s |
+| saying a sentence of 2.9 s | 1.2 s | 2.2 s |
 
-`--omni-device auto` (the default) uses the graphics card only if 4 GiB of VRAM are free when the omni model is first needed. Otherwise it uses the graphics unit inside the processor, if llama.cpp finds one, and otherwise the CPU. `gpu` loads it before the main model and keeps it there: the main model gets 3 GiB less. `igpu` and `cpu` pick one of the others for good.
+Measured on 2026-12-24, one run each, after a first request; starting it takes about 5 s. The very first start ever takes longer, because the graphics driver compiles the kernels then (they are kept in `cache/kernels`).
 
-**The graphics unit inside the processor** (here the Iris Xe of an i7-12700H, through llama.cpp's Vulkan) needs no VRAM and leaves the CPU to the main model. That helps most where the CPU computes experts. Both columns were measured at 50 W:
+`--omni-device auto` (the default) uses the graphics card if 5 GiB of VRAM are free when the omni model is first needed, and otherwise the graphics unit inside the processor. `gpu` loads it before the main model and keeps it there: the main model gets 3 GiB less. `igpu` always uses the unit in the processor.
 
-| | CPU | Iris Xe |
-| --- | ---: | ---: |
-| a picture of 1,600 x 1,000 pixels, with 80 tokens of description | 8.1 s | 5.7 s |
-| processor time for that | 48 s | 2.2 s |
-| a recording of 16 s | 3.8 s | 3.3 s |
-| a video of 10 s | 31 s | 21 s |
-| saying a short sentence | 2.3 s | 3.2 s |
-| Swift Flash Next writing while the omni model listens | 10.4 tok/s | 19.3 tok/s |
-| Qwen3.6 writing while the omni model listens (101 alone) | 98.7 tok/s | 94.6 tok/s |
-
-The first request of each kind after a start takes a few seconds longer there. If the unit does not show up, it may be switched off in the Device Manager or the BIOS.
+**The graphics unit inside the processor** (here the Iris Xe of an i7-12700H) needs no VRAM and leaves the CPU to the main model. That helps most where the CPU computes experts. If the unit does not show up, it may be switched off in the Device Manager or the BIOS.
 
 The main model sees only the omni model's words. Details that a 2B model misses or gets wrong are lost, so use the model's own `mmproj` where there is one.
 
@@ -657,7 +657,7 @@ Each model has its own module, built for that file's quant, and its own start fi
 | LFM3-VL-2B (answers pictures) | `LFM_VL` | lmstudio-community / LFM3-VL-2B-GGUF | `LFM3-VL-2B-Q6_K.gguf` |
 |  | `LFM_VL_VISION` | lmstudio-community / LFM3-VL-2B-GGUF | `mmproj-LFM3-VL-2B-BF16.gguf` |
 
-The LFM3 models run in llama.cpp's `llama-server` (`LLAMA_SERVER`), not in this engine.
+The LFM3 models run on the graphics card or on the graphics unit inside the processor, whichever has room (`--igpu`: always there).
 
 Writing speed after a short prompt, greedy, alone and with the drafter. Long context: the most text read through the server, the reading speed, and how many of 20 hidden numbers the model found afterwards.
 
@@ -695,7 +695,7 @@ For each model, the start file sets the context so that the whole cache stays in
 
 **Qwen3.8 Flash Next** and its fine-tune **Swift** have 47 GiB of experts, more than the card and the RAM it can read hold together. How that works: [47 GiB of experts on a 16 GB card](#-47-gib-of-experts-on-a-16-gb-card-at-up-to-27-toks). Have about 50 GB of RAM free: they use nearly all of it. The drafter is the MTP layer of the original checkpoint, which the GGUF files leave out; `tools/pack_flash_mtp.py` makes a 1.5 GB file of it (`FLASH_MTP`).
 
-**DeepSeek V4 Flash** runs from a pruned version with 144 instead of 256 experts per layer, merged by their use (REAM). With a tq4 cache, 192 experts stay in VRAM and 768 places there take turns, the other 6,000 wait in RAM, so close other large programs first. The processor computes most of those that are not on the card. Its cache is compressed by the model itself, so 131,072 tokens fit in VRAM. A slow drive makes the start long: from USB at 60 MB/s it was ready after 2.5 minutes and had every expert in RAM after 11 ([results-deepseek](results-deepseek-a770m.txt)). This strongly compressed file is an experiment more than a daily model: its perplexity on plain text is more than twice that of the Qwen 35B models here (11.2 against 4.7 and 5.0), and it easily repeats itself. The engine follows ds4, see [Credits](#credits).
+**DeepSeek V4 Flash** runs from a pruned version with 144 instead of 256 experts per layer, merged by their use (REAM). With a tq4 cache, 192 experts stay in VRAM and 768 places there take turns, the other 6,000 wait in RAM, so close other large programs first. The processor computes most of those that are not on the card. Its cache is compressed by the model itself, so 131,072 tokens fit in VRAM. A slow drive makes the start long: from USB at 60 MB/s it was ready after 2.5 minutes and had every expert in RAM after 11 ([results-deepseek](results-deepseek-a770m.txt)). This strongly compressed file is an experiment more than a daily model: its perplexity on plain text is more than twice that of the Qwen 35B models here (11.2 against 4.7 and 5.0), and it easily repeats itself. In a long planning test it thought past 8,000 tokens in two of three replies and went in circles in the third, where the guard brought it back ([results-planning](results-planning-a770m.txt)). The engine follows ds4, see [Credits](#credits).
 
 **Hy4 Flash** (90 GB, plus 68 GB of n-gram memory that stays on the drive) and **Ling 3.2 Air** (87 GB) are Strata's packs for PCs with 128 GB of system RAM, and that is what they are meant for here, too: every expert then waits in RAM, and the card and the CPU share the work. They also run on 64 GB, but then more than half of the experts are only on the drive and nearly every token waits for it, so there they are for trying out, not for daily use. On this PC, with 64 GB and a USB drive that reads 66 MB/s, Ling wrote 0.1 tok/s. With all experts in RAM it would be about 13 tok/s, and Hy4 about 5: that is a replay of a recorded chat, not a run on such a PC ([results-hy4-ling](results-hy4-ling-a770m.txt)). Both read images. Their files need Python 3.14 or newer for the server and the build.
 
@@ -763,7 +763,7 @@ Use its recommended sampling (temperature 1, top_p 0.95, top_k 20), which the se
 | Reading 8.3K tokens | 1,246 tok/s | 992 tok/s | not run here |
 | Recall | 20 of 20 | 20 of 20 | not run here |
 
-**Compact can get stuck while it thinks.** In a day of agent work, 3 of its 63 replies were confirmed to repeat themselves without end, one of them for 80,000 tokens. The ordinary Qwen4 (IQ3_XXS) had no endless reply in 58, though on other tasks. Compact is also reported to loop in Strata on an RTX 3060, so the pack is suspected, but replays of two of the prompts did not settle it: the ordinary Qwen4 also went in circles on them. For agents and long thinking, the ordinary Qwen4 has worked better in practice ([results-compact-loops](results-compact-loops-a770m.txt)).
+**Compact can get stuck while it thinks.** In a day of agent work, 3 of its 63 replies were confirmed to repeat themselves without end, one of them for 80,000 tokens. The ordinary Qwen4 (IQ3_XXS) had no endless reply in 58, though on other tasks. Compact is also reported to loop in Strata on an RTX 3060, so the pack is suspected, but replays of two of the prompts did not settle it: the ordinary Qwen4 also went in circles on them. For agents and long thinking, the ordinary Qwen4 has worked better in practice ([results-compact-loops](results-compact-loops-a770m.txt)). In a test of long planning with tools it did not go in circles in 14 replies, nor did Muse-Glimmer in 18 ([results-planning](results-planning-a770m.txt)).
 
 On the short tests above, Compact did better than Pack-of-Pups: it stays closer to the ordinary Qwen4 on every text tried and is a little faster. Pack-of-Pups keeps one advantage, its n-gram table of 4.5 GB instead of 21 ([results-compact](results-compact-a770m.txt)).
 
@@ -782,6 +782,17 @@ On the short tests above, Compact did better than Pack-of-Pups: it stays closer 
 At the 8 GB setting it found 20 of 20 hidden numbers in 26,181 tokens. Nothing has to be set for a smaller card except a shorter context: `start-inkling.bat -c 32768`. The computer needs about 14 GB of free RAM for this, or a little less if the experts stay in fixed places. The engine still runs only on Arc A-series cards with the large chip; the 12 GB Battlemage cards need a build and tests of their own.
 
 The drafters of other models work through the vocabulary matching described above. The Qwen3.8 Distill has no MTP layer of its own and uses Qwen3.6's.
+
+### LFM3: seeing, hearing and speaking in 2 GB
+
+LFM3 Omni, Audio and VL run in this engine on the card or on the Iris Xe, with their picture encoder, sound encoder and speech output. Their kernels need no XMX. Build them with `build_module.bat lfm3-2b`, `build_module.bat lfm3-audio-2b` and `build_vision.bat`; Omni and VL share a module.
+
+- **Speed:** Omni writes at 71 tok/s on the A770M and 21.5 on the Xe. Five minutes of speech are written down in 28 s on the Xe.
+- **Accuracy:** the language model picks the same top token as llama.cpp 97.5 to 97.75% of the time (mean KL 0.001). Pictures are within 0.4% and sound within 0.03% of llama.cpp with 32-bit weights.
+- **Memory:** 2.8 GiB for Omni with 8,192 tokens of context.
+- **What to expect of a 2B model:** it sometimes repeats a request instead of doing it, and it misses details.
+
+Details: [results-lfm3](results-lfm3.txt).
 
 ### VibeThinker-3B on the graphics unit inside the processor
 
@@ -911,7 +922,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - Recovery from a lost GPU device has not been tested with a real failure.
 - The comparison of prompt reading with llama.cpp on this machine is not logged yet.
 - On the command line, MTP drafting is greedy only.
-- With experts computed on the CPU (Flash Next, Swift, Hy4 Flash, Ling 3.2 Air), the same request with the same seed can give another text: which side computes an expert depends on what came before, and the two round differently. `B4A_SPLIT=0` and `B4A_SWAPS=0` together make it repeatable, and slower. For Hy4 Flash and Ling, `B4A_CPU_EXPERTS=0` does. The other models repeat exactly.
+- With experts computed on the CPU (Flash Next, Swift, Hy4 Flash, Ling 3.2 Air), the same request with the same seed can give another text: which side computes an expert depends on what came before, and the two round differently. `B4A_SPLIT=0` and `B4A_SWAPS=0` together make it repeatable, and slower. Swift does not start its first reply with both set (error 39 or 40: too much system RAM reserved for the card). For Hy4 Flash and Ling, `B4A_CPU_EXPERTS=0` does. The other models repeat exactly.
 - The server handles one request at a time.
 - Hy4 Flash and Ling 3.2 Air keep the whole cache in VRAM and have no drafter model. They have only been run on a PC with 64 GB of RAM, not on the 128 GB they are meant for.
 - Mistral 5 Nano leaves about 8 GB of memory for everything else on a PC with 64 GB. Its speed was measured without a separate run without drafts; the figure for that is the engine's own clock.
