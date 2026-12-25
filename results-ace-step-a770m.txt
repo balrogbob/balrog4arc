@@ -38,6 +38,13 @@ THE FULL MODEL (acestep-v15-base, 50 steps of two passes, guidance 7, shift 3), 
     Step 1, with the condition / without              0.05, 0.05 % / 0.07, 0.06 % / 0.00, 0.00 %
     Step 31, with the condition / without             0.20, 1.12 % / 0.15, 0.66 % / 0.00, 0.00 %
     Rows of the finished song                         1.11 % / 1.11 % / 0.00 %
+  Seconds on the Arc, the song of the first table, seed 7
+  length    planner   planning   prompt   all steps   decoding   together
+   60 s     no           0        0.48     10.06        0.77       11.3
+   60 s     yes          9.50     0.50      9.75        0.78       20.5
+  180 s     yes         21.09     0.51     27.40        2.01       51.0
+  Changing between the fast and the full model in the running program: 13 to 27 s. Songs made after a change are the same, byte for byte, as before it.
+  From a chat: Qwen3.6-35B-A3B asked "fast mode, or full quality" in all 3 requests that did not say, and in none of the 2 that did; it then passed the answer on.
   All steps for 10 s of music: 5.1 s on the Arc, 27.9 s on the Iris Xe. 60 s of music on the Iris Xe, without the planner: 153 s, 143 s of them for the steps.
 A CRASH, found by a user and fixed: a song of 170 s with lyrics ended in the graphics driver (0xC0000005) right after the plan, each time, on the Arc and the Iris Xe.
   The sketch needed more room than the plan, and the planner gave the old memory back while its last step was still at work. Now it waits first; the same request
