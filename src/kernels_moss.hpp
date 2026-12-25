@@ -79,15 +79,16 @@ MOSS_FN void rotate256(es::simd<float, 256>& v) {
     }
 }
 // x[token][K], float or fp16. mul, add: with NORM, y = x / rms(x) * mul + add. One thread per token; the rotation is done twice, once to find the largest value.
-template <int K, bool NORM, class In> sycl::event quantize(sycl::queue& q, const In* x, const float* mul, const float* add, int PS, int8_t* out, float* scale) {
+// PICK: token t is row order[t] of x, or row 0 where order is negative, and rms has SeedVR2's small constant.
+template <int K, bool NORM, class In, bool PICK = false> sycl::event quantize(sycl::queue& q, const In* x, const float* mul, const float* add, int PS, int8_t* out, float* scale, const int* order = nullptr) {
     static_assert(K % 256 == 0);
     return launch<1, 0>(q, size_t(PS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        const int t = int(it.get_global_linear_id()); const In* X = x + size_t(t) * K; float r = 1.0f;
+        const int t = int(it.get_global_linear_id()); int from = t; if constexpr (PICK) if (order) { from = es::block_load<int, 1>(order + t, es::properties{es::alignment<4>})[0]; if (from < 0) from = 0; } const In* X = x + size_t(from) * K; float r = 1.0f;
         auto load = [&](int g, es::simd<float, 256>& v) SYCL_ESIMD_FUNCTION {
 #pragma unroll
             for (int c = 0; c < 4; c++) { if constexpr (std::is_same_v<In, float>) v.template select<64, 1>(c * 64) = loadf<64>(X + g * 256 + c * 64); else v.template select<64, 1>(c * 64) = es::convert<float>(loadh<64>(X + g * 256 + c * 64)); } };
         if constexpr (NORM) { es::simd<float, 64> sum = 0.0f; for (int c = 0; c < K / 64; c++) { es::simd<float, 64> v; if constexpr (std::is_same_v<In, float>) v = loadf<64>(X + c * 64); else v = es::convert<float>(loadh<64>(X + c * 64)); sum += v * v; }
-            es::simd<float, 1> m = es::reduce<float>(sum, std::plus<>()) * (1.0f / K) + 1e-6f; m = es::rsqrt(m); r = m[0]; }
+            es::simd<float, 1> m = es::reduce<float>(sum, std::plus<>()) * (1.0f / K) + (PICK ? 1e-5f : 1e-6f); m = es::rsqrt(m); r = m[0]; }
         auto turned = [&](int g, es::simd<float, 256>& v) SYCL_ESIMD_FUNCTION { load(g, v);
             if constexpr (NORM) {
 #pragma unroll
@@ -111,11 +112,12 @@ template <int K, bool NORM, class In> sycl::event quantize(sycl::queue& q, const
 // together, then each multiplies 32 rows by 16 tokens. So each byte that is fetched serves 128 tokens or 256 rows.
 // LOW adds a LoRA before the tail: lx holds the inputs times its first matrix, [token][rank], and lb its second, packed as for dense().
 // Weights: [n / 8][k / 32][4 columns][n % 8][4], as the instruction wants them. Bands of 2048 rows (6 MB) stay in the card's cache while all tokens pass by.
-constexpr float SWISH_SCALE = 1.0f / 16;
-enum class Tail { Store, Add, Situ, Swish };  // Store: fp16 [token][N]. Add: x[token][N] += gate * y. Situ, Swish: the feed-forward's gated curve, fp16 [token][N / 2]; Swish is x g / (1 + exp(-g)) times SWISH_SCALE
+constexpr float SWISH_SCALE = 1.0f / (XMX ? 16 : 64);  // without XMX eight products are summed in fp16: ACE-Step's planner reaches 123,000 there at 1 / 16, beyond fp16's 65,504
+enum class Tail { Store, Add, Situ, Swish, Gelu, Join };  // Store: fp16 [token][N]. Add: x[token][N] += gate * y. Situ: the feed-forward's gated curve, fp16 [token][N / 2]. Swish: the same for x g / (1 + exp(-g)) times SWISH_SCALE
+// Gelu: fp16 [token][N], the curve gelu (tanh) of y + gate. Join: x[order[token]][N] += gate * y + gate[N ..], tokens with a negative order are left out; no order: token after token
 // Without XMX every thread works alone: 32 rows by 16 tokens, all tokens for a strip of rows before the next.
 constexpr int kMatSlm = 49152;
-template <int K, Tail F, bool LOW = false> sycl::event matrix(sycl::queue& q, const int8_t* w, const float* ws, int N, const int8_t* x, const float* xs, int PS, void* out, const float* gate = nullptr, const half* lb = nullptr, const half* lx = nullptr, int rank = 0) {
+template <int K, Tail F, bool LOW = false> sycl::event matrix(sycl::queue& q, const int8_t* w, const float* ws, int N, const int8_t* x, const float* xs, int PS, void* out, const float* gate = nullptr, const half* lb = nullptr, const half* lx = nullptr, int rank = 0, const int* order = nullptr) {
     static_assert(K % 128 == 0); if (N % 256 || PS % PAD || rank % 16) throw std::runtime_error("a matrix of this size has no kernel");
     const int NT = N / 256, ST = PS / 128;
     return launch<XMX ? 64 : 1, XMX ? kMatSlm : 0>(q, size_t(NT) * ST * (XMX ? 1 : 64), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
@@ -150,7 +152,8 @@ template <int K, Tail F, bool LOW = false> sycl::event matrix(sycl::queue& q, co
                     for (int t = 0; t < 16; t++) { es::simd<int32_t, 8> y = acc.template select<8, 1>(n * 128 + t * 8), o = in.template replicate_w<8, 1>(t * 8 + d); acc.template select<8, 1>(n * 128 + t * 8) = es::dp4a<int32_t, int32_t, int32_t, int32_t, 8>(y, v, o); } } } }
         }
         es::simd<float, 32> wsc = loadf<32>(ws + row0); es::simd<float, 16> xsc = loadf<16>(xs + tok0);
-        es::simd<float, 32> gt = 0.0f; if constexpr (F == Tail::Add) gt = loadf<32>(gate + row0);
+        es::simd<float, 32> gt = 0.0f; if constexpr (F == Tail::Add || F == Tail::Gelu || F == Tail::Join) gt = loadf<32>(gate + row0);
+        es::simd<float, 32> more = 0.0f; if constexpr (F == Tail::Join) more = loadf<32>(gate + N + row0);
         es::simd<float, 512> f;
 #pragma unroll
         for (int i = 0; i < 64; i++) { es::simd<float, 8> y = es::convert<float>(es::simd<int32_t, 8>(acc.template select<8, 1>(i * 8))); y *= wsc.template select<8, 1>(i / 16 * 8); const float xf = xsc[i % 16]; y *= xf; f.template select<8, 1>(i * 8) = y; }
@@ -170,6 +173,9 @@ template <int K, Tail F, bool LOW = false> sycl::event matrix(sycl::queue& q, co
             else if constexpr (F == Tail::Add) { float* p = static_cast<float*>(out) + row + row0; es::simd<float, 32> old = loadf<32>(p); old += y * gt; es::block_store<float, 32>(p, old, es::properties{es::alignment<STORE>}); }
             else if constexpr (F == Tail::Swish) { es::simd<float, 16> h = y.template select<16, 1>(0), gg = y.template select<16, 1>(16), e = es::exp(es::max(es::min(es::simd<float, 16>(-gg), es::simd<float, 16>(80.0f)), es::simd<float, 16>(-80.0f))); h *= gg * es::inv(es::simd<float, 16>(e + 1.0f)); h *= SWISH_SCALE;
                 es::simd<half, 16> o = es::convert<half>(h); es::block_store<uint32_t, 8>(reinterpret_cast<uint32_t*>(static_cast<half*>(out) + size_t(tok0 + t) * (N / 2) + row0 / 2), es::simd<uint32_t, 8>(o.template bit_cast_view<uint32_t>()), es::properties{es::alignment<STORE>}); }
+            else if constexpr (F == Tail::Gelu) { y += gt; es::simd<float, 32> u = y * y * 0.044715f + 1.0f; u *= y * -1.5957691216057308f; u = es::exp(es::max(es::min(u, es::simd<float, 32>(80.0f)), es::simd<float, 32>(-80.0f))); y *= es::inv(es::simd<float, 32>(u + 1.0f));
+                es::simd<half, 32> h = es::convert<half>(y); es::block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(static_cast<half*>(out) + row + row0), es::simd<uint32_t, 16>(h.template bit_cast_view<uint32_t>()), es::properties{es::alignment<STORE>}); }
+            else if constexpr (F == Tail::Join) { int to = tok0 + t; if (order) to = es::block_load<int, 1>(order + tok0 + t, es::properties{es::alignment<4>})[0]; if (to >= 0) { float* p = static_cast<float*>(out) + size_t(to) * N + row0; es::simd<float, 32> old = loadf<32>(p); old += y * gt + more; es::block_store<float, 32>(p, old, es::properties{es::alignment<STORE>}); } }
             else {  // The packing puts 16 hidden rows and their 16 gates side by side. 4 tanh(g / 4) sigmoid(g) * 25 tanh(h / 25), with e = exp(g / 2).
                 es::simd<float, 16> h = y.template select<16, 1>(0) * 0.08f, gg = y.template select<16, 1>(16) * 0.5f; h = es::max(es::min(h, es::simd<float, 16>(40.0f)), es::simd<float, 16>(-40.0f)); gg = es::max(es::min(gg, es::simd<float, 16>(20.0f)), es::simd<float, 16>(-40.0f));
                 es::simd<float, 16> e = es::exp(gg), e2 = e * e, a = 4.0f - 8.0f * es::inv(es::simd<float, 16>(e + 1.0f)); a *= e2 * es::inv(es::simd<float, 16>(e2 + 1.0f)); es::simd<float, 16> u = es::exp(h); a *= 25.0f - 50.0f * es::inv(es::simd<float, 16>(u + 1.0f));
@@ -273,14 +279,17 @@ inline sycl::event heads(sycl::queue& q, const half* qkv, const float* qw, const
 constexpr int kAttSlm = 16384 + 16384 + 4096 + 4096;
 // room: attention_room(PS) numbers of working memory, only without XMX.
 constexpr size_t attention_room(int PS) { return XMX ? 0 : size_t(4) * 512 * PS * 5 / 4; }
-template <bool BOUND> sycl::event attention(sycl::queue& q, const half* qs, const half* ks, const bf16* vs, int n, int PS, half* out, half* room = nullptr) {
+// WIN: so many windows of PS tokens stand one after the other in every array, and counts says how many of each count.
+template <bool BOUND, bool WIN = false> sycl::event attention(sycl::queue& q, const half* qs, const half* ks, const bf16* vs, int n, int PS, half* out, half* room = nullptr, int wins = 1, const int* counts = nullptr) {
 #ifdef MOSS_XE
+    if (WIN) throw std::runtime_error("attention in windows has no kernel for this unit");
     return lone::attention(q, qs, ks, vs, n, PS, out, room);
 #endif
     const int B = PS / 64;
-    return launch<32, kAttSlm>(q, size_t(HEADS) * B, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        es::slm_init<kAttSlm>(); const int g = int(it.get_group_linear_id()), me = int(it.get_local_linear_id()), h = g / B, q0 = g % B * 64, part = me >> 4, mine = me & 15;  // part: which 32 queries
-        const size_t plane = size_t(PS) * HD; const half *Q = qs + h * plane + size_t(q0) * HD, *K = ks + h * plane + size_t(mine) * 8 * HD; const bf16* V = vs + h * plane + mine * 128;
+    return launch<32, kAttSlm>(q, size_t(HEADS) * B * (WIN ? wins : 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        es::slm_init<kAttSlm>(); const int all = int(it.get_group_linear_id()), win = WIN ? all / (HEADS * B) : 0, g = WIN ? all % (HEADS * B) : all, me = int(it.get_local_linear_id()), h = g / B, q0 = g % B * 64, part = me >> 4, mine = me & 15;  // part: which 32 queries
+        const size_t plane = size_t(PS) * HD; int count = n; size_t before = 0; if constexpr (WIN) { before = size_t(win) * HEADS * plane; count = es::block_load<int, 1>(counts + win, es::properties{es::alignment<4>})[0]; }
+        const half *Q = qs + before + h * plane + size_t(q0) * HD, *K = ks + before + h * plane + size_t(mine) * 8 * HD; const bf16* V = vs + before + h * plane + mine * 128;
         { es::simd<uint32_t, 64> a = es::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(Q + me * 256)), b = es::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(Q + me * 256 + 128)); es::slm_block_store<uint32_t, 64>(me * 512, a); es::slm_block_store<uint32_t, 64>(me * 512 + 256, b); }
         es::barrier();
         es::simd<float, 256> acc = 0.0f; es::simd<float, 32> S = 0.0f, best = -1e30f; es::simd<uint32_t, 32> i(0u, 1u), put = (i >> 2) * 32u + (i & 3u) * 4u;
@@ -291,7 +300,7 @@ template <bool BOUND> sycl::event attention(sycl::queue& q, const half* qs, cons
 #pragma unroll
                 for (int b = 0; b < 4; b++) { es::simd<uint32_t, 64> qr = es::slm_block_load<uint32_t, 64>(((part * 4 + b) * 8 + d) * 256); s.template select<64, 1>(b * 64) = macs<float>(es::simd<float, 64>(s.template select<64, 1>(b * 64)), kk, es::simd<half, 128>(qr.template bit_cast_view<half>())); } }
             const int k0 = st * 128 + mine * 8;
-            if (k0 + 8 > n) { es::simd<int, 8> at(k0, 1); es::simd_mask<8> past = at >= n;
+            if (k0 + 8 > count) { es::simd<int, 8> at(k0, 1); es::simd_mask<8> past = at >= count;
 #pragma unroll
                 for (int r = 0; r < 32; r++) s.template select<8, 1>(r * 8).merge(-1e30f, past); }
             if constexpr (!BOUND) { es::simd<float, 32> top;
@@ -318,7 +327,7 @@ template <bool BOUND> sycl::event attention(sycl::queue& q, const half* qs, cons
         es::slm_block_store<float, 32>(36864 + me * 128, S); es::barrier(); S = 0.0f;
 #pragma unroll
         for (int k = 0; k < 16; k++) S += es::slm_block_load<float, 32>(36864 + (part * 16 + k) * 128);
-        es::simd<float, 32> one = es::inv(S); half* to = out + size_t(q0 + part * 32) * DIM + h * HD + mine * 8;
+        es::simd<float, 32> one = es::inv(S); half* to = out + before + size_t(q0 + part * 32) * DIM + h * HD + mine * 8;
 #pragma unroll
         for (int r = 0; r < 32; r++) { const float f = one[r]; es::simd<float, 8> v = acc.template select<8, 1>(r * 8) * f; es::simd<half, 8> o = es::convert<half>(v); es::block_store<uint32_t, 4>(reinterpret_cast<uint32_t*>(to + size_t(r) * DIM), es::simd<uint32_t, 4>(o.template bit_cast_view<uint32_t>()), es::properties{es::alignment<STORE>}); }
     });

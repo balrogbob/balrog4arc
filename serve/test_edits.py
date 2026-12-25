@@ -38,4 +38,15 @@ for w, h in ((1024, 1024), (1344, 768), (768, 1344), (1216, 832), (832, 1216), (
     a, b = edits.small(w, h); assert a % 64 == b % 32 == 0 and a // 16 * (b // 16) % 16 == 0 and max(a, b) <= 384 and 0.88 < a * h / (b * w) < 1.13, (w, h, a, b)
 two = Image.new("RGB", (512, 512), (10, 20, 30)); two.paste((200, 0, 0), (128, 128, 256, 256)); e = edits.Edit(two, None, [[250, 250, 500, 500]], 512, 512); e.look()
 assert e.small_size == (384, 384) and set(Image.frombytes("RGB", e.small_size, e.small).getdata()) == {(10, 20, 30)}
+
+# Making pictures larger: the size, what a request may say, and what the engine reads.
+import images
+assert images.larger(1024, 1024, 4) == (4096, 4096) and images.larger(1216, 832, 4) == (4864, 3328) and images.larger(640, 480, 1) == (640, 480)
+w, h = images.larger(4000, 3000, 4); assert 20e6 < w * h <= images.LARGEST and abs(w / h - 4 / 3) < 0.01
+u = lambda **k: images.upscale({"image": url(Image.new("RGB", (100, 60), "red")), **k})
+assert (u()["width"], u()["height"]) == (400, 240) and (u(scale=1)["width"], u(scale=2.5)["height"]) == (100, 150)
+r = u(seed=7); t = images.enlarge_line(3, r["picture"], (400, 240), 7, ("m.st", "v\u00e4.st")); assert t.startswith(b"enlarge 3 100 60 400 240 7 4 6\nm.stv\xc3\xa4.st") and t.endswith(b"\xff\0\0" * 6000) and len(t) == len(b"enlarge 3 100 60 400 240 7 4 6\n") + 10 + 18000
+for bad in ({"scale": 9}, {"scale": "4"}, {"image": "x"}, {"image": None}, {"seed": -1}, {"image": url(Image.new("RGB", (10, 60)))}):
+    try: u(**bad); raise SystemExit(f"WRONG: {list(bad)} was taken")
+    except images.BadRequest: pass
 print("all right")

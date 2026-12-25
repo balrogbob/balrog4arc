@@ -15,5 +15,6 @@ if defined MOSS_LORAS set MORE=--loras "%MOSS_LORAS%"
 if defined MOSS_FAST_LORA set MORE=%MORE% --fast-lora "%MOSS_FAST_LORA%"
 if defined MOSS_FAST4_LORA set MORE=%MORE% --fast4-lora "%MOSS_FAST4_LORA%"
 if defined MOSS_MASK_LORA set MORE=%MORE% --mask-lora "%MOSS_MASK_LORA%"
+if defined SEEDVR2 set MORE=%MORE% --upscaler "%SEEDVR2%" --upscaler-vae "%SEEDVR2_VAE%"
 python "%~dp0serve\server.py" "%MOSS%" --name moss-image --image-encoder "%MOSS_ENCODER%" --image-vae "%MOSS_VAE%" --image-tokenizer "%MOSS_TOKENIZER%" %MORE% --open %*
 if errorlevel 1 pause
