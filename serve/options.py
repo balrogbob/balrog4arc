@@ -2,7 +2,7 @@
 The model list (models.json) or the command line holds the suggested values and is never written. Paths can only be seen: whoever may use the page over
 the network must not be able to choose which files are opened or which program is started."""
 import argparse, json, os, pathlib, struct, threading
-import image_files, music_files, solid_files
+import image_files, music_files, solid_files, speech_files
 
 KV = {"int8": "int8 (most exact)", "int8/int4": "int8/int4", "int4": "int4 (half the size)", "tq4": "tq4 (TurboQuant, half the size)", "tq4/tq3": "tq4/tq3", "tq3": "tq3", "tq4/tq2": "tq4/tq2", "tq3/tq2": "tq3/tq2", "tq2": "tq2 (smallest, least exact)"}
 ROWS16 = "16-bit floats (most exact)"
@@ -217,6 +217,14 @@ class PictureOptions(Options):
 class MusicOptions(PictureOptions):
     """The same for a music model."""
     FILES, DEVICE, ARCH, WORKS = music_files, "music_device", "ace-step", "songs"
+
+
+class SpeechOptions(PictureOptions):
+    """The same for a speech model. Any one of its three folders is enough."""
+    DEVICES = {k: v for k, v in PictureOptions.DEVICES.items() if k != "cpu"}
+    FILES, DEVICE, ARCH, WORKS = speech_files, "speech_device", "qwen3-tts", "speech"
+
+    def complete(self): return any(p["value"] for p in self.parts()) and not any(p["value"] and p["wrong"] for p in self.parts())
 
 
 class SolidOptions(PictureOptions):

@@ -566,6 +566,30 @@ Measurements: [results-ace-step-a770m.txt](results-ace-step-a770m.txt).
 | Iris Xe (96 units) | 64 s | 20 s |
 | Processor (AVX2) | 100 s to 3 min | 1 to 2 min |
 
+### Speak, with ready-made, described and cloned voices
+
+[Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) reads any text aloud in ten languages: Chinese, English, Japanese, Korean, German, French, Russian, Portuguese, Spanish and Italian. It runs in this engine, in 16 bits through the card's XMX units. Build it once with `build.bat speech`, then name its folders on the page, under **Speech model**, or in `local-paths.bat` for `start-qwen3-tts.bat`. The **Audio** tab then has **Speech**. In `start-all-models.bat` it takes turns with the chat models.
+
+| Folder | What it adds |
+|---|---|
+| `Qwen3-TTS-12Hz-1.7B-CustomVoice` or `0.6B` | Nine ready-made voices. The 1.7B model can also be told how to speak: "whispering, a little afraid". |
+| `Qwen3-TTS-12Hz-1.7B-VoiceDesign` | A new voice from a description in words. |
+| `Qwen3-TTS-12Hz-1.7B-Base` or `0.6B` | The voice in a recording, and with it all saved voices. |
+
+One folder is enough. Only one of the models is loaded at a time.
+
+- **Hear it at once:** the page plays the speech while it is still being made.
+- **Save a voice:** like a described voice? **Save voice** keeps it under a name, and from then on it speaks any text. A recording of 1 to 60 seconds can become a voice, too; 5 to 20 are best, and it sounds closer with the words that are said in it. With an omni model set up, the page can write these down for you. Only use voices of people who have given you permission.
+- **In a chat:** with **Speak texts** ticked under the message box, the chat model can speak with your saved voices or make up new ones and save them. Each speech appears with its player and has a **Regenerate** button.
+- **Everything is kept** on the computer, in `cache/speech` and `cache/voices`, until you delete it on the page.
+- **Long texts** of up to 20,000 characters are spoken in parts of about 700 that end where a sentence ends. A text for a described voice can have 1,500, as every part would get a voice of its own: save the voice first.
+- **Short scraps can go astray.** A few words without a full sentence, in a language that is not the voice's own, sometimes come out as babble. It is in the model, not the engine: the published model computed in 32 bits does the same. Set the language, choose a voice native in it, or try another seed.
+- **API:** `/v1/audio/speech` as OpenAI has it, with `input`, `voice` (a ready-made or saved one, or OpenAI's names), `instructions`, `response_format` (`wav`, `pcm`, and with ffmpeg `mp3`, `flac` and `opus`) and `"stream_format": "sse"` for sound while it is being made. Also: `description` for a described voice, `language`, `seed`, and `"keep": true` to keep it for the page. `GET /v1/audio/voices` lists the voices. Where an omni model is set up, a request that names none of these voices still goes to it, so that a chat model can stay on the card.
+
+@@TABLE@@
+
+**On the Iris Xe:** choose it under **Speech model** as "Runs on", or with `--speech-device xe`, and build it with `build_xe.bat speech`. A chat model can stay on the card then, but speech takes about twice as long to make as to say.
+
 ### Hearing, speaking, video, and images for models without vision
 
 A small second model, LFM3-Omni-2B, gives these to every model. It runs in this engine, as a process of its own. Put its two paths (`OMNI`, `OMNI_VISION`) in `local-paths.bat`, build it once (`build_module.bat lfm3-2b` and `build_vision.bat`), and have `ffmpeg` in the PATH.
@@ -1179,6 +1203,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) by OpenMOSS (Apache-2.0): the model code the forward pass follows. Its text encoder follows Hugging Face transformers (Apache-2.0), its decoder is FLUX.2's by Black Forest Labs, and the er_sde sampler comes from [ER-SDE](https://arxiv.org/abs/2309.06169). The chat model's instructions for prompts follow its prompt guide.
 - [MOSS AnyPaint](https://huggingface.co/yijunwang2/moss-anypaint) by yijunwang2 and RealRebelAI, after [krea2-anypaint](https://github.com/alexw5702-afk/krea2-anypaint) by alexw5702-afk (code MIT, LoRA Apache-2.0): how marked places are filled so that they fit the rest.
 - [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) by the ACE-Step team (code and models MIT): the model code, prompts and planner rules the songs follow. Its sound decoder has the Oobleck design by Stability AI, as Hugging Face diffusers describes it (Apache-2.0). Its text reader is Qwen3-Embedding-0.6B by Alibaba's Qwen team.
+- [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) by Alibaba's Qwen team (code and models Apache-2.0): the model code, prompts and rules the speech follows. Its encoder for recordings is [Mimi](https://huggingface.co/kyutai/mimi) by Kyutai, as Hugging Face transformers describes it (Apache-2.0).
 - [SeedVR2](https://github.com/ByteDance-Seed/SeedVR) by ByteDance Seed (Apache-2.0): the model code the upscaler follows. The int8 files are Comfy-Org's.
 - [Pixal3D](https://github.com/TencentARC/Pixal3D) by Tencent ARC Lab and Tsinghua University (MIT) and [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) by Microsoft (MIT): the model code the 3D models follow, with parts of [Direct3D-S2](https://github.com/DreamTechAI/Direct3D-S2) by DreamTech (MIT). The pictures are read by [DINOv3](https://github.com/facebookresearch/dinov3) by Meta, after Hugging Face transformers (Apache-2.0), and [NAF](https://github.com/valeoai/NAF) by valeo.ai (Apache-2.0). Fewer triangles are chosen by the method of Garland and Heckbert.
 - PrismML: the ternary formats, and the build that produced Bonsai's reference outputs.

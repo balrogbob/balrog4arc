@@ -1,6 +1,9 @@
 /* The Audio tab. Its form looks like the one for pictures. */
 #audio { flex: 1; min-height: 0; overflow: auto; }
-#sound { flex: 1; overflow: auto; }
+#sound, #utter { flex: 1; overflow: auto; }
+#s-new[open], #s-new { display: flex; flex-direction: column; gap: var(--st-s-2); }
+#s-form .row:not(:has(> :not([hidden]))) { display: none; }
+#s-made[hidden], #a-made[hidden] { display: none; }
 #audio .ask-picture .ask-picture { min-width: 0; }
 #audio .ask-picture[hidden] { display: none; }
 #audio label.check { flex-direction: row; align-items: center; gap: 8px; font-size: var(--st-fs-md); }

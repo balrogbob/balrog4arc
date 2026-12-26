@@ -66,6 +66,10 @@ set "ACE_FULL=C:\models\ACE-Step-1.5\acestep-v15-base"
 set "ACE_ENCODER=C:\models\ACE-Step-1.5\Qwen3-Embedding-0.6B"
 set "ACE_VAE=C:\models\ACE-Step-1.5\vae"
 set "ACE_PLANNER=C:\models\ACE-Step-1.5\acestep-5Hz-lm-1.7B"
+rem Qwen3-TTS speaks. These are its folders: ready-made voices, voices from a description, and voices from a recording. One is enough. The small ones (0.6B) work too. They can be set on the page, too: tab Speech model.
+set "QWEN_TTS=C:\models\Qwen3-TTS-12Hz-1.7B-CustomVoice"
+set "QWEN_TTS_DESIGN=C:\models\Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+set "QWEN_TTS_CLONE=C:\models\Qwen3-TTS-12Hz-1.7B-Base"
 rem SeedVR2-7B makes pictures larger and adds the detail, up to about 4096 x 4096. The model is the "int8_convrot" file made for ComfyUI.
 set "SEEDVR2=C:\models\seedvr2_7b_int8_convrot.safetensors"
 set "SEEDVR2_VAE=C:\models\seedvr2_ema_vae_fp16.safetensors"

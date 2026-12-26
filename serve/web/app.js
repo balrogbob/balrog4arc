@@ -12,9 +12,9 @@ $("theme").onclick = () => { const t = document.documentElement.dataset.theme ==
 
 let welcomed = false;  // without a model the page first shows the downloads
 function tab(name) {
-  for (const t of ["chat", "images", "audio", "solids", "monitor", "options", "studio", "sound", "sculptor", "shelf"]) { $(t).hidden = t !== name; $("tab-" + t).setAttribute("aria-selected", t === name); }
+  for (const t of ["chat", "images", "audio", "solids", "monitor", "options", "studio", "sound", "utter", "sculptor", "shelf"]) { $(t).hidden = t !== name; $("tab-" + t).setAttribute("aria-selected", t === name); }
   $("machines").hidden = true;
-  history.replaceState(null, "", { chat: "/", images: "/pictures", audio: "/audio", solids: "/3d", monitor: "/monitor", options: "/model", studio: "/image-model", sound: "/audio-model", sculptor: "/3d-model", shelf: "/downloads" }[name]);
+  history.replaceState(null, "", { chat: "/", images: "/pictures", audio: "/audio", solids: "/3d", monitor: "/monitor", options: "/model", studio: "/image-model", sound: "/audio-model", utter: "/speech-model", sculptor: "/3d-model", shelf: "/downloads" }[name]);
   if (state?.relay && name !== "chat") return machines();
   if (name === "options") options(true);
   if (name === "images") painting();
@@ -24,6 +24,7 @@ function tab(name) {
   if (name === "shelf") Shelf.show();
   if (name === "studio") imageStudio.show();
   if (name === "sound") audioStudio.show();
+  if (name === "utter") speechStudio.show();
   if (name === "monitor" && state) monitor(); else if (name === "chat") $("input").focus();
 }
 $("tab-chat").onclick = () => tab("chat");
@@ -32,6 +33,7 @@ $("tab-monitor").onclick = () => tab("monitor");
 $("tab-options").onclick = () => tab("options");
 $("tab-studio").onclick = () => tab("studio");
 $("tab-audio").onclick = () => tab("audio");
+$("tab-utter").onclick = () => tab("utter");
 $("tab-sound").onclick = () => tab("sound");
 $("tab-solids").onclick = () => tab("solids"); $("tab-sculptor").onclick = () => tab("sculptor"); Shelf.begin();
 
@@ -109,7 +111,7 @@ function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a
 const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", view_image: "Looked at", screenshot: "Took a picture of", list_windows: "Listed the open windows", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", save_file: "Saved", run: "Ran", git: "Ran git", skill: "Read the skill" };
 function callBox(k, m) {
   if (PAINTS.includes(k.name)) return drawBox(k, m);
-  if (k.name === "make_song") return Sounds.songBox(k, m);
+  if (k.name === "make_song" || k.name === "speak") return Sounds.songBox(k, m);
   if (k.name === "make_3d_model") return Solids.box(k, m);
   const box = el("div", "tool"), d = el("details"), a = k.args || {}, what = a.command || a.arguments || a.path || a.pattern || a.name || a.what || a.window || (k.name === "screenshot" ? "the screen" : "");
   d.append(el("summary", "", (k.state === "failed" ? "Failed: " : k.state === "refused" ? "Not allowed: " : k.output === undefined ? "Wants: " : "") + (TELL[k.name] || k.name) + " " + String(what).split("\n")[0].slice(0, 160)));
@@ -146,7 +148,7 @@ $("ws").checked = !!settings.ws; $("ws").onchange = () => { settings.ws = $("ws"
 // "Run without asking" is deliberately not remembered: it holds until the page is closed.
 async function useTool(c, m, k, stop) {
   if (PAINTS.includes(k.name)) return draw1(c, m, k, stop);
-  if (k.name === "make_song") return Sounds.sing(c, m, k, stop);
+  if (k.name === "make_song" || k.name === "speak") return Sounds.sing(c, m, k, stop);
   if (k.name === "make_3d_model") return Solids.sculpt(c, m, k, stop);
   if (k.name === "save_file") return saveFile(c, m, k, stop);
   const folder = space?.folder, call = approved => api("/api/tools/call", { name: k.name, arguments: k.args, approved, folder }, stop.signal), redraw = () => { if (c === chat) fill(m); };
@@ -214,6 +216,8 @@ async function original(c, which) {  // the picture an edit starts from, as a da
 const canDraw = () => settings.draw !== false && !!state && !state.relay && !!state.models?.some(m => m.makes ?? m.paints), canEnlarge = () => canDraw() && !!state.models.some(m => m.enlarges);
 $("draw").checked = settings.draw !== false; $("draw").onchange = () => { settings.draw = $("draw").checked; store.set("settings", settings); };
 const canSing = () => settings.sing !== false && !!state && !state.relay && !!state.models?.some(m => m.composes);
+const canSpeak = () => settings.speak !== false && !!state && !state.relay && !!state.models?.some(m => m.speaks?.length);
+$("speak").checked = settings.speak !== false; $("speak").onchange = () => { settings.speak = $("speak").checked; store.set("settings", settings); };
 const canSculpt = () => settings.sculpt !== false && !!state && !state.relay && !!state.models?.some(m => m.models3d);
 $("sculpt").checked = settings.sculpt !== false; $("sculpt").onchange = () => { settings.sculpt = $("sculpt").checked; store.set("settings", settings); };
 $("sing").checked = settings.sing !== false; $("sing").onchange = () => { settings.sing = $("sing").checked; store.set("settings", settings); };
@@ -255,15 +259,15 @@ async function draw1(c, m, k, stop) {
   finally { clearInterval(timer); delete k.note; }
 }
 // Pictures and songs live in this browser, so the page itself gives them out: into the workspace if the model works in one, otherwise as a download.
-const SAVE = (work, draws, sings, solid) => ({ type: "function", function: { name: "save_file", description: `Saves ${[draws && "a picture", sings && "a song", solid && "a 3D model"].filter(Boolean).join(" or ")} made in this chat as a file, ` + (work ? "in the workspace, where the other tools can then use it." : "as a download on the user's device.") + " Use it when the user wants the file" + (work ? ", or when the work needs it, such as a picture for a web page." : ", not for every result: they can also download it themselves.") + (solid ? Solids.saves : ""),
+const SAVE = (work, draws, sings, solid) => ({ type: "function", function: { name: "save_file", description: `Saves ${[draws && "a picture", sings && "a song or speech", solid && "a 3D model"].filter(Boolean).join(" or ")} made in this chat as a file, ` + (work ? "in the workspace, where the other tools can then use it." : "as a download on the user's device.") + " Use it when the user wants the file" + (work ? ", or when the work needs it, such as a picture for a web page." : ", not for every result: they can also download it themselves.") + (solid ? Solids.saves : ""),
   parameters: { type: "object", properties: {
-    what: { type: "string", description: "What to save, with its number: " + [draws && '"picture 2"', sings && '"song 1"', solid && '"model 1"'].filter(Boolean).join(" or ") + (draws ? '. "user 1" is the first picture the user attached' : "") },
-    path: { type: "string", description: (work ? "Path inside the workspace, for example images/beach.png" : "File name, for example beach.png") + "." + (draws ? " Pictures: .png (exact), .jpg or .webp (smaller)." : "") + (sings ? " Songs: leave the ending out, the right one is added." : "") + (solid ? " 3D models: .glb (whole, with all maps inside; best), .stl (only the shape, for printing) or .zip (OBJ with its maps); maps: .png." : "") }, ...(solid ? Solids.FIELDS : {}) }, required: ["what", "path"] } } });
+    what: { type: "string", description: "What to save, with its number: " + [draws && '"picture 2"', sings && '"song 1" or "speech 1"', solid && '"model 1"'].filter(Boolean).join(" or ") + (draws ? '. "user 1" is the first picture the user attached' : "") },
+    path: { type: "string", description: (work ? "Path inside the workspace, for example images/beach.png" : "File name, for example beach.png") + "." + (draws ? " Pictures: .png (exact), .jpg or .webp (smaller)." : "") + (sings ? " Songs and speech: leave the ending out, the right one is added." : "") + (solid ? " 3D models: .glb (whole, with all maps inside; best), .stl (only the shape, for printing) or .zip (OBJ with its maps); maps: .png." : "") }, ...(solid ? Solids.FIELDS : {}) }, required: ["what", "path"] } } });
 const unpacked = url => new Blob([Uint8Array.from(atob(url.slice(url.indexOf(",") + 1)), x => x.charCodeAt(0))], { type: /^data:([^;,]+)/.exec(url)?.[1] });  // fetch() may not read data URLs here
 function download(blob, path) { const name = path.split("/").pop().replace(/[<>:"|?*\x00-\x1f]/g, "_"), l = el("a"), url = URL.createObjectURL(blob); l.href = url; l.download = name; document.body.append(l); l.click(); l.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000); return name; }
 async function saveFile(c, m, k, stop) {
   const a = k.args || {}, end = (state, text) => { k.state = state; k.output = text; c.msgs.push({ role: "tool", id: k.id, content: text }); if (c === chat) fill(m); if (chats.includes(c)) save(); };
-  const calls = c.msgs.flatMap(x => x.calls || []), pictures = inChat(c), songs = calls.map(x => x.song).filter(Boolean), what = String(a.what ?? ""), n = Number(what.match(/\d+/)?.[0]), given = /user|attach/i.test(what), sung = !given && (/song|music/i.test(what) || !pictures.length), it = given ? await original(c, what) : (sung ? songs : pictures).find(x => x.n === n);
+  const calls = c.msgs.flatMap(x => x.calls || []), pictures = inChat(c), songs = calls.map(x => x.song).filter(Boolean), what = String(a.what ?? ""), n = Number(what.match(/\d+/)?.[0]), given = /user|attach/i.test(what), sung = !given && (/song|music|speech|voice/i.test(what) || !pictures.length), it = given ? await original(c, what) : (sung ? songs : pictures).find(x => x.n === n);
   if (/model|3d/i.test(what) || !it && !pictures.length && !songs.length && Solids.made(c).length) {
     try {
       k.note = "getting it ready"; const v = await Solids.export(c, a, stop.signal); let said;
@@ -401,11 +405,11 @@ async function reply(back) {
 }
 // One reply of the model. It ends with text, or with calls of tools.
 async function turn(c, stop, back) {  // back: a message whose reply went on without this page
-  const views = await Art.views(c), draws = canDraw(), sings = canSing(), solid = canSculpt(), m = back || { role: "assistant", content: "", think: "" }, began = performance.now(), work = settings.ws && space?.folder, system = [settings.system.trim(), work ? space.system : ""].filter(Boolean).join("\n\n"); let dirty = true, timer = 0;
+  const views = await Art.views(c), draws = canDraw(), sings = canSing(), speaks = canSpeak() ? await Speech.tool() : null, solid = canSculpt(), m = back || { role: "assistant", content: "", think: "" }, began = performance.now(), work = settings.ws && space?.folder, system = [settings.system.trim(), work ? space.system : ""].filter(Boolean).join("\n\n"); let dirty = true, timer = 0;
   const messages = [...(system ? [{ role: "system", content: system }] : []), ...c.msgs.filter(x => !x.error || x.content || x.calls).map(x => x.role === "tool" ? { role: "tool", tool_call_id: x.id, content: views.has(x.picture) ? [{ type: "text", text: x.content }, { type: "image_url", image_url: { url: views.get(x.picture) } }] : x.content } : ({ role: x.role, ...(x.calls ? { reasoning_content: x.think || "", tool_calls: x.calls.map(k => ({ id: k.id, type: "function", function: { name: k.name, arguments: JSON.stringify(k.args) } })) } : {}), content: x.images ? [...x.images.map(url => ({ type: "image_url", image_url: { url } })), ...(x.content ? [{ type: "text", text: x.content }] : [])] : x.content }))];
   const body = { model: wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think } };
   if (settings.temp !== "") body.temperature = Number(settings.temp); if (settings.max !== "") body.max_tokens = Number(settings.max);
-  if (work || draws || sings || solid) body.tools = [...(work ? space.tools : []), ...(draws ? [DRAW, EDIT, ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(solid ? [Solids.tool(draws)] : []), ...(draws || sings || solid ? [SAVE(work, draws, sings, solid)] : [])];
+  if (work || draws || sings || speaks || solid) body.tools = [...(work ? space.tools : []), ...(draws ? [DRAW, EDIT, ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(speaks ? [speaks] : []), ...(solid ? [Solids.tool(draws)] : []), ...(draws || sings || speaks || solid ? [SAVE(work, draws, sings || speaks, solid)] : [])];
   if (back) { m.content = m.think = ""; delete m.error; delete m.calls; } else { c.msgs.push(m); if (c === chat) $("log").append(message(m)); } m.note = "Waiting…";
   const scroll = $("scroll"), show = () => { if (!dirty) return; dirty = false; const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m, true); if (end) scroll.scrollTop = scroll.scrollHeight; };
   timer = setInterval(show, 100); show(); scroll.scrollTop = scroll.scrollHeight;
@@ -541,7 +545,7 @@ $("margin").onchange = () => { const v = $("margin").value.trim(); $("margin").d
 $("revive").onchange = () => { const on = $("revive").checked; $("revive").disabled = true; api("/api/settings", { auto_restart: on }).then(poll, e => { notice(e.message); poll(); }); };
 
 // With several models, the chosen one answers. The server loads it when a message needs it.
-const talks = m => !m.paints && !m.sings && !m.sculpts;
+const talks = m => !m.paints && !m.sings && !m.sculpts && !m.speech;
 const wanted = () => state?.models.some(m => m.id === store.get("model", "") && (talks(m) || !state.models.some(talks))) ? store.get("model", "") : (state?.models.find(m => m.id === state.model && talks(m)) || state?.models.find(talks))?.id || state?.model;
 function models() {
   $("mic").hidden = !state.omni || !navigator.mediaDevices?.getUserMedia || !window.MediaRecorder;
@@ -645,6 +649,9 @@ const imageStudio = Studio("i", "/api/image-model", "paints", {
 const solidStudio = Studio("v", "/api/3d-model", "sculpts", {
   files: "The .safetensors files of Pixal3D multi-view (int8), DINOv3 ViT-L with NAF, and TRELLIS.2's shape and texture decoders.", empty: "Not set up yet: name the files below, then the 3D tab can make 3D models.", asleep: "Not loaded. It loads by itself when a 3D model is asked for.",
   devices: { arc: "The chat model leaves the card while a 3D model is made." } });
+const speechStudio = Studio("w", "/api/speech-model", "speech", {
+  files: "Each is a folder of Qwen3-TTS, with 1.7B or 0.6B. One is enough; each adds a way to speak. The smaller ones are faster, the larger ones sound better and can be told how to speak.", empty: "Not set up yet: name one of the folders below, then the Audio tab can speak.", asleep: "Not loaded. It loads by itself when speech is asked for.",
+  devices: { arc: "Fastest. The chat model leaves the card while speech is made.", xe: "Slower than it is spoken. The chat model can stay on the card." } });
 const audioStudio = Studio("u", "/api/audio-model", "sings", {
   files: "Each is a folder of ACE-Step 1.5, or the .safetensors file in it. Without the planner, songs are made sooner, but you choose tempo and key. With the full music model beside the fast one, every song can be made either way.", empty: "Not set up yet: name the folders below, then the Audio tab can make songs.", asleep: "Not loaded. It loads by itself when a song is asked for.",
   devices: { arc: "Fastest. The chat model leaves the card while a song is made.", xe: "Much slower. The chat model can stay on the card; about 10 GB of system RAM are used.", cpu: "Slowest. The chat model can stay on the card; about 10 GB of system RAM are used." } });
@@ -741,13 +748,13 @@ async function poll() {
   try {
     const s = await api("/api/state?since=" + (last ? last.toFixed(2) : 0)); if (state && s.now < last) samples = []; const met = !state; state = s; Keep.tick(s); if (met && chat && !chat.msgs.length) draw(); samples.push(...s.samples); if (samples.length > 900) samples = samples.slice(-900); if (samples.length) last = samples[samples.length - 1].t;
     if (pageError.startsWith("Cannot reach") || pageError.startsWith("This server needs")) pageError = "";
-    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints); $("draw-box").hidden = s.relay || !s.models?.some(m => m.makes ?? m.paints); $("sing-box").hidden = s.relay || !s.models?.some(m => m.composes); $("sculpt-box").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-solids").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-studio").hidden = $("tab-sound").hidden = $("tab-sculptor").hidden = !!s.relay; $("tab-shelf").hidden = s.relay || !s.downloads; if (s.empty && s.downloads && !welcomed && !$("chat").hidden) tab("shelf"); welcomed = true; $("tab-audio").hidden = s.relay || !(s.omni || s.models?.some(m => m.composes));
-    $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && r.path.startsWith("/v1/images/") ? (r.path.endsWith("upscale") ? "Enlarging a picture" : "Making a picture") : r && r.path === "/v1/audio/music" ? "Making a song" : r && r.path === "/v1/3d/models" ? "Making a 3D model" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) + " tok/s" : r.state === "remembering" ? "Taking notes" : "Writing, " + one(now.write) + " tok/s") : "Ready";
+    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints); $("draw-box").hidden = s.relay || !s.models?.some(m => m.makes ?? m.paints); $("sing-box").hidden = s.relay || !s.models?.some(m => m.composes); $("speak-box").hidden = s.relay || !s.models?.some(m => m.speaks?.length); $("sculpt-box").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-solids").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-studio").hidden = $("tab-sound").hidden = $("tab-utter").hidden = $("tab-sculptor").hidden = !!s.relay; $("tab-shelf").hidden = s.relay || !s.downloads; if (s.empty && s.downloads && !welcomed && !$("chat").hidden) tab("shelf"); welcomed = true; $("tab-audio").hidden = s.relay || !(s.omni || s.models?.some(m => m.composes || m.speaks?.length));
+    $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && r.path.startsWith("/v1/images/") ? (r.path.endsWith("upscale") ? "Enlarging a picture" : "Making a picture") : r && r.path === "/v1/audio/speech" ? "Speaking" : r && r.path === "/v1/audio/music" ? "Making a song" : r && r.path === "/v1/3d/models" ? "Making a 3D model" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) + " tok/s" : r.state === "remembering" ? "Taking notes" : "Writing, " + one(now.write) + " tok/s") : "Ready";
     $("revive").checked = s.auto_restart; $("revive").disabled = false; $("spare").disabled = false; if (document.activeElement !== $("spare")) $("spare").value = s.reserve_ram ?? ""; $("margin").disabled = false; if (document.activeElement !== $("margin")) $("margin").value = s.reserve_vram ?? ""; $("cool").checked = s.max_temp > 0; $("cool").disabled = $("coolat").disabled = false; if (s.max_temp > 0 && document.activeElement !== $("coolat")) $("coolat").value = s.max_temp; { const w = s.samples.at(-1)?.pause_ms; $("cooling").textContent = w ? ` It is cooling now: ${w} ms after every step.` : ""; } $("again").disabled = $("off").disabled = s.leaving || s.state === "loading" || s.state === "unloading";
-    showNotice(); if (chat) meter(); if (s.relay) { machines(); $("pill-text").textContent = s.state === "ready" ? "Ready" : "No computer"; } else if (!$("monitor").hidden) monitor(); if (!s.relay && !$("options").hidden) options(); if (!s.relay && !$("studio").hidden) imageStudio.check(); if (!s.relay && !$("sound").hidden) audioStudio.check(); if (!s.relay && !$("sculptor").hidden) solidStudio.check();
+    showNotice(); if (chat) meter(); if (s.relay) { machines(); $("pill-text").textContent = s.state === "ready" ? "Ready" : "No computer"; } else if (!$("monitor").hidden) monitor(); if (!s.relay && !$("options").hidden) options(); if (!s.relay && !$("studio").hidden) imageStudio.check(); if (!s.relay && !$("sound").hidden) audioStudio.check(); if (!s.relay && !$("utter").hidden) speechStudio.check(); if (!s.relay && !$("sculptor").hidden) solidStudio.check();
   } catch (e) { $("pill").dataset.state = "failed"; $("pill-text").textContent = "No connection"; notice(e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message); }
   polling = false; pollTimer = setTimeout(poll, document.hidden ? 5000 : 1000);
 }
 addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 addEventListener("resize", () => { if (state && !$("monitor").hidden) CHARTS.forEach(plot); });
-{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/pictures") tab("images"); if (location.pathname === "/model") tab("options"); if (location.pathname === "/image-model") tab("studio"); if (location.pathname === "/audio") tab("audio"); Solids.begin(); if (location.pathname === "/3d") tab("solids"); if (location.pathname === "/3d-model") tab("sculptor"); if (location.pathname === "/audio-model") tab("sound"); if (location.pathname === "/downloads") tab("shelf"); poll(); tools(); setTimeout(() => Art.clean(), 5000); $("s-key").addEventListener("change", tools);
+{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/pictures") tab("images"); if (location.pathname === "/model") tab("options"); if (location.pathname === "/image-model") tab("studio"); if (location.pathname === "/audio") tab("audio"); Solids.begin(); if (location.pathname === "/3d") tab("solids"); if (location.pathname === "/3d-model") tab("sculptor"); if (location.pathname === "/audio-model") tab("sound"); if (location.pathname === "/speech-model") tab("utter"); if (location.pathname === "/downloads") tab("shelf"); poll(); tools(); setTimeout(() => Art.clean(), 5000); $("s-key").addEventListener("change", tools);

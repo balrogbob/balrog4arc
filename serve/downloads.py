@@ -59,7 +59,7 @@ class Downloads:
         try: listed = json.loads(pathlib.Path(models).read_text("utf8"))
         except (OSError, ValueError, TypeError): listed = {}
         self.needs = {r["id"]: re.findall(r"%(\w+)%", " ".join(str(v) for v in r.values())) for r in listed.get("models", []) if isinstance(r, dict) and "id" in r}
-        self.optional = {r["id"] for r in listed.get("models", []) if isinstance(r, dict) and ("image_encoder" in r or "music_encoder" in r or "solid_eyes" in r)}  # these work without some of their files
+        self.optional = {r["id"] for r in listed.get("models", []) if isinstance(r, dict) and ("image_encoder" in r or "music_encoder" in r or "solid_eyes" in r or "speech_ready" in r)}  # these work without some of their files
         self.proc, self.now, self.queue, self.errors, self.note, self.fresh, self.rate, self.seen = None, None, [], {}, "", False, 0.0, None
 
     # Which files a model needs, and which are there.

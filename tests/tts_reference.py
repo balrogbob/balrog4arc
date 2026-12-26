@@ -8,9 +8,9 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from transformers import AutoTokenizer, DynamicCache, MimiConfig, MimiModel, Qwen3Config, Qwen3Model
 
-a = argparse.ArgumentParser(); a.add_argument("model"); a.add_argument("out"); a.add_argument("--frames", type=int, default=60); a.add_argument("--speaker", default="ryan"); a.add_argument("--clip"); a.add_argument("--clip-text", default="")
+a = argparse.ArgumentParser(); a.add_argument("model"); a.add_argument("out"); a.add_argument("--frames", type=int, default=60); a.add_argument("--speaker", default="ryan"); a.add_argument("--clip"); a.add_argument("--clip-text", default=""); a.add_argument("--seed", type=int, default=7)
 a.add_argument("--text", default="Good evening. The graphics card reads this sentence aloud, and every word should be easy to understand."); a = a.parse_args()
-torch.set_grad_enabled(False); torch.manual_seed(7); t0 = time.time(); D = pathlib.Path(a.model); conf = json.loads((D / "config.json").read_text("utf8")); tc = conf["talker_config"]; pc = tc["code_predictor_config"]; out = {}
+torch.set_grad_enabled(False); torch.manual_seed(a.seed); t0 = time.time(); D = pathlib.Path(a.model); conf = json.loads((D / "config.json").read_text("utf8")); tc = conf["talker_config"]; pc = tc["code_predictor_config"]; out = {}
 W = safe_open(D / "model.safetensors", "pt"); S = safe_open(D / "speech_tokenizer/model.safetensors", "pt"); w = lambda n: W.get_tensor(n).float(); s = lambda n: S.get_tensor(n).float()
 def say(*x): print(f"{time.time() - t0:6.1f} s ", *x, flush=True)
 

@@ -11,12 +11,12 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import chats, downloads, image_files, images, link, memory, music, music_files, omni, options, pictures, relay, solid_files, solids, tunnel, workspace
+import chats, downloads, image_files, images, link, memory, music, music_files, omni, options, pictures, relay, solid_files, solids, speech, speech_files, tunnel, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 JS, CSS, FONT = "text/javascript; charset=utf-8", "text/css; charset=utf-8", "font/woff2"
-WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS),
+WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/speech.js": ("speech.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS),
        "/web/favicon.svg": ("favicon.svg", "image/svg+xml"), "/web/fonts/outfit-latin-wght.woff2": ("fonts/outfit-latin-wght.woff2", FONT), "/web/fonts/outfit-latin-ext-wght.woff2": ("fonts/outfit-latin-ext-wght.woff2", FONT)}
 BODY_LIMIT = 64 << 20
 QUIET = ":no-think"  # added to the model name: answer without thinking. Harnesses can use it for titles and summaries
@@ -591,7 +591,7 @@ class Maker(Engine):
                         yield {"ev": "beat"}
                     continue
                 beat, ev = time.time(), m["ev"]
-                if ev == "step": rec["state"] = "writing"
+                if ev in ("step", "sound"): rec["state"] = "writing"
                 else: done = True
                 if ev == "fatal": raise ApiError(500, "the engine failed: " + self.error if self.error else "the engine was unloaded", "engine_failed")
                 if ev == "failed": raise ApiError(400, bytes.fromhex(m["hex"]).decode("utf8", "replace"))
@@ -746,6 +746,53 @@ class Musician(Maker):
     def generate(self, r, p, more, gone, rec):
         """Yields {"ev": "step", "part", "at", "of"} and at last {"ev": "song", "pcm"}. r: from music.request()."""
         yield from self.ask(lambda i: music.line(i, r), "song", gone, rec)
+
+
+class Speaker(Maker):
+    """Qwen3-TTS, which speaks with ready-made voices, described ones and those in recordings (bin/speech.exe)."""
+
+    KEYS = ("speech_ready", "speech_design", "speech_clone", "speech_device", "load_timeout")
+    OPTIONS, MAKES, AT = options.SpeechOptions, "speech", "/v1/audio/speech"
+
+    def __init__(self, args):
+        super().__init__(args)
+        self.on = None
+        self.arrange()
+
+    def arrange(self): self.set_up, self.has = self.options.complete(), tuple(k for k in speech.KINDS if getattr(self.options.args(), "speech_" + k))
+
+    def feels(self): return "ready" in self.has and not speech_files.small(self.options.args().speech_ready)
+
+    def command(self):
+        c = [str(ROOT / "bin" / ("speech_xe.exe" if self.args.speech_device == "xe" else "speech.exe")), "--serve"]
+        return c + sum((["--" + k, str(speech_files.place("", v))] for k in speech.KINDS if (v := getattr(self.args, "speech_" + k))), [])
+
+    def listen(self, p):
+        why = ""
+        for raw in p.stdout:
+            try: m = json.loads(raw)
+            except ValueError: continue
+            ev = m["ev"]
+            if ev == "sound": m["pcm"] = p.stdout.read(m["bytes"])
+            if ev == "ready": self.begun("Qwen3-TTS", m["vram_gib"])
+            elif ev == "spoken": self.status = self.status | {"vram_gib": m["vram_gib"], "dense_gib": m["vram_gib"]}
+            elif ev == "fatal": why = bytes.fromhex(m["hex"]).decode("utf8", "replace"); continue
+            if q := self.live.get(m.get("id")): q.put(m)
+        self.ended(p, too_slow(self.args) if self.late is p else why)
+
+    def generate(self, r, p, more, gone, rec):
+        """Yields {"ev": "sound", "pcm"} for every piece of sound as it is made, and at last {"ev": "spoken"}. r: from speech.request()."""
+        end = None
+        for k, text in enumerate(r["pieces"]):
+            if k: yield {"ev": "sound", "pcm": bytes(speech.RATE // 2)}  # a quarter of a second between the parts of a long text
+            last = None
+            with contextlib.closing(self.ask(lambda i: speech.line(i, r, text), "spoken", gone, rec)) as run:
+                for m in run:
+                    if m["ev"] == "spoken": last = m
+                    else: yield m
+            if not last: return
+            end = last if not end else end | {"cut": end["cut"] or last["cut"]} | {t: end[t] + last[t] for t in ("seconds", "load_s", "listen_s", "write_s", "sound_s")}
+        yield end
 
 
 class Sculptor(Maker):
@@ -1348,7 +1395,7 @@ class App:
     def __init__(self, args, models):
         self.tapes, self.days, self.songs = {}, {}, {}
         shared["store"] = options.Store(pathlib.Path(args.keep_dir) / "model-options.json")
-        self.args, self.all, self.records, self.sensors = args, [Painter(m) if m.paints else Musician(m) if m.sings else Sculptor(m) if m.sculpts else Guest(m) if m.guest else Engine(m) for m in models], collections.deque(maxlen=100), Sensors()
+        self.args, self.all, self.records, self.sensors = args, [Painter(m) if m.paints else Musician(m) if m.sings else Speaker(m) if m.speaks else Sculptor(m) if m.sculpts else Guest(m) if m.guest else Engine(m) for m in models], collections.deque(maxlen=100), Sensors()
         self.leaving = None  # "restart" or "shutdown", once asked for
         self.cpu = Cpu()
         self.tunnel, self.link, self.guard = None, None, tunnel.Guard()
@@ -1373,6 +1420,7 @@ class App:
         self.folders = workspace.Folders(keep / "workspaces.json", keep / "undo", args.skills, args.workspace)
         self.chats = None if args.no_save_chats else chats.Chats(keep / "chats")
         self.solids = solids.Shelf(keep / "solids")
+        self.voices, self.speeches = speech.Voices(keep / "voices"), speech.Shelf(keep / "speech")
         self.downloads = downloads.Downloads(args.models) if args.models else None
         self.memory = memory.Memory(str(pathlib.Path(args.keep_dir) / "memory"), args.memory_kb) if args.memory else None
         self.omni = omni.Omni(Engine(helper_args(args)), args.omni_device, self.sensors.free_gib, plain) if args.omni else None
@@ -1408,6 +1456,8 @@ class App:
         if not found: raise ApiError(501, "no music model is set up, so this server cannot make songs: name its files on the page, under Audio model", "no_music_model")
         if name and (e := next((e for e in self.engines if e.name == name), None)) and e not in found: raise ApiError(400, f"{name} does not make music")
         return next((e for e in found if e.name == name), found[0])
+
+    def speaker(self): return next((e for e in self.engines if isinstance(e, Speaker) and e.set_up), None)
 
     def sculptor(self, name):
         """The engine for a request for a 3D model."""
@@ -1934,7 +1984,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def get(self, path):
         app, e = self.app, self.app.engine
-        if path in ("/pictures", "/monitor", "/model", "/image-model", "/audio", "/audio-model", "/3d", "/3d-model", "/downloads"): path = "/"
+        if path in ("/pictures", "/monitor", "/model", "/image-model", "/audio", "/audio-model", "/speech-model", "/3d", "/3d-model", "/downloads"): path = "/"
         if path in WEB:
             name, kind = WEB[path]
             policy = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
@@ -1954,6 +2004,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "sizes": [f"{w}x{h}" for w, h in images.SIZES if w * h <= images.MOST[a.image_device]], "size": images.USUAL[a.image_device], "makes": p.set_up, "enlarges": p.enlarges})
         if path == "/api/image-model": return self.reply(200, self.about_studio())
         if path == "/api/audio-model": return self.reply(200, self.about_studio(Musician))
+        if path == "/api/speech-model": return self.reply(200, self.about_studio(Speaker))
         if path == "/api/3d-model": return self.reply(200, self.about_studio(Sculptor))
         if path == "/api/3d":  # what the 3D tab can offer, and what was made
             m = next((x for x in app.engines if isinstance(x, Sculptor) and x.set_up), None)
@@ -1962,10 +2013,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/audio":  # what the Audio tab can offer
             m = next((x for x in app.engines if isinstance(x, Musician) and x.set_up), None)
             return self.reply(200, {"music": {"engine": m.name, "state": m.state, "planner": m.plans(), "qualities": m.quality, "seconds": music.SECONDS, "bpm": music.BPM, "beats": music.BEATS, "keys": music.KEYS, "languages": music.LANGUAGES} if m else None,
-                                    "voice": {"voices": ["female", "male"]} if app.omni else None, "formats": list(music.FORMATS) if shutil.which("ffmpeg") else ["wav"]})
+                                    "voice": {"voices": ["female", "male"]} if app.omni else None, "speech": self.about_speech(), "formats": list(music.FORMATS) if shutil.which("ffmpeg") else ["wav"]})
         if path.startswith("/v1/audio/music/"):
             if not (song := app.songs.get(path.rsplit("/", 1)[1])): raise ApiError(404, "this song is no longer here: only the newest ones are kept, until the server closes")
             return self.song(song, next(iter(parse_qs(urlsplit(self.path).query).get("format", [])), "wav"))
+        if m := re.fullmatch(r"/v1/audio/speech/(speech-\w+)|/v1/audio/voices/(voice-\w+)", path): return self.kept_sound(m[1] or m[2])
+        if path == "/v1/audio/voices": return self.reply(200, {"voices": self.voice_list()})
         if path == "/api/memory": return self.reply(200, app.memory.about() if app.memory else {"conversations": 0, "bytes": 0, "kb": 0})
         if path == "/api/tools": return self.reply(200, self.about_space())
         if path == "/api/downloads": return self.reply(200, self.about_shelf())
@@ -1976,7 +2029,7 @@ class Handler(BaseHTTPRequestHandler):
             since = float(m[1]) if m and m[1].count(".") < 2 and m[1] != "." else 0
             rows = [{k: v for k, v in r.items() if k not in ("input", "output")} for r in reversed(list(app.records))]
             return self.reply(200, {"now": time.time(), "downloads": bool(app.downloads), "empty": not app.engines, "chats": app.chats.token if app.chats and self.may_switch() else None, "model": e.name, "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
-                                    "kv": "–" if isinstance(e, Maker) else "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "paints": isinstance(o, Painter), "makes": isinstance(o, Painter) and o.set_up, "enlarges": isinstance(o, Painter) and o.enlarges, "sings": isinstance(o, Musician), "composes": isinstance(o, Musician) and o.set_up, "sculpts": isinstance(o, Sculptor), "models3d": isinstance(o, Sculptor) and o.set_up, "qualities": o.quality if isinstance(o, Musician) else (), "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.folders.space.root) if app.folders.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
+                                    "kv": "–" if isinstance(e, Maker) else "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "paints": isinstance(o, Painter), "makes": isinstance(o, Painter) and o.set_up, "enlarges": isinstance(o, Painter) and o.enlarges, "sings": isinstance(o, Musician), "composes": isinstance(o, Musician) and o.set_up, "speech": isinstance(o, Speaker), "speaks": list(o.has) if isinstance(o, Speaker) and o.set_up else [], "sculpts": isinstance(o, Sculptor), "models3d": isinstance(o, Sculptor) and o.set_up, "qualities": o.quality if isinstance(o, Musician) else (), "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.folders.space.root) if app.folders.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
         if path.startswith("/api/replies/"): return self.replay(path)
         if path.startswith("/api/requests/"):
             for r in list(app.records):
@@ -1999,7 +2052,7 @@ class Handler(BaseHTTPRequestHandler):
         """The image or music model's settings, for the tab of that name."""
         e, o = self.app.studio(kind), kind.OPTIONS
         return {"families": [{"id": k, "name": v} for k, v in o.FILES.KINDS.items()], "family": o.ARCH, "engine": e.name, "state": e.state, "error": e.error, "set_up": e.set_up, "enlarges": e.enlarges, "here": self.at_home(), "parts": e.options.parts(),
-                "device": getattr(e.options.args(), o.DEVICE), "device_key": o.DEVICE, "devices": [[k, v] for k, v in e.options.DEVICES.items() if k != "xe" or (ROOT / "bin" / ("moss_xe.exe" if kind is Painter else "music_xe.exe")).is_file()], "load_timeout": e.options.values()["load_timeout"], "pending": e.state in ("loading", "ready") and e.pending()}
+                "device": getattr(e.options.args(), o.DEVICE), "device_key": o.DEVICE, "devices": [[k, v] for k, v in e.options.DEVICES.items() if k != "xe" or (ROOT / "bin" / ("moss_xe.exe" if kind is Painter else "speech_xe.exe" if kind is Speaker else "music_xe.exe")).is_file()], "load_timeout": e.options.values()["load_timeout"], "pending": e.state in ("loading", "ready") and e.pending()}
 
     def may_switch(self): return self.at_home() or bool(self.app.args.api_key) and not self.outside and not self.relayed
 
@@ -2098,7 +2151,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.at_home(): raise ApiError(403, "where the files are can only be changed at the computer itself", "only_at_the_computer")
         key, value = b.get("key"), b.get("value") or ""
         files = kind.OPTIONS.FILES
-        label, folder = next((n for k, n, _ in files.PARTS if k == key), None), key in files.FOLDERS or key == "image_tokenizer" or files is music_files
+        label, folder = next((n for k, n, _ in files.PARTS if k == key), None), key in files.FOLDERS or key == "image_tokenizer" or files in (music_files, speech_files)
         if not label or not isinstance(value, str) or len(value) > 4096 or any(ord(c) < 32 for c in value): raise ApiError(400, "key must be one of the model's files, and value a path")
         got = self.window("folder" if folder else "file", label, value.strip().strip('"'))
         if got is None: return
@@ -2177,6 +2230,7 @@ class Handler(BaseHTTPRequestHandler):
                 if (f.get("response_format") or b"").decode("utf8", "replace").strip() == "text": return self.reply(200, text.encode("utf8"), "text/plain; charset=utf-8")
                 return self.reply(200, {"text": text})
             b = self.body()
+            if path == "/v1/audio/speech" and self.for_speaker(b): return self.speak(path, b)
             if path == "/v1/audio/speech":
                 text, kind = b.get("input"), b.get("response_format") or "wav"
                 if not isinstance(text, str) or not text.strip() or len(text) > 20000: raise ApiError(400, "input must be a text of up to 20,000 characters")
@@ -2232,6 +2286,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/image-model": return self.set_studio(b)
         if path == "/api/image-model/browse": return self.browse(b)
         if path == "/api/audio-model": return self.set_studio(b, Musician)
+        if path == "/api/speech-model": return self.set_studio(b, Speaker)
+        if path == "/api/speech-model/browse": return self.browse(b, Speaker)
+        if path == "/api/voices": return self.add_voice(b)
+        if m := re.fullmatch(r"/api/(?:voices|speech)/([\w-]{1,60})/delete", path): return self.drop_sound(m[1])
         if path == "/api/audio-model/browse": return self.browse(b, Musician)
         if path == "/v1/audio/music": return self.sing(path, b)
         if path == "/api/3d-model": return self.set_studio(b, Sculptor)
@@ -2366,6 +2424,99 @@ class Handler(BaseHTTPRequestHandler):
         try: data = omni.convert(s["wav"], how) if how else s["wav"]
         except omni.OmniError as x: raise ApiError(501, str(x))
         self.reply(200, data, what, (("Content-Disposition", f'inline; filename="song-{s["info"]["seed"]}.{kind}"'), *extra))
+
+    def voice_list(self):
+        """Every voice that speech can be asked for by name."""
+        e = self.app.speaker()
+        return ([{"id": k, "name": n, "description": d, "kind": "ready"} for k, (n, d) in speech.READY.items()] if e and "ready" in e.has else []) + ([v | {"kind": "saved"} for v in self.app.voices.list()] if e and "clone" in e.has else [])
+
+    def about_speech(self):
+        """What the Audio tab can offer of speech."""
+        e = self.app.speaker()
+        return {"engine": e.name, "state": e.state, "has": e.has, "feels": e.feels(), "voices": self.voice_list(), "languages": speech.LANGUAGES, "clip": speech.CLIP, "hears": bool(self.app.omni), "may": self.may_switch(), "made": self.app.speeches.list()[:200]} if e else None
+
+    def for_speaker(self, b):
+        """Whether the speech model is meant. Reading aloud without any wish stays with the omni model, where there is one: the chat model can stay on the card then."""
+        app, v = self.app, b.get("voice")
+        e = app.speaker()
+        if not e: return False
+        v = (v.get("id") or v.get("name")) if isinstance(v, dict) else v
+        return not app.omni or b.get("model") == e.name or any(b.get(k) for k in ("description", "keep", "instructions", "language")) or isinstance(v, str) and (v.lower().replace(" ", "_") in speech.READY or bool(app.voices.find(v)))
+
+    def speak(self, path, b):
+        """Speech from a text, as a file or, for "stream_format": "sse", in pieces while it is being made, like OpenAI's. "keep": true saves it for the page."""
+        app, stream, kind = self.app, b.get("stream_format") == "sse" or b.get("stream") is True, b.get("response_format") or "wav"
+        e = app.speaker()
+        if kind != "pcm" and kind not in music.FORMATS: raise ApiError(400, "response_format can be pcm, " + ", ".join(music.FORMATS))
+        if isinstance(b.get("input"), str): b = b | {"input": omni.sayable(b["input"]) or b["input"]}
+        try: r = speech.request(b, e.has, app.voices)
+        except speech.BadRequest as x: raise ApiError(400, str(x))
+        rid, pcm, last = "speech-" + uuid.uuid4().hex[:20], [], None
+        rec = {"id": rid, "t": time.time(), "path": path, "state": "queued", "model": e.name, "stream": stream, "tools": 0, "input": json.dumps(b, ensure_ascii=False, indent=1)[:400000], "output": ""}
+        app.records.append(rec)
+        run = app.generate(e, lambda: (r, {"max": 1}, None), self.gone, rec)
+        try:
+            for m in run:
+                if stream and not self.streaming: self.begin_stream()
+                if m["ev"] == "beat" and stream: self.chunk(": working\n\n")
+                elif m["ev"] == "sound":
+                    pcm.append(m["pcm"])
+                    if stream: self.event({"type": "speech.audio.delta", "audio": base64.b64encode(m["pcm"]).decode()})
+                elif m["ev"] == "spoken": last = m
+            if not last:
+                rec["state"], self.close_connection = "cancelled", True
+                return
+            pcm = b"".join(pcm)
+            info = {"id": rid, "seconds": round(len(pcm) / 2 / speech.RATE, 2), "voice": r["voice"], "name": r["name"], "kind": r["kind"], "language": r["language"], "how": r["how"], "seed": r["seed"], "cut": last["cut"], "timings": {k: round(last[k], 3) for k in ("load_s", "listen_s", "first_s", "write_s", "sound_s")}}
+            if b.get("keep") is True:
+                try: app.speeches.put(info | {"text": r["text"], "title": str(b.get("title") or "")[:200]}, pcm)
+                except OSError as x: info["unsaved"] = str(x)
+            rec["state"], rec["output"] = "completed", json.dumps(info, ensure_ascii=False, indent=1)
+            if stream:
+                self.event({"type": "speech.audio.done", "url": "/v1/audio/speech/" + rid} | info)
+                self.finish_stream()
+            else: self.send_sound(speech.wav(pcm), kind, rid)
+        except ApiError as x:
+            rec.update(state="failed", error=x.message)
+            raise
+        finally:
+            run.close()
+            if rec["state"] not in ("completed", "failed"): rec["state"] = "cancelled"
+            rec["ended"] = time.time()
+
+    def send_sound(self, wav, kind, name):
+        if kind == "pcm": return self.reply(200, wav[44:], "audio/pcm")
+        if kind not in music.FORMATS: raise ApiError(400, "the format can be pcm, " + ", ".join(music.FORMATS))
+        what, how = music.FORMATS[kind]
+        try: data = omni.convert(wav, ["-b:a", "128k", "-f", "mp3"] if kind == "mp3" else how) if how else wav
+        except omni.OmniError as x: raise ApiError(501, str(x))
+        self.reply(200, data, what, (("Content-Disposition", f'inline; filename="{name}.{kind}"'),))
+
+    def kept_sound(self, number):
+        wav = (self.app.voices if number.startswith("voice-") else self.app.speeches).sound(number)
+        if not wav: raise ApiError(404, "this sound is no longer here")
+        return self.send_sound(wav, next(iter(parse_qs(urlsplit(self.path).query).get("format", [])), "wav"), number)
+
+    def add_voice(self, b):
+        """Saves a voice: from a recording ("audio", base64 in any format that ffmpeg reads) with the words in it, or from a speech made before ("speech": its id)."""
+        app = self.app
+        if not self.may_switch(): raise ApiError(403, "voices can only be saved at the computer itself" + ("" if app.args.api_key else ", as this server has no API key"), "only_at_the_computer")
+        try:
+            if n := b.get("speech"):
+                a = app.speeches.get(n) if isinstance(n, str) else None
+                if not a: raise ApiError(404, "this speech is no longer here")
+                v = app.voices.add(b.get("name"), app.speeches.clip(n), a["text"], a.get("language", ""), a.get("how", "") if a.get("kind") == "design" else "")
+            else:
+                pcm = omni.convert(omni.media(b.get("audio"), "audio"), ["-vn", "-t", str(speech.CLIP[1] + 30), "-ac", "1", "-ar", str(speech.RATE), "-f", "s16le"])
+                v = app.voices.add(b.get("name"), pcm, b.get("text") or "", b.get("language") or "")
+        except (speech.BadRequest, omni.OmniError) as x: raise ApiError(400, str(x))
+        except OSError as x: raise ApiError(507, f"the voice could not be saved: {x}")
+        self.reply(200, v)
+
+    def drop_sound(self, number):
+        if not self.may_switch(): raise ApiError(403, "this can only be deleted at the computer itself" + ("" if self.app.args.api_key else ", as this server has no API key"), "only_at_the_computer")
+        if not (self.app.voices if number.startswith("voice-") else self.app.speeches).delete(number): raise ApiError(404, "this sound is no longer here")
+        self.reply(200, {"deleted": number})
 
     def sing(self, path, b):
         """A song from a description and lyrics. Replies with the file, or with JSON for "response_format": "b64_json". With "stream": true each step is told as an event, and the last one says where the song is."""
@@ -2629,18 +2780,18 @@ def read_models(a):
         rows = listed["models"]
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
-    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "solid_shape": "solid_shape", "solid_colour": "solid_colour"}
+    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "solid_shape": "solid_shape", "solid_colour": "solid_colour"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
         m = argparse.Namespace(**vars(a))
-        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "loras", "fast_lora", "fast4_lora", "mask_lora", "upscaler", "upscaler_vae", "music_full", "music_encoder", "music_vae", "music_planner", "solid_model", "solid_eyes", "solid_shape", "solid_colour") else v)
+        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "loras", "fast_lora", "fast4_lora", "mask_lora", "upscaler", "upscaler_vae", "music_full", "music_encoder", "music_vae", "music_planner", "speech_ready", "speech_design", "speech_clone", "solid_model", "solid_eyes", "solid_shape", "solid_colour") else v)
         if "llama_server" in r:
             m.guest, m.vram_gib = m.guest or "llama-server.exe", m.vram_gib or 3  # beside another model only if there is room for it
             m.kv, m.mtp = "llama.cpp", None
-        m.paints, m.sings, m.sculpts = "image_encoder" in r or "upscaler" in r, "music_encoder" in r, "solid_eyes" in r
-        if (m.paints or m.sings or m.sculpts) and m.name:  # its files can also be set on the page, so it stays without them
-            for k, _, _ in (image_files if m.paints else music_files if m.sings else solid_files).PARTS:
+        m.paints, m.sings, m.sculpts, m.speaks = "image_encoder" in r or "upscaler" in r, "music_encoder" in r, "solid_eyes" in r, any(k in r for k in speech_files.WHOLE)
+        if (m.paints or m.sings or m.sculpts or m.speaks) and m.name:  # its files can also be set on the page, so it stays without them
+            for k, _, _ in (image_files if m.paints else music_files if m.sings else speech_files if m.speaks else solid_files).PARTS:
                 if (f := getattr(m, k)) and not pathlib.Path(f).exists():
                     if "%" not in f: print(f"{m.name}: cannot find {f}", file=sys.stderr, flush=True)  # else its line in local-paths.bat is not set
                     setattr(m, k, None)
@@ -2651,7 +2802,7 @@ def read_models(a):
         if lost: print(f"left out {m.name}: cannot find {lost[0]}", file=sys.stderr, flush=True)
         elif any(m.name == o.name for o in out): sys.exit(f"{a.models}: two models are called {m.name}")
         else: out.append(m)
-    if all(m.paints or m.sings or m.sculpts for m in out): print("No model is on this computer yet. The page can download them: tab Downloads.", file=sys.stderr, flush=True)
+    if all(m.paints or m.sings or m.sculpts or m.speaks for m in out): print("No model is on this computer yet. The page can download them: tab Downloads.", file=sys.stderr, flush=True)
     return out
 
 
@@ -2694,6 +2845,10 @@ def main():
     o("--music-full", metavar="PATH", help="with --music-encoder: the folder of the full music model, acestep-v15-base, beside the fast one (turbo). Each request can then choose; the full one is slower and better")
     o("--music-vae", metavar="PATH", help="with --music-encoder: the folder of its sound decoder")
     o("--music-planner", metavar="PATH", help="with --music-encoder: the folder of its song planner with 1.7B, which chooses tempo and key and sketches the song")
+    o("--speech-ready", metavar="FOLDER", help="speech with ready-made voices: a folder of Qwen3-TTS CustomVoice")
+    o("--speech-design", metavar="FOLDER", help="speech with voices from a description: a folder of Qwen3-TTS VoiceDesign")
+    o("--speech-clone", metavar="FOLDER", help="speech with the voice in a recording: a folder of Qwen3-TTS Base")
+    o("--speech-device", choices=("arc", "xe"), help="what speaks: the graphics card (default) or the Iris Xe graphics unit")
     o("--music-device", choices=("arc", "xe", "cpu"), help="what makes the songs: the graphics card (default), the Iris Xe graphics unit or the processor")
     o("--solid-model", metavar="FILE", help="Pixal3D multi-view in int8 (.safetensors), which makes 3D models from pictures. Alone, without a model, the server only does that")
     o("--solid-eyes", metavar="FILE", help="with --solid-model: DINOv3 ViT-L with NAF (.safetensors), which reads the pictures")
@@ -2741,11 +2896,13 @@ def main():
     relay_key = os.environ.pop("BALROG_RELAY_KEY", "").strip()  # not handed on to the engines
     try: target = link.check(a.relay, relay_key, a.relay_ca) if a.relay else None
     except link.LinkError as x: sys.exit(str(x))
-    if bool(a.model) == bool(a.models) and not ((a.upscaler or a.solid_model) and not a.model and not a.models): sys.exit("give one model file, or --models with a list")
+    if bool(a.model) == bool(a.models) and not ((a.upscaler or a.solid_model or a.speech_ready or a.speech_design or a.speech_clone) and not a.model and not a.models): sys.exit("give one model file, or --models with a list")
     if a.keep_gib is None: a.keep_gib = 8
     a.paints, a.sings, a.solid_device = bool(a.image_encoder or a.upscaler), bool(a.music_encoder), None
     a.sculpts = bool(a.solid_model and not a.model and not a.models and not a.paints)
     if a.sculpts: a.name = a.name or "pixal3d"
+    a.speaks = bool((a.speech_ready or a.speech_design or a.speech_clone) and not (a.model or a.models or a.paints or a.sculpts))
+    if a.speaks: a.name = a.name or "qwen3-tts"
     if a.paints and a.sings: sys.exit("one model cannot make both pictures and songs: use --models")
     listed = read_models(a) if a.models else [a]
     for m in listed:
@@ -2756,14 +2913,14 @@ def main():
             if (f := getattr(m, k)) and not pathlib.Path(f).is_file():
                 print(f"{m.name}: cannot find {f}", file=sys.stderr, flush=True)
                 setattr(m, k, None)
-    for kind, name in (("paints", "moss-image"), ("sings", "ace-step"), ("sculpts", "pixal3d")):  # an image, a music and a 3D model without files, to be set up on the page
+    for kind, name in (("paints", "moss-image"), ("sings", "ace-step"), ("speaks", "qwen3-tts"), ("sculpts", "pixal3d")):  # an image, a music, a speech and a 3D model without files, to be set up on the page
         if any(getattr(m, kind) for m in listed): continue
         m = argparse.Namespace(**vars(a))
-        vars(m).update({k: None for f in (image_files, music_files, solid_files) for k, _, _ in f.PARTS} | {k: getattr(a, k) for k, _, _ in solid_files.PARTS if kind == "sculpts"} | {"image_device": None, "music_device": None, "name": name, "paints": kind == "paints", "sings": kind == "sings", "sculpts": kind == "sculpts", "mtp": None, "mmproj": None, "guest": None, "loop": None, "tokenizer": None, "igpu": False, "takes": None})
+        vars(m).update({k: None for f in (image_files, music_files, speech_files, solid_files) for k, _, _ in f.PARTS} | {k: getattr(a, k) for k in speech_files.WHOLE if kind == "speaks"} | {k: getattr(a, k) for k, _, _ in solid_files.PARTS if kind == "sculpts"} | {"image_device": None, "music_device": None, "speech_device": a.speech_device if kind == "speaks" else None, "name": name, "speaks": kind == "speaks", "paints": kind == "paints", "sings": kind == "sings", "sculpts": kind == "sculpts", "mtp": None, "mmproj": None, "guest": None, "loop": None, "tokenizer": None, "igpu": False, "takes": None})
         if not any(o.name == m.name for o in listed): listed.append(m)
     if a.tune is not None:  # not a server this time: one model finds its best settings and ends
-        found = [m for m in listed if not (m.paints or m.sings or m.sculpts) and not a.tune or m.name == a.tune]
-        if not found or found[0].guest or found[0].paints or found[0].sings or found[0].sculpts: sys.exit(f"--tune: no such model here: {a.tune}")
+        found = [m for m in listed if not (m.paints or m.sings or m.sculpts or m.speaks) and not a.tune or m.name == a.tune]
+        if not found or found[0].guest or found[0].paints or found[0].sings or found[0].sculpts or found[0].speaks: sys.exit(f"--tune: no such model here: {a.tune}")
         shared["store"] = options.Store(pathlib.Path(a.keep_dir) / "model-options.json")
         e = Engine(found[0])
         c = e.command()

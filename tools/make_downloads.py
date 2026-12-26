@@ -3,6 +3,7 @@ Usage: python tools/make_downloads.py        It asks Hugging Face for the lists 
 import json, pathlib, urllib.request
 
 # variable in local-paths.bat: repository, then the files it needs (the first is the one the variable names; "folder/": the variable names that folder), and what else belongs in there
+SPEECH = ("config.json", "model.safetensors", "vocab.json", "merges.txt", "tokenizer_config.json", "speech_tokenizer/config.json", "speech_tokenizer/model.safetensors")
 FILES = {
     "MUSE": ("Xylolabs/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf"),
     "MUSE_DFLASH": ("Xylolabs/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"),
@@ -62,6 +63,9 @@ FILES = {
     "ACE_VAE": ("ACE-Music/Ace-Step1.5", "vae/"),
     "ACE_PLANNER": ("ACE-Music/Ace-Step1.5", "acestep-5Hz-lm-1.7B/"),
     "ACE_FULL": ("ACE-Music/acestep-v15-base", "/"),
+    "QWEN_TTS": ("Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "/", *SPEECH),
+    "QWEN_TTS_DESIGN": ("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "/", *SPEECH),
+    "QWEN_TTS_CLONE": ("Qwen/Qwen3-TTS-12Hz-1.7B-Base", "/", *SPEECH),
 }
 # Two models that share their n-gram table lie in one folder. All others get a folder with the name of their repository.
 TOGETHER = {"QWEN4": "Qwen4-35B-A3B", "QWEN4_COMPACT": "Qwen4-35B-A3B"}

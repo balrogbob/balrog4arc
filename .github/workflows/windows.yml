@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v7
       - id: list
         shell: bash
-        run: echo "targets=$(ls modules | python -c "import json,sys; print(json.dumps(['module ' + x.strip() for x in sys.stdin] + ['build moss', 'build pixal', 'build music', 'xe moss', 'xe music', 'vision']))")" >> "$GITHUB_OUTPUT"
+        run: echo "targets=$(ls modules | python -c "import json,sys; print(json.dumps(['module ' + x.strip() for x in sys.stdin] + ['build moss', 'build pixal', 'build music', 'build speech', 'xe moss', 'xe music', 'xe speech', 'vision']))")" >> "$GITHUB_OUTPUT"
       - id: kept
         uses: actions/cache@v6
         with:

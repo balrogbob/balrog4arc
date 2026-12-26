@@ -11,7 +11,7 @@
 <script src="/web/markdown.js" defer></script>
 <script src="/web/gallery.js" defer></script>
 <script src="/web/catalog.js" defer></script><script src="/web/edit.js" defer></script>
-<script src="/web/viewer.js" defer></script><script src="/web/solids.js" defer></script><script src="/web/audio.js" defer></script><script src="/web/chats.js" defer></script>
+<script src="/web/viewer.js" defer></script><script src="/web/solids.js" defer></script><script src="/web/audio.js" defer></script><script src="/web/speech.js" defer></script><script src="/web/chats.js" defer></script>
 <script src="/web/downloads.js" defer></script><script src="/web/app.js" defer></script>
 </head>
 <body>
@@ -26,6 +26,7 @@
     <button role="tab" id="tab-options" aria-controls="options" aria-selected="false">Model</button>
     <button role="tab" id="tab-studio" aria-controls="studio" aria-selected="false" hidden>Image model</button>
     <button role="tab" id="tab-sound" aria-controls="sound" aria-selected="false" hidden>Audio model</button>
+    <button role="tab" id="tab-utter" aria-controls="utter" aria-selected="false" hidden>Speech model</button>
     <button role="tab" id="tab-sculptor" aria-controls="sculptor" aria-selected="false" hidden>3D model</button>
     <button role="tab" id="tab-shelf" aria-controls="shelf" aria-selected="false" hidden>Downloads</button>
   </nav>
@@ -58,6 +59,7 @@
         <label class="check" id="ws-box" hidden><input type="checkbox" id="ws"> <span id="ws-name">Work in folder</span></label>
         <label class="check" id="draw-box" title="The model may make pictures with the image model and show them in its replies. It uses the model, VAE, speed and LoRAs chosen on the Pictures tab." hidden><input type="checkbox" id="draw"> Make pictures</label>
         <label class="check" id="sing-box" title="The model may make songs with the music model and put them in its replies, each with a player. It uses the song planner if that is ticked on the Audio tab." hidden><input type="checkbox" id="sing"> Make songs</label>
+        <label class="check" id="speak-box" title="The model may speak texts aloud with the speech model and put them in its replies, each with a player. It can use your saved voices." hidden><input type="checkbox" id="speak"> Speak texts</label>
         <label class="check" id="sculpt-box" title="The model may turn pictures into 3D models and show them in its replies, each in a view that can be turned." hidden><input type="checkbox" id="sculpt"> Make 3D models</label>
         <span class="grow"></span>
         <span class="muted small" id="meter"></span>
@@ -140,7 +142,7 @@
     <div class="card ask-picture">
       <fieldset class="ways" id="a-kinds" hidden><legend>What to make</legend>
         <label class="check"><input type="radio" name="a-kind" id="a-music" checked> Music</label>
-        <label class="check"><input type="radio" name="a-kind" id="a-voice"> Voice</label>
+        <label class="check"><input type="radio" name="a-kind" id="a-voice"> Speech</label>
       </fieldset>
       <form class="ask-picture" id="m-form">
         <label>What the music sounds like<textarea id="m-prompt" rows="3" maxlength="4000" placeholder="Upbeat indie pop with bright guitars, driving drums and a warm female voice"></textarea></label>
@@ -166,6 +168,27 @@
         <div class="bar" id="m-bar" hidden><i></i></div>
         <p class="error-text" id="m-error" role="alert" hidden></p>
       </form>
+      <form class="ask-picture" id="s-form" hidden>
+        <label>What to say<textarea id="s-text" rows="7" maxlength="20000"></textarea></label>
+        <label>Voice<select class="btn" id="s-voice"></select></label>
+        <div class="row"><button class="btn small" id="s-sample" type="button" hidden>Hear its recording</button><button class="btn small" id="s-drop" type="button" hidden>Delete voice</button></div>
+        <p class="muted small" id="s-voice-note"></p>
+        <label id="s-about-box" hidden>What the voice is like<textarea id="s-about" rows="4" maxlength="2000" placeholder="An old man with a deep, slightly hoarse voice, slow and warm, like a storyteller by the fire"></textarea></label>
+        <label id="s-how-box" hidden>How it speaks (optional)<input id="s-how" type="text" maxlength="2000" placeholder="Whispering, a little afraid"></label>
+        <label>Language<select class="btn" id="s-language"></select></label>
+        <label class="check"><input type="checkbox" id="s-live" checked> Play it while it is being made</label>
+        <details><summary>More settings</summary><label>Seed<input id="s-seed" type="number" min="0" max="4294967295" step="1" placeholder="Random"></label></details>
+        <div class="row"><button class="btn primary" id="s-go" type="submit">Speak</button><span class="muted small" id="s-note" role="status"></span></div>
+        <p class="error-text" id="s-error" role="alert" hidden></p>
+        <details id="s-new"><summary>Add a voice from a recording</summary>
+          <p class="muted small">Only use voices of people who have given you permission. Best are 5 to 20 seconds of one person speaking clearly, without music or noise.</p>
+          <label>Recording<input id="s-file" type="file" accept="audio/*,video/*"></label>
+          <label>Name of the voice<input id="s-name" type="text" maxlength="60"></label>
+          <label>What is said in it (optional, sounds closer)<textarea id="s-words" rows="3" maxlength="2000"></textarea></label>
+          <div class="row"><button class="btn primary" id="s-add" type="button">Save voice</button><button class="btn small" id="s-hear" type="button" hidden>Write the words down for me</button></div>
+          <p class="muted small" id="s-new-note"></p><p class="error-text" id="s-new-error" role="alert" hidden></p>
+        </details>
+      </form>
       <form class="ask-picture" id="t-form" hidden>
         <label>What to say<textarea id="t-text" rows="8" maxlength="20000"></textarea></label>
         <label>Voice<select class="btn" id="t-voice"></select></label>
@@ -173,7 +196,11 @@
         <p class="error-text" id="t-error" role="alert" hidden></p>
       </form>
     </div>
-    <section class="gallery" aria-label="Sounds made" tabindex="0">
+    <section class="gallery" aria-label="Speech made" tabindex="0" id="s-made" hidden>
+      <p class="muted small" id="s-none">What is spoken appears here. It is saved on this computer until you delete it.</p>
+      <div class="tracks" id="s-out"></div>
+    </section>
+    <section class="gallery" aria-label="Sounds made" tabindex="0" id="a-made">
       <p class="muted small" id="a-none">Your songs appear here. They are not stored anywhere: download the ones you want to keep before you close this page.</p>
       <div class="tracks" id="a-out"></div>
     </section>
@@ -277,6 +304,29 @@
         <button class="btn" id="u-unload" type="button" disabled>Unload</button>
       </div>
       <p class="muted small" id="u-note" role="status"></p>
+    </div>
+  </form>
+</main>
+
+<main id="utter" role="tabpanel" aria-labelledby="tab-utter" hidden>
+  <form class="page narrow" id="w-form" novalidate>
+    <div><h1>Speech model</h1><p class="muted" id="w-sub"></p></div>
+    <p class="error-text" id="w-error" role="alert" hidden></p>
+    <section class="card">
+      <div class="option"><label for="w-family">Kind of model</label><select class="btn" id="w-family"></select></div>
+      <div class="option"><label for="w-device">Runs on</label><select class="btn" id="w-device"></select><p class="muted small" id="w-device-note"></p></div>
+    </section>
+    <section class="card"><h2 id="w-title">Files</h2>
+      <p class="muted small" id="w-where"></p>
+      <div id="w-parts"></div>
+    </section>
+    <div class="actions">
+      <div class="row">
+        <button class="btn primary" id="w-save" type="submit" disabled>Save</button>
+        <button class="btn" id="w-load" type="button" disabled>Load</button>
+        <button class="btn" id="w-unload" type="button" disabled>Unload</button>
+      </div>
+      <p class="muted small" id="w-note" role="status"></p>
     </div>
   </form>
 </main>
