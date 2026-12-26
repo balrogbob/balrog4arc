@@ -71,17 +71,19 @@ template <int D, int KH, int VH, int T, int ROT> void gdn_conv(sycl::queue& q, c
 
 // State update and read-out. One sub-group per state row. state: [VH][D rows of v][D columns of k]. First applies the last pass's
 // accepted tokens and stores that; this pass's own updates stay provisional. ab: the same double buffer for alpha and beta.
-template <int D, int KH, int VH, int T, int ROT> void gdn_state(sycl::queue& q, const float* qkv, const float* alpha, const float* dt, const float* a, const float* beta, float* ab, float* state, float* out, const Window<ROT>* win) {
+// Value head v belongs to key head v % KH, as newer converters order them, or to v / (VH / KH) in files that keep the original order (BY_KEY: Qwen3-Next).
+template <int KH, int VH, bool BY_KEY> constexpr int key_head(int v) { return BY_KEY ? v / (VH / KH) : v % KH; }
+template <int D, int KH, int VH, int T, bool BY_KEY = false, int ROT> void gdn_state(sycl::queue& q, const float* qkv, const float* alpha, const float* dt, const float* a, const float* beta, float* ab, float* state, float* out, const Window<ROT>* win) {
     q.parallel_for(sycl::nd_range<1>(VH * D * 16, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), t = it.get_global_linear_id() >> 4, h = t / D, r = t % D; constexpr int V = 8, C = (2 * KH + VH) * D; static_assert(D == V * 16);
         float* row = state + size_t(t) * D; auto s = blk<float, V>(sg, row); const int now = win->flip, n = win->accepted;
-        auto update = [&](const float* x, float al, float be) __attribute__((always_inline)) { const auto k = blk<float, V>(sg, x + (KH + h % KH) * D); const float decay = sycl::exp(sycl::log1p(sycl::exp(al + dt[h])) * a[h]), b = sigmoid(be);
+        auto update = [&](const float* x, float al, float be) __attribute__((always_inline)) { const auto k = blk<float, V>(sg, x + (KH + key_head<KH, VH, BY_KEY>(h)) * D); const float decay = sycl::exp(sycl::log1p(sycl::exp(al + dt[h])) * a[h]), b = sigmoid(be);
             float sk = 0; _Pragma("unroll") for (int j = 0; j < V; j++) { s[j] *= decay; sk += s[j] * k[j]; } const float d = (x[(2 * KH + h) * D + r] - sum_sg(sg, sk)) * b; _Pragma("unroll") for (int j = 0; j < V; j++) s[j] += k[j] * d; };
         const float* old = qkv + size_t(1 - now) * WINDOW * C; const float* oab = ab + (1 - now) * WINDOW * 2 * VH;
         for (int i = 0; i < n; i++) update(old + i * C, oab[i * 2 * VH + h], oab[i * 2 * VH + VH + h]);
         if (n) sg.store<V>(sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(row), s);
         const float* cur = qkv + size_t(now) * WINDOW * C; float* nab = ab + now * WINDOW * 2 * VH;
-        _Pragma("unroll") for (int i = 0; i < T; i++) { const float al = alpha[i * VH + h], be = beta[i * VH + h]; update(cur + i * C, al, be); const auto qq = blk<float, V>(sg, cur + i * C + (h % KH) * D);
+        _Pragma("unroll") for (int i = 0; i < T; i++) { const float al = alpha[i * VH + h], be = beta[i * VH + h]; update(cur + i * C, al, be); const auto qq = blk<float, V>(sg, cur + i * C + key_head<KH, VH, BY_KEY>(h) * D);
             float o = 0; _Pragma("unroll") for (int j = 0; j < V; j++) o += s[j] * qq[j]; o = sum_sg(sg, o); if (ln == 0) { out[i * VH * D + t] = o; if (r == 0) { nab[i * 2 * VH + h] = al; nab[i * 2 * VH + VH + h] = be; } } }
     });
 }
@@ -174,10 +176,11 @@ template <KvQ F> inline void store_kv(const sycl::sub_group& sg, int ln, float* 
     }
 }
 // The query: int8, in the order the dot products read it. Rotated if the keys are. One scale per 128 values, or per 64 without rotation.
+constexpr int query_at(int i) { return (i % 16 / 4 * 16 + i / 16) * 4 + i % 4; }  // where value i of a query lies, for every format but Int8
 template <KvQ F> inline void store_query(const sycl::sub_group& sg, int ln, float* v, int8_t* row, float* scale) {
     if constexpr (kv_rotated(F)) rotate_in(sg, ln, v); constexpr int G = kv_scales(F), J = 16 / G;
     _Pragma("unroll") for (int g = 0; g < G; g++) { float m = 0; _Pragma("unroll") for (int j = 0; j < J; j++) m = sycl::fmax(m, sycl::fabs(v[g * J + j])); m = sycl::reduce_over_group(sg, m, sycl::maximum<float>()) * (1.0f / 127.0f); const float inv = m > 0 ? 1.0f / m : 0.0f;
-        _Pragma("unroll") for (int j = 0; j < J; j++) { const int w = g * J + j; row[F == KvQ::Int8 ? w * 16 + ln : ((ln >> 2) * 16 + w) * 4 + (ln & 3)] = int8_t(sycl::rint(v[w] * inv)); } if (ln == 0) scale[g] = m; }
+        _Pragma("unroll") for (int j = 0; j < J; j++) { const int w = g * J + j; row[F == KvQ::Int8 ? w * 16 + ln : query_at(w * 16 + ln)] = int8_t(sycl::rint(v[w] * inv)); } if (ln == 0) scale[g] = m; }
 }
 
 // Norms, rotary positions, and the cache write. qg: each head's query then its gate.
@@ -227,13 +230,16 @@ template <int D, int H, int KVH, KvQ KF, KvQ VF, int T, int ROT> void attn_score
     });
 }
 
+// What the CPU made of the cached rows in system RAM (cpu_attn.hpp): one more part for each head, in memory the card can read. scale: how much larger the card's own sums are.
+struct FarPart { const float *top, *sum, *val; float scale; };
 // Combines the parts of each head, applies the sigmoid gate, and quantizes for the output projection.
 // With act = float*, the values are stored as they are.
-template <int D, int H, KvQ VF, int T, class Act = ActK, int ROT> void attn_out(sycl::queue& q, const float* qg, const Step<ROT>* st, int parts, int runs, const float* pmax, const float* psum, const float* pval, Act act, const int* listed = nullptr) {  // listed: blocks of 4 positions in use, for kernels_qwen4.hpp
+template <int D, int H, KvQ VF, int T, class Act = ActK, int ROT> void attn_out(sycl::queue& q, const float* qg, const Step<ROT>* st, int parts, int runs, const float* pmax, const float* psum, const float* pval, Act act, const int* listed = nullptr, FarPart away = {}) {  // listed: blocks of 4 positions in use, for kernels_qwen4.hpp
     q.parallel_for(sycl::nd_range<1>(T * H * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), h = it.get_group_linear_id(), tok = h / H, used = listed ? (listed[tok] + 3) / 4 : st[tok].pos / (16 * runs) + 1; constexpr int V = D / 16;
-        float M = -std::numeric_limits<float>::infinity(); for (int c = ln; c < used; c += 16) M = sycl::fmax(M, pmax[h * parts + c]); M = sycl::reduce_over_group(sg, M, sycl::maximum<float>());
+        float M = -std::numeric_limits<float>::infinity(); for (int c = ln; c < used; c += 16) M = sycl::fmax(M, pmax[h * parts + c]); M = sycl::reduce_over_group(sg, M, sycl::maximum<float>()); if (away.top) M = sycl::fmax(M, away.top[h]);
         float v[V], S = 0; _Pragma("unroll") for (int j = 0; j < V; j++) v[j] = 0;
+        if (away.top) { const float w = sycl::exp(away.top[h] - M) * away.scale; S = w * away.sum[h]; const float* p = away.val + size_t(h) * D; _Pragma("unroll") for (int j = 0; j < V; j++) v[j] = w * p[j * 16 + ln]; }
         for (int c = 0; c < used; c++) { const int t = h * parts + c; const float w = sycl::exp(pmax[t] - M); S += w * psum[t]; const float* p = pval + size_t(t) * D; _Pragma("unroll") for (int j = 0; j < V; j++) v[j] += w * p[j * 16 + ln]; }
         if constexpr (kv_rotated(VF)) rotate_out(sg, ln, v);
         _Pragma("unroll") for (int j = 0; j < V; j++) v[j] *= sigmoid(qg[(2 * h + 1) * D + j * 16 + ln]) / S;

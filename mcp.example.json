@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "blender": {
+      "command": "uvx",
+      "args": ["mcp-for-blender"],
+      "env": {
+        "DISABLE_TELEMETRY": "true",
+        "BLENDERMCP_NO_UPDATE_CHECK": "1"
+      },
+      "tools": [
+        "execute_blender_code",
+        "look",
+        "get_scene_info"
+      ],
+      "allow": [
+        "get_scene_info"
+      ],
+      "tell": "To repair a mesh (holes, non-manifold edges, double faces, wrong normals), use the tool cleanup_model on the file first: it keeps textures, seams and maps. If the user is not satisfied with the result, or the job is something it cannot do, such as changing the shape, joining parts or rebuilding a damaged area, do not stop there: work on the mesh yourself, with execute_blender_code. Import the file, find what is wrong, fix it, and check it with look before you say it is done. In a .glb the mesh is cut open along the seams of its texture, and those cuts are not holes: join them with bmesh.ops.remove_doubles(dist=1e-6) before you judge or edit it. Do not recalculate the normals of a whole mesh with inner parts: those would turn inside out. Export under a new name, never over the original: a .glb of balrog4arc also holds a height map, which Blender does not write back."
+    }
+  }
+}

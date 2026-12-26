@@ -11,7 +11,8 @@ namespace b4a {
 class Circles {
     static constexpr int RUN = 12, TIMES = 3; std::vector<int> t; std::vector<char> old; std::unordered_map<uint64_t, int> count; int sum = 0;
 public:
-    static constexpr int THINKING = 1500, REPLY = 4000;  // tokens to look back on. An answer may have good reasons to repeat something, such as a table of zeros
+    static constexpr int THINKING = 1500, REPLY = 4000, RAISE = 500;  // tokens to look back on. An answer may have good reasons to repeat something, such as a table of zeros.
+    // RAISE: for thinking, when more loops can still be tried: that loses nothing, so it need not wait as long
     void clear() { t.clear(); old.clear(); count.clear(); sum = 0; }
     void add(int token) {
         t.push_back(token); char o = 0;

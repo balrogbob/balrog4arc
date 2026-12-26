@@ -192,11 +192,11 @@ template <DFmt G, DFmt D> constexpr MoeBlob moe_blob_k() {
     size_t g = size_t(512) * unit_bytes<G>(2048), d = size_t(2048) * unit_bytes<D>(512);
     return {int(unit_bytes<G>(2048)), int(unit_bytes<D>(512)), g, 2 * g, (2 * g + d + 63) & ~size_t(63)};
 }
-// T tokens: ids, weights and activations of token t follow those of token t - 1.
-template <DFmt G, int T = 1> sycl::event moe_gate_up_k(sycl::queue& q, const uint8_t* const* experts, const int* ids, ActK x, ActK out, const uint16_t* tab) {
-    return q.parallel_for(sycl::nd_range<1>(T * 8 * 512 * 16, 512), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+// T tokens with U experts each: ids, weights and activations of token t follow those of token t - 1.
+template <DFmt G, int T = 1, int U = 8> sycl::event moe_gate_up_k(sycl::queue& q, const uint8_t* const* experts, const int* ids, ActK x, ActK out, const uint16_t* tab) {
+    return q.parallel_for(sycl::nd_range<1>(T * U * 512 * 16, 512), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), r = sg.get_group_linear_id(), wg = it.get_group_linear_id(), e = wg >> 4, b = wg & 15;
-        constexpr size_t rb = unit_bytes<G>(2048); const ActK xt{x.q + (e >> 3) * 512, x.d + (e >> 3) * 64, x.s + (e >> 3) * 64}; const uint8_t* gp = experts[ids[e]] + size_t(b * 32 + r) * rb;
+        constexpr size_t rb = unit_bytes<G>(2048); const ActK xt{x.q + e / U * 512, x.d + e / U * 64, x.s + e / U * 64}; const uint8_t* gp = experts[ids[e]] + size_t(b * 32 + r) * rb;
         const float g = sycl::reduce_over_group(sg, dense_dot<G, 2048, 4>(sg, ln, gp, 0, xt, tab), sycl::plus<float>());
         const float u = sycl::reduce_over_group(sg, dense_dot<G, 2048, 4>(sg, ln, gp + size_t(512) * rb, 0, xt, tab), sycl::plus<float>());
         const float v = g / (1.0f + sycl::exp(-g)) * u, mx = sycl::reduce_over_group(it.get_group(), sycl::fabs(v), sycl::maximum<float>());
@@ -209,9 +209,9 @@ template <DFmt G, int T = 1> sycl::event moe_gate_up_k(sycl::queue& q, const uin
         }
     });
 }
-template <DFmt D, int SPLIT, int T = 1> sycl::event moe_down_k(sycl::queue& q, const uint8_t* const* experts, const int* ids, const float* wt, size_t dn_off, ActK x, float* y, const uint16_t* tab) {
+template <DFmt D, int SPLIT, int T = 1, int U = 8> sycl::event moe_down_k(sycl::queue& q, const uint8_t* const* experts, const int* ids, const float* wt, size_t dn_off, ActK x, float* y, const uint16_t* tab) {
     return q.parallel_for(sycl::nd_range<1>(T * 2048 * SPLIT * 16, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-        auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(); const size_t all = it.get_global_linear_id() >> 4, tok = all / (2048 * SPLIT), t = all % (2048 * SPLIT); constexpr int N = 8 / SPLIT; const int e0 = int(tok) * 8 + int(t % SPLIT) * N; float acc = 0;
+        auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(); const size_t all = it.get_global_linear_id() >> 4, tok = all / (2048 * SPLIT), t = all % (2048 * SPLIT); static_assert(U % SPLIT == 0); constexpr int N = U / SPLIT; const int e0 = int(tok) * U + int(t % SPLIT) * N; float acc = 0;
         _Pragma("unroll") for (int j = 0; j < N; j++) { const int e = e0 + j; acc += wt[e] * dense_dot<D, 512, 1>(sg, ln, experts[ids[e]] + dn_off + (t / SPLIT) * unit_bytes<D>(512), 0, ActK{x.q + e * 128, x.d + e * 16, x.s + e * 16}, tab); }
         join_parts<SPLIT>(it, sg, ln, t, 2048, sycl::reduce_over_group(sg, acc, sycl::plus<float>()), y + tok * 2048);
     });

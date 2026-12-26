@@ -12,7 +12,8 @@ constexpr float POST_EPS = 1e-8f;
 template <class T> inline void put(const sycl::sub_group& sg, T* p, T v) { sg.store(sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(p), v); }
 struct Win { int pos, pad[15]; };  // what changes from pass to pass; recorded kernels read it from memory
 // Keys: [8 positions][head][32 words][position], values: [16 positions][head][channel][position]. ks, vs: one scale per head and position. tq4 as in kernels_inkling.hpp:
-// keys [8 positions][head][16 words of a row][position], values [16 positions][head][16 words][position]. mask: layers with a window reuse their rows.
+// keys [8 positions][head][16 words of a row][position], values [16 positions][head][16 words][position]. tq3: 12 words, tq2: 8 (store_tq). BITS: 8 for int8, or 4, 3, 2.
+// mask: layers with a window reuse their rows.
 struct Cache { int8_t *k, *v; half *ks, *vs; int mask; };
 
 // Adds a block's output to the stream, x += norm(y) * post, and prepares the next block's input, norm(x) * next, as int8 (o), or as floats (f). y = null: only the latter.
@@ -37,10 +38,10 @@ inline void turn(const sycl::sub_group& sg, float* v, const float* w, const floa
         v[r] = ln & 1 ? v[r] * (a2 * b2 - a * b) + other * (a2 * b + a * b2) : v[r] * (a * b - a2 * b2) - other * (a * b2 + a2 * b); }
 }
 inline float head_int8(const sycl::sub_group& sg, float* v) { float m = 0; _Pragma("unroll") for (int r = 0; r < 8; r++) m = sycl::fmax(m, sycl::fabs(v[r])); m = sycl::reduce_over_group(sg, m, sycl::maximum<float>()); const float inv = m > 0 ? 127.0f / m : 0.0f; _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] = sycl::rint(v[r] * inv); return m * (1.0f / 127.0f); }
-template <bool TQ> void keep(sycl::queue& q, int n, const float* ki, const float* vi, const float* kw, const float* table, float eps, Cache c, const Win* win) {
+template <int BITS> void keep(sycl::queue& q, int n, const float* ki, const float* vi, const float* kw, const float* table, float eps, Cache c, const Win* win) {
     q.parallel_for(sycl::nd_range<1>(size_t(n) * 2 * KVH * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] { auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), g = it.get_group_linear_id(), t = g / (2 * KVH), h = g % KVH, p = win->pos + t; const bool isv = g % (2 * KVH) >= KVH;
         const float* in = (isv ? vi : ki) + size_t(t) * KV + h * D; float v[8]; _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] = blk1(sg, in + r * 16); if (!isv) turn(sg, v, kw, table, p, eps); const size_t at = size_t(p & c.mask); half* scale = (isv ? c.vs : c.ks) + at * KVH + h;
-        if constexpr (TQ) { tq_mix<8>(sg, v, false); const float s = store_tq4(sg, v, isv ? c.v + ((at / 16) * KVH + h) * 1024 + at % 16 * 4 : c.k + ((at / 8) * KVH + h) * 512 + at % 8 * 4, isv ? 16 : 8); if (ln == 0) *scale = half(s); return; }
+        if constexpr (BITS != 8) { tq_mix<8>(sg, v, false); const float s = store_tq<BITS>(sg, v, isv ? c.v + ((at / 16) * KVH + h) * (256 * BITS) + at % 16 * 4 : c.k + ((at / 8) * KVH + h) * (128 * BITS) + at % 8 * 4, isv ? 16 : 8); if (ln == 0) *scale = half(s); return; }
         const float d = head_int8(sg, v); if (ln == 0) *scale = half(d);
         _Pragma("unroll") for (int r = 0; r < 8; r++) { const int ch = r * 16 + ln; if (isv) c.v[((at / 16) * KVH + h) * 2048 + ch * 16 + at % 16] = int8_t(v[r]); else c.k[((at / 8) * KVH + h) * 1024 + (ch / 4) * 32 + (at % 8) * 4 + ch % 4] = int8_t(v[r]); } });
 }
@@ -54,8 +55,8 @@ template <bool TQ> void ask(sycl::queue& q, int n, const float* qf, const float*
 // round's 64 positions and leaves their weights in local memory, then sums 32 of the 128 value channels over all 64. The softmax runs against the largest score so far.
 // C = 1: out receives the heads. Otherwise join() does that from the parts' sums: [group][part][4][M: 8 | S: 8 | 32 channels x 8 heads].
 constexpr int PART = 16 + 256;
-template <int P, bool TQ> void attend(sycl::queue& q, int n, int C, bool window, const int8_t* qi, const float* qs, Cache c, float* out, float* parts, const Win* win) {
-    constexpr int WG = 4 * P, TEAM = 4 * 256 + 4 * 32 + 4 * 32, SLM = P * TEAM + WG * (1024 + 64);
+template <int P, int BITS> void attend(sycl::queue& q, int n, int C, bool window, const int8_t* qi, const float* qs, Cache c, float* out, float* parts, const Win* win) {
+    constexpr bool TQ = BITS != 8; constexpr KvQ F = tq_format(BITS); constexpr int WG = 4 * P, TEAM = 4 * 256 + 4 * 32 + 4 * 32, SLM = P * TEAM + WG * (1024 + 64);
     launch_esimd<WG, SLM>(q, size_t(n) * PER * C, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         es::slm_init<SLM>(); const int gid = int(it.get_group_linear_id()), g = gid / C, part = gid % C, id = int(it.get_local_linear_id()), me = id & 3, team = id >> 2, kvh = g % PER / 2, last = win->pos + g / PER, first = window && last > SEEN - 1 ? last - (SEEN - 1) : 0;
         const int r0 = first >> 6, rounds = (last >> 6) - r0 + 1, step = C * P, mine = part * P, turns = mine >= rounds ? 0 : (rounds - mine + step - 1) / step, WT = team * TEAM, MX = WT + 1024, SM = MX + 128; const int8_t* Q = qi + size_t(g) * 1024; es::simd<int8_t, TQ ? 1 : 1024> query;  // TQ needs the registers for other things, and reads the questions again each time
@@ -66,11 +67,11 @@ template <int P, bool TQ> void attend(sycl::queue& q, int n, int C, bool window,
         for (int turn = 0; turn < turns; turn++) { const int r = r0 + turn * step + mine + team, base = r * 64 + me * 16; const bool on = r - r0 < rounds; es::simd<float, 128> s; es::simd<float, 8> m = -1e30f;  // s: [head][position]
             if (on) { const size_t row = size_t(base & c.mask); es::simd<uint32_t, 8 * KVH> kw = ld<8 * KVH>(c.ks + row * KVH); es::simd<half, 16 * KVH> kh = kw.template bit_cast_view<half>(); es::simd<half, 16> ksh = kh.template select<16, KVH>(kvh); es::simd<float, 16> ks = es::convert<float>(ksh);
 #pragma unroll
-                for (int b = 0; b < 2; b++) { const int8_t* K = c.k + ((row / 8 + b) * KVH + kvh) * (TQ ? 512 : 1024); es::simd<int, 64> o = 0;
+                for (int b = 0; b < 2; b++) { const int8_t* K = c.k + ((row / 8 + b) * KVH + kvh) * (128 * BITS); es::simd<int, 64> o = 0;
 #pragma unroll
-                    for (int i = 0; i < 4; i++) { es::simd<uint32_t, 64> w; if constexpr (TQ) { es::simd<uint32_t, 16> lo = ld<16>(K + i * 64), hi = ld<16>(K + 256 + i * 64);
+                    for (int i = 0; i < 4; i++) { es::simd<uint32_t, 64> w; if constexpr (TQ) { es::simd<uint32_t, 16> lo = ld<16>(K + i * 64), hi = 0u; if constexpr (BITS == 4) hi = ld<16>(K + 256 + i * 64); else if constexpr (BITS == 3) { es::simd<uint32_t, 8> t = ld<8>(K + 256 + i * 32); hi.template select<8, 1>(0) = t & 0xFFFFu; hi.template select<8, 1>(8) = t >> 16; }
 #pragma unroll
-                            for (int j = 0; j < 4; j++) { es::simd<uint32_t, 16> u = values4v<KvQ::TQ4, 16>(lo, hi, j); w.template select<8, 1>(j * 8) = u.template select<8, 1>(0); w.template select<8, 1>(32 + j * 8) = u.template select<8, 1>(8); }
+                            for (int j = 0; j < 4; j++) { es::simd<uint32_t, 16> u = values4v<F, 16>(lo, hi, j); w.template select<8, 1>(j * 8) = u.template select<8, 1>(0); w.template select<8, 1>(32 + j * 8) = u.template select<8, 1>(8); }
                             es::simd<uint32_t, 64> y = ld<64>(Q + i * 256); o = es::xmx::dpas<8, 8, int32_t>(o, es::simd<int8_t, 256>(w.template bit_cast_view<int8_t>()), es::simd<int8_t, 256>(y.template bit_cast_view<int8_t>())); }
                         else { w = ld<64>(K + i * 256); o = es::xmx::dpas<8, 8, int32_t>(o, es::simd<int8_t, 256>(w.template bit_cast_view<int8_t>()), es::simd<int8_t, 256>(query.template select<256, 1>(i * 256))); } }
                     es::simd<float, 64> f = es::convert<float>(o); es::simd<float, 8> kb = ks.template select<8, 1>(b * 8);
@@ -94,11 +95,11 @@ template <int P, bool TQ> void attend(sycl::queue& q, int n, int C, bool window,
             if (on)
 #pragma unroll
                 for (int b = 0; b < 4; b++) { es::simd<float, 8> here = all.template select<8, 1>(b * 8); if (es::hmax<float>(here) > 0.0f) { S += here; const size_t row = size_t((r * 64 + b * 16) & c.mask); es::simd<uint32_t, 8 * KVH> sw = ld<8 * KVH>(c.vs + row * KVH); es::simd<half, 16 * KVH> sh = sw.template bit_cast_view<half>(); es::simd<half, 16> vsh = sh.template select<16, KVH>(kvh); es::simd<float, 16> vs = es::convert<float>(vsh);
-                es::simd<uint32_t, 64> ww = es::slm_block_load<uint32_t, 64>(WT + b * 256); es::simd<half, 128> w = ww.template bit_cast_view<half>(); const int8_t* V = c.v + ((row / 16) * KVH + kvh) * (TQ ? 1024 : 2048) + me * (TQ ? 128 : 512);
+                es::simd<uint32_t, 64> ww = es::slm_block_load<uint32_t, 64>(WT + b * 256); es::simd<half, 128> w = ww.template bit_cast_view<half>(); const int8_t* V = c.v + ((row / 16) * KVH + kvh) * (256 * BITS) + me * (TQ ? 128 : 512);
 #pragma unroll
-                for (int i = 0; i < 4; i++) { es::simd<int8_t, 128> x; if constexpr (TQ) { es::simd<uint32_t, 16> lo = ld<16>(V + i / 2 * 64), hi = ld<16>(V + 512 + i / 2 * 64);
+                for (int i = 0; i < 4; i++) { es::simd<int8_t, 128> x; if constexpr (TQ) { es::simd<uint32_t, 16> lo = ld<16>(V + i / 2 * 64), hi = 0u; if constexpr (BITS == 4) hi = ld<16>(V + 512 + i / 2 * 64); else if constexpr (BITS == 3) { hi = ld<16>(V + 512 - me * 64); if (i / 2) hi >>= 16; else hi &= 0xFFFFu; }
 #pragma unroll
-                        for (int j = 0; j < 2; j++) { es::simd<uint32_t, 16> u = values4v<KvQ::TQ4, 16>(lo, hi, i % 2 * 2 + j); es::simd<int8_t, 64> y = u.template bit_cast_view<int8_t>();
+                        for (int j = 0; j < 2; j++) { es::simd<uint32_t, 16> u = values4v<F, 16>(lo, hi, i % 2 * 2 + j); es::simd<int8_t, 64> y = u.template bit_cast_view<int8_t>();
 #pragma unroll
                             for (int k = 0; k < 4; k++) x.template select<16, 1>((j * 4 + k) * 16) = y.template select<16, 4>(k); } } else { es::simd<uint32_t, 32> u = ld<32>(V + i * 128); x = u.template bit_cast_view<int8_t>(); } es::simd<half, 128> A;
 #pragma unroll

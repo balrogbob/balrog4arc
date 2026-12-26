@@ -15,6 +15,21 @@
 #endif
 
 namespace b4a::cpu {
+// What the card copies to pinned memory for the CPU (rounded activations, their scales, the experts' shares) can become visible after a flag copied later: seen up to 290 of 1600 times.
+// Watching an event is slower than watching memory, so all of it is marked with values that the card never writes, and is complete when no mark is left.
+// x: [E / 32 pieces][8 tokens][32], -127 .. 127. d: [piece / 4][8 tokens]. w: [tokens][experts used].
+struct Arrivals {
+    uint64_t looks = 0, late = 0;  // late: the flag was there, the rest was not
+    static void mark(int8_t* x, float* d, float* w, int E, int T, int U) { for (int c = 0; c < E / 32; c++) std::memset(x + size_t(c) * 256, 0x80, size_t(T) * 32); std::memset(d, 0xFF, size_t(E / 16) * 4); std::memset(w, 0xFF, size_t(T) * U * 4); std::atomic_thread_fence(std::memory_order_seq_cst); }
+    static bool all(const int8_t* x, const float* d, const float* w, int E, int T, int U) {
+        std::atomic_thread_fence(std::memory_order_seq_cst); auto word = [](const void* p) { return *static_cast<const volatile uint32_t*>(p); };
+        for (int i = 0; i < T * U; i++) if (word(w + i) == 0xFFFFFFFFu) return false; for (int c = 0; c < E / 128; c++) for (int t = 0; t < T; t++) if (word(d + c * 8 + t) == 0xFFFFFFFFu) return false;
+        for (int c = 0; c < E / 32; c++) { const volatile uint64_t* p = reinterpret_cast<const volatile uint64_t*>(x + size_t(c) * 256); uint64_t bad = 0; for (int i = 0; i < T * 4; i++) { const uint64_t v = p[i] ^ 0x8080808080808080ull; bad |= (v - 0x0101010101010101ull) & ~v & 0x8080808080808080ull; } if (bad) return false; }
+        return true;
+    }
+    // false: not here after half a second, then the caller waits for the queue
+    bool wait(const int8_t* x, const float* d, const float* w, int E, int T, int U) { looks++; if (all(x, d, w, E, T, U)) return true; late++; const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(500); while (std::chrono::steady_clock::now() < end) if (all(x, d, w, E, T, U)) return true; return false; }
+};
 // CPUs with fast and slow cores: Windows 10 does not know which work belongs where, and puts threads of a quiet program on the slow ones.
 inline const std::vector<unsigned long>& fast_cores() {  // the CPU sets of the fastest class; empty if all are alike
     static const std::vector<unsigned long> v = [] { std::vector<unsigned long> o;

@@ -1,11 +1,12 @@
 // Reads the same made-up conversation with each model's usual cache format and with the smaller ones: scores and answers must agree as far as so few bits allow.
-// For the engines of Mistral 5, Inkling, Ling and Hy4. No model needed, a few seconds.
+// For the engines of Mistral 5, Inkling, Ling, Hy4 and Muse. No model needed, a few seconds.
 #include <cmath>
 #include <cstdio>
 #include <random>
 #include <vector>
 #include "kernels_inkling.hpp"
 #include "kernels_ling.hpp"
+#include "kernels_muse.hpp"
 using namespace b4a;
 static std::mt19937 rng(7); static int bad = 0, done = 0; static sycl::queue* Q; static std::vector<void*> held;
 template <class T> static T* dev(size_t n) { T* p = sycl::aligned_alloc_device<T>(4096, n + 256, *Q); if (!p) throw std::runtime_error("out of VRAM"); held.push_back(p); Q->memset(p, 0, (n + 256) * sizeof(T)).wait(); return p; }
@@ -61,9 +62,20 @@ template <bool LING> static void compressed(int upto, int n) {
     Mla a{{noise(size_t(2048) * hy4::ROW), up(std::vector<float>(hy4::LATENT, 1.0f)), noise(size_t(n) * H * (NP + hy4::ROPE), 0.5f)}, numbers(size_t(H) * (NP + V) * hy4::LATENT, 0.04f), up(places), V, NP}; auto g = compressed<16, LING>(upto, n, a);
     auto look = [&](const char* name, const Got& b, double s, double v) { near_to(std::string(name) + ", scores", g.scores, b.scores, s); near_to(std::string(name) + ", answers", g.answers, b.answers, v); }; look("tq4", compressed<4, LING>(upto, n, a), 0.13, 0.2); if constexpr (!LING) { look("tq3", compressed<3, LING>(upto, n, a), 0.24, 0.35); look("tq2", compressed<2, LING>(upto, n, a), 0.42, 0.6); } clear(); }
 
+// ---- Muse: 32 heads on 2 keys and values of 128, a layer that sees everything.
+template <int BITS> static Got muse_(int upto, int n, const std::vector<float*>& x) {
+    using namespace muse; auto& q = *Q; const size_t rows = size_t(upto + 127) / 64 * 64; muse::Cache c{dev<int8_t>(rows * KV * BITS / 8), dev<int8_t>(rows * KV * BITS / 8), dev<half>(rows * KVH), dev<half>(rows * KVH), 0x7FFFFFFF}; muse::Win* win = dev<muse::Win>(1);
+    auto place = [&](int pos) { muse::Win h{}; h.pos = pos; q.wait(); q.memcpy(win, &h, sizeof h).wait(); }; for (int p = 0; p < upto; p += 16) { place(p); const size_t at = size_t(p % 2048); muse::keep<BITS>(q, std::min(16, upto - p), x[0] + at * KV, x[1] + at * KV, x[2], nullptr, 1e-5f, c, win); }
+    place(upto - n); int8_t* qi = dev<int8_t>(size_t(n) * QD); float *qs = dev<float>(size_t(n) * H), *ao = dev<float>(size_t(n) * QD); muse::ask<BITS != 8>(q, n, x[3], x[2], nullptr, 1e-5f, qi, qs, win); if (n <= 8) muse::attend<8, BITS>(q, n, 1, false, qi, qs, c, ao, nullptr, win); else muse::attend<1, BITS>(q, n, 1, false, qi, qs, c, ao, nullptr, win);
+    if constexpr (BITS != 8) tq_unmix<8>(q, size_t(n) * H, ao); Got g; g.answers = down(ao, size_t(n) * QD); return g; }
+static void muse_(int upto, int n) {
+    using namespace muse; printf("Muse, %d tokens, the last %d ask\n", upto, n); std::vector<float*> x = {noise(size_t(2048 + 16) * KV), noise(size_t(2048 + 16) * KV), up(std::vector<float>(D, 1.4f)), noise(size_t(n) * QD)};
+    // Limits: about 12 % above the largest error over 24 sets of random data (0.214, 0.394, 0.724)
+    auto a = muse_<8>(upto, n, x); near_to("tq4, answers", a.answers, muse_<4>(upto, n, x).answers, 0.24); near_to("tq3, answers", a.answers, muse_<3>(upto, n, x).answers, 0.44); near_to("tq2, answers", a.answers, muse_<2>(upto, n, x).answers, 0.81); clear(); }
+
 int main() {
     try { sycl::queue q(sycl::gpu_selector_v, sycl::property::queue::in_order{}); Q = &q; printf("%s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
-        for (int upto : {48, 2000, 6000}) for (int n : {1, 16}) { mistral(upto, n); inkling(upto, n); compressed<true>(upto, n); compressed<false>(upto, n); }
+        for (int upto : {48, 2000, 6000}) for (int n : {1, 16}) { mistral(upto, n); inkling(upto, n); compressed<true>(upto, n); compressed<false>(upto, n); muse_(upto, n); }
     } catch (std::exception& e) { printf("failed: %s\n", e.what()); return 2; }
     printf("%d checks, %d wrong\n", done, bad); return bad ? 1 : 0;
 }

@@ -1,0 +1,18 @@
+Context in system RAM, attended to by the CPU where it lies (src/cpu_attn.hpp), 2026-12-26. A prototype: off unless B4A_CPU_ATTENTION=1.
+Arc A770M, i7-12700H (6 threads used), DDR4, 50 W CPU limit. Qwen3.6-35B-A3B Apex I-Mini, greedy, experts in fixed places.
+
+130,000 tokens cached, 32,768 of them in video memory, 64 tokens written, two runs each, in turn, tok/s:
+             the card reads RAM     the CPU attends to what is in RAM
+  int8       6.6  6.7               12.2 12.2
+  tq4        13.4 13.2              15.1 14.9
+So it helps int8 most: tq4 has half as much to read. All of that context in video memory is still faster (results-placement-a770m.txt).
+
+20 codes hidden in 15,600 tokens, 4,096 of them in video memory: 20 of 20 with int8 and with tq4, by the card alone and with the CPU, the same text in 3 of 3 runs each with the CPU.
+
+Reading only the rows that counted at an earlier pass (B4A_CPU_REUSE, the idea of StrideKV, arXiv 2612.35527): no gain. int8 at 130,000 tokens 6.4 tok/s,
+tq4 8.1, against 12.8 and 14.3 with all rows at that time: nearly all rows count for some head, and reading them out of order is slower.
+
+Two faults on the way, both fixed:
+  - The CPU went on when it saw a flag that the card copies after the queries. In 12 to 290 of 1,600 cases the queries were still the old ones. The text differed
+    from run to run, and once 1 of 20 codes was found. Now it waits for the event.
+  - Queries for tq4 lie in another order than for int8, and the CPU read them as int8: 0 of 20 codes. bench_cpu_attn makes its own queries and did not notice.

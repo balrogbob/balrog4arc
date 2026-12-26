@@ -235,7 +235,7 @@ Each point links to where it was measured.
 - **Replies that outlive the computer writing them**: behind the relay, another computer goes on from the same spot, 2.1 s later in a short chat ([Many computers behind one address](#many-computers-behind-one-address)).
 - **Context that outlives the model, in RAM and on disk**: five agents sharing one model took 88.8% of their prompt tokens from saved context ([Run a whole team of agents](#-run-a-whole-team-of-agents-on-one-graphics-card)); going back, switching conversations, or swapping models keeps what was read; a swap with 14,000 tokens in context took 13 to 16 s and kept 13,984 of them ([Several models behind one address](#several-models-behind-one-address)).
 - **Int8 prompt kernels on the XMX units**: 4 to 9 times llama.cpp's reading speed (above), and 576 tok/s over a 126K-token text where 4-token passes gave 81.8 ([Prompt reading](#prompt-reading)).
-- **Experts that move while it runs**: experts that did not fit sit in the empty rows of the KV cache until the context needs them, 63.8 → 78.5 tok/s, with no restart ([Expert lodging](#expert-lodging)). A usage profile places the most-used experts in VRAM: 63.8-66.9 → 72.1-81.0.
+- **Experts that move while it runs**: experts that did not fit sit in the empty rows of the KV cache until the context needs them, 63.8 → 78.5 tok/s, with no restart ([Expert lodging](#expert-lodging)). Those still in system RAM trade places with the least used ones on the card: 81 → 96 tok/s ([Expert trading](#expert-trading)). A usage profile places the most-used experts in VRAM: 63.8-66.9 → 72.1-81.0.
 - **Drafting that never changes the text**: MTP layers, DFlash2 and DSpark drafters, checked token for token against plain greedy output; up to 2.3 times faster writing, including drafters made for another model's vocabulary ([Bonsai Loop4 and DFlash2](#bonsai-loop4-and-dflash2)).
 - **Long contexts in 16 GB**: 114K to 126K tokens with all of them found again (20 of 20 or 24 of 24 hidden numbers), and eight cache formats down to 2-bit TurboQuant ([TurboQuant and the other cache formats](#turboquant-and-the-other-cache-formats)).
 - **One module per model quant**, built for that file's formats, so each model gets kernels for exactly what it holds ([Build and run](#build-and-run)).
@@ -357,6 +357,7 @@ The start files and [models.json](models.json) hold the settings that tested bes
 - **What it costs:** little while the text is short, more as it grows. Qwen3.6 with 1,048,576 tokens of context still wrote a short reply at 93 tok/s, against 101 with the suggested 131,072. Bonsai Loop4, held to 4,096 tokens of cache in video memory, wrote code at 28 tok/s and prose at 13 after 18,368 tokens, and still found 20 of 20 hidden numbers.
 - **Limits:** Mistral and Inkling keep the whole cache in video memory (their experts give way to it), so a context that does not fit there is refused. So is one that would put more into system RAM than the graphics driver bears, about 26 GiB on a 64 GB computer. Beyond the length a model was trained for, positions are stretched and recall suffers.
 - **Conversations:** those saved with another context length, cache format or drafter are read again.
+- **Loops:** for models that run their middle layers more than once, the chat page has a **Loops** choice beside **Think first**, with the counts that model can do: 1 to 4 for Dory2.0, 1 to 3 for a model with a Loop adapter (1 leaves the adapter out). A change loads the model again, after the reply at work. Dory2.0 keeps long conversations (1,024 tokens and more) over a change, close to what reading them again would give; the models with a Loop adapter read them again. As an API call: `POST /api/model` with `{"model": NAME, "loops": 3, "reload": true}`.
 - **Back to the start:** "Use suggested settings". Your own are kept in `cache/model-options.json`. File paths can be seen but not changed there, because the page can be open to a network.
 - **As API calls:** `GET /api/model?model=NAME`, and `POST /api/model` with `{"model": NAME, "options": {"context": 262144}, "reload": true}`. A value of `null` goes back to the suggested one.
 
@@ -529,6 +530,7 @@ It changes how light falls on the surface, not the outline. For a smoother outli
 | `POST /v1/3d/models` | Makes a model from `image` (a data URL). Also takes `title`, `triangles`, `texture` (512 to 4096), `resolution` (512, 1024, 1280 or 1536) and `seed`. With `again` and a model's id, only new triangles. Answers with the `.glb`, or with its id for `response_format` `json` |
 | `GET /v1/3d/models/ID` | The file, with `format` (`glb`, `stl`, `obj`, `color`, `normal`, `normal_dx`, `roughness`, `metallic`, `occlusion`, `height`), `triangles` and `texture` |
 | `POST /v1/3d/views` | Shows how a sheet would be cut |
+| `POST /v1/3d/models/ID/clean` | Repairs the mesh, as a new model. Takes `triangles`, `texture`, `close` (`holes`, `all` or `none`) and `specks` (`true` removes loose parts under 1% of the size); says what was found and done |
 | `POST /v1/3d/models/ID/delete` | Deletes a model |
 
 **Licenses:** Pixal3D and TRELLIS.2 are MIT. DINOv3's weights, in the second file, have [Meta's own license](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md): read it before you pass the file on or use it commercially.
@@ -633,6 +635,49 @@ What the tools may do:
 
 `python serve/test_workspace.py` checks the limits, including attempts to leave the folder.
 
+### Repair a 3D model
+
+Many 3D models have errors that slicers, game engines and Blender trip over. The chat has a tool for them, `cleanup_model`: say "repair model 1", or name a `.glb` or `.stl` file of the workspace, from any program. The 3D tab has a **Repair** button. It takes about a second for 100,000 triangles, on the processor, and the first model is kept.
+
+- **Holes** are closed, and the texture beside them goes on over the patch. Openings that look meant, like the border of a flat sheet, stay open unless you ask for all to be closed.
+- **Edges and points where more than two faces meet** ("non-manifold") are separated, by about 0.01% of the model's size, so that programs which join near points do not bring them back.
+- **Double faces, faces without area and faces the wrong way round** are removed or turned.
+- **Everything else stays:** textures, seams, materials, and the height map of balrog4arc's own models. If nothing is wrong, it says so and changes nothing.
+
+It only runs when you ask, never by itself after a model is made. **If you are not happy with the result, say so:** with [Blender switched on](#add-tools-of-other-programs-mcp), the model is told to go on there and work on the mesh itself. If Blender is in the list but switched off, it asks you to switch it on.
+
+It does not repair parts that pass through each other, or change the design. Compressed `.glb` files (Draco, meshopt) and models with morph targets are refused. A generated car had 0 open edges but 21 crowded ones with 5,000 triangles and 59 with 100,000; afterwards Blender found none, also when joining points at 0.00001. `python serve/test_mesh_clean.py [model.glb]` checks it.
+
+### Add tools of other programs (MCP)
+
+The model on the chat page can use the tools of any program that speaks the [Model Context Protocol](https://modelcontextprotocol.io), Blender for example. The programs are listed in `mcp.json`, in the same form as for Claude Desktop and other apps:
+
+1. Press **Workspace**, then **Edit the list…** That opens `mcp.json` in Notepad; the first time it is a copy of [mcp.example.json](mcp.example.json), which holds Blender.
+2. Save it, open the panel again and tick the program. The first start can take a minute or two, if the program has to download itself.
+3. Ask for something. Each use of a tool shows what it will do, and you allow it or not. **Always allow this tool** holds until the page is closed.
+
+**These programs are not in the workspace's sandbox.** They run with all your rights, and Blender's tool runs any Python code the model writes. Only add programs you trust, and read what you allow. So:
+
+- **Only the file says what is started.** The page can switch programs on and off, and nothing else.
+- **Other devices do not get the tools,** with or without the API key, unless a program's entry has `"network": true`. Through the tunnel or a relay there are none.
+- "Run commands and delete files without asking" does not count for them.
+
+| In a program's entry | |
+|---|---|
+| `command`, `args`, `env`, `cwd` | what to start. `%NAME%` stands for an environment variable |
+| `url`, `headers` | instead of a command: the address of a program that already runs (streamable HTTP) |
+| `tools` | offer only these. Every tool's description costs context, and some programs have dozens |
+| `allow` | these need no question |
+| `tell` | advice of yours to the model about this program |
+| `timeout` | seconds for one call, 600 if it is left out |
+| `disabled` | `true` leaves the entry out |
+
+**Blender** needs [Blender](https://www.blender.org/download/), [uv](https://docs.astral.sh/uv/) and the add-on of [MCP for Blender](https://github.com/ahujasid/mcp-for-blender) (a program of its own, GPL-3.0 or later, not part of balrog4arc): `uvx mcp-for-blender install-addon`, then switch the add-on on in Blender's preferences. Blender has to be open while the model uses it. If `uvx` fails, install `mcp-for-blender` with pip into a Python environment of its own, and give the path of its `mcp-for-blender.exe` as the `command`. For a portable Blender, set `BLENDERMCP_ADDONS_DIR` to its `portable\scripts\addons` before `install-addon`. On a computer with two graphics units, choose the smaller one under Preferences, System, so that Blender does not take video memory from the model.
+
+It pairs with the [3D model maker](#make-3d-models), for changes to a shape. For holes and other errors in a mesh, [Repair](#repair-a-3d-model) comes first, and Blender is the next step when that is not enough. The example leaves out the add-on's online services and turns its usage reports off. Tested with Blender 5.3.1 and MCP for Blender 2.7.0: a generated car was imported, changed, looked at, exported and loaded again. Blender's export leaves out the height map that balrog4arc puts into its files, so keep the original.
+
+Programs that only speak MCP's newest version, 2026-07-28, do not work yet. `python serve/test_mcp.py` checks all of this without a model.
+
 ## A real coding session
 
 Tool: [opencode](https://opencode.ai) 1.19.0, 131,072 tokens of context, 1 draft, the model's default temperature of 1.0. The project, the task and the tests are in [tests/coding-task](tests/coding-task), and all figures in [results-server-a770m.txt](results-server-a770m.txt).
@@ -671,6 +716,19 @@ int8 cache, 262,144-token window, tok/s (fixed placement vs lodging, from sectio
 | 262K (full) | 27.9 | 27.5 | 27.9 |
 
 At 262K, no lodgers remain, so the lodging run has no gain there. The file shows 27.5 tok/s against 27.9 tok/s.
+
+### Expert trading
+
+Which experts a model needs depends on what it is writing. So while Qwen3.6 or one of its relatives writes, experts in system RAM that are used often trade places with experts in video memory that are not, a few after every token. The text stays the same, byte for byte.
+
+| Qwen3.6-35B-A3B, int8 cache, tok/s | No trading | Trading |
+|---|---|---|
+| Drafter, 131,072-token context, code | 80.7 | 96.3 |
+| Drafter, 131,072-token context, prose | 77.2 | 94.7 |
+| Held to 8 GiB of video memory, code | 28.2 | 52.3 |
+| Held to 8 GiB of video memory, prose | 29.5 | 54.9 |
+
+Averages of two runs, except the first 8 GiB number (one run). The 8 GiB runs were made on the A770M with a limit, not on an 8 GB card. It is on by default; `B4A_SWAPS=0` turns it off. Details: [results-trading-a770m.txt](results-trading-a770m.txt).
 
 ### A smaller VRAM margin
 
@@ -729,7 +787,7 @@ Mistral 5, Inkling, Muse-Glimmer, Ling 3.2 Air, Hy4 Flash and DeepSeek V4 Flash 
 | Hy4 Flash | 16-bit, tq4, tq3, tq2 | 32K: 456 MiB in 16-bit. 64K: 300 MiB in tq4. 128K: 600 in tq4, 504 in tq3. 120K: 382 in tq2 |
 | Mistral 5 Nano | int8, tq4 | tq4 holds twice the context of int8 in the same space |
 | Inkling 2 Mini | int8, tq4 (the layers without a window) | 88K: about 1.6 GiB in int8, 0.8 in tq4 |
-| Muse-Glimmer 1.5 | int8, tq4 (the layers without a window) | 128K: about 0.4 GiB in tq4. With the drafter, 128K in int8 does not fit |
+| Muse-Glimmer 1.5 | int8, tq4, tq3, tq2 (the layers without a window) | 128K: 0.42 GiB in tq4. 256K: 0.84 in tq4, 0.63 in tq3, 0.43 in tq2. 1M: 3.35 in tq4, 1.73 in tq2. With the drafter, 128K in int8 does not fit |
 | DeepSeek V4 Flash | int8, tq4 | nothing below 4 bits: its cache is already compressed 4 to 128 times |
 
 Hy4's layers with a window and its search keys stay in 16-bit. Recall and speeds: [results-tq-large-models](results-tq-large-models-a770m.txt). `src/test_tq.cpp` compares the kernels of each format with the usual ones on made-up numbers.
@@ -807,6 +865,8 @@ A model can fall into repeating the same thoughts until its context is full. The
 
 We replayed two agent prompts on the ordinary Qwen4, two seeds each. In three of the four replies the guard stepped in, and all three then finished within 5,600 tokens. Without the guard the same three were still thinking at 16,000. The fourth finished by itself, and the guard left it alone ([results-compact-loops](results-compact-loops-a770m.txt)). We have not judged whether an answer after a closed thinking is as good as any other.
 
+**More loops instead, where the model can loop.** Dory2.0 and the models with a Loop adapter get another chance first. When 500 tokens of thinking (or 4,000 of an answer) are repeats, the server loads the model again with one loop more, in the middle of the reply, and it goes on from where the first copy of the passage ended. That can happen until the model's highest count is reached; only then does the guard above step in. Once the model has finished its answer by itself, the number goes back to the chosen one. It stays up through the tool calls of a turn, and if the reply was stopped or cut off. The stream says so with a chunk that has `"loops": 3`, and the chat page shows it. The Model tab has a switch for it, `--no-raise-loops` turns it off for all, and `"raise_loops": false` for one model in `models.json`.
+
 `--allow-repeats` turns the guard off, as does `"allow_repeats": true` for one model in `models.json`.
 
 ## Bonsai Loop4 and DFlash2
@@ -839,6 +899,8 @@ Each model has its own module, built for that file's quant, and its own start fi
 
 | Model | Name in local-paths.bat | Author / repository | File |
 |---|---|---|---|
+| Qwen3.6-35B-A3B coding REAP50 (half of its experts pruned, for programming only) | `QWEN36_REAP50` | anik-jha / Qwen3.6-35B-A3B-coding-reap50-GGUF | `qwen36-reap50-Q4_K_M-imat.gguf` |
+| Qwen3-Coder-Next REAM (a quarter of its experts merged away; 34.5 GB, about 27 GB of free RAM) | `QWEN3_CODER_NEXT` | mradermacher / Qwen3-Coder-Next-REAM-GGUF | `Qwen3-Coder-Next-REAM.Q4_K_S.gguf` |
 | Qwen3.6-35B-A3B | `QWEN36` | mudler / Qwen3.6-35B-A3B-APEX-GGUF | `Qwen3.6-35B-A3B-APEX-I-Mini.gguf` |
 |  | `QWEN36_VISION` | mudler / Qwen3.6-35B-A3B-APEX-GGUF | `mmproj.gguf` |
 |  | `QWEN36_MTP` (MTP layer, also used by the Distill) | MrFuzzihead / Qwen3.8-35B-A3B-Distill-APEX-GGUF | `mtp-Qwen3.8-35B-A3B-Distill-Q4_K_M.gguf` |
@@ -870,6 +932,7 @@ Each model has its own module, built for that file's quant, and its own start fi
 |  | `HY4_VISION` | Strata's version, downloaded by Strata | `Hy4-Flash-Vision.strata` |
 | Ling 3.2 Air (512 experts per layer) | `LING` | Strata's version, downloaded by Strata | `Ling-3.2-Air-SQ-96.strata` |
 |  | `LING_VISION` | Strata's version, downloaded by Strata | `Ling-3.2-Air-Vision.strata` |
+| Nemotron-Labs-Dory2.0-4B (runs on the Iris Xe) | `DORY2` | Xylolabs / NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF | `NVIDIA-Nemotron-Labs-Dory2.0-4B-Q5_K_M.gguf` |
 | VibeThinker-3B (runs on the Iris Xe) | `VIBETHINKER` | mradermacher / VibeThinker-3B-i1-GGUF | `VibeThinker-3B.i1-Q5_K_M.gguf` |
 | Muse-Glimmer-1.5-30B | `MUSE` | Xylolabs / Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF | `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` |
 |  | `MUSE_DFLASH` | Xylolabs / Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF | `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` |
@@ -891,6 +954,8 @@ Writing speed after a short prompt, greedy, alone and with the drafter. Long con
 
 | Model (quant) | Drafter | Code | Prose | Long context | Recall |
 |---|---|---|---|---|---|
+| Qwen3.6-35B-A3B coding REAP50 (Q4_K_M) | the MTP layer of Qwen3.6, 2 drafts | 87.3 → 121.0 tok/s | 87.1 → 111.6 | 125K at 609 tok/s | 20 of 20 ([results-reap50](results-reap50-a770m.txt): as good as the whole model at code, but 7 of 30 facts) |
+| Qwen3-Coder-Next REAM (Q4_K_S) | none | 25.3 tok/s (11.7 without expert trading) | 30.8 | 123K at 327 tok/s | 20 of 20 ([results-qwen3-coder-next](results-qwen3-coder-next-a770m.txt)) |
 | Qwen3.6-35B-A3B (APEX-I-Mini) | MTP layer, 1 draft | 80.9 → 102.8 tok/s | 79.5 → 97.6 | 126K at 576 tok/s | 24 of 24 (another test, [results-recall](results-recall-a770m.txt)) |
 | Qwen3.8-35B-A3B Distill (Mini) | the MTP layer of Qwen3.6, 2 drafts | 82.8 → 118.4 | 82.6 → 100.7 | 7.5K at 1,530 tok/s (longer not tested) | not tested |
 | Qwen4-35B-A3B (GSQ-RCO IQ3_XXS) | its own MTP layer, 3 drafts | 43.5 → 76.3-78.6 | 45.5 → 70.6-71.4 | 114K at 566 tok/s | 20 of 20 |
@@ -1040,6 +1105,25 @@ The first model that needs no graphics card at all. It runs on the Iris Xe of th
 - **Other chips:** only this one was tested. Files of the same kind (Qwen2 architecture, Q5_K and Q6_K matrices, 128 numbers per attention head) can be tried with `build_module.bat <name> "model.gguf"`.
 
 `start-vibethinker-3b.bat` starts it on port 8485, so that it can run next to a server for a large model on 8484.
+
+### Dory2.0-4B: a looped model on the same unit
+
+NVIDIA's Nemotron-Labs-Dory2.0-4B runs its middle layers up to four times for each token, so a file of 3 GB does more work than its size suggests. It also runs on the Iris Xe alone, with its own kernels ([kernels_dory.hpp](src/kernels_dory.hpp)), beside a large model on the card. Unlike VibeThinker it can use tools.
+
+| On the Iris Xe, Q5_K_M | 2 loops | 4 loops |
+|---|---|---|
+| Writing after a short prompt | 7.9 tok/s | 5.1 tok/s |
+| Reading 512 tokens | 194 tok/s | 123 tok/s |
+| Reading 17,900 tokens | 143 tok/s | 90 tok/s |
+| Writing code after them | 7.4 tok/s | 4.8 tok/s |
+| Hidden numbers found in them, of 20 | 20 | 20 |
+| System RAM with 65,536 tokens of context | 4.5 GiB | 5.4 GiB |
+
+- **How many loops:** NVIDIA advises 2, where most of the gain is, and 4 for hard work with tools. The **Loops** choice on the chat page changes it in about 7 seconds, or start with `--loop-passes 1` to `4`.
+- **Accuracy:** against the same weights calculated in 32-bit floats, the same top token on 170 of 171 positions at 1 and 2 loops, and on all 171 at 4.
+- **Language:** English only. It thinks before it answers.
+
+`start-dory2.0-4b.bat` starts it on port 8486. Details: [results-dory2-xe.txt](results-dory2-xe.txt).
 
 ## Prompt reading
 

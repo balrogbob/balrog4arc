@@ -106,32 +106,46 @@ function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a
   box.append(foot);
 }
 // One use of a tool: what was asked for, what came back, and the question when it needs the user's consent.
-const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", view_image: "Looked at", screenshot: "Took a picture of", list_windows: "Listed the open windows", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", save_file: "Saved", run: "Ran", git: "Ran git", skill: "Read the skill" };
+const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", view_image: "Looked at", screenshot: "Took a picture of", list_windows: "Listed the open windows", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", save_file: "Saved", cleanup_model: "Repaired", run: "Ran", git: "Ran git", skill: "Read the skill" };
 function callBox(k, m) {
   if (PAINTS.includes(k.name)) return drawBox(k, m);
   if (k.name === "make_song") return Sounds.songBox(k, m);
-  if (k.name === "make_3d_model") return Solids.box(k, m);
-  const box = el("div", "tool"), d = el("details"), a = k.args || {}, what = a.command || a.arguments || a.path || a.pattern || a.name || a.what || a.window || (k.name === "screenshot" ? "the screen" : "");
-  d.append(el("summary", "", (k.state === "failed" ? "Failed: " : k.state === "refused" ? "Not allowed: " : k.output === undefined ? "Wants: " : "") + (TELL[k.name] || k.name) + " " + String(what).split("\n")[0].slice(0, 160)));
+  if (k.name === "make_3d_model" || k.name === "cleanup_model" && (k.solid || !k.args?.file)) return Solids.box(k, m);
+  const box = el("div", "tool"), d = el("details"), a = k.args || {}, [program, tool] = k.name.includes("__") ? k.name.split(/__(.*)/s) : [], what = program ? tool : a.command || a.arguments || a.path || a.file || a.pattern || a.name || a.what || a.window || (k.name === "screenshot" ? "the screen" : "");
+  d.append(el("summary", "", (k.state === "failed" ? "Failed: " : k.state === "refused" ? "Not allowed: " : k.output === undefined ? "Wants: " : "") + (program ? program + ":" : TELL[k.name] || k.name) + " " + String(what).split("\n")[0].slice(0, 160)));
   const more = Object.entries(a).filter(([n, v]) => v !== what || String(v).includes("\n")).map(([n, v]) => n + ": " + (typeof v === "string" ? v : JSON.stringify(v))).join("\n\n"); if (more) d.append(el("pre", "", more)); if (k.output !== undefined) d.append(el("pre", "", k.output));
   if (k.picture) { const i = pictureNode(m, "seen", k.picture, () => [k.picture]); i.classList.add("draft"); d.append(i); }
   box.append(d);
-  if (k.decide) { const r = el("div", "ask"), yes = el("button", "btn primary small", "Allow"), no = el("button", "btn small", "Don't allow"); yes.type = no.type = "button"; yes.onclick = () => k.decide(true); no.onclick = () => k.decide(false); d.open = true; r.append(el("span", "", "Allow this?"), el("code", "", k.asks), yes, no); box.append(r); }
+  if (k.decide) { const r = el("div", "ask"), yes = el("button", "btn primary small", "Allow"), no = el("button", "btn small", "Don't allow"); yes.type = no.type = "button"; yes.onclick = () => k.decide(true); no.onclick = () => k.decide(false); d.open = true; r.append(el("span", "", "Allow this?"), el("code", "", k.asks), yes, no); if (k.mcp) { const all = el("button", "btn small", "Always allow this tool"); all.type = "button"; all.title = "Until this page is closed"; all.onclick = () => { trusted.add(k.name); k.decide(true); }; yes.after(all); } box.append(r); }
   return box;
 }
-let space = null;
+let space = null; const trusted = new Set();  // trusted: tools of other programs that need no more questions until the page is closed
 async function tools() { try { showSpace(await api("/api/tools")); } catch { showSpace(null); } }
+const mcpTools = () => space?.mcp?.tools || [];
 const folderName = f => f.split(/[\\/]/).filter(Boolean).pop() || f;
 function showSpace(v) {
   space = v; $("space-note").textContent = ""; const on = !!v?.folder; $("ws-box").hidden = $("free-box").hidden = !on; if (on) { $("ws-name").textContent = "Work in " + folderName(v.folder); $("ws-box").title = v.folder; }
   $("space-btn").hidden = !v || !(v.may || on); if ($("space-btn").hidden) openSpace(false);
   $("space-about").textContent = !v ? "" : (on ? "The model can work in the marked folder while “Work in " + folderName(v.folder) + "” is ticked. " : "Choose a folder, and the model gets tools to read, change and search its files and to run commands there. ") + (v.here ? "" : v.may ? "New folders can only be chosen in a browser on the computer itself, at localhost. Here you can switch between those." : "The folder can only be changed in a browser on the computer itself, at localhost.");
-  $("space-choose").hidden = !v?.here; $("space-close").hidden = !on || !v.may;
+  showPrograms(v); $("space-choose").hidden = !v?.here; $("space-close").hidden = !on || !v.may;
   $("space-list").replaceChildren(...(v?.may ? v.folders : on ? [v.folder] : []).map(f => {
     const row = el("div", "row"), b = el("button", "btn pick"); b.type = "button"; b.append(el("b", "", folderName(f)), el("span", "muted small", f)); b.setAttribute("aria-pressed", f === v.folder); b.disabled = !v.may; b.onclick = () => f === space.folder || changeSpace({ do: "open", folder: f }); row.append(b);
     if (v.here) { const x = el("button", "btn small", "Forget"); x.type = "button"; x.title = "Takes the folder off this list. The folder itself stays as it is."; x.setAttribute("aria-label", "Forget " + f); x.onclick = () => changeSpace({ do: "forget", folder: f }); row.append(x); } return row;
   }));
 }
+// The programs of mcp.json. While one is starting, the list is asked for again every second.
+let mcpTimer = 0;
+function showPrograms(v) {
+  const m = v?.mcp; $("mcp").hidden = !m; clearTimeout(mcpTimer); if (!m) return;
+  $("mcp-edit").hidden = !v.here; $("mcp-about").textContent = m.wrong ? m.wrong[0].toUpperCase() + m.wrong.slice(1) : m.servers.length ? "They run on the computer with all your rights, not in the workspace's sandbox. You are asked before each use, except for tools that " + m.file + " allows." : v.here ? "None are set up. “Edit the list” opens " + m.file + ", with Blender as an example. Save it, then open this panel again." : "None are set up. The list is the file " + m.file + " on the computer itself.";
+  $("mcp-list").replaceChildren(...m.servers.map(s => {
+    const row = el("label", "check"), c = el("input"); c.type = "checkbox"; c.checked = s.state === "ready" || s.state === "starting"; c.onchange = () => program({ do: c.checked ? "on" : "off", name: s.name });
+    row.append(c, el("b", "", " " + s.name), el("span", "muted small", " " + (s.state === "starting" ? "starting; the first time it may have to download itself…" : s.state === "failed" ? "failed: " + s.error : s.state === "ready" ? (s.here ? s.tools.length + (s.tools.length === 1 ? " tool: " : " tools: ") + s.tools.slice(0, 6).join(", ") + (s.tools.length > 6 ? " and more" : "") : "on, but only for the computer itself") : "off"))); return row;
+  }));
+  if (m.servers.some(s => s.state === "starting")) mcpTimer = setTimeout(async () => { try { const n = await api("/api/tools"); if (space) { space.mcp = n.mcp; showPrograms(space); } } catch { } }, 1000);
+}
+async function program(what) { $("mcp-note").textContent = ""; try { const v = await api("/api/mcp", what); space.mcp = v.mcp; } catch (e) { $("mcp-note").textContent = e.message; } showPrograms(space); }
+$("mcp-edit").onclick = () => program({ do: "edit" });
 function openSpace(on) { $("space").hidden = !on; $("space-btn").setAttribute("aria-expanded", on); }
 async function changeSpace(what) {
   const note = $("space-note"), all = on => document.querySelectorAll("#space button").forEach(b => { b.disabled = !on; }), was = space?.folder;
@@ -147,12 +161,12 @@ $("ws").checked = !!settings.ws; $("ws").onchange = () => { settings.ws = $("ws"
 async function useTool(c, m, k, stop) {
   if (PAINTS.includes(k.name)) return draw1(c, m, k, stop);
   if (k.name === "make_song") return Sounds.sing(c, m, k, stop);
-  if (k.name === "make_3d_model") return Solids.sculpt(c, m, k, stop);
+  if (k.name === "make_3d_model") return Solids.sculpt(c, m, k, stop); if (k.name === "cleanup_model") return Solids.tidy(c, m, k, stop);
   if (k.name === "save_file") return saveFile(c, m, k, stop);
   const folder = space?.folder, call = approved => api("/api/tools/call", { name: k.name, arguments: k.args, approved, folder }, stop.signal), redraw = () => { if (c === chat) fill(m); };
-  let r = await call($("free").checked && k.name !== "list_windows" && (k.name !== "screenshot" || !!k.args?.command));  // the user's own windows are never shown without asking
+  let r = await call(k.name.includes("__") ? trusted.has(k.name) : $("free").checked && k.name !== "list_windows" && (k.name !== "screenshot" || !!k.args?.command));  // the user's own windows are never shown without asking
   if (r.ask) {
-    const yes = await new Promise((ok, no) => { k.asks = r.ask; k.decide = ok; redraw(); $("scroll").scrollTop = $("scroll").scrollHeight; stop.signal.addEventListener("abort", () => no(new DOMException("", "AbortError")), { once: true }); }).finally(() => { delete k.decide; delete k.asks; });
+    const yes = await new Promise((ok, no) => { k.asks = r.ask; k.mcp = r.mcp; k.decide = ok; redraw(); $("scroll").scrollTop = $("scroll").scrollHeight; stop.signal.addEventListener("abort", () => no(new DOMException("", "AbortError")), { once: true }); }).finally(() => { delete k.decide; delete k.asks; delete k.mcp; });
     redraw(); r = yes ? await call(true) : { ok: false, refused: true, output: "The user did not allow this. Do not try it again in another way; ask them or go on without it." };
   }
   let seen = null; if (r.ok && r.image) { const v = await opened(c, r); k.picture = v.picture; r.output = v.said; seen = v.picture.id; }
@@ -401,11 +415,11 @@ async function reply(back) {
 }
 // One reply of the model. It ends with text, or with calls of tools.
 async function turn(c, stop, back) {  // back: a message whose reply went on without this page
-  const views = await Art.views(c), draws = canDraw(), sings = canSing(), solid = canSculpt(), m = back || { role: "assistant", content: "", think: "" }, began = performance.now(), work = settings.ws && space?.folder, system = [settings.system.trim(), work ? space.system : ""].filter(Boolean).join("\n\n"); let dirty = true, timer = 0;
+  const views = await Art.views(c), draws = canDraw(), sings = canSing(), solid = canSculpt(), m = back || { role: "assistant", content: "", think: "" }, began = performance.now(), work = settings.ws && space?.folder, system = [settings.system.trim(), work ? space.system : "", mcpTools().length ? space.mcp.system : "", work && mcpTools().length ? space.mcp.place : ""].filter(Boolean).join("\n\n"); let dirty = true, timer = 0;
   const messages = [...(system ? [{ role: "system", content: system }] : []), ...c.msgs.filter(x => !x.error || x.content || x.calls).map(x => x.role === "tool" ? { role: "tool", tool_call_id: x.id, content: views.has(x.picture) ? [{ type: "text", text: x.content }, { type: "image_url", image_url: { url: views.get(x.picture) } }] : x.content } : ({ role: x.role, ...(x.calls ? { reasoning_content: x.think || "", tool_calls: x.calls.map(k => ({ id: k.id, type: "function", function: { name: k.name, arguments: JSON.stringify(k.args) } })) } : {}), content: x.images ? [...x.images.map(url => ({ type: "image_url", image_url: { url } })), ...(x.content ? [{ type: "text", text: x.content }] : [])] : x.content }))];
   const body = { model: wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think } };
   if (settings.temp !== "") body.temperature = Number(settings.temp); if (settings.max !== "") body.max_tokens = Number(settings.max);
-  if (work || draws || sings || solid) body.tools = [...(work ? space.tools : []), ...(draws ? [DRAW, EDIT, ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(solid ? [Solids.tool(draws)] : []), ...(draws || sings || solid ? [SAVE(work, draws, sings, solid)] : [])];
+  const mend = !state?.relay && (work || solid || Solids.made(c).length > 0); if (work || draws || sings || solid || mend || mcpTools().length) body.tools = [...(work ? space.tools : []), ...mcpTools(), ...(draws ? [DRAW, EDIT, ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(solid ? [Solids.tool(draws)] : []), ...(mend ? [Solids.cleanup(work)] : []), ...(draws || sings || solid ? [SAVE(work, draws, sings, solid)] : [])];
   if (back) { m.content = m.think = ""; delete m.error; delete m.calls; } else { c.msgs.push(m); if (c === chat) $("log").append(message(m)); } m.note = "Waiting…";
   const scroll = $("scroll"), show = () => { if (!dirty) return; dirty = false; const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m, true); if (end) scroll.scrollTop = scroll.scrollHeight; };
   timer = setInterval(show, 100); show(); scroll.scrollTop = scroll.scrollHeight;
@@ -427,6 +441,7 @@ async function turn(c, stop, back) {  // back: a message whose reply went on wit
             const v = JSON.parse(line.slice(6)); if (v.resumable) { m.rid = v.id; m.by = Keep.me(); if (chats.includes(c)) save(); }
             dirty = true; if (v.error) throw new Error(v.error.message);
             if (v.prompt_progress) { const p = v.prompt_progress; m.note = "Reading, " + num(p.processed) + " of " + num(p.total) + " tokens"; }
+            if (v.loops) { m.note = "It repeated itself, so it goes on with " + v.loops + " loops…"; loopsOf = ""; }
             if (v.usage) m.used = v.usage.total_tokens;
             if (v.relay_notice) { m.note = v.relay_notice; continue; } const ch = v.choices?.[0]; if (!ch) continue; const d = ch.delta;
             for (const t of d.tool_calls || []) { let args = {}; try { args = JSON.parse(t.function.arguments || "{}"); } catch { args = { arguments: t.function.arguments }; } (m.calls ||= []).push({ id: t.id, name: t.function.name, args }); m.note = "Using tools…"; }
@@ -549,6 +564,18 @@ function models() {
   box.replaceChildren(...all.map(m => { const o = el("option", "", m.id + (m.state === "ready" ? " (loaded)" : "")); o.value = m.id; o.selected = m.id === wanted(); return o; }));
 }
 $("model").onchange = () => { store.set("model", $("model").value); $("model").blur(); poll(); };
+// Models with looped layers: how often those run. Asked once for each model and again when it starts or stops, as another page can have changed it.
+let loopsOf = "", loopsAsk = 0;
+async function loops() {
+  const id = wanted(), m = state.models?.find(x => x.id === id), key = state.relay || !m ? "" : id + "|" + m.state; if (key === loopsOf) return; loopsOf = key; const ask = ++loopsAsk; if (!key) { $("loops-box").hidden = true; return; }
+  let o = null; try { o = await api("/api/model?model=" + encodeURIComponent(id)); } catch { if (ask === loopsAsk) loopsOf = ""; }
+  if (ask !== loopsAsk) return; if (m.state === "ready" && /^Loading .* again with /.test(pageError)) notice(""); const l = o?.loops; $("loops-box").hidden = !l; if (l) { $("loops-box").title = "How often the model runs its middle layers for each token. More answers better and is slower. A change loads the model again, which takes some seconds. " + (l.keeps ? "It keeps what it has read of a long chat, though that was read with the old number." : "It then reads the chat again."); $("loops").replaceChildren(...l.choices.map(n => { const c = el("option", "", String(n)); c.value = n; return c; })); $("loops").value = l.now; $("loops").disabled = m.state === "loading" || m.state === "unloading"; }
+}
+$("loops").onchange = async () => {
+  const id = wanted(), n = Number($("loops").value), on = state.models.find(x => x.id === id)?.state === "ready"; $("loops").disabled = true;
+  try { await api("/api/model", { model: id, loops: n, reload: on }); if (on) notice(`Loading ${id} again with ${n} ${n === 1 ? "loop" : "loops"}` + (busy ? ", after this reply." : ".")); } catch (e) { notice(e.message); }
+  $("loops").disabled = false; loopsOf = ""; poll();
+};
 
 // Model tab: every setting of the chosen model. The server says which there are; this only draws them. What is typed stays until it is saved, or another model is chosen.
 let opt = null, optKey = "", optAsk = 0;
@@ -741,7 +768,7 @@ async function poll() {
   try {
     const s = await api("/api/state?since=" + (last ? last.toFixed(2) : 0)); if (state && s.now < last) samples = []; const met = !state; state = s; Keep.tick(s); if (met && chat && !chat.msgs.length) draw(); samples.push(...s.samples); if (samples.length > 900) samples = samples.slice(-900); if (samples.length) last = samples[samples.length - 1].t;
     if (pageError.startsWith("Cannot reach") || pageError.startsWith("This server needs")) pageError = "";
-    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints); $("draw-box").hidden = s.relay || !s.models?.some(m => m.makes ?? m.paints); $("sing-box").hidden = s.relay || !s.models?.some(m => m.composes); $("sculpt-box").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-solids").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-studio").hidden = $("tab-sound").hidden = $("tab-sculptor").hidden = !!s.relay; $("tab-shelf").hidden = s.relay || !s.downloads; if (s.empty && s.downloads && !welcomed && !$("chat").hidden) tab("shelf"); welcomed = true; $("tab-audio").hidden = s.relay || !(s.omni || s.models?.some(m => m.composes));
+    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); loops(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints); $("draw-box").hidden = s.relay || !s.models?.some(m => m.makes ?? m.paints); $("sing-box").hidden = s.relay || !s.models?.some(m => m.composes); $("sculpt-box").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-solids").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-studio").hidden = $("tab-sound").hidden = $("tab-sculptor").hidden = !!s.relay; $("tab-shelf").hidden = s.relay || !s.downloads; if (s.empty && s.downloads && !welcomed && !$("chat").hidden) tab("shelf"); welcomed = true; $("tab-audio").hidden = s.relay || !(s.omni || s.models?.some(m => m.composes));
     $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && r.path.startsWith("/v1/images/") ? (r.path.endsWith("upscale") ? "Enlarging a picture" : "Making a picture") : r && r.path === "/v1/audio/music" ? "Making a song" : r && r.path === "/v1/3d/models" ? "Making a 3D model" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) + " tok/s" : r.state === "remembering" ? "Taking notes" : "Writing, " + one(now.write) + " tok/s") : "Ready";
     $("revive").checked = s.auto_restart; $("revive").disabled = false; $("spare").disabled = false; if (document.activeElement !== $("spare")) $("spare").value = s.reserve_ram ?? ""; $("margin").disabled = false; if (document.activeElement !== $("margin")) $("margin").value = s.reserve_vram ?? ""; $("cool").checked = s.max_temp > 0; $("cool").disabled = $("coolat").disabled = false; if (s.max_temp > 0 && document.activeElement !== $("coolat")) $("coolat").value = s.max_temp; { const w = s.samples.at(-1)?.pause_ms; $("cooling").textContent = w ? ` It is cooling now: ${w} ms after every step.` : ""; } $("again").disabled = $("off").disabled = s.leaving || s.state === "loading" || s.state === "unloading";
     showNotice(); if (chat) meter(); if (s.relay) { machines(); $("pill-text").textContent = s.state === "ready" ? "Ready" : "No computer"; } else if (!$("monitor").hidden) monitor(); if (!s.relay && !$("options").hidden) options(); if (!s.relay && !$("studio").hidden) imageStudio.check(); if (!s.relay && !$("sound").hidden) audioStudio.check(); if (!s.relay && !$("sculptor").hidden) solidStudio.check();

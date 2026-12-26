@@ -115,22 +115,22 @@ template <DFmt G, DFmt D> static void check_experts(Rig& R) {
 }
 
 // ---- speed
-struct Job { std::string name; size_t bytes; std::function<void(const uint8_t*)> run; };
+struct Trial { std::string name; size_t bytes; std::function<void(const uint8_t*)> run; };
 static std::string label(const char* f, int K, size_t N, int S) { char s[64]; snprintf(s, 64, "%-6s %4d x %-6zu split %-2d", f, K, N, S); return s; }
-template <DFmt F, int K, int S> static Job job(Rig& R, size_t N) { ActK a = R.act[K]; return {label(DTr<F>::name, K, N, S), packed_bytes<F>(N, K), [&R, a, N](const uint8_t* w) { dense_mv<F, K, S>(R.q, w, N, a, R.y, R.tab); }}; }
-template <class T, int K, int S> static Job jobf(Rig& R, size_t N) { float* x = R.xf[K]; return {label(sizeof(T) == 2 ? "BF16" : "F32", K, N, S), N * K * sizeof(T), [&R, x, N](const uint8_t* w) { float_mv<T, K, S>(R.q, reinterpret_cast<const T*>(w), N, x, R.y); }}; }
+template <DFmt F, int K, int S> static Trial job(Rig& R, size_t N) { ActK a = R.act[K]; return {label(DTr<F>::name, K, N, S), packed_bytes<F>(N, K), [&R, a, N](const uint8_t* w) { dense_mv<F, K, S>(R.q, w, N, a, R.y, R.tab); }}; }
+template <class T, int K, int S> static Trial jobf(Rig& R, size_t N) { float* x = R.xf[K]; return {label(sizeof(T) == 2 ? "BF16" : "F32", K, N, S), N * K * sizeof(T), [&R, x, N](const uint8_t* w) { float_mv<T, K, S>(R.q, reinterpret_cast<const T*>(w), N, x, R.y); }}; }
 struct Pool { uint8_t* p; size_t n, at = 0; const uint8_t* next(size_t b) { b = (b + 4095) & ~size_t(4095); if (at + b > n) at = 0; auto* r = p + at; at += b; return r; } };
 // The engine runs the same kernels for every token, so they are recorded once and replayed.
 namespace ex = sycl::ext::oneapi::experimental;
 static auto record(sycl::queue& q, const std::function<void()>& f) { ex::command_graph g{q.get_context(), q.get_device()}; g.begin_recording(q); f(); g.end_recording(q); return g.finalize(); }
-static double time_us(Rig& R, Pool& P, const Job& j) {  // per call, on weights that are not in the cache
+static double time_us(Rig& R, Pool& P, const Trial& j) {  // per call, on weights that are not in the cache
     int reps = int(std::min<size_t>(400, std::max<size_t>(8, (size_t(256) << 20) / j.bytes))); std::vector<double> t;
     auto g = record(R.q, [&] { for (int i = 0; i < reps; i++) j.run(P.next(j.bytes)); });
     for (int r = 0; r < 7; r++) { double a = now(); R.q.ext_oneapi_graph(g); R.q.wait_and_throw(); t.push_back((now() - a) / reps * 1e6); } std::sort(t.begin(), t.end()); return t[3];
 }
-struct Mix { int count; std::vector<Job> options; };
+struct Mix { int count; std::vector<Trial> options; };
 static void token(Rig& R, Pool& P, const char* name, const std::vector<Mix>& mix) {
-    printf("\n[speed] %s, dense layers of one token\n", name); std::vector<std::pair<const Job*, int>> best; double sum = 0, g = 0;
+    printf("\n[speed] %s, dense layers of one token\n", name); std::vector<std::pair<const Trial*, int>> best; double sum = 0, g = 0;
     for (auto& m : mix) { std::vector<double> t; for (auto& o : m.options) t.push_back(time_us(R, P, o)); size_t b = std::min_element(t.begin(), t.end()) - t.begin();
         for (size_t i = 0; i < t.size(); i++) printf("  %s %3d of %s %7.1f us  %4.0f GB/s\n", i == b ? "*" : " ", m.count, m.options[i].name.c_str(), t[i], m.options[i].bytes / t[i] / 1e3);
         best.push_back({&m.options[b], m.count}); sum += t[b] * m.count; g += double(m.options[b].bytes) * m.count / 1073741824.0; }
