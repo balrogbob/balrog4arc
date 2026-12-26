@@ -2,14 +2,14 @@
 sheets.py cuts the pictures; mesh_pixal.hpp says what the engine's bytes mean."""
 import base64, io, json, os, pathlib, random, re, shutil, struct, threading, time, zipfile
 import numpy as np
-from PIL import Image
+from PIL import Image, PngImagePlugin
 import sheets
 
 RESOLUTIONS = (512, 1024, 1280, 1536)
 TRIANGLES = (500, 2_000_000)
 SIZES = (512, 1024, 2048, 4096)
 # What a model can be had as. The first three are whole models, the others its pictures one by one.
-FORMATS = {"glb": ("model/gltf-binary", "glb"), "stl": ("model/stl", "stl"), "obj": ("application/zip", "zip"), "color": ("image/png", "png"), "normal": ("image/png", "png"), "normal_dx": ("image/png", "png"), "roughness": ("image/png", "png"), "metallic": ("image/png", "png")}
+FORMATS = {"glb": ("model/gltf-binary", "glb"), "stl": ("model/stl", "stl"), "obj": ("application/zip", "zip"), "color": ("image/png", "png"), "normal": ("image/png", "png"), "normal_dx": ("image/png", "png"), "roughness": ("image/png", "png"), "metallic": ("image/png", "png"), "occlusion": ("image/png", "png"), "height": ("image/png", "png")}
 SIDES = {"front": "0", "left": "1", "back": "2", "right": "3", "side": "s"}  # left: the side picture in which the object faces left
 VERTEX = (("at", "<f4", 3), ("normal", "<f4", 3), ("tangent", "<f4", 4), ("uv", "<f4", 2))
 
@@ -80,7 +80,7 @@ def line(i, r):
 
 def length(m):
     """How many bytes follow the engine's line."""
-    return m["corners"] * 48 + m["triangles"] * 12 + m["size"] ** 2 * 8 + m.get("short", 0)
+    return m["corners"] * 48 + m["triangles"] * 12 + m["size"] ** 2 * 11 + m.get("short", 0)
 
 
 def read(m, data):
@@ -93,6 +93,11 @@ def read(m, data):
     for k, n in (("colour", 3), ("metal_rough", 2), ("relief", 3)):
         out[k] = np.frombuffer(data, np.uint8, m["size"] ** 2 * n, at).reshape(m["size"], m["size"], n)
         at += m["size"] ** 2 * n
+    out["shade"] = np.frombuffer(data, np.uint8, m["size"] ** 2, at).reshape(m["size"], m["size"])
+    at += m["size"] ** 2
+    out["height"] = np.frombuffer(data, "<u2", m["size"] ** 2, at).reshape(m["size"], m["size"])
+    at += m["size"] ** 2 * 2
+    out["deep"] = float(m["deep"])
     out["short"] = data[at:at + m.get("short", 0)]
     return out
 
@@ -104,14 +109,24 @@ def jpeg(a, quality=93):
 
 
 def surface(s):
-    """The pictures as glTF wants them: colour, then roughness in green and metal in blue, then the relief."""
-    mr = np.full((*s["metal_rough"].shape[:2], 3), 255, np.uint8)
-    mr[..., 1], mr[..., 2] = s["metal_rough"][..., 1], s["metal_rough"][..., 0]
+    """The pictures as glTF wants them: colour, then occlusion in red, roughness in green and metal in blue, then the relief."""
+    mr = np.dstack([s["shade"], s["metal_rough"][..., 1], s["metal_rough"][..., 0]])
     return jpeg(s["colour"]), jpeg(mr, 90), jpeg(s["relief"], 95)
 
 
+def pack(doc, body):
+    j = json.dumps(doc, separators=(",", ":")).encode()
+    j += b" " * (-len(j) % 4)
+    return struct.pack("<4sII", b"glTF", 2, 28 + len(j) + len(body)) + struct.pack("<I4s", len(j), b"JSON") + j + struct.pack("<I4s", len(body), b"BIN\0") + body
+
+
+def unpack(b):
+    n = struct.unpack_from("<I", b, 12)[0]
+    return json.loads(bytes(b[20:20 + n])), memoryview(b)[28 + n:]
+
+
 def glb(s, name="model"):
-    """A glTF 2.0 file with everything in it. y is up, the front looks along +z."""
+    """A glTF 2.0 file with everything in it. y is up, the front looks along +z. The height map, which glTF has no place for, comes last; plain() takes it out for those who only want the model."""
     chunks, views = [], []
     def add(b, target=None):
         views.append({"buffer": 0, "byteOffset": sum(map(len, chunks)), "byteLength": len(b)} | ({"target": target} if target else {}))
@@ -125,13 +140,36 @@ def glb(s, name="model"):
     pictures = [{"bufferView": add(p), "mimeType": "image/jpeg"} for p in surface(s)]
     doc = {"asset": {"version": "2.0", "generator": "balrog4arc"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0, "name": name}],
            "meshes": [{"name": name, "primitives": [{"attributes": {k: i for i, k in enumerate(names)}, "indices": 4, "material": 0}]}],
-           "materials": [{"name": name, "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicRoughnessTexture": {"index": 1}}, "normalTexture": {"index": 2}}],
+           "materials": [{"name": name, "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicRoughnessTexture": {"index": 1}}, "normalTexture": {"index": 2}, "occlusionTexture": {"index": 1}}],
            "textures": [{"source": i, "sampler": 0} for i in range(3)], "samplers": [{"magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071}], "images": pictures,
            "accessors": parts, "bufferViews": views, "buffers": [{"byteLength": sum(map(len, chunks))}]}
-    j = json.dumps(doc, separators=(",", ":")).encode()
-    j += b" " * (-len(j) % 4)
+    doc["asset"]["extras"] = {"height": add(heights(s["height"], s["deep"])), "deep": s["deep"]}
     body = b"".join(chunks)
-    return struct.pack("<4sII", b"glTF", 2, 28 + len(j) + len(body)) + struct.pack("<I4s", len(j), b"JSON") + j + struct.pack("<I4s", len(body), b"BIN\0") + body
+    doc["buffers"] = [{"byteLength": len(body)}]
+    return pack(doc, body)
+
+
+def heights(a, deep):
+    """The height map as a 16-bit picture that carries its own scale: height above the triangles = (value - 0.5) x scale, in the .glb's units."""
+    f, note = io.BytesIO(), PngImagePlugin.PngInfo()
+    note.add_text("Comment", f"scale={2 * deep:.5f} midlevel=0.5")
+    Image.fromarray(a).save(f, "PNG", compress_level=3, pnginfo=note)
+    return f.getvalue()
+
+
+def plain(b):
+    """What glb() wrote, without the height map."""
+    doc, body = unpack(b)
+    i = doc["asset"].pop("extras", {}).get("height")
+    if i is None: return b
+    v = doc["bufferViews"].pop(i)
+    doc["buffers"][0]["byteLength"] = v["byteOffset"]
+    return pack(doc, bytes(body[:v["byteOffset"]]))
+
+
+def complete(b):
+    """Whether it has the height and occlusion maps, which models from earlier versions lack."""
+    return b[:4] != b"glTF" or "extras" in unpack(b)[0]["asset"]
 
 
 def stl(s, height=100.0):
@@ -154,21 +192,21 @@ def obj(s, name="model"):
     grey = lambda k: jpeg(s["metal_rough"][..., k], 90)
     with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
         z.writestr(f"{name}.obj", text)
-        z.writestr(f"{name}.mtl", f"newmtl {name}\nKd 1 1 1\nmap_Kd {name}_color.jpg\nmap_Pr {name}_roughness.jpg\nmap_Pm {name}_metallic.jpg\nnorm {name}_normal.jpg\n")
-        for k, v in (("color", jpeg(s["colour"])), ("roughness", grey(1)), ("metallic", grey(0)), ("normal", jpeg(s["relief"], 95))): z.writestr(f"{name}_{k}.jpg", v, zipfile.ZIP_STORED)
+        z.writestr(f"{name}.mtl", f"newmtl {name}\nKd 1 1 1\nmap_Kd {name}_color.jpg\nmap_Pr {name}_roughness.jpg\nmap_Pm {name}_metallic.jpg\nnorm {name}_normal.jpg\nmap_Ka {name}_occlusion.jpg\ndisp -mm {-s['deep']:.5f} {2 * s['deep']:.5f} {name}_height.png\n")
+        for k, v in (("color", jpeg(s["colour"])), ("roughness", grey(1)), ("metallic", grey(0)), ("normal", jpeg(s["relief"], 95)), ("occlusion", jpeg(s["shade"], 90))): z.writestr(f"{name}_{k}.jpg", v, zipfile.ZIP_STORED)
+        z.writestr(f"{name}_height.png", s.get("height_png") or heights(s["height"], s["deep"]), zipfile.ZIP_STORED)
     return f.getvalue()
 
 
 def open_glb(b):
     """The arrays and pictures of a file that glb() wrote."""
-    n = struct.unpack_from("<I", b, 12)[0]
-    d, body = json.loads(b[20:20 + n]), memoryview(b)[28 + n:]
+    d, body = unpack(b)
     raw = lambda i: body[(v := d["bufferViews"][i])["byteOffset"]:v["byteOffset"] + v["byteLength"]]
     out = {k: np.frombuffer(raw(i), kind).reshape(-1, w) for i, (k, kind, w) in enumerate(VERTEX)}
     out["tri"] = np.frombuffer(raw(4), "<u2" if d["accessors"][4]["componentType"] == 5123 else "<u4").reshape(-1, 3)
     load = lambda i: np.asarray(Image.open(io.BytesIO(raw(d["images"][i]["bufferView"]))).convert("RGB"))
     mr = load(1)
-    return out | {"colour": load(0), "metal_rough": np.stack([mr[..., 2], mr[..., 1]], -1), "relief": load(2)}
+    return out | {"colour": load(0), "metal_rough": np.stack([mr[..., 2], mr[..., 1]], -1), "relief": load(2), "shade": mr[..., 0], "height_png": bytes(raw(d["asset"]["extras"]["height"])), "deep": d["asset"]["extras"]["deep"]}
 
 
 def png(a):
@@ -179,13 +217,15 @@ def png(a):
 
 def export(b, kind, height=100.0, name="model"):
     """A .glb file as something else. normal: the relief as OpenGL has it (green points up); normal_dx: as DirectX has it."""
-    if kind == "glb": return b
+    if kind == "glb": return plain(b)
     s = open_glb(b)
     if kind == "stl": return stl(s, height)
     if kind == "obj": return obj(s, name)
     if kind == "color": return png(s["colour"])
     if kind == "normal": return png(s["relief"])
     if kind == "normal_dx": return png(np.dstack([s["relief"][..., 0], 255 - s["relief"][..., 1], s["relief"][..., 2]]))
+    if kind == "occlusion": return png(s["shade"])
+    if kind == "height": return s["height_png"]
     return png(s["metal_rough"][..., 1 if kind == "roughness" else 0])
 
 
@@ -240,7 +280,8 @@ class Shelf:
         found = [p for p in (self.folder / number).glob("*.glb") if (not triangles or p.stem.split("-")[0] == str(triangles)) and (not size or p.stem.split("-")[1] == str(size))]
         try:
             p = max(found, key=lambda p: p.stat().st_mtime)
-            return (p.read_bytes(), *map(int, p.stem.split("-")))
+            b = p.read_bytes()
+            return (b, *map(int, p.stem.split("-"))) if complete(b) else None  # an older one is made again
         except (ValueError, OSError): return None
 
     def list(self):

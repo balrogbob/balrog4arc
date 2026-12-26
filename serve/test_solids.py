@@ -34,8 +34,8 @@ def cube():
             for u, v in ((-.5, -.5), (.5, -.5), (.5, .5), (-.5, .5)): p = [0, 0, 0]; p[a], p[(a + 1) % 3], p[(a + 2) % 3] = s, u, v; at.append(p)
             tri += [[n, n + 1, n + 2], [n, n + 2, n + 3]] if s > 0 else [[n, n + 2, n + 1], [n, n + 3, n + 2]]
     n = len(at); c = np.zeros((n, 4), np.float32); c[:, 0] = c[:, 3] = 1
-    b = b"".join(x.tobytes() for x in (np.float32(at), np.float32(at), c, np.zeros((n, 2), np.float32), np.uint32(tri), np.full((512, 512, 3), 100, np.uint8), np.full((512, 512, 2), 9, np.uint8), np.full((512, 512, 3), 128, np.uint8)))
-    m = {"corners": n, "triangles": len(tri), "size": 512}
+    b = b"".join(x.tobytes() for x in (np.float32(at), np.float32(at), c, np.zeros((n, 2), np.float32), np.uint32(tri), np.full((512, 512, 3), 100, np.uint8), np.full((512, 512, 2), 9, np.uint8), np.full((512, 512, 3), 128, np.uint8), np.full((512, 512), 77, np.uint8), np.full((512, 512), 40000, np.uint16)))
+    m = {"corners": n, "triangles": len(tri), "size": 512, "deep": 0.02}
     assert solids.length(m) == len(b)
     return solids.read(m, b)
 
@@ -66,9 +66,12 @@ def main():
     s = cube(); d = check_glb(solids.glb(s)); assert d["accessors"][0]["max"] == [.5, .5, .5]
     t = solids.stl(s, 50); assert len(t) == 84 + 12 * 50; v = np.frombuffer(t, np.dtype([("n", "<f4", 3), ("t", "<f4", (3, 3)), ("x", "<u2")]), 12, 84)["t"]
     assert v[..., 2].min() == 0 and abs(v[..., 2].max() - 50) < 1e-3 and abs(np.einsum("ij,ij->i", v[:, 0], np.cross(v[:, 1], v[:, 2])).sum() / 6 - 125000) < 1
-    import zipfile; z = zipfile.ZipFile(io.BytesIO(solids.obj(s))); assert len(z.namelist()) == 6 and z.read("model.obj").count(b"\nf ") == 12
+    import zipfile; z = zipfile.ZipFile(io.BytesIO(solids.obj(s))); assert len(z.namelist()) == 8 and z.read("model.obj").count(b"\nf ") == 12
     o = solids.open_glb(solids.glb(s)); assert (o["at"] == s["at"]).all() and (o["tri"] == s["tri"]).all() and abs(int(o["metal_rough"][9, 9, 0]) - 9) < 3
     a, b = (np.asarray(Image.open(io.BytesIO(solids.export(solids.glb(s), k)))) for k in ("normal", "normal_dx")); assert (a[..., 1] == 255 - b[..., 1]).all() and (a[..., 0] == b[..., 0]).all()
+    g = solids.glb(s); h = Image.open(io.BytesIO(solids.export(g, "height"))); assert h.info["Comment"] == "scale=0.04000 midlevel=0.5" and (np.asarray(h) == 40000).all() and h.mode.startswith("I")
+    w = solids.export(g, "glb"); d = check_glb(w); assert len(w) < len(g) and "extras" not in d["asset"] and d["materials"][0]["occlusionTexture"] == {"index": 1} and solids.plain(w) == w and solids.complete(g) and not solids.complete(w)
+    assert abs(int(np.asarray(Image.open(io.BytesIO(solids.export(g, "occlusion"))))[5, 5]) - 77) < 3
     with tempfile.TemporaryDirectory() as d:
         h = solids.Shelf(d); h.put(n, {"id": n, "t": 1}, b"short", b"one", 1000, 512); h.put(n, None, None, b"three", 500, 512); h.ROOM = 6
         assert h.list()[0]["models"] == [(500, 512), (1000, 512)] and h.get(n, 1000) == (b"one", 1000, 512) and h.get(n, 7) is None and h.get("../" + n) is None

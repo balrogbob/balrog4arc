@@ -14,7 +14,7 @@ It comes with a chat page, a live monitor and an OpenAI-compatible API, so codin
 
 - **Any number of triangles**, from 500 to 2,000,000, chosen afterwards and as often as you like. One detailed model gives the version for a render and the light one for a game on a phone.
 - **The relief map keeps the detail.** Folds, seams and fur that few triangles cannot hold are baked into a normal map that fits exactly that model.
-- **Closed and clean:** one closed skin, with maps for color, roughness and metal. Download it as `.glb`, `.stl` for printing or `.obj`.
+- **Closed and clean:** one closed skin, with maps for color, roughness, metal and ambient occlusion, and a 16-bit height map for displacement and parallax. Download it as `.glb`, `.stl` for printing or `.obj`.
 - **Your pictures, too:** drop a sheet with four views, or one picture of the front, on the **3D** tab.
 
 About a minute and a half for a figure, three minutes for a thing that fills its box, like a chest. How to set it up: [Make 3D models](#make-3d-models). Measurements: [results-pixal3d-a770m.txt](results-pixal3d-a770m.txt).
@@ -472,14 +472,21 @@ Name them there, or on the page under **3D model**, on the computer itself. `sta
 3. Connect it to the normal input of the material, tangent space, strength 1. It uses the model's own UVs.
 4. Unity, Blender, Godot and three.js take **Relief map, OpenGL**. Unreal and other DirectX engines take **Relief map, DirectX**, whose green channel is turned over.
 
-It changes how light falls on the surface, not the outline. For a smoother outline take more triangles.
+It changes how light falls on the surface, not the outline. For a smoother outline take more triangles, or displacement with the height map.
+
+**Using the occlusion and height maps.** Both are measured on the full surface of millions of triangles, and fit only the mesh with the same number of triangles.
+
+- **Occlusion map:** grey, linear, dark in folds. In a `.glb` it is connected already, in the red channel beside roughness (green) and metal (blue). By itself it goes to the material's ambient occlusion input.
+- **Height map:** a 16-bit grey `.png`, linear, and a file of its own, since `.glb` has no place for it. Mid grey is the surface of the triangles: height = (value - 0.5) x scale, in the units of the `.glb`, in which the object is about 1 tall. The scale stands in the picture's comment (`scale=0.0126 midlevel=0.5`), and the chat model names it when it saves the map.
+- **Displacement:** subdivide the mesh first, then use midlevel 0.5 and the scale as strength. Even 1,000 triangles then take the shape of the full model, outline included. Leave the relief map off or weak, as it holds the same detail.
+- **Parallax occlusion:** white is the top, and the scale is the depth. It suits broad, flat parts such as chests and walls. On figures the edges of the many UV patches can show, so the relief and occlusion maps are the better choice there.
 
 **API**
 
 | Address | What it does |
 |---|---|
 | `POST /v1/3d/models` | Makes a model from `image` (a data URL). Also takes `title`, `triangles`, `texture` (512 to 4096), `resolution` (512, 1024, 1280 or 1536) and `seed`. With `again` and a model's id, only new triangles. Answers with the `.glb`, or with its id for `response_format` `json` |
-| `GET /v1/3d/models/ID` | The file, with `format` (`glb`, `stl`, `obj`, `color`, `normal`, `normal_dx`, `roughness`, `metallic`), `triangles` and `texture` |
+| `GET /v1/3d/models/ID` | The file, with `format` (`glb`, `stl`, `obj`, `color`, `normal`, `normal_dx`, `roughness`, `metallic`, `occlusion`, `height`), `triangles` and `texture` |
 | `POST /v1/3d/views` | Shows how a sheet would be cut |
 | `POST /v1/3d/models/ID/delete` | Deletes a model |
 

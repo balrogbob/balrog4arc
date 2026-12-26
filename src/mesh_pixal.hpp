@@ -16,8 +16,9 @@ inline V3 operator+(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; } in
 inline float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; } inline V3 cross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
 inline V3 unit(V3 a) { const float l = std::sqrt(dot(a, a)); return l > 1e-20f ? a * (1 / l) : V3{0, 0, 1}; }
 using Tri = std::array<int, 3>;
-// y up, the front towards +z, about 1 high; every corner of a chart has its own row. Pictures: size x size, colour RGB, metal and roughness, the fine normal in the charts' own axes, 0 to 255.
-struct Model { std::vector<V3> at, normal; std::vector<std::array<float, 4>> tangent; std::vector<std::array<float, 2>> uv; std::vector<Tri> tri; int size = 0; std::vector<uint8_t> colour, metal_rough, relief; size_t fine = 0; float filled = 0; int charts = 0; };
+// y up, the front towards +z, about 1 high; every corner of a chart has its own row. Pictures: size x size, colour RGB, metal and roughness, the fine normal in the charts' own axes, how much light from all around gets there (shade), 0 to 255.
+// height: how far the fine surface lies above the triangles along the smooth normal, 0 to 65535 for -deep to +deep.
+struct Model { std::vector<V3> at, normal; std::vector<std::array<float, 4>> tangent; std::vector<std::array<float, 2>> uv; std::vector<Tri> tri; int size = 0; std::vector<uint8_t> colour, metal_rough, relief, shade; std::vector<uint16_t> height; float deep = 0; size_t fine = 0; float filled = 0; int charts = 0; size_t lost = 0, none = 0; };
 
 template <class Fn> void in_parts(size_t n, size_t part, Fn&& f) { spread((n + part - 1) / part, [&](size_t p) { f(p * part, std::min(n, (p + 1) * part)); }); }
 
@@ -65,10 +66,25 @@ public:
     int sealed = 0;
     static std::vector<V3> normals(const Shell& m) { std::vector<V3> n(m.at.size()); for (auto& t : m.tri) { const V3 c = cross(m.at[t[1]] - m.at[t[0]], m.at[t[2]] - m.at[t[0]]); for (int v : t) n[v] = n[v] + c; } for (auto& v : n) v = unit(v); return n; }
     // Where the fine skin passes p and how it faces there; only the side that faces about like n counts. Needs surface().
-    bool detail(V3 p, V3 n, V3& at, V3& facing) const {
-        const V3 g{(p.x + 0.5f) * R_, (p.y + 0.5f) * R_, (p.z + 0.5f) * R_}; const int c[3] = {int(std::floor(g.x)), int(std::floor(g.y)), int(std::floor(g.z))}; float sum = 0; V3 a{}, f{};
-        for (int r = 1; r <= 4 && sum < 1e-4f; r++) { const float narrow = r == 1 ? 1.6f : 0.8f / r; for (int x = -r; x <= r; x++) for (int y = -r; y <= r; y++) for (int z = -r; z <= r; z++) { const int i = skin_.find(c[0] + x, c[1] + y, c[2] + z); if (i < 0) continue; const float d = dot(skin_normal_[i], n); if (d < 0.1f) continue; const V3 e = (skin_at_[i] - p) * float(R_); const float w = std::exp(-narrow * dot(e, e)) * std::min(1.0f, d * 3); sum += w; a = a + skin_at_[i] * w; f = f + skin_normal_[i] * w; } }
-        if (sum < 1e-12f) return false; a = a * (1 / sum); at = p + n * dot(a - p, n); facing = unit(f); return true;
+    bool detail(V3 p, V3 n, V3& at, V3& facing) const { V3 a; if (!middle(p, n, a, facing)) return false; at = p + n * dot(a - p, n); return true; }
+    // How far along n from p the fine skin is met, below 0 if behind p; looked for ever farther off, up to `reach` steps of the grid at 1024.
+    bool height(V3 p, V3 n, float reach, float& h, V3& facing) const {
+        const float unit_ = 1.0f / R_, most = reach * R_ / 1024; const auto meet = [&](float from, float& to) { V3 a; const V3 o = p + n * from; if (!middle(o, n, a, facing)) return false; to = from + std::clamp(dot(a - o, facing) / std::max(0.3f, dot(n, facing)), -6 * unit_, 6 * unit_); return true; };
+        bool found = false; for (int k = 0; !found && k * 3 <= most; k++) for (int side : {1, -1}) if ((k || side > 0) && meet(side * k * 3 * unit_, h)) { found = true; break; } if (!found) return false; for (int again = 0; again < 2; again++) { float to; const V3 was = facing; if (!meet(h, to)) { facing = was; break; } h = to; } return std::fabs(h) <= (most + 6) * unit_;
+    }
+    float step() const { return 1.0f / R_; }
+    // For open(): the skin's cells, and ever coarser ones that hold any of them.
+    void light() {
+        rough_.assign(6, {}); wide_.assign(6, 0); for (int l = 1; l < 6; l++) { wide_[l] = (R_ >> l) + 1; rough_[l].assign((size_t(wide_[l]) * wide_[l] * wide_[l] + 63) / 64, 0); }
+        for (int x = 0; x < R_; x++) for (int y = 0; y < R_; y++) for (size_t w = 0; w < skin_.W; w++) for (uint64_t b = skin_.bit[(size_t(x) * R_ + y) * skin_.W + w]; b; b &= b - 1) { const int z = int(w * 64) + __builtin_ctzll(b); for (int l = 1; l < 6; l++) { const size_t i = (size_t(x >> l) * wide_[l] + (y >> l)) * wide_[l] + (z >> l); rough_[l][i / 64] |= uint64_t(1) << (i & 63); } }
+        ways_.clear(); for (int i = 0; i < 128; i++) { const float z = 1 - (2 * i + 1) / 128.0f, a = 2.39996323f * i, r = std::sqrt(1 - z * z); ways_.push_back({r * std::cos(a), r * std::sin(a), z}); }
+    }
+    // The part of the light from all around that reaches a point of the skin: 1 in the open. What is in the way counts less the farther it is, and not at all from a quarter of the box on. Needs light().
+    float open(V3 p, V3 n) const {
+        const V3 g{(p.x + 0.5f) * R_ + n.x * 1.5f, (p.y + 0.5f) * R_ + n.y * 1.5f, (p.z + 0.5f) * R_ + n.z * 1.5f}; const float far = 0.25f * R_; float all = 0, dark = 0;
+        for (const V3& d : ways_) { const float c = dot(d, n); if (c < 0.05f) continue; all += c; for (float t = 2; t < far;) { int l = 0; while (l < 5 && t >= float(16 << l)) l++; const int x = int(g.x + d.x * t), y = int(g.y + d.y * t), z = int(g.z + d.z * t); if (std::min({g.x + d.x * t, g.y + d.y * t, g.z + d.z * t}) < 0 || std::max({x, y, z}) >= R_) break;
+            bool hit; if (!l) hit = skin_.bit[(size_t(x) * R_ + y) * skin_.W + z / 64] >> (z & 63) & 1; else { const size_t i = (size_t(x >> l) * wide_[l] + (y >> l)) * wide_[l] + (z >> l); hit = rough_[l][i / 64] >> (i & 63) & 1; } if (hit) { dark += c * (1 - t / far); break; } t += l ? float(1 << l) : 0.8f; } }
+        return all > 0 ? 1 - dark / all : 1;
     }
     // What the voxels around p say: colour 0-2, metal 3, roughness 4.
     bool sample(V3 p, float* out) const {
@@ -79,6 +95,13 @@ public:
         if (sum < 1e-6f) return false; for (int k = 0; k < 5; k++) out[k] /= sum; return true;
     }
 private:
+    std::vector<std::vector<uint64_t>> rough_; std::vector<int> wide_; std::vector<V3> ways_;
+    // The middle of the skin near p that faces about like n, and how it faces there.
+    bool middle(V3 p, V3 n, V3& at, V3& facing) const {
+        const V3 g{(p.x + 0.5f) * R_, (p.y + 0.5f) * R_, (p.z + 0.5f) * R_}; const int c[3] = {int(std::floor(g.x)), int(std::floor(g.y)), int(std::floor(g.z))}; float sum = 0; V3 a{}, f{};
+        for (int r = 1; r <= 4 && sum < 1e-4f; r++) { const float narrow = r == 1 ? 1.6f : 0.8f / r; for (int x = -r; x <= r; x++) for (int y = -r; y <= r; y++) for (int z = -r; z <= r; z++) { const int i = skin_.find(c[0] + x, c[1] + y, c[2] + z); if (i < 0) continue; const float d = dot(skin_normal_[i], n); if (d < 0.1f) continue; const V3 e = (skin_at_[i] - p) * float(R_); const float w = std::exp(-narrow * dot(e, e)) * std::min(1.0f, d * 3); sum += w; a = a + skin_at_[i] * w; f = f + skin_normal_[i] * w; } }
+        if (sum < 1e-12f) return false; at = a * (1 / sum); facing = unit(f); return true;
+    }
     V3 corner(int i) const { const Spot p = s_.at.at(i); const float* h = &s_.shape[size_t(i) * 7]; const auto g = [&](int k) { return 2 / (1 + std::exp(-h[k])) - 0.5f; }; return {(p.x + g(0)) / R_ - 0.5f, (p.y + g(1)) / R_ - 0.5f, (p.z + g(2)) / R_ - 0.5f}; }
     static V3 on_triangle(V3 p, V3 a, V3 b, V3 c) {  // the nearest point of a triangle, by the region p lies in
         const V3 ab = b - a, ac = c - a, ap = p - a; const float d1 = dot(ab, ap), d2 = dot(ac, ap); if (d1 <= 0 && d2 <= 0) return a; const V3 bp = p - b; const float d3 = dot(ab, bp), d4 = dot(ac, bp); if (d3 >= 0 && d4 <= d3) return b; const V3 cp = p - c; const float d5 = dot(ab, cp), d6 = dot(ac, cp); if (d6 >= 0 && d5 <= d6) return c;
@@ -162,7 +185,7 @@ private:
         int shared = 0, a[64], n = 0, both = 0; for (int k = start[v]; k < start[v + 1]; k++) for (int w : tri[list[k]]) { if (w == u) shared++; if (w != v && w != u && n < 64) { bool have = false; for (int j = 0; j < n; j++) have |= a[j] == w; if (!have) a[n++] = w; } } int seen[64], m = 0; for (int k = start[u]; k < start[u + 1]; k++) for (int w : tri[list[k]]) if (w != v && w != u && m < 64) { bool have = false; for (int j = 0; j < m; j++) have |= seen[j] == w; if (!have) { seen[m++] = w; for (int j = 0; j < n; j++) both += a[j] == w; } } if (n + m - both > 40) return false; if (both > shared || shared > 2) { const V3 e = at[v] - at[u]; if (dot(e, e) > small) return false; }
         // Slivers face anywhere; they are measured against how the whole neighbourhood faces.
         V3 whole{0, 0, 0}; for (int w : {v, u}) for (int k = start[w]; k < start[w + 1]; k++) { const Tri& t = tri[list[k]]; whole = whole + cross(at[t[1]] - at[t[0]], at[t[2]] - at[t[0]]); } const float size = dot(whole, whole);
-        for (int w : {v, u}) for (int k = start[w]; k < start[w + 1]; k++) { const Tri& t = tri[list[k]]; const int other = w == v ? u : v; if (t[0] == other || t[1] == other || t[2] == other) continue; V3 c[3], o[3]; for (int j = 0; j < 3; j++) { o[j] = at[t[j]]; c[j] = t[j] == w ? p : o[j]; } const V3 x = cross(o[1] - o[0], o[2] - o[0]), y = cross(c[1] - c[0], c[2] - c[0]); const float lx = dot(x, x), ly = dot(y, y); 
+        for (int w : {v, u}) for (int k = start[w]; k < start[w + 1]; k++) { const Tri& t = tri[list[k]]; const int other = w == v ? u : v; if (t[0] == other || t[1] == other || t[2] == other) continue; V3 c[3], o[3]; for (int j = 0; j < 3; j++) { o[j] = at[t[j]]; c[j] = t[j] == w ? p : o[j]; } const V3 x = cross(o[1] - o[0], o[2] - o[0]), y = cross(c[1] - c[0], c[2] - c[0]); const float lx = dot(x, x), ly = dot(y, y);
             const V3 e0 = c[1] - c[0], e1 = c[2] - c[1], e2 = c[0] - c[2]; const float longest = dot(e0, e0) + dot(e1, e1) + dot(e2, e2); const V3 f0 = o[1] - o[0], f1 = o[2] - o[1], f2 = o[0] - o[2]; const float was = std::sqrt(lx) / (dot(f0, f0) + dot(f1, f1) + dot(f2, f2) + 1e-30f); if (lx < 0.0004f * size || was < 0.05f) { if (ly > 4 * lx && dot(y, whole) < -0.3f * std::sqrt(ly * size)) return false; continue; } if (dot(x, y) < 0.25f * std::sqrt(lx * ly) || ly == 0) return false; if (std::sqrt(ly) / longest < std::min(0.02f, was * 0.5f)) return false; }
         return true;
     }
@@ -176,7 +199,7 @@ inline void drop_crumbs(Shell& m, double least) {
 class Painter3D {
 public:
     // false from go() stops, with an empty model.
-    static Model run(const Shell& m, const Mesher& fine, int size, const std::function<bool(float)>& go = {}) {
+    static Model run(const Shell& m, Mesher& fine, int size, const std::function<bool(float)>& go = {}) {
         Painter3D p{m}; p.group(); if (go && !go(0.2f)) return {}; p.flatten(size); p.pack(size); if (go && !go(0.4f)) return {}; return p.bake(fine, size, go);
     }
 private:
@@ -226,23 +249,25 @@ private:
             for (int i : order) { Chart& c = charts_[i]; if (c.w > size || c.h > size) { fits = false; break; } int64_t best = INT64_MAX; for (int x = 0; x + c.w <= size; x++) { int y = 0; for (int k = 0; k < c.w; k++) if (c.low[k] >= 0) y = std::max(y, floor[x + k] - c.high[k]); if (y + c.h > size || int64_t(y + c.h) * 4 * c.w >= best) continue; int64_t waste = 0; for (int k = 0; k < c.w; k++) if (c.low[k] >= 0) waste += y + c.high[k] - floor[x + k]; const int64_t bad = waste + int64_t(y + c.h) * 4 * c.w; if (bad < best) { best = bad; c.x = x; c.y = y; } } if (best == INT64_MAX) { fits = false; break; } for (int k = 0; k < c.w; k++) if (c.low[k] >= 0) floor[c.x + k] = c.y + c.low[k] + 1; }
             if (fits) return; if (scale_ < 8) throw std::runtime_error("so many triangles do not fit on maps of this size: take larger maps or fewer triangles"); }
     }
-    Model bake(const Mesher& fine, int size, const std::function<bool(float)>& go) {
+    Model bake(Mesher& fine, int size, const std::function<bool(float)>& go) {
         Model o; o.size = size; o.charts = int(charts_.size()); const auto smooth = Mesher::normals(m_); std::vector<int> row(m_.at.size(), -1), owner(size_t(size) * size, -1);
         for (auto& c : charts_) { std::vector<int> touched; for (int f : c.face) { Tri t; for (int j = 0; j < 3; j++) { const int v = m_.tri[f][j]; if (row[v] < 0) { row[v] = int(o.at.size()); touched.push_back(v); const auto p = flat(c, v); o.at.push_back(m_.at[v]); o.normal.push_back(smooth[v]); const V3 u = unit(c.u - smooth[v] * dot(c.u, smooth[v])); o.tangent.push_back({u.x, u.y, u.z, 1}); o.uv.push_back({(p[0] + c.x) / size, (p[1] + c.y) / size}); } t[j] = row[v]; } o.tri.push_back(t); } for (int v : touched) row[v] = -1; }
         for (int pass = 0; pass < 2; pass++) for (size_t f = 0; f < o.tri.size(); f++) { std::array<float, 2> p[3]; for (int j = 0; j < 3; j++) p[j] = {o.uv[o.tri[f][j]][0] * size, o.uv[o.tri[f][j]][1] * size}; dots(p, pass ? 0.75f : 0.0f, [&](int x, int y, const float*) { if (x >= 0 && y >= 0 && x < size && y < size) { int& w = owner[size_t(y) * size + x]; if (w < 0) w = int(f); } }); }  // first what lies inside, then the rims
-        const size_t P = owner.size(); o.colour.assign(P * 3, 0); o.metal_rough.assign(P * 2, 0); o.relief.assign(P * 3, 0); std::atomic<bool> stop{false}; std::atomic<int> rows{0};
+        const size_t P = owner.size(); o.colour.assign(P * 3, 0); o.metal_rough.assign(P * 2, 0); o.relief.assign(P * 3, 0); o.shade.assign(P, 255); o.height.assign(P, 32768); std::vector<float> high(P, 0); fine.light(); std::atomic<size_t> lost{0}, none{0}; std::atomic<bool> stop{false}; std::atomic<int> rows{0};
         spread(size, [&](size_t y) { if (stop) return; for (int x = 0; x < size; x++) { const size_t i = y * size + x; const int f = owner[i]; if (f < 0) continue; const Tri& t = o.tri[f]; std::array<float, 2> p[3]; for (int j = 0; j < 3; j++) p[j] = {o.uv[t[j]][0] * size, o.uv[t[j]][1] * size}; const float d = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]), X = x + 0.5f, Y = y + 0.5f; float w[3]; w[1] = std::clamp(((X - p[0][0]) * (p[2][1] - p[0][1]) - (Y - p[0][1]) * (p[2][0] - p[0][0])) / d, 0.0f, 1.0f); w[2] = std::clamp(((p[1][0] - p[0][0]) * (Y - p[0][1]) - (p[1][1] - p[0][1]) * (X - p[0][0])) / d, 0.0f, 1.0f - w[1]); w[0] = 1 - w[1] - w[2];
-                const auto mix = [&](const std::vector<V3>& v) { return v[t[0]] * w[0] + v[t[1]] * w[1] + v[t[2]] * w[2]; }; const V3 at = mix(o.at), n = unit(mix(o.normal)); const V3 face = unit(cross(o.at[t[1]] - o.at[t[0]], o.at[t[2]] - o.at[t[0]])); V3 u{}; for (int j = 0; j < 3; j++) u = u + V3{o.tangent[t[j]][0], o.tangent[t[j]][1], o.tangent[t[j]][2]} * w[j]; u = unit(u - n * dot(u, n)); const V3 b = cross(n, u); V3 q = at, look = n; if (!fine.detail(at, face, q, look)) look = n;
+                const auto mix = [&](const std::vector<V3>& v) { return v[t[0]] * w[0] + v[t[1]] * w[1] + v[t[2]] * w[2]; }; const V3 at = mix(o.at), n = unit(mix(o.normal)); const V3 face = unit(cross(o.at[t[1]] - o.at[t[0]], o.at[t[2]] - o.at[t[0]])); V3 u{}; for (int j = 0; j < 3; j++) u = u + V3{o.tangent[t[j]][0], o.tangent[t[j]][1], o.tangent[t[j]][2]} * w[j]; u = unit(u - n * dot(u, n)); const V3 b = cross(n, u); V3 q = at, look = n; if (!fine.detail(at, face, q, look)) { lost++; float h; if (fine.height(at, face, 40, h, look)) q = at + face * h; else { look = n; none++; } } V3 spot = q, there = look; { float h; V3 f_; if (fine.height(at, n, 40, h, f_)) { high[i] = h; spot = at + n * h; there = f_; if (std::fabs(h) > fine.step() * 1.5f) { q = spot; look = f_; } } } o.shade[i] = uint8_t(std::clamp(fine.open(spot, there), 0.0f, 1.0f) * 255 + 0.5f);
                 float c[5] = {0.5f, 0.5f, 0.5f, 0, 0.8f}; fine.sample(q, c); const auto byte = [](float v) { return uint8_t(std::clamp(v, 0.0f, 1.0f) * 255 + 0.5f); }; for (int k = 0; k < 3; k++) o.colour[i * 3 + k] = byte(c[k]); o.metal_rough[i * 2] = byte(c[3]); o.metal_rough[i * 2 + 1] = byte(c[4]); const float r[3] = {dot(look, u), dot(look, b), std::max(0.05f, dot(look, n))}; const float l = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]); for (int k = 0; k < 3; k++) o.relief[i * 3 + k] = byte(r[k] / l * 0.5f + 0.5f); }
             if (++rows % 256 == 0 && go && !go(0.4f + 0.55f * rows / size)) stop = true; });
-        if (stop) return {}; fill(o.colour, 3, owner, size); fill(o.metal_rough, 2, owner, size); fill(o.relief, 3, owner, size); size_t used = 0; for (int f : owner) used += f >= 0; o.filled = float(used) / P; return o;
+        if (stop) return {}; fill(o.colour, 3, owner, size); fill(o.metal_rough, 2, owner, size); fill(o.relief, 3, owner, size); fill(o.shade, 1, owner, size);
+        { std::vector<float> a; for (size_t i = 0; i < P; i++) if (owner[i] >= 0) a.push_back(std::fabs(high[i])); if (!a.empty()) { auto k = a.begin() + ptrdiff_t(a.size() - 1 - a.size() / 2000); std::nth_element(a.begin(), k, a.end()); o.deep = std::max(1e-4f, *k); for (size_t i = 0; i < P; i++) o.height[i] = uint16_t(std::clamp(high[i] / o.deep, -1.0f, 1.0f) * 32767 + 32768.5f); } } fill(o.height, 1, owner, size);  // the farthest 1 in 2,000 are cut off
+        o.lost = lost; o.none = none; size_t used = 0; for (int f : owner) used += f >= 0; o.filled = float(used) / P; return o;
     }
     // Between the charts: the mean of what is near, from ever coarser pictures, so that smaller versions of the picture show no seams.
-    static void fill(std::vector<uint8_t>& p, int C, const std::vector<int>& owner, int size) {
+    template <class T> static void fill(std::vector<T>& p, int C, const std::vector<int>& owner, int size) {
         struct Level { int n; std::vector<float> v; }; std::vector<Level> l; l.push_back({size, std::vector<float>(size_t(size) * size * (C + 1), 0)}); for (size_t i = 0; i < owner.size(); i++) if (owner[i] >= 0) { for (int k = 0; k < C; k++) l[0].v[i * (C + 1) + k] = p[i * C + k]; l[0].v[i * (C + 1) + C] = 1; }
         while (l.back().n > 1) { const Level& a = l.back(); Level b{a.n / 2, {}}; b.v.assign(size_t(b.n) * b.n * (C + 1), 0); spread(b.n, [&](size_t y) { for (int x = 0; x < b.n; x++) { float* o = &b.v[(y * b.n + x) * (C + 1)]; for (int j = 0; j < 4; j++) { const float* s = &a.v[((y * 2 + (j >> 1)) * a.n + x * 2 + (j & 1)) * (C + 1)]; if (s[C] > 0) { for (int k = 0; k <= C; k++) o[k] += s[k]; } } if (o[C] > 0) { for (int k = 0; k < C; k++) o[k] /= o[C]; o[C] = 1; } } }); l.push_back(std::move(b)); }
         for (size_t i = l.size() - 1; i-- > 0;) { Level& a = l[i]; const Level& b = l[i + 1]; spread(a.n, [&](size_t y) { for (int x = 0; x < a.n; x++) { float* o = &a.v[(y * a.n + x) * (C + 1)]; if (o[C] > 0) continue; const float* s = &b.v[(y / 2 * b.n + x / 2) * (C + 1)]; for (int k = 0; k < C; k++) o[k] = s[k]; o[C] = 1; } }); }
-        for (size_t i = 0; i < owner.size(); i++) if (owner[i] < 0) for (int k = 0; k < C; k++) p[i * C + k] = uint8_t(l[0].v[i * (C + 1) + k] + 0.5f);
+        for (size_t i = 0; i < owner.size(); i++) if (owner[i] < 0) for (int k = 0; k < C; k++) p[i * C + k] = T(l[0].v[i * (C + 1) + k] + 0.5f);
     }
 };
 // From voxels to the finished model. Empty if go() said no.
@@ -251,7 +276,7 @@ inline Model finish(const Solid& s, size_t triangles, int size, const std::funct
     const auto ask = [&](float f) { return !go || go(f); }; if (!ask(0)) return {}; Mesher m(s); Shell h = m.surface(-1, std::max(1, 8 * s.resolution / 1024)); if (h.tri.empty()) throw std::runtime_error("the pictures gave no surface"); if (!ask(0.45f)) return {}; drop_crumbs(h, 1e-4);
     if (!Reducer::run(h, triangles, [&](float f) { return ask(0.45f + 0.45f * std::clamp(f, 0.0f, 1.0f)); })) return {}; return Painter3D::run(h, m, size, [&](float f) { return ask(0.9f + 0.1f * f); });
 }
-// The model as one block of bytes, for serve/solids.py: corners, normals, tangents, places on the picture, triangles, then the three pictures.
-inline void write(std::ostream& o, const Model& m) { const auto put = [&](const auto& v) { o.write(reinterpret_cast<const char*>(v.data()), std::streamsize(v.size() * sizeof(v[0]))); }; put(m.at); put(m.normal); put(m.tangent); put(m.uv); put(m.tri); put(m.colour); put(m.metal_rough); put(m.relief); }
-inline std::string about(const Model& m) { return "\"corners\":" + std::to_string(m.at.size()) + ",\"triangles\":" + std::to_string(m.tri.size()) + ",\"size\":" + std::to_string(m.size) + ",\"charts\":" + std::to_string(m.charts); }
+// The model as one block of bytes, for serve/solids.py: corners, normals, tangents, places on the picture, triangles, then the pictures: colour, metal and roughness, relief, shade, height.
+inline void write(std::ostream& o, const Model& m) { const auto put = [&](const auto& v) { o.write(reinterpret_cast<const char*>(v.data()), std::streamsize(v.size() * sizeof(v[0]))); }; put(m.at); put(m.normal); put(m.tangent); put(m.uv); put(m.tri); put(m.colour); put(m.metal_rough); put(m.relief); put(m.shade); put(m.height); }
+inline std::string about(const Model& m) { return "\"corners\":" + std::to_string(m.at.size()) + ",\"triangles\":" + std::to_string(m.tri.size()) + ",\"size\":" + std::to_string(m.size) + ",\"charts\":" + std::to_string(m.charts) + ",\"deep\":" + std::to_string(m.deep); }
 } // namespace b4a::pixal

@@ -1,5 +1,5 @@
 "use strict";
-// Shows .glb files as solids.py writes them: colour, roughness, metal and relief. One hidden WebGL canvas draws for all views on the page, as browsers allow only a few of them.
+// Shows .glb files as solids.py writes them: colour, roughness, metal, occlusion and relief. One hidden WebGL canvas draws for all views on the page, as browsers allow only a few of them.
 const Viewer = (() => {
   const V = `#version 300 es
   layout(location=0) in vec3 at; layout(location=1) in vec3 normal; layout(location=2) in vec4 tangent; layout(location=3) in vec2 uv;
@@ -14,7 +14,7 @@ const Viewer = (() => {
     vec3 n = normalize(N), v = normalize(eye - P); if (bumps) { vec3 t = normalize(T.xyz - n * dot(n, T.xyz)), m = texture(relief, U).xyz * 2. - 1.; n = normalize(m.x * t + m.y * cross(n, t) * T.w + m.z * n); } if (dot(n, v) < 0.) n = normalize(n - v * dot(n, v) * 1.01);
     vec3 base = mode == 1 ? vec3(.5) : texture(colour, U).rgb; float r = mode == 1 ? .55 : max(.06, texture(rough, U).g), metal = mode == 1 ? 0. : texture(rough, U).b; vec3 f0 = mix(vec3(.04), base, metal), ahead = cross(up, right), c = vec3(0);
     c += light(n, v, normalize(-ahead * .8 + up * .7 + right * .6), vec3(2.9), base, f0, r * r, metal); c += light(n, v, normalize(-ahead * .5 - right + up * .1), vec3(1.1, 1.15, 1.25), base, f0, r * r, metal); c += light(n, v, normalize(ahead + up * .6), vec3(1.2), base, f0, r * r, metal);
-    vec3 q = reflect(-v, n); float sky = smoothstep(-.3 - r, .3 + r, q.y); c += base * (1. - metal) * mix(.2, .42, n.y * .5 + .5) + (f0 + (max(vec3(1. - r), f0) - f0) * pow(1. - max(dot(n, v), 0.), 5.)) * mix(.12, .85, sky);
+    vec3 q = reflect(-v, n); float sky = smoothstep(-.3 - r, .3 + r, q.y), shade = bumps ? texture(rough, U).r : 1.; c += shade * (base * (1. - metal) * mix(.2, .42, n.y * .5 + .5) + (f0 + (max(vec3(1. - r), f0) - f0) * pow(1. - max(dot(n, v), 0.), 5.)) * mix(.12, .85, sky));
     c = c / (1. + max(max(c.r, c.g), c.b) * .18) * 1.1; o = vec4(pow(clamp(c, 0., 1.), vec3(1. / 2.2)), 1.); }`;
   let gl = null, page = null, prog = null, at = {}; const cards = new Map(), views = new Set();  // cards: what is on the graphics card, by address
   function start() {
@@ -57,7 +57,7 @@ const Viewer = (() => {
     const box = el("div", "solid"), c = el("canvas"), bar = el("div", "row"), note = el("p", "muted small", "Loading the 3D model…"), s = { ...FRONT, mode: 0, bumps: true }, P = new Map(); let due = 0, last = [], shown = false;
     c.tabIndex = 0; c.setAttribute("role", "img"); c.setAttribute("aria-label", (label || "3D model") + ". Turn it with the arrow keys, zoom with + and -."); c.title = "Drag to turn, scroll to zoom, drag with the right button or two fingers to move";
     const way = el("select", "btn"); way.append(pick("0", "Colours"), pick("1", "Surface only"), pick("2", "Triangles")); way.setAttribute("aria-label", "Show"); way.onchange = () => { s.mode = Number(way.value); ask(); };
-    const l = el("label", "check"), bumps = el("input"); bumps.type = "checkbox"; bumps.checked = true; bumps.onchange = () => { s.bumps = bumps.checked; ask(); }; l.append(bumps, " Relief map"); l.title = "The relief map gives the triangles the fine detail that they are too few to have. Without it you see the bare triangles.";
+    const l = el("label", "check"), bumps = el("input"); bumps.type = "checkbox"; bumps.checked = true; bumps.onchange = () => { s.bumps = bumps.checked; ask(); }; l.append(bumps, " Relief and shading"); l.title = "The relief map gives the triangles the fine detail that they are too few to have, and the occlusion map darkens folds. Without it you see the bare triangles.";
     const home = el("button", "btn", "Front"); home.type = "button"; home.onclick = () => { Object.assign(s, FRONT, { turn: 0, tilt: 0 }); ask(); }; bar.append(way, l, home); box.append(c, note, bar); bar.hidden = true;
     async function draw() {
       due = 0; if (!c.isConnected || !c.clientWidth) return; const k = Math.min(2, devicePixelRatio), w = Math.round(c.clientWidth * k), h = Math.round(c.clientHeight * k);
