@@ -166,8 +166,7 @@ class Engine:
         self.args = self.options.args()
         self.proc, self.state, self.error = None, "stopped", ""  # stopped, loading, ready, unloading, failed
         self.broke = False  # it failed in the middle of its work or with a driver restart, not because it could not be loaded
-        self.fitted, self.held, self.used = 0.0, False, 0.0  # held: unloaded by hand, so requests do not bring it back. fitted: the VRAM use that last worked
-        self.fitted_with = self.began_with = None  # the video memory to leave free that belongs to it, and to this start
+        self.held, self.used = False, 0.0  # held: unloaded by hand, so requests do not bring it back
         self.info, self.status, self.live = {}, {}, {}
         self.ids, self.log = iter(range(1, 1 << 62)), collections.deque(maxlen=200)
         self.write_total, self.read_rate = 0, 0.0  # tokens written so far; speed of the latest batch read
@@ -195,10 +194,8 @@ class Engine:
         if a.allow_repeats: c += ["--allow-repeats"]
         if a.no_save_profile: c += ["--no-save-profile"]
         if a.vram_gib: c += ["--vram-gib", str(a.vram_gib)]
-        elif self.fitted and self.fitted_with == self.margin(): c += ["--vram-try", f"{self.fitted + 0.2:.2f}"]
         if a.keep_gib: c += ["--keep-dir", str(a.keep_dir), "--keep-gib", str(a.keep_gib)]
         if a.keep_gib and self.resume: c += ["--resume", f"{self.resume:.3f}"]
-        self.began_with = self.margin()
         return c
 
     def margin(self):
@@ -221,7 +218,7 @@ class Engine:
             if self.state in ("loading", "ready", "unloading"): return
             new = self.options.args()
             if new == self.args: return
-            self.args, self.fitted = new, 0.0  # with other settings, another use of VRAM is right
+            self.args = new
             if not new.guest: self.takes = self.media()
 
     def start(self):
@@ -307,7 +304,7 @@ class Engine:
                 except jinja2.TemplateError as x:
                     why = f"the model's chat template does not compile: {x}"
                     self.send(b"quit\n")
-            elif ev == "status": self.status, self.fitted, self.fitted_with = m, m["vram_gib"], self.began_with
+            elif ev == "status": self.status = m
             elif ev == "fatal": why = bytes.fromhex(m["hex"]).decode("utf8", "replace"); continue  # the waiting request hears of it below
             if q := self.live.get(m.get("id")): q.put(m)
         self.ended(p, too_slow(self.args) if self.late is p else why)
@@ -653,7 +650,6 @@ class Painter(Maker):
 
     def command(self):
         a = self.args
-        self.began_with = self.margin()
         model, vae = ((f := self.shelves[k].files()).get(self.shelves[k].usual(f), "") for k in ("model", "image_vae"))
         later, self.later = self.later or not self.set_up, False
         return [str(ROOT / "bin" / ("moss_xe.exe" if a.image_device == "xe" else "moss.exe")), "--serve", *(["--later"] if later else []), "--device", a.image_device, "--model", str(model), "--encoder", a.image_encoder or "", "--vae", str(vae), "--tokenizer", a.image_tokenizer or ""]
@@ -727,7 +723,6 @@ class Musician(Maker):
 
     def command(self):
         a = self.args
-        self.began_with = self.margin()
         c = [str(ROOT / "bin" / ("music_xe.exe" if a.music_device == "xe" else "music.exe")), "--serve", "--device", a.music_device]
         for name, key in (("--model", "model"), ("--full", "music_full"), ("--encoder", "music_encoder"), ("--vae", "music_vae"), ("--planner", "music_planner")):
             if v := getattr(a, key): c += [name, str(music_files.place(key, v))]
@@ -767,7 +762,6 @@ class Sculptor(Maker):
     def arrange(self): self.set_up = self.options.complete()
 
     def command(self):
-        self.began_with = self.margin()
         return [str(ROOT / "bin" / "pixal.exe"), "--serve", *sum(([name, os.path.expandvars(str(getattr(self.args, key)))] for name, key in (("--model", "solid_model"), ("--eyes", "solid_eyes"), ("--shape", "solid_shape"), ("--colour", "solid_colour"))), [])]
 
     def listen(self, p):
