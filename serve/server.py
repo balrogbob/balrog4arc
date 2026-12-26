@@ -2476,7 +2476,7 @@ class Handler(BaseHTTPRequestHandler):
             self.event({"type": "3d.completed"} | where() | done)
             self.finish_stream()
         elif kind == "json": self.reply(200, {"created": int(time.time()), "data": [where() | done]})
-        else: self.reply(200, app.solids.get(rid, r["triangles"], r["size"])[0], "model/gltf-binary", (("X-3D-Model", json.dumps(where() | done)),))
+        else: self.reply(200, solids.plain(app.solids.get(rid, r["triangles"], r["size"])[0]), "model/gltf-binary", (("X-3D-Model", json.dumps(where() | done)),))
 
     def complete(self, path, b, chat):
         app, stream = self.app, bool(b.get("stream"))
