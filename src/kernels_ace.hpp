@@ -150,8 +150,8 @@ template <int K, Tail F> sycl::event matrix16(sycl::queue& q, const half* w, int
     });
 }
 
-// ---- Two tokens at a time: the planner writes a song with its description and one without, and compares them. Each thread takes 32 rows for the feed-forward's
-// way up and 16 otherwise. WIDE: fp16 instead of int8. Rows from `first` on; Tail::Situ stands for plain float numbers here, [token][rows].
+// ---- Two tokens at a time (speech, talker_tts.hpp, uses only the first: `songs` is 1 then): the planner writes a song with its description and one without, and compares them. Each thread takes 32 rows for the feed-forward's
+// way up and 16 otherwise. WIDE: fp16 instead of int8. Rows from `first` on; Tail::Situ stands for plain float numbers here, [token][rows], with gate, if there is one, added to them.
 // The matrix unit still gets 8 tokens, 6 of them zeros: asked for 1 or 2 alone (dpas<8, 2>) it gives wrong sums, without any error.
 template <class T, int M> MOSS_FN es::simd<T, 4 * M> eight(es::simd<T, M> x) { es::simd<T, 4 * M> y = 0; y.template select<M, 1>(0) = x; return y; }
 template <int K, Tail F, bool WIDE> sycl::event few(sycl::queue& q, const void* w, const float* ws, int rows, const void* x, const float* xs, void* out, const float* gate = nullptr) {
@@ -171,13 +171,13 @@ template <int K, Tail F, bool WIDE> sycl::event few(sycl::queue& q, const void* 
             if constexpr (!WIDE) { y *= loadf<ROWS>(ws + row0); es::simd<float, 1> s = es::block_load<float, 1>(xs + t, es::properties{es::alignment<4>}); const float f = s[0]; y *= f; }
             if constexpr (F == Tail::Swish) finish<F>(y, out, gate, size_t(t), rows, row0);
             else if constexpr (F == Tail::Store) store_half(static_cast<half*>(out) + size_t(t) * rows + row0, y);
-            else { float* p = static_cast<float*>(out) + size_t(t) * rows + row0; if constexpr (F == Tail::Add) y = y * loadf<ROWS>(gate + row0) + loadf<ROWS>(p); es::block_store<float, ROWS>(p, y, es::properties{es::alignment<STORE>}); } }
+            else { float* p = static_cast<float*>(out) + size_t(t) * rows + row0; if constexpr (F == Tail::Add) y = y * loadf<ROWS>(gate + row0) + loadf<ROWS>(p); else if (gate) y += loadf<ROWS>(gate + row0); es::block_store<float, ROWS>(p, y, es::properties{es::alignment<STORE>}); } }
     });
 }
 // lay() or quantize() for these two tokens: with so few, a work-group shares each token, a thread for every 256 columns.
-template <int K, bool NORM, bool WIDE, class In> sycl::event prepare(sycl::queue& q, const In* x, const float* mul, void* out, float* scale) {
+template <int K, bool NORM, bool WIDE, class In> sycl::event prepare(sycl::queue& q, const In* x, const float* mul, void* out, float* scale, int songs = 2) {
     constexpr int G = K / 256, WG = G <= 8 ? 8 : G <= 16 ? 16 : 32; static_assert(K % 256 == 0 && G <= 32);
-    return launch<WG, 256>(q, 2, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { es::slm_init<256>(); const int t = int(it.get_group_linear_id()), me = int(it.get_local_linear_id()); const bool on = me < G; const In* X = x + size_t(t) * K + me * 256; es::simd<float, 256> v = 0.0f;
+    return launch<WG, 256>(q, size_t(songs), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { es::slm_init<256>(); const int t = int(it.get_group_linear_id()), me = int(it.get_local_linear_id()); const bool on = me < G; const In* X = x + size_t(t) * K + me * 256; es::simd<float, 256> v = 0.0f;
         if (on)
 #pragma unroll
             for (int c = 0; c < 4; c++) { if constexpr (std::is_same_v<In, float>) v.template select<64, 1>(c * 64) = loadf<64>(X + c * 64); else v.template select<64, 1>(c * 64) = es::convert<float>(loadh<64>(X + c * 64)); }
@@ -203,9 +203,9 @@ template <int K, bool NORM, bool WIDE, class In> sycl::event prepare(sycl::queue
                 scatter64(reinterpret_cast<uint32_t*>(static_cast<int8_t*>(out) + t * 32 + size_t(me) * 2048), at, es::simd<uint32_t, 64>(z.template bit_cast_view<uint32_t>())); } } });
 }
 // The new key and value of both songs, at their places in[0] and in[1]. y: [song][stride], from the keys on. Layout as in keys().
-inline sycl::event append(sycl::queue& q, const half* y, int stride, const float* kw, const float* rope, const int at[2], int room, half* const ks[2], bf16* const vs[2]) {
+inline sycl::event append(sycl::queue& q, const half* y, int stride, const float* kw, const float* rope, const int at[2], int room, half* const ks[2], bf16* const vs[2], int songs = 2) {
     const int a0 = at[0], a1 = at[1]; half *k0 = ks[0], *k1 = ks[1]; bf16 *v0 = vs[0], *v1 = vs[1];
-    return launch<1, 0>(q, 2 * VH, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { const int id = int(it.get_global_linear_id()), h = id % VH, s = id / VH, t = s ? a1 : a0; const half* in = y + size_t(s) * stride + h * HD; const size_t plane = size_t(room) * HD; es::simd<uint32_t, 64> i(0u, 1u), step = (i >> 3) * 256u, low = i & 7u;
+    return launch<1, 0>(q, size_t(songs) * VH, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { const int id = int(it.get_global_linear_id()), h = id % VH, s = id / VH, t = s ? a1 : a0; const half* in = y + size_t(s) * stride + h * HD; const size_t plane = size_t(room) * HD; es::simd<uint32_t, 64> i(0u, 1u), step = (i >> 3) * 256u, low = i & 7u;
         scatter64(reinterpret_cast<uint32_t*>((s ? k1 : k0) + h * plane + size_t(t / 8) * 8 * HD), es::simd<uint32_t, 64>(step + low * 32u + uint32_t(t & 7) * 4u), head_row(in, kw, rope + size_t(t) * HD));
         es::simd<float, 128> v = es::convert<float>(loadh<128>(in + VW)); es::simd<bf16, 128> z = es::convert<bf16>(v); es::simd<uint16_t, 128> u = z.template bit_cast_view<uint16_t>(); uint32_t* to = reinterpret_cast<uint32_t*>((s ? v1 : v0) + h * plane + size_t(t / 16) * 16 * HD);
 #pragma unroll
@@ -216,9 +216,9 @@ inline sycl::event append(sycl::queue& q, const half* y, int stride, const float
             scatter64(to, place, n); } });
 }
 // The attention of one new token per song over the n[song] keys so far. A work-group takes the two heads that share their keys; its 16 threads share out the keys.
-inline sycl::event look_back(sycl::queue& q, const half* y, int stride, const float* qw, const float* rope, const int n[2], int room, half* const ks[2], bf16* const vs[2], half* out) {
+inline sycl::event look_back(sycl::queue& q, const half* y, int stride, const float* qw, const float* rope, const int n[2], int room, half* const ks[2], bf16* const vs[2], half* out, int songs = 2) {
     const int n0 = n[0], n1 = n[1]; const half *k0 = ks[0], *k1 = ks[1]; const bf16 *v0 = vs[0], *v1 = vs[1]; constexpr int SLM = 16 * 1024 + 16 * 16;
-    return launch<16, SLM>(q, 2 * VH, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { es::slm_init<SLM>(); const int g = int(it.get_group_linear_id()), me = int(it.get_local_linear_id()), h = g % VH, s = g / VH, n = s ? n1 : n0; const size_t plane = size_t(room) * HD * h; const half* K = (s ? k1 : k0) + plane; const bf16* V = (s ? v1 : v0) + plane;
+    return launch<16, SLM>(q, size_t(songs) * VH, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { es::slm_init<SLM>(); const int g = int(it.get_group_linear_id()), me = int(it.get_local_linear_id()), h = g % VH, s = g / VH, n = s ? n1 : n0; const size_t plane = size_t(room) * HD * h; const half* K = (s ? k1 : k0) + plane; const bf16* V = (s ? v1 : v0) + plane;
         es::simd<uint32_t, 128> qq;  // [d / 16][head][8 pairs]
 #pragma unroll
         for (int e = 0; e < 2; e++) { es::simd<uint32_t, 64> r = head_row(y + size_t(s) * stride + (h * 2 + e) * HD, qw, rope + size_t(n - 1) * HD);

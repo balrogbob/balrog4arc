@@ -2,7 +2,7 @@
 // Architecture as in diffusers' AutoencoderOobleck (Apache-2.0); the code is our own. Five times the sound gets 10, 6, 4, 4 and 2 times as long, each time followed by
 // three pairs of convolutions, with the curve x + sin(a x)^2 / b between them.
 //
-// Sounds: [channel / 16][time][16], with 32 zeros before and at least 32 after, so that no convolution has to treat the ends apart. Long songs are decoded in pieces
+// Sounds: [channel / 16][time][16], with 64 zeros before and at least 64 after, so that no convolution has to treat the ends apart. Long songs are decoded in pieces
 // that overlap by more than the decoder can see, so the pieces fit exactly.
 #pragma once
 #include <functional>
@@ -11,7 +11,7 @@
 
 namespace b4a::ace {
 using namespace moss;
-constexpr int EDGE = 32, RATE = 48000, HOP = 1920;
+constexpr int EDGE = 64, RATE = 48000, HOP = 1920;
 struct Sound { half* p = nullptr; int c = 0, n = 0; int room() const { return (n + 31) / 32 * 32; } size_t plane() const { return size_t(room() + 2 * EDGE) * 16; } size_t size() const { return plane() * (c / 16); } };
 MOSS_FN void store16(half* p, es::simd<float, 16> v) { es::simd<half, 16> o = es::convert<half>(v); es::block_store<uint32_t, 8>(reinterpret_cast<uint32_t*>(p), es::simd<uint32_t, 8>(o.template bit_cast_view<uint32_t>()), es::properties{es::alignment<STORE>}); }
 inline int runs(int blocks, int planes) { return std::max(1, (blocks * planes + 16383) / 16384); }  // blocks per thread, so that no launch has more than about 16,000 threads
@@ -39,25 +39,25 @@ MOSS_FN void add_place(es::simd<float, 512>& acc, const half* w0, const half* w1
 }
 MOSS_FN es::simd<float, 16> moment(es::simd<float, 512>& acc, int t) { es::simd<float, 16> v; v.template select<8, 1>(0) = acc.template select<8, 1>(t * 8); v.template select<8, 1>(8) = acc.template select<8, 1>(256 + t * 8); return v; }
 enum class To { Store, Add, Ears };  // Ears: only the first two channels, as float [time][2]
-// A convolution over 7 or 1 places, `apart` moments from each other. w: [n / 8][place][k / 16][pair][n % 8][2].
-template <int PLACES, To F> sycl::event convolve(sycl::queue& q, const half* w, const float* bias, Sound a, Sound b, int apart = 1, float* ears = nullptr) {
-    if (a.n != b.n || PLACES / 2 * apart > EDGE) throw std::runtime_error("a convolution of this shape has no kernel");
+// A convolution over 7 or 1 places, `apart` moments from each other; `back` of them lie before the moment itself, half of them if nothing is said. w: [n / 8][place][k / 16][pair][n % 8][2].
+template <int PLACES, To F> sycl::event convolve(sycl::queue& q, const half* w, const float* bias, Sound a, Sound b, int apart = 1, float* ears = nullptr, int back = PLACES / 2) {
+    if (a.n != b.n || back < 0 || back >= PLACES || std::max(back, PLACES - 1 - back) * apart > EDGE) throw std::runtime_error("a convolution of this shape has no kernel");
     const int KB = a.c / 16, B = b.room() / 32, G = runs(B, b.c / 16), L = (B + G - 1) / G, n = b.n; const size_t pa = a.plane(), pb = b.plane(); const half* A = a.p; half* O = b.p;
     return launch<1, 0>(q, size_t(b.c / 16) * L, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         const int id = int(it.get_global_linear_id()), c = id / L, b0 = id % L * G, b1 = b0 + G < B ? b0 + G : B; const half* W = w + size_t(c) * 2 * PLACES * KB * 128; es::simd<float, 16> bi = 0.0f; if (bias) bi = loadf<16>(bias + c * 16);
         for (int block = b0; block < b1; block++) { es::simd<float, 512> acc = 0.0f; const int t0 = block * 32;
             for (int k = 0; k < KB; k++)
 #pragma nounroll
-                for (int s = 0; s < PLACES; s++) add_place(acc, W + (size_t(s) * KB + k) * 128, W + (size_t(s + PLACES) * KB + k) * 128, A + size_t(k) * pa + size_t(t0 + EDGE + (s - PLACES / 2) * apart) * 16);
+                for (int s = 0; s < PLACES; s++) add_place(acc, W + (size_t(s) * KB + k) * 128, W + (size_t(s + PLACES) * KB + k) * 128, A + size_t(k) * pa + size_t(t0 + EDGE + (s - back) * apart) * 16);
 #pragma unroll
             for (int t = 0; t < 32; t++) if (t0 + t < n) { es::simd<float, 16> v = moment(acc, t) + bi;
                 if constexpr (F == To::Ears) es::block_store<float, 2>(ears + size_t(t0 + t) * 2, es::simd<float, 2>(v.template select<2, 1>(0)), es::properties{es::alignment<4>});
                 else { half* to = O + size_t(c) * pb + size_t(t0 + t + EDGE) * 16; if constexpr (F == To::Add) v += es::convert<float>(loadh<16>(to)); store16(to, v); } } } });
 }
-// The way to a longer sound: moment t of b, counted from S / 2 earlier, is made from the moments i = t / S and i - 1 of a, with weights that depend on t % S.
+// The way to a longer sound: moment t of b, counted from `cut` (S / 2) earlier, is made from the moments i = t / S and i - 1 of a, with weights that depend on t % S.
 // w: [n / 8][t % S][i or i - 1][k / 16][pair][n % 8][2]
-inline sycl::event lengthen(sycl::queue& q, const half* w, const float* bias, Sound a, Sound b, int S) {
-    if (b.n != a.n * S || S % 2) throw std::runtime_error("a sound of this length has no kernel");
+inline sycl::event lengthen(sycl::queue& q, const half* w, const float* bias, Sound a, Sound b, int S, int cut = -1) {
+    if (cut < 0 && S % 2 == 0) cut = S / 2; if (b.n != a.n * S || cut < 0 || cut > S) throw std::runtime_error("a sound of this length has no kernel");
     const int KB = a.c / 16, B = a.n / 32 + 1, G = runs(B, b.c / 16 * S), L = (B + G - 1) / G, n = b.n; const size_t pa = a.plane(), pb = b.plane(); const half* A = a.p; half* O = b.p;
     return launch<1, 0>(q, size_t(b.c / 16) * S * L, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         const int id = int(it.get_global_linear_id()), c = id / (S * L), r = id / L % S, b0 = id % L * G, b1 = b0 + G < B ? b0 + G : B; const half *W0 = w + (size_t(c) * 2 * S + r) * 2 * KB * 128, *W1 = W0 + size_t(S) * 2 * KB * 128; es::simd<float, 16> bi = loadf<16>(bias + c * 16);
@@ -66,7 +66,7 @@ inline sycl::event lengthen(sycl::queue& q, const half* w, const float* bias, So
 #pragma nounroll
                 for (int s = 0; s < 2; s++) add_place(acc, W0 + (size_t(s) * KB + k) * 128, W1 + (size_t(s) * KB + k) * 128, A + size_t(k) * pa + size_t(i0 + EDGE - s) * 16);
 #pragma unroll
-            for (int i = 0; i < 32; i++) { const int t = (i0 + i) * S + r - S / 2; if (t >= 0 && t < n) store16(O + size_t(c) * pb + size_t(t + EDGE) * 16, moment(acc, i) + bi); } } });
+            for (int i = 0; i < 32; i++) { const int t = (i0 + i) * S + r - cut; if (t >= 0 && t < n) store16(O + size_t(c) * pb + size_t(t + EDGE) * 16, moment(acc, i) + bi); } } });
 }
 
 class SoundDecoder {
