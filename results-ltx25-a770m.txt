@@ -51,3 +51,10 @@ PICTURES
 DESCRIPTIONS
   "... stands behind the counter of a cosy bakery in the morning light" gave a street cafe at dusk, with two seeds. A description of eight sentences that begins with
   "Interior of a small, cosy bakery early in the morning. Warm golden sunlight falls through a large front window" gave exactly that.
+
+A VIDEO ASKED FOR IN A CHAT
+  Qwen3.6-35B-A3B was asked for "a 2 second video of a small sailing boat on a calm lake at sunset, with the sound of gentle waves". It wrote the description itself and
+  left the card, and the clip (1280 x 704, 49 frames) stood in the chat after 804 s: Gemma 290 s and the model 368 s from the USB disk, the rest 146 s.
+  The page then took LTX-2.5, which was loaded, for the chat model, and the reply ended with an error. Mended: the reply now goes on with the chat model.
+  That was tried with LTX-2.5 loaded and the finished clip, its six frames attached by hand; not yet with a second clip made from the start.
+  Sound: scenes with calm water come out very quiet (peaks of -44 to -26 dB), others normally loud (the bakery: -4 to 0 dB).

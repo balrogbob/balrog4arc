@@ -170,7 +170,7 @@ async function opened(c, r) {
 }
 async function copy(b, text) { try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; } catch { b.textContent = "Could not copy"; } setTimeout(() => { b.textContent = "Copy"; }, 1500); }
 $("log").onclick = e => { const b = e.target.closest("[data-copy]"); if (b) copy(b, b.closest(".code").querySelector("pre").textContent); };
-function meter() { const u = [...chat.msgs].reverse().find(m => m.used); $("meter").textContent = u && state ? num(u.used) + " of " + num(state.context) + " tokens used" : ""; }
+function meter() { const u = [...chat.msgs].reverse().find(m => m.used); $("meter").textContent = u && state ? num(u.used) + " of " + num(state.models?.find(m => m.id === wanted())?.context || state.context) + " tokens used" : ""; }
 
 // ---------------------------------------------------------------- pictures in a chat
 // The model asks for a picture, looks at it, and shows it by writing ![what it shows](picture:1) where it belongs. The pictures are kept in this browser's
@@ -548,7 +548,7 @@ $("margin").onchange = () => { const v = $("margin").value.trim(); $("margin").d
 $("revive").onchange = () => { const on = $("revive").checked; $("revive").disabled = true; api("/api/settings", { auto_restart: on }).then(poll, e => { notice(e.message); poll(); }); };
 
 // With several models, the chosen one answers. The server loads it when a message needs it.
-const talks = m => !m.paints && !m.sings && !m.sculpts;
+const talks = m => !m.paints && !m.sings && !m.sculpts && !m.directs;
 const wanted = () => state?.models.some(m => m.id === store.get("model", "") && (talks(m) || !state.models.some(talks))) ? store.get("model", "") : (state?.models.find(m => m.id === state.model && talks(m)) || state?.models.find(talks))?.id || state?.model;
 function models() {
   $("mic").hidden = !state.omni || !navigator.mediaDevices?.getUserMedia || !window.MediaRecorder;
