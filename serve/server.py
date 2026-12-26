@@ -820,6 +820,33 @@ def compile_template(source):
     return env.from_string(source)
 
 
+def tools_show(render):
+    """Does the template put a picture into a tool's result? Some write it out as text or refuse it. render: messages to the prompt."""
+    use = [{"role": "user", "content": "Look."}, {"role": "assistant", "content": "", "tool_calls": [{"id": "call00001", "type": "function", "function": {"name": "look", "arguments": {}}}]}]
+    see = [{"type": "image"}, {"type": "text", "text": "It is here."}]
+    try:
+        a, b = render([{"role": "user", "content": "It is here."}]), render([{"role": "user", "content": see}])
+        start = len(os.path.commonprefix([a, b]))
+        if (tag := b.rfind("<", 0, start)) >= 0 and ">" not in b[tag:start]: start = tag  # both go on with a tag, and these begin alike
+        mark = b[start:start + len(b) - len(a)]  # what stands for the picture
+        return bool(mark.strip()) and mark in render(use + [{"role": "tool", "tool_call_id": "call00001", "name": "look", "content": see}])
+    except (jinja2.TemplateError, ApiError, TypeError): return False
+
+
+def pictures_after(told):
+    """The messages with the pictures of tool results moved to a user message right after them."""
+    out, held = [], []
+    for m in told + [None]:
+        if held and (not m or m["role"] != "tool"):
+            out.append({"role": "user", "content": [*held, {"type": "text", "text": "[The picture from the tool, in the order of its results.]"}]})
+            held = []
+        if m and m["role"] == "tool" and isinstance(m["content"], list):
+            held += [x for x in m["content"] if x["type"] != "text"]
+            m = m | {"content": "\n".join(x["text"] for x in m["content"] if x["type"] == "text") or "The picture follows."}
+        if m: out.append(m)
+    return out
+
+
 def plain(v, mistral=False):
     """Control tokens inside a message must reach the model as ordinary text, or a file that mentions one would end the turn.
     U+F8FF marks them; the tokenizer removes it. Mistral's look like [INST], </s> or <SPECIAL_20>."""
@@ -884,6 +911,12 @@ def needs_helper(messages, e):
     return bool(kinds & {"input_video", "video_url"} or ("audio" not in e.takes and "input_audio" in kinds) or ("image" not in e.takes and kinds & {"image_url", "input_image", "image"}))
 
 
+def as_picture(x):
+    """A picture in the form other programs use (Anthropic's source, MCP's data and mimeType), as a data URL."""
+    s = x["source"] if isinstance(x.get("source"), dict) else x
+    return f"data:{s.get('media_type') or s.get('mimeType') or 'image/png'};base64,{s['data']}" if isinstance(s.get("data"), str) else s.get("url")
+
+
 def clean_messages(messages, see=None):
     """Messages as the template wants them. see: what to do with pictures, recordings and videos."""
     if not isinstance(messages, list) or not messages: raise ApiError(400, "messages must be a non-empty list")
@@ -896,14 +929,14 @@ def clean_messages(messages, see=None):
             hint = "\n".join(x["text"] for x in c if isinstance(x, dict) and isinstance(x.get("text"), str))
             for x in c:
                 kind = x.get("type") if isinstance(x, dict) else None
-                if kind in ("image_url", "input_image", "input_audio", "input_video", "video_url") or (kind == "image" and "image" in x):
+                if kind in ("image_url", "input_image", "input_audio", "input_video", "video_url") or (kind == "image" and x.keys() & {"image", "source", "data"}):
                     if m["role"] in ("system", "developer"): raise ApiError(400, "images, audio and video cannot be in a system message")
                     if not see: raise ApiError(400, "only text can be used here")
                     try:
                         if kind == "input_audio": new = see.audio(x["input_audio"] if "input_audio" in x else x, len(c) == 1)
                         elif kind in ("input_video", "video_url"): new = see.video(x.get(kind, x), hint)
                         else:
-                            u = x.get("image_url", x.get("image"))
+                            u = x.get("image_url", x.get("image")) or as_picture(x)
                             new = see.image(u.get("url") if isinstance(u, dict) else u, hint)
                     except (pictures.BadImage, omni.OmniError) as e: raise ApiError(400, str(e))
                     for n in new:
@@ -1805,7 +1838,9 @@ class App:
         told = clean_messages(b.get("messages"), see)
         if e.takes == {"audio"} and len(told) == 1 and isinstance(told[0]["content"], list) and [x["type"] for x in told[0]["content"]] == ["audio"]: told.insert(0, {"role": "system", "content": "Perform ASR."})  # LFM3-Audio: a recording and nothing else
         day = self.began(told)
-        try: text = e.template.render(strftime_now=day.strftime, messages=plain(told, e.mistral), tools=plain(tools, e.mistral) or None, add_generation_prompt=True, enable_thinking=bool(think), **more)
+        render = lambda told: e.template.render(strftime_now=day.strftime, messages=plain(told, e.mistral), tools=plain(tools, e.mistral) or None, add_generation_prompt=True, enable_thinking=bool(think), **more)
+        if any(m["role"] == "tool" and isinstance(m["content"], list) for m in told) and not tools_show(render): told = pictures_after(told)
+        try: text = render(told)
         except jinja2.TemplateError as x: raise ApiError(400, f"the chat template rejected these messages: {x}")
         if e.tags == "": text = text.replace("<|image_pad|><|vision_end|>", "<|image_pad|><|vision_end|>\n")  # Ling's own processor does this
         if e.ink and not think and not tools: text += InkParser.OPEN  # it thinks even at effort 0, unless its text has already begun
@@ -1907,6 +1942,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/health", "/v1/health"): return self.reply(200 if e.state == "ready" else 503, {"status": "ok" if e.state == "ready" else e.state})
         if path in ("/v1/models", "/models"):
             row = lambda o, name: {"id": name, "object": "model", "created": int(o.started), "owned_by": "balrog4arc", "state": "loaded" if o.state == "ready" else "not-loaded", "context_length": o.args.context, "max_model_len": o.args.context,
+                                   **({} if isinstance(o, Maker) else {"architecture": {"input_modalities": ["text", *sorted({"image"} & set(o.takes) or ({"image"} if app.omni else set())), *(["audio"] if app.omni or "audio" in o.takes else [])], "output_modalities": ["text"]}}),
                                    "meta": {"n_ctx": o.args.context, "n_ctx_train": o.info.get("trained_context")}}
             return self.reply(200, {"object": "list", "data": [row(o, name) for o in app.engines for name in ((o.name,) if isinstance(o, Maker) else (o.name, o.name + QUIET))]})
         if path == "/api/images":
@@ -2183,6 +2219,9 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(a, str): a = json.loads(a or "{}")
                 if not isinstance(a, dict): raise ValueError
                 if b.get("approved") is not True and (what := space.asks(b.get("name"), a)): return self.reply(200, {"ask": what})
+                if b.get("name") == "view_image":
+                    said, url, name = space.view(a)
+                    return self.reply(200, {"ok": True, "output": said, "image": url, "name": name})
                 return self.reply(200, {"ok": True, "output": space.call(b.get("name"), a, self.gone)})
             except workspace.ToolError as x: return self.reply(200, {"ok": False, "output": f"Error: {x}"})
             except ValueError: return self.reply(200, {"ok": False, "output": "Error: the arguments are not right for this tool"})

@@ -2,9 +2,10 @@
 
 File tools check every path themselves. Commands run in the sandbox (sandbox.py). Whatever is changed or deleted is copied to the undo folder first.
 """
-import base64, datetime, fnmatch, json, os, pathlib, re, shutil, sys, threading
+import base64, datetime, fnmatch, io, json, os, pathlib, re, shutil, sys, threading
 
 MOST, SKIP = 20_000, {".git", "node_modules", "__pycache__", ".venv", "venv", ".balrog"}
+IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 READ_ONLY_GIT = {"status", "diff", "log", "show", "blame", "ls-files", "shortlog", "rev-parse"}
 
 
@@ -23,6 +24,7 @@ def tools(shell):
         tool("find_files", "Find files by name.", ["pattern"], pattern=("string", "for example *.py or src/*test*")),
         tool("grep", "Search the text of files with a regular expression. Returns file:line: text.", ["pattern"], pattern=("string", "Python regular expression"), path=("string", "file or folder, default the whole workspace"), glob=("string", "only files with this name, for example *.js"), ignore_case=("boolean", "default false")),
         tool("read_file", "Read a text file. Each line starts with its number and a tab; these are not part of the file.", ["path"], path=path, first_line=("integer", "default 1"), lines=("integer", "how many lines, default 400")),
+        tool("view_image", "Look at an image file: PNG, JPEG, WebP, GIF or BMP. Use it for pictures the user names, and to check what you made, such as a screenshot or a chart.", ["path"], path=("string", "path inside the workspace, for example art/cover.png")),
         tool("write_file", "Create a file, or replace all of it. To change a part of a file, use edit_file.", ["path", "content"], path=path, content=("string", "the whole new content")),
         tool("edit_file", "Replace text in a file. old has to be in the file exactly once, unless all is true.", ["path", "old", "new"], path=path, old=("string", "the exact text to replace, without line numbers"), new=("string", "the text to put there"), all=("boolean", "replace every occurrence, default false")),
         tool("delete_file", "Delete a file or folder.", ["path"], path=path),
@@ -110,7 +112,7 @@ class Workspace:
         if not full.is_file(): raise ToolError(f"there is no file {self.name(full)}")
         if full.stat().st_size > 20 << 20: raise ToolError("the file is larger than 20 MB")
         raw = full.read_bytes()
-        if b"\0" in raw[:8000]: raise ToolError(f"{self.name(full)} is not a text file ({len(raw):,} bytes)")
+        if b"\0" in raw[:8000]: raise ToolError(f"{self.name(full)} is not a text file ({len(raw):,} bytes)" + (". Use view_image to look at it" if full.suffix.lower() in IMAGES else ""))
         return raw
 
     # ---- tools
@@ -186,6 +188,32 @@ class Workspace:
             if size > MOST - 200: break
         last = at + len(out) - 1
         return "\n".join(out) + (f"\n[the file goes on: {len(lines)} lines, next first_line {last + 1}]" if last < len(lines) else "")
+
+    def view(self, a):
+        """view_image: (what to tell the model, the picture as a data URL, its name). The page and not call() uses it, since the picture goes to the model beside the text."""
+        from PIL import Image, ImageOps
+        try: full = self.path(a["path"])
+        except KeyError: raise ToolError("view_image needs path")
+        if not full.is_file(): raise ToolError(f"there is no file {self.name(full)}")
+        if full.stat().st_size > 60 << 20: raise ToolError("the file is larger than 60 MB")
+        try:
+            raw = full.read_bytes()
+            with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG", "WEBP", "GIF", "BMP")) as im:
+                w, h, kind = *im.size, im.format
+                if w * h > 100_000_000: raise ToolError("the image is larger than 100 megapixels")
+                if kind != "PNG" or max(w, h) > 2048:
+                    im = ImageOps.exif_transpose(im)
+                    w, h = im.size
+                    im = im.convert("RGBA" if im.has_transparency_data else "RGB")
+                    im.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
+                    out = io.BytesIO()
+                    im.save(out, "PNG")
+                    raw = out.getvalue()
+                else: im.load()  # a damaged file is found here
+        except ToolError: raise
+        except OSError as x: raise ToolError(f"{self.name(full)} cannot be shown: " + (x.strerror or "it is not an image, or it is damaged. PNG, JPEG, WebP, GIF and BMP work"))
+        except (ValueError, SyntaxError, Image.DecompressionBombError): raise ToolError(f"{self.name(full)} cannot be shown: it is damaged")
+        return f"{self.name(full)}, {kind}, {w} x {h} pixels.", "data:image/png;base64," + base64.b64encode(raw).decode(), self.name(full)
 
     def do_write_file(self, a, _):
         full, text = self.path(a["path"], change=True), str(a["content"])

@@ -25,6 +25,11 @@
           "name": "Qwen3.6-35B-A3B",
           "reasoning": true,
           "tool_call": true,
+          "attachment": true,
+          "modalities": {
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
           "interleaved": {
             "field": "reasoning_content"
           },

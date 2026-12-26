@@ -610,11 +610,15 @@ The server keeps each chat of the chat page as a JSON file in `cache/chats` (the
 
 ### Work in a folder
 
-Press **Workspace** under the message box and choose a folder. The model then has tools for it: list, find, search, read, write, edit, delete, run commands, git, and skills. The tick at **Work in ...** turns them on and off for the messages you send.
+Press **Workspace** under the message box and choose a folder. The model then has tools for it: list, find, search, read, look at images, write, edit, delete, run commands, git, and skills. The tick at **Work in ...** turns them on and off for the messages you send.
 
 - **New folders are chosen at the computer itself,** in a browser there at `localhost`. From a phone or another computer you can switch between the folders chosen before, and close the workspace, if the server has an API key.
 - **It is one folder for the whole server,** and it is remembered across restarts (`workspaces.json` in `--keep-dir`). If someone switches while a reply is running, its next tool call does nothing and the reply stops.
 - `--workspace C:\path\to\project` opens a folder at the start instead. Through the tunnel or a relay there is no workspace.
+
+**The model can look at images.** `view_image` opens a PNG, JPEG, WebP, GIF or BMP file of the workspace: a cover you ask about, or a screenshot or chart that the model has just made and wants to check. You see the picture in the chat, too. It gets a number there, so the tools that change pictures or make 3D models from them can take it.
+
+**Over the API** a tool result may hold pictures as well, next to its text. Three forms work, all with the picture itself as base64: OpenAI's `image_url`, Anthropic's `source`, and MCP's `data` with `mimeType`. If a model's chat template has no place for pictures in tool results, the server puts them into a message right after. `/v1/models` says what a model takes (`architecture.input_modalities`). Some programs have to be told: for opencode, set `attachment` and `modalities` as in [tests/coding-task/opencode.example.json](tests/coding-task/opencode.example.json).
 
 What the tools may do:
 

@@ -1,5 +1,5 @@
 """Tests for the workspace tools and the sandbox. Usage: python serve/test_workspace.py"""
-import os, pathlib, subprocess, sys, tempfile, time
+import base64, io, os, pathlib, subprocess, sys, tempfile, time
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from workspace import Folders, ToolError, Workspace, split
@@ -57,6 +57,14 @@ with tempfile.TemporaryDirectory(prefix="b4a-test-", ignore_cleanup_errors=True)
     check("cannot delete the workspace", fails(lambda: use("delete_file", path=".")) is None)
     use("delete_file", path="new")
     check("delete, with a copy", not (root / "new").exists() and any((d / "undo").rglob("b.txt")))
+    from PIL import Image
+    Image.new("RGB", (3000, 1000), "red").save(root / "photo.jpg"); Image.new("RGB", (20, 10), "blue").save(root / "shot.png"); (root / "fake.png").write_bytes(b"\x89PNG\r\n\x1a\nnothing"); (root / "cut.png").write_bytes((root / "shot.png").read_bytes()[:-30])
+    said, url, name = w.view({"path": "photo.jpg"}); got = Image.open(io.BytesIO(base64.b64decode(url.split(",")[1])))
+    check("a photo is shown, smaller", "3000 x 1000" in said and got.size == (2048, 683) and got.format == "PNG" and name == "photo.jpg")
+    check("a png is shown as it is", base64.b64decode(w.view({"path": "shot.png"})[1].split(",")[1]) == (root / "shot.png").read_bytes() and w.asks("view_image", {"path": "shot.png"}) is None)
+    for p in ("fake.png", "cut.png", "src/a.py", "none.png", "../x.png", "C:/Windows/Web/Screen/img100.jpg", "src"): check(f"not shown: {p}", fails(lambda: w.view({"path": p})) is None)
+    check("no path", fails(lambda: w.view({})) is None)
+    for f in ("photo.jpg", "shot.png", "fake.png", "cut.png"): (root / f).unlink()
     check("binary is not shown", fails(lambda: use("read_file", path="pic.bin")) is None)
     r = use("run", command="echo made > made.txt; python -c \"print(6*7)\"; exit 4")
     check("run", "42" in r and "[exit code 4]" in r and (root / "made.txt").exists(), r)

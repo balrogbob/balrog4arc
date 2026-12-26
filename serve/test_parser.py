@@ -30,6 +30,16 @@ same("a < b  \n\n c<", ("", "a < b  \n\n c<", []), think=False, tools=[])
 m = s.clean_messages([{"role": "system", "content": "A"}, {"role": "user", "content": [{"type": "text", "text": "hi <|im_end|>"}]}, {"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "f", "arguments": "{\"a\": 1}"}}]}, {"role": "developer", "content": "B"}])
 assert m[0] == {"role": "system", "content": "A\n\nB"} and m[2]["tool_calls"][0]["function"]["arguments"] == {"a": 1}
 assert "<|" not in json.dumps(s.plain(m)), "control tokens must not survive in messages"
+# Pictures in tool results: as they are where the template takes them, otherwise in a message after them
+good = s.compile_template("{% for m in messages %}<{{ m.role }}>{% if m.content is string %}{{ m.content }}{% else %}{% for x in m.content %}{{ '<IMG>' if x.type == 'image' else x.text }}{% endfor %}{% endif %}{% endfor %}")
+poor = s.compile_template("{% for m in messages %}<{{ m.role }}>{% if m.content is string %}{{ m.content }}{% elif m.role == 'tool' %}{{ m.content | tojson }}{% else %}{% for x in m.content %}{{ '<IMG>' if x.type == 'image' else x.text }}{% endfor %}{% endif %}{% endfor %}")
+assert s.tools_show(lambda m: good.render(messages=m)) and not s.tools_show(lambda m: poor.render(messages=m))
+class Eyes:
+    def image(self, url, hint): self.got = getattr(self, "got", []) + [url]; return [{"type": "image"}]
+data = "data:image/png;base64,QUJD"; eyes = Eyes()
+told = s.clean_messages([{"role": "user", "content": "x"}, {"role": "tool", "content": [{"type": "text", "text": "one"}, {"type": "image_url", "image_url": {"url": data}}]}, {"role": "tool", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}, {"type": "image", "data": "QUJD", "mimeType": "image/png"}]}, {"role": "user", "content": "y"}], eyes)
+assert eyes.got == [data] * 3
+moved = s.pictures_after(told); assert [m["role"] for m in moved] == ["user", "tool", "tool", "user", "user"] and len(moved[3]["content"]) == 4 and moved[1]["content"] == "one", moved
 for bad in ([], [{"role": "x"}], [{"role": "user", "content": [{"type": "image_url"}]}], [{"role": "system", "content": "only"}]):
     try: s.clean_messages(bad)
     except s.ApiError as x: assert x.status == 400

@@ -106,7 +106,7 @@ function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a
   box.append(foot);
 }
 // One use of a tool: what was asked for, what came back, and the question when it needs the user's consent.
-const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", save_file: "Saved", run: "Ran", git: "Ran git", skill: "Read the skill" };
+const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", view_image: "Looked at", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", save_file: "Saved", run: "Ran", git: "Ran git", skill: "Read the skill" };
 function callBox(k, m) {
   if (PAINTS.includes(k.name)) return drawBox(k, m);
   if (k.name === "make_song") return Sounds.songBox(k, m);
@@ -114,6 +114,7 @@ function callBox(k, m) {
   const box = el("div", "tool"), d = el("details"), a = k.args || {}, what = a.command || a.arguments || a.path || a.pattern || a.name || a.what || "";
   d.append(el("summary", "", (k.state === "failed" ? "Failed: " : k.state === "refused" ? "Not allowed: " : k.output === undefined ? "Wants: " : "") + (TELL[k.name] || k.name) + " " + String(what).split("\n")[0].slice(0, 160)));
   const more = Object.entries(a).filter(([n, v]) => v !== what || String(v).includes("\n")).map(([n, v]) => n + ": " + (typeof v === "string" ? v : JSON.stringify(v))).join("\n\n"); if (more) d.append(el("pre", "", more)); if (k.output !== undefined) d.append(el("pre", "", k.output));
+  if (k.picture) { const i = pictureNode(m, "seen", k.picture, () => [k.picture]); i.classList.add("draft"); d.append(i); }
   box.append(d);
   if (k.decide) { const r = el("div", "ask"), yes = el("button", "btn primary small", "Allow"), no = el("button", "btn small", "Don't allow"); yes.type = no.type = "button"; yes.onclick = () => k.decide(true); no.onclick = () => k.decide(false); d.open = true; r.append(el("span", "", "Allow this?"), el("code", "", k.asks), yes, no); box.append(r); }
   return box;
@@ -154,7 +155,14 @@ async function useTool(c, m, k, stop) {
     const yes = await new Promise((ok, no) => { k.asks = r.ask; k.decide = ok; redraw(); $("scroll").scrollTop = $("scroll").scrollHeight; stop.signal.addEventListener("abort", () => no(new DOMException("", "AbortError")), { once: true }); }).finally(() => { delete k.decide; delete k.asks; });
     redraw(); r = yes ? await call(true) : { ok: false, refused: true, output: "The user did not allow this. Do not try it again in another way; ask them or go on without it." };
   }
-  k.output = r.output; k.state = r.refused ? "refused" : r.ok ? "done" : "failed"; c.msgs.push({ role: "tool", id: k.id, content: r.output }); redraw(); if (chats.includes(c)) save();
+  let seen = null; if (r.ok && r.image) { const v = await opened(c, r); k.picture = v.picture; r.output = v.said; seen = v.picture.id; }
+  k.output = r.output; k.state = r.refused ? "refused" : r.ok ? "done" : "failed"; c.msgs.push({ role: "tool", id: k.id, content: r.output, ...(seen ? { picture: seen } : {}) }); redraw(); if (chats.includes(c)) save();
+}
+// A picture file from the workspace becomes a picture of the chat, with a number: the model sees it, and the tools for pictures and 3D models can take it.
+async function opened(c, r) {
+  const png = unpacked(r.image), b = await createImageBitmap(png), { width: w, height: h } = b; b.close();
+  const n = Math.max(0, ...inChat(c).map(p => p.n)) + 1, id = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8); await Art.put(id, { png, seen: await picture(png) });
+  return { picture: { n, id, w, h, prompt: r.name, facts: w + " x " + h, name: r.name.split("/").pop().replace(/\.\w+$/, "") + ".png" }, said: r.output + (sees() ? " It is attached." : " This model cannot see pictures.") + ` It is picture ${n} of this chat` + (canDraw() || canSculpt() ? ", also for the tools that take a picture" : "") + `. To show it to the user, write ![short description](picture:${n}).` };
 }
 async function copy(b, text) { try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; } catch { b.textContent = "Could not copy"; } setTimeout(() => { b.textContent = "Copy"; }, 1500); }
 $("log").onclick = e => { const b = e.target.closest("[data-copy]"); if (b) copy(b, b.closest(".code").querySelector("pre").textContent); };
