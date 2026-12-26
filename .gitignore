@@ -24,3 +24,5 @@ learned/
 # made by setup/package.ps1
 setup/stage/
 setup/out/
+# the MCP programs of this computer: may hold keys
+mcp.json

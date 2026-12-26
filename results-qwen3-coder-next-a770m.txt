@@ -1,0 +1,22 @@
+Qwen3-Coder-Next REAM (384 of 512 experts per layer, a quarter merged away, 10 used per token, Q4_K_S, 34.5 GB) on an Arc A770M 16 GB, 50 W CPU limit, 2026-12-26
+131,072 tokens of context, int8 cache, no drafter. 12.80 GiB of video memory in use; 12,024 of the 18,432 experts wait in system RAM (about 27 GB must be free).
+Loading took 530 s, almost all of it reading the file from a slow USB drive.
+
+Writing, greedy                                  code (300 tokens)   prose (207 tokens)
+  without expert trading                         11.7 tok/s          not measured
+  with expert trading (the default)              25.3 tok/s          30.8 tok/s
+  experts run from system RAM per token          324 -> 83           53 (with trading)
+The code was the same, byte for byte, with and without trading.
+One run each. The model stops by itself after 207 tokens of prose.
+
+Reading 122,726 tokens: 327 tok/s. 20 of 20 hidden numbers found; after them code 17.5 tok/s, prose 23.4 tok/s.
+
+Against an exact reference (the model computed in plain numpy from the same file, 192 tokens of ordinary text, 95 positions compared, int8 cache):
+  mean KL divergence 0.0118, the same likeliest token at 95.8 % of the positions, perplexity 16.14 (reference) and 16.19 (ours).
+  For comparison, the Qwen3.6 REAP50 module by the same method: 0.0097 and 93.7 %.
+
+Quiz: facts 26 of 30, sums 30 of 30, small programs that were run 12 of 12.
+Tool calls: 2 of 2 right (one with the tool's result read back), in the model's own format.
+Planning test (serve/test_planning.py, 2 seeds): 18 replies, 16,650 tokens, 29 tool calls; none went in circles, none reached the limit of 8,000 tokens.
+
+The model does not think: its chat template knows no thinking, and the server gives its text as the answer whatever a request asks for.

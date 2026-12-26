@@ -49,6 +49,20 @@ def lfm3(path, name, kv, T, g):
     print(f'{name}: {layers} layers ({kinds.count(0)} convolutions), signature {signature(T)}')
 
 
+def dory2(path, name, kv, T, g):
+    """Dory2.0: gated delta nets, attention and feed-forward parts, the middle layers run several times (engine_dory.hpp)."""
+    e, heads, kinds = g('embedding_length'), g('attention.head_count'), g('layer_pattern'); parts = [g(f'{k}_layer_count') for k in ('input', 'recurrent', 'output')]; problems = []
+    for k, v in {'attention.key_length': 128, 'attention.value_length': 128, 'ssm.conv_kernel': 4, 'ssm.inner_size': e, 'ssm.state_size': 64, 'ssm.time_step_rank': 96, 'ssm.group_count': 8, 'ssm.householder_count': 3, 'loop_input_mixing': True, 'embedding_length': 3072}.items():
+        if g(k, v) != v: problems.append(f'{k} is {g(k)}, not {v}')
+    if sum(parts) != len(kinds) or heads != 3 * g('attention.head_count_kv'): problems.append('another number of layers or heads')
+    for n, (t, d) in T.items():
+        if t != 0 and (len(d) != 2 or d[0] % 256 or d[1] % 16 or t not in (8, 10, 11, 12, 13, 14)): problems.append(f'{n}: {FMT.get(t, t)} {d}')
+    if problems: sys.exit('No kernels for:\n  ' + '\n  '.join(problems[:20]))
+    lists = [f'    static constexpr const char* PATTERN = "{kinds}";  // M: gated delta net, *: attention, -: feed-forward']
+    write(path, name, 'dory2', signature(T), dict(VOCAB=T['token_embd.weight'][1][1], EMBD=e, FIRST=parts[0], MIDDLE=parts[1], LAST=parts[2], FF=g('feed_forward_length'), HEADS=heads, KV_HEADS=g('attention.head_count_kv'), HEAD_DIM=128, COND=g('loop_conditioning.hidden_size'), MAX_LOOPS=g('loop_conditioning.max_loops'), RANK=g('loop_adapter_rank')), g, lists, engine='engine_dory.hpp', jit='any')
+    print(f'{name}: {parts[0]} + {parts[1]} looped + {parts[2]} layers, signature {signature(T)}')
+
+
 def signature(tensors):
     """FNV-1a over every tensor's name, type and shape. Gguf::signature() in gguf.hpp must match."""
     h = 0xcbf29ce484222325
@@ -272,23 +286,26 @@ def main():
     if arch == 'qwen4exp': return qwen4(path, name, kv, T, g, mtp)
     if arch == 'qwen2': return small(path, name, kv, T, g)
     if arch == 'lfm3': return lfm3(path, name, kv, T, g)
-    if arch != 'qwen35moe': sys.exit(f'{arch}: no engine for this architecture yet (only qwen2, lfm3, qwen35, qwen35moe, qwen4exp, sensenova_loop, inkling2_loop, nemochonk, muse-glimmer and deepseek4)')
+    if arch == 'dory2': return dory2(path, name, kv, T, g)
+    if arch not in ('qwen35moe', 'qwen3next'): sys.exit(f'{arch}: no engine for this architecture yet (only qwen2, lfm3, dory2, qwen35, qwen35moe, qwen3next, qwen4exp, sensenova_loop, inkling2_loop, nemochonk, muse-glimmer and deepseek4)')
     layers = g('block_count') - g('nextn_predict_layers', 0)
     dense, gu, dn, problems = set(), set(), set(), []
     block = lambda n: int(n.split('.')[1]) if n.startswith('blk.') else -1
     extra = {n: v for n, v in read_header(mtp)[1].items() if block(n) == layers} if mtp else {}
     if mtp and not extra: sys.exit(f'{mtp}: no MTP layer {layers}')
+    others = extra.get(f'blk.{layers}.ffn_gate_exps.weight', (0, (0, 0, g('expert_count'))))[1][2]  # a pruned model can have a drafter with all experts
     for n, (t, d) in [(n, v) for n, v in T.items() if block(n) < layers] + list(extra.items()):
         if n == 'token_embd.weight': continue
         if '_exps.' in n: (dn if 'down' in n else gu).add(t)
+        elif n.endswith('ssm_ba.weight') and t in DENSE: dense.add((t, d[0], d[1] // 2))  # beta and alpha in one: split when loading
         elif len(d) == 2 and t in DENSE: dense.add((t, *d))
-        elif t != 0: problems.append(f'{n}: {FMT.get(t, t)} {d}')
+        elif t != 0 and not (t == 30 and len(d) == 1): problems.append(f'{n}: {FMT.get(t, t)} {d}')
     problems += [f'experts in {FMT.get(t, t)}' for t in gu | dn if t not in DENSE | IQ]
     if problems: sys.exit('No kernels for:\n  ' + '\n  '.join(problems[:20]))
     sig = signature(T)
     dims = dict(LAYERS=layers, EMBD=g('embedding_length'), VOCAB=T['token_embd.weight'][1][1], HEADS=g('attention.head_count'), KV_HEADS=g('attention.head_count_kv'), HEAD_DIM=g('attention.key_length'),
                 ROPE_DIM=g('rope.dimension_count'), ATTN_EVERY=g('full_attention_interval', 4), STATE=g('ssm.state_size'), K_HEADS=g('ssm.group_count'), V_HEADS=g('ssm.time_step_rank'),
-                EXPERTS=g('expert_count'), EXPERTS_USED=g('expert_used_count'), FF=g('expert_feed_forward_length'))
+                EXPERTS=g('expert_count'), EXPERTS_USED=g('expert_used_count'), FF=g('expert_feed_forward_length'), **({'MTP_EXPERTS': others} if others != g('expert_count') else {}), **({'HEADS_BY_KEY': 1} if arch == 'qwen3next' else {}))
     fmt = lambda t: f'DFmt::{FMT[t]}' if t in DENSE else f'Fmt::{FMT[t]}'
     out = ['    // Every dense matrix kernel this quant uses: format, width, rows.', '    using Dense = List<' + ',\n                       '.join(f'DenseK<DFmt::{FMT[t]}, {k}, {n}>' for t, k, n in sorted(dense)) + '>;',
            '    // Expert kernels: gate and up, then down.']

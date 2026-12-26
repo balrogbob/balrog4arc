@@ -1,9 +1,9 @@
 """3D models made by Pixal3D from pictures: what a request may ask for, and the files that come out (.glb, .stl, .obj). The engine is bin/pixal.exe, run by server.py's Sculptor.
 sheets.py cuts the pictures; mesh_pixal.hpp says what the engine's bytes mean."""
-import base64, io, json, os, pathlib, random, re, shutil, struct, threading, time, zipfile
+import base64, hashlib, io, json, os, pathlib, random, re, shutil, struct, threading, time, zipfile
 import numpy as np
 from PIL import Image, PngImagePlugin
-import sheets
+import mesh_clean, sheets
 
 RESOLUTIONS = (512, 1024, 1280, 1536)
 TRIANGLES = (500, 2_000_000)
@@ -290,6 +290,16 @@ class Shelf:
         for p in self.folder.glob("3d-*/about.json") if self.folder.is_dir() else ():
             if a := self.about(p.parent.name): out.append(a | {"models": self.models(p.parent.name)})
         return sorted(out, key=lambda a: -a.get("t", 0))
+
+    def tidy(self, number, triangles, size, close, specks):
+        """Repairs a finished model (mesh_clean.py). The result is a model of its own, so that the first one stays. Returns (its number, whether it differs, what was done), or None if the model is not there with these numbers."""
+        got, about = self.get(number, triangles, size), self.about(number)
+        if not got or not about: return None
+        new, found = mesh_clean.repair(got[0], close, specks); said = mesh_clean.words(found, new)
+        if new is None: return number, False, said, *got[1:]
+        how = {"close": close, "specks": specks}; other = "3d-" + hashlib.sha256(json.dumps([number, how]).encode()).hexdigest()[:24]  # asked for again, it is the same one
+        self.put(other, about | {"id": other, "t": time.time(), "title": re.sub(r" \(repaired\)$", "", about.get("title") or "3D model") + " (repaired)", "from": number, "clean": how}, self.short(number), new, *got[1:], self.front(number))
+        return other, True, said, *got[1:]
 
     def delete(self, number):
         if NUMBER.fullmatch(number):

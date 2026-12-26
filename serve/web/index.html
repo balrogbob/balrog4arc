@@ -56,6 +56,7 @@
         <button class="btn" id="settings-btn" type="button" aria-expanded="false" aria-controls="settings">Settings</button>
         <button class="btn" id="space-btn" type="button" aria-expanded="false" aria-controls="space" title="A folder on the computer in which the model may read, change and search files and run commands" hidden>Workspace</button>
         <label class="check"><input type="checkbox" id="think"> Think first</label>
+        <label class="check" id="loops-box" hidden>Loops <select class="btn small" id="loops"></select></label>
         <label class="check" id="ws-box" hidden><input type="checkbox" id="ws"> <span id="ws-name">Work in folder</span></label>
         <label class="check" id="draw-box" title="The model may make pictures with the image model and show them in its replies. It uses the model, VAE, speed and LoRAs chosen on the Pictures tab." hidden><input type="checkbox" id="draw"> Make pictures</label>
         <label class="check" id="sing-box" title="The model may make songs with the music model and put them in its replies, each with a player. It uses the song planner if that is ticked on the Audio tab." hidden><input type="checkbox" id="sing"> Make songs</label>
@@ -69,6 +70,12 @@
         <p class="muted small" id="space-about"></p>
         <div id="space-list"></div>
         <div class="row"><button class="btn primary" id="space-choose" type="button">Choose a folder…</button><button class="btn" id="space-close" type="button">Close the workspace</button><span class="muted small" id="space-note" role="status"></span></div>
+        <div id="mcp" hidden>
+          <h3>Tools of other programs (MCP)</h3>
+          <p class="muted small" id="mcp-about"></p>
+          <div id="mcp-list"></div>
+          <div class="row"><button class="btn" id="mcp-edit" type="button">Edit the list…</button><span class="muted small" id="mcp-note" role="status"></span></div>
+        </div>
       </section>
       <div class="settings" id="settings" hidden>
         <label>System prompt<textarea id="s-system" rows="3" placeholder="None"></textarea></label>

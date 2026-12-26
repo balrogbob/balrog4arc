@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import chats, downloads, image_files, images, link, memory, music, music_files, omni, options, pictures, relay, solid_files, solids, speech, speech_files, tunnel, workspace
+import chats, downloads, image_files, images, link, mcp_client, memory, mesh_clean, music, music_files, omni, options, pictures, relay, solid_files, solids, speech, speech_files, tunnel, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -163,6 +163,7 @@ class Engine:
     def __init__(self, args):
         self.lock, self.name = threading.RLock(), args.name or pathlib.Path(args.model).stem
         self.options = self.OPTIONS(args, shared["store"], self.name)  # as set on the Model tab. args: what the engine was started with, or will be
+        self.raised = None  # the number of loops while a reply that went in circles goes on with more than chosen
         self.args = self.options.args()
         self.proc, self.state, self.error = None, "stopped", ""  # stopped, loading, ready, unloading, failed
         self.broke = False  # it failed in the middle of its work or with a driver restart, not because it could not be loaded
@@ -171,6 +172,7 @@ class Engine:
         self.ids, self.log = iter(range(1, 1 << 62)), collections.deque(maxlen=200)
         self.write_total, self.read_rate = 0, 0.0  # tokens written so far; speed of the latest batch read
         self.started, self.template, self.ink, self.efforts, self.mistral, self.tags, self.dsml, self.muse, self.lfm, self.tts, self.bos = 0.0, None, False, False, False, None, False, False, False, None, ""
+        self.thinks = True
         self.resume = 0.0  # load the conversations saved since this time when it starts next
         self.late = None  # a process that was stopped for loading too long
         self.over = 0.0  # when its last process ended
@@ -189,6 +191,7 @@ class Engine:
         if (r := self.margin()) is not None: c += ["--reserve-gib", f"{r / 1024:g}"]
         if a.mtp: c += ["--mtp", a.mtp, "--draft", str(a.draft)]
         if a.loop: c += ["--loop", a.loop, "--loop-passes", str(a.loop_passes)]
+        elif self.options.facts()["loops"]: c += ["--loop-passes", str(a.loop_passes)]
         if a.mmproj: c += ["--mmproj", a.mmproj, "--image-tokens", str(a.image_tokens)]
         if a.kv_in_vram: c += ["--kv-in-vram", str(a.kv_in_vram)]
         if a.allow_repeats: c += ["--allow-repeats"]
@@ -212,11 +215,23 @@ class Engine:
         if self.on: env["B4A_DEVICE"] = self.on
         return env
 
+    def wanted(self):
+        """The settings for its next start: those of the Model tab, with more loops while a reply needs them."""
+        a = self.options.args()
+        return self.options.with_loops(a, self.raised) if self.raised else a
+
+    def higher(self):
+        """One loop more than it runs now, or None if that is not possible or not wanted."""
+        l = self.options.loops()
+        if not l or not self.args.raise_loops or self.args.allow_repeats: return None
+        now = self.args.loop_passes if self.args.loop or not self.options.base.loop else 1
+        return now + 1 if now < l["choices"][-1] else None
+
     def settle(self):
         """Takes over what was set on the Model tab, unless the engine is running: then it waits for the next start."""
         with self.lock:
             if self.state in ("loading", "ready", "unloading"): return
-            new = self.options.args()
+            new = self.wanted()
             if new == self.args: return
             self.args = new
             if not new.guest: self.takes = self.media()
@@ -298,6 +313,7 @@ class Engine:
                     if self.args.template: source = pathlib.Path(self.args.template).read_text("utf8")
                     self.template, self.ink, self.info, self.efforts, self.mistral, self.tags = compile_template(source), INK in source, m, "('xhigh', 'high', 'low', 'off')" in source, "[MODEL_SETTINGS]" in source, ":opensource" if "':opensource'" in source else "" if "<arg_key>" in source and "<|role_end|>" in source else None  # Hy4, Ling
                     self.dsml, self.muse = DsmlParser.D in source, MuseParser.CALLS in source  # DeepSeek V4, Muse-Glimmer
+                    self.thinks = self.muse or self.args.open_think or can_think(source)
                     self.lfm, self.tts = "<|audio_out|>" in source or '"<|audio|>"' in source, compile_template(tts) if tts and m.get("can", 0) & 4 else None  # LFM3
                     with self.lock:
                         if self.state == "loading": self.state = "ready"
@@ -368,7 +384,7 @@ class Engine:
             if self.state != "ready": raise self.down()
             rec["state"], rec["begun"], self.live[i] = "reading", time.time(), q
             b = prompt.encode("utf8", "replace")
-            head = "gen %d %d %g %d %g %g %g %g %d %d %d %d\n" % (i, p["max"], p["temperature"], p["top_k"], p["top_p"], p["min_p"], p["presence"], p["frequency"], p["seed"], p["cold"], len(b), len(images))
+            head = "gen %d %d %g %d %g %g %g %g %d %d %d %d %d\n" % (i, p["max"], p["temperature"], p["top_k"], p["top_p"], p["min_p"], p["presence"], p["frequency"], p["seed"], p["cold"], len(b), len(images), bool(p.get("raise")))
             try: self.send(b"".join([head.encode(), b, *(x for k, w, h, px in images for x in (b"%s %d %d\n" % (k.encode(), w, h), px))]))
             except OSError: raise ApiError(503, "the engine stopped")
             sent, beat, seen, step, utf = True, time.time(), 0, time.time(), codecs.getincrementaldecoder("utf8")("replace")
@@ -856,6 +872,11 @@ class Generation(jinja2.ext.Extension):
 
 
 INK = "<|content_invoke_tool_json|>"  # in the chat template of Inkling, which marks everything with control tokens
+
+
+def can_think(source):
+    """Whether a chat template knows of thinking at all. Qwen3-Coder-Next's does not: that model answers at once."""
+    return "think" in source.lower()
 
 
 def compile_template(source):
@@ -1418,8 +1439,9 @@ class App:
             shared[key] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and low <= v <= high else None
         keep = pathlib.Path(args.keep_dir or HERE.parent / "cache")
         self.folders = workspace.Folders(keep / "workspaces.json", keep / "undo", args.skills, args.workspace)
+        self.programs = mcp_client.Programs(args.mcp or HERE.parent / "mcp.json", keep / "mcp-on.json")
         self.chats = None if args.no_save_chats else chats.Chats(keep / "chats")
-        self.solids = solids.Shelf(keep / "solids")
+        self.solids, self.tidying = solids.Shelf(keep / "solids"), threading.Lock()  # one repair at a time
         self.voices, self.speeches = speech.Voices(keep / "voices"), speech.Shelf(keep / "speech")
         self.downloads = downloads.Downloads(args.models) if args.models else None
         self.memory = memory.Memory(str(pathlib.Path(args.keep_dir) / "memory"), args.memory_kb) if args.memory else None
@@ -1620,7 +1642,7 @@ class App:
                 if time.time() - beat > 8:
                     beat = time.time()
                     yield {"ev": "beat"}
-            (said, made), job, again = go_on or ("", 0), None, False
+            (said, made), job, again, more, before = go_on or ("", 0), None, False, False, None
             while True:
                 try:
                     for _ in self.bring(e, rec, build is None):
@@ -1629,7 +1651,7 @@ class App:
                             beat = time.time()
                             yield {"ev": "beat"}
                     self.engine, e.used = e, time.time()
-                    journal(e.name, "request goes on," if again else "request begins," if build else "loaded by hand,", len(self.waiting) - 1, "waiting")
+                    journal(e.name, "request goes on," if again or more else "request begins," if build else "loaded by hand,", len(self.waiting) - 1, "waiting")
                     if not build: return
                     if prepare and not job:
                         for _ in prepare():
@@ -1639,16 +1661,35 @@ class App:
                                 yield {"ev": "beat"}
                         if gone(): return
                     job = job or build()
-                    text, p, seen = job
+                    (text, p, seen), up = job, e.higher() if isinstance(e, Engine) else None
+                    if "temperature" in p: p = p | {"raise": bool(up)}  # at the highest count the engine ends the circle itself
                     # After a crash the reply so far becomes part of the prompt, and the model goes on from there.
                     for m in e.generate(text + said if said else text, dict(p, max=max(1, p["max"] - made)) if made else p, seen, gone, rec):
                         if m["ev"] in ("text", "end"): said += m["text"]
+                        if m["ev"] == "end" and m["reason"] == "loops":
+                            if m["text"]: yield {"ev": "text", "n": 0, "text": m["text"]}
+                            break
                         if m["ev"] == "text": made += m["n"]
-                        elif m["ev"] == "start" and again and before: rec["prompt"], rec["cached"] = before, min(before, rec["cached"])
+                        elif m["ev"] == "start" and (again or more) and before: rec["prompt"], rec["cached"] = before, min(before, rec["cached"])
                         elif m["ev"] == "start" and go_on: rec["prompt"], rec["cached"] = max(1, rec["prompt"] - go_on[1]), min(rec["cached"], max(1, rec["prompt"] - go_on[1]))
-                        elif m["ev"] == "end" and (again or go_on): m["made"] = made
+                        elif m["ev"] == "end" and (again or more or go_on): m["made"] = made
                         yield m
-                    return
+                    else: return
+                    # It went in circles. With one loop more it goes on from where the first copy of the passage ended: the other copies would only draw it back in.
+                    more, before, said = True, before or rec.get("prompt"), self.unrepeat(said)
+                    job = (text, dict(p, cold=False), seen)
+                    rec["state"], rec["loops"], e.raised = "restarting", up, up
+                    journal(e.name, "reply goes in circles after", made, "tokens, going on with", up, "loops")
+                    yield {"ev": "loops", "n": up}
+                    since, t = time.time(), threading.Thread(target=e.stop)
+                    t.start()
+                    while t.is_alive():
+                        t.join(0.2)
+                        if time.time() - beat > 8:
+                            beat = time.time()
+                            yield {"ev": "beat"}
+                    if e.state == "failed": raise e.down()
+                    e.resume = since
                 except ApiError:
                     if again or gone() or (job and made >= job[1]["max"]) or not self.revive(): raise
                     again, before = True, rec.get("prompt")
@@ -1660,6 +1701,34 @@ class App:
         finally:
             journal(e.name, "request ends:", " ".join(f"{k} {rec[k]}" for k in ("state", "prompt", "cached", "made") if k in rec))
             self.leave(me)
+
+    @staticmethod
+    def unrepeat(said):
+        """A reply that ended in a passage it had said before, cut back to the first time. Its last words stay the same, so what comes next still joins on."""
+        start = max(said.rfind(x) + len(x) for x in ("think>", "think:opensource>", "THINK]") if x in said) if any(x in said for x in ("think>", "think:opensource>", "THINK]")) else 0
+        for n in (80, 40, 24):
+            tail = said[-n:]
+            if len(said) - start > 2 * n and (at := said.find(tail, start)) >= 0 and at + n < len(said):
+                return said if re.search(r"<\W?(tool_call|function|parameter)", said[at + n:]) else said[:at + n]
+        return said
+
+    def lower(self, e):
+        """The model has finished its answer by itself: back to the number of loops that was chosen, before the next request."""
+        def work():
+            try:
+                with self.line():
+                    if e.raised or e.state != "ready" or e.args == e.wanted(): return
+                    journal(e.name, "back to the chosen number of loops")
+                    since = time.time()
+                    e.stop()
+                    if e.state == "failed": return
+                    e.resume = since
+                    e.start()
+                    while e.state == "loading": time.sleep(0.2)
+            except ApiError as x: print(x.message, file=sys.stderr, flush=True)
+        if not e.raised: return
+        e.raised = None
+        threading.Thread(target=work, daemon=True).start()
 
     def room(self, b, e):
         """How many tokens a prompt may have, so that a reply still fits."""
@@ -1796,7 +1865,7 @@ class App:
     def close(self):
         self.was_ready = self.engine.state == "ready"
         if self.downloads: self.downloads.close()  # paused: they go on where they were
-        ts = [threading.Thread(target=e.stop) for e in (*self.engines, *([self.omni] if self.omni else []))]
+        ts = [threading.Thread(target=self.programs.close), *(threading.Thread(target=e.stop) for e in (*self.engines, *([self.omni] if self.omni else [])))]
         for t in ts: t.start()
         for t in ts: t.join()
 
@@ -1870,6 +1939,7 @@ class App:
         kw = kw if isinstance(kw, dict) else {}
         think = kw.get("enable_thinking")
         if think is None: think = not e.args.no_think and b.get("reasoning_effort") not in ("none", "minimal") and not str(b.get("model", "")).endswith(QUIET)
+        if not e.thinks: think = False  # whatever was asked: its answer would be taken for thinking
         more = {"preserve_thinking": True} if kw.get("preserve_thinking") else {}
         if e.ink: more["reasoning_effort"] = b.get("reasoning_effort") if think and b.get("reasoning_effort") in ("minimal", "low", "medium", "high", "xhigh", "max") else 0.9 if think else "none"
         if e.efforts and think and (much := {"low": "low", "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh"}.get(str(b.get("reasoning_effort")))): more["reasoning_effort"] = much  # Qwen4
@@ -2040,8 +2110,8 @@ class Handler(BaseHTTPRequestHandler):
     def about(e):
         """A model's settings for the Model tab. pending: it runs, but with others than those."""
         o = e.options
-        return {"model": e.name, "state": e.state, "error": e.error, "trained_context": o.facts()["trained"], "spills": o.facts()["spills"], "files": o.files(), "fields": o.fields(), "values": o.values(), "changed": sorted(o.changes),
-                "pending": e.state in ("loading", "ready") and (e.pending() if isinstance(e, Maker) else o.args() != e.args)}
+        return {"model": e.name, "state": e.state, "error": e.error, "trained_context": o.facts()["trained"], "spills": o.facts()["spills"], "loops": (l := o.loops()) and l | {"chosen": l["now"], "now": e.raised or l["now"]}, "files": o.files(), "fields": o.fields(), "values": o.values(), "changed": sorted(o.changes),
+                "pending": e.state in ("loading", "ready") and (e.pending() if isinstance(e, Maker) else e.wanted() != e.args)}
 
     def at_home(self):
         """Whether the request comes from this computer's own browser: not from the network, a tunnel or a relay."""
@@ -2103,7 +2173,34 @@ class Handler(BaseHTTPRequestHandler):
         space, may = self.app.folders.space, self.may_switch()
         try: now = space.about() if space and not self.outside else None
         except OSError: now = None  # the folder is gone
-        return (now or {"folder": None, "tools": [], "system": ""}) | {"here": self.at_home(), "may": may, "folders": self.app.folders.known if may else []}
+        return (now or {"folder": None, "tools": [], "system": ""}) | {"here": self.at_home(), "may": may, "folders": self.app.folders.known if may else [], "mcp": self.app.programs.about(self.at_home(), now and now["folder"]) if may else None}
+
+    def set_program(self, b):
+        """Switches a program of mcp.json on or off, or opens that file, which is only done at this computer: it says what is started."""
+        do, name, p = b.get("do"), b.get("name"), self.app.programs
+        if not self.may_switch(): raise ApiError(403, "MCP programs can only be switched at the computer itself" + ("" if self.app.args.api_key else ", as this server has no API key"), "only_at_the_computer")
+        try:
+            if do in ("on", "off") and isinstance(name, str): p.switch(name, do == "on")
+            elif do == "edit":
+                if not self.at_home() or os.name != "nt": raise ApiError(403, f"{p.file.name} can only be opened at the computer itself", "only_at_the_computer")
+                if not p.file.exists(): p.file.write_bytes((HERE.parent / "mcp.example.json").read_bytes())
+                subprocess.Popen(["notepad.exe", str(p.file)])
+            else: raise ApiError(400, "do can be on, off or edit")
+        except mcp_client.ToolError as x: raise ApiError(400, str(x))
+        except OSError as x: raise ApiError(500, f"{p.file.name}: {x.strerror or x}")
+        self.reply(200, self.about_space())
+
+    def use_program(self, b, s, tool):
+        if not self.may_switch(): raise ApiError(403, "MCP tools can only be used at the computer itself" + ("" if self.app.args.api_key else ", as this server has no API key"), "only_at_the_computer")
+        try:
+            a = b.get("arguments")
+            if isinstance(a, str): a = json.loads(a or "{}")
+            if not isinstance(a, dict): raise ValueError
+            if b.get("approved") is not True and (what := self.app.programs.asks(s, tool, a)): return self.reply(200, {"ask": what, "mcp": True})
+            ok, said, picture = s.call(tool, a, self.gone)
+            return self.reply(200, {"ok": ok, "output": said} | ({"image": picture, "name": tool + ".png"} if picture else {}))
+        except mcp_client.ToolError as x: return self.reply(200, {"ok": False, "output": f"Error: {x}"})
+        except ValueError: return self.reply(200, {"ok": False, "output": "Error: the arguments are not right for this tool"})
 
     def set_space(self, b):
         """Opens or closes the workspace. A new folder can only be chosen at this computer; others may switch between those, if the server has a key."""
@@ -2264,7 +2361,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"stopped": True})
         if path == "/api/downloads": return self.set_shelf(b)
         if path == "/api/memory/forget": return self.reply(200, {"forgotten": self.app.memory.forget() if self.app.memory else 0})
+        if path == "/api/mcp": return self.set_program(b)
         if path == "/api/tools/call":
+            if found := self.app.programs.find(b.get("name"), self.at_home()): return self.use_program(b, *found)
+            if "__" in str(b.get("name")): return self.reply(200, {"ok": False, "output": "Error: there is no such tool now. The program it belongs to is off or has ended; the user can switch it on under Workspace"})
             space = self.app.folders.space
             if not space: raise ApiError(404, "no workspace folder is open")
             if b.get("folder") not in (None, str(space.root)): raise ApiError(409, f"The workspace is now {space.root.name}, so nothing was done. Send a message to go on there.", "workspace_changed")
@@ -2296,6 +2396,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/3d-model/browse": return self.browse(b, Sculptor)
         if path == "/v1/3d/models": return self.sculpt(path, b)
         if path == "/v1/3d/views": return self.cut_views(b)
+        if m := re.fullmatch(r"/v1/3d/models/(3d-[0-9a-f]{24})/clean", path): return self.tidy(m[1], b)
         if m := re.fullmatch(r"/v1/3d/models/(3d-[0-9a-f]{24})/delete", path):
             self.app.solids.delete(m[1])
             return self.reply(200, {"deleted": m[1]})
@@ -2306,10 +2407,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/model":
             new = b.get("options", {})
             if not isinstance(new, dict): raise ApiError(400, "options must be an object")
-            try: e.options.set(new)
+            try:
+                e.options.set(new)
+                if "loops" in b: e.options.set_loops(b["loops"])
+                if "loops" in b or {"loop_passes", "use_loop"} & new.keys(): e.raised = None
             except ValueError as x: raise ApiError(400, str(x))
             except OSError as x: raise ApiError(500, f"the settings could not be saved: {x}")
-            if new: journal(e.name, "settings:", json.dumps(e.options.changes))
+            if new or "loops" in b: journal(e.name, "settings:", json.dumps(e.options.changes))
             e.settle()
             if b.get("reload") is True: self.app.reload_engine(e)
             return self.reply(200, self.about(e))
@@ -2571,6 +2675,19 @@ class Handler(BaseHTTPRequestHandler):
         what, ending = solids.FORMATS[kind]
         self.reply(200, solids.export(got[0], kind, height), what, (("Content-Disposition", f'inline; filename="{number}-{got[1]}{"" if ending in ("glb", "stl", "zip") else "-" + kind}.{ending}"'),))
 
+    def tidy(self, number, b):
+        """Repairs a 3D model made here: holes, edges with more than two faces and the like."""
+        try: triangles, size = solids.number(b, "triangles", *solids.TRIANGLES, 0), solids.number(b, "texture", solids.SIZES[0], solids.SIZES[-1], 0)
+        except solids.BadRequest as x: raise ApiError(400, str(x))
+        close, specks = b.get("close", "holes"), b.get("specks", False)
+        if close not in ("holes", "all", "none") or not isinstance(specks, bool): raise ApiError(400, 'close can be "holes", "all" or "none", and specks true or false')
+        try:
+            with self.app.tidying: r = self.app.solids.tidy(number, triangles, size, close, specks)
+        except mesh_clean.BadModel as x: raise ApiError(400, f"this 3D model cannot be repaired: {x}")
+        except OSError as x: raise ApiError(507, f"the 3D model could not be saved: {x.strerror or x}")
+        if not r: raise ApiError(404, "this 3D model is not here with these numbers", "make_again" if self.app.solids.about(number) else "gone")
+        self.reply(200, {"id": r[0], "changed": r[1], "says": r[2], "triangles": r[3], "texture": r[4]} | {k: v for k, v in (self.app.solids.about(r[0]) or {}).items() if k in ("title", "resolution", "seed", "sides")})
+
     def cut_views(self, b):
         """What the engine would see of a picture: the sides, and what each seems to show."""
         views = b.get("views") or "auto"
@@ -2608,7 +2725,11 @@ class Handler(BaseHTTPRequestHandler):
                         s, t = solids.read(m, m.pop("data")), time.time()
                         done = {"made": m["triangles"], "corners": m["corners"], "timings": {"make_s": m["make_s"], "mesh_s": m["mesh_s"]}, "vram_gib": m["vram_gib"]}
                         if not about: about = {"id": rid, "t": t, "title": str(b.get("title") or "")[:200], "resolution": m["resolution"], "voxels": m["voxels"], "sides": [next(k for k, v in solids.SIDES.items() if v == c) for c in m["sides"]], "seed": r["seed"]}
-                        try: app.solids.put(rid, None if r["again"] else about, s["short"] or None, solids.glb(s), r["triangles"], r["size"], None if r["again"] else solids.jpeg(solids.np.asarray(r["pictures"][r["sides"].index("front")].resize((256, 256))), 88))
+                        made = solids.glb(s)
+                        if how := about.get("clean"):  # it was made from a repaired one, so it is repaired, too
+                            try: made = mesh_clean.repair(made, **how)[0] or made
+                            except mesh_clean.BadModel: pass
+                        try: app.solids.put(rid, None if r["again"] else about, s["short"] or None, made, r["triangles"], r["size"], None if r["again"] else solids.jpeg(solids.np.asarray(r["pictures"][r["sides"].index("front")].resize((256, 256))), 88))
                         except OSError as x: raise ApiError(507, f"the 3D model could not be saved: {x.strerror or x}")
                         rec["output"] = json.dumps(about | done, ensure_ascii=False, indent=1)
                 if done is None:
@@ -2694,6 +2815,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.begin_stream()
                     if chat and not go: delta({"role": "assistant", "content": ""})
                 if ev == "beat" and stream: self.chunk(": working\n\n")
+                elif ev == "loops" and stream: self.event(base | {"choices": [], "loops": m["n"]})
                 elif ev in ("start", "read") and stream and b.get("return_progress"): self.event(base | {"choices": [], "prompt_progress": {"total": rec["prompt"], "cache": rec["cached"], "processed": rec["at"]}})
                 elif ev == "text":
                     out(m["parts"] if "parts" in m else parser.feed(m["text"]))
@@ -2709,6 +2831,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if end["reason"] in ("length", "circles"): finish = "length"
             if said["call"] and finish != "length": finish = "tool_calls"
+            if finish == "stop" and not parser.stopped: app.lower(e)  # not after a tool call: the turn goes on
             m, prompt, cached = end or {}, rec["prompt"], rec["cached"]
             made, read = m.get("made", rec.get("made", 0)), prompt - cached
             usage = {"prompt_tokens": prompt, "completion_tokens": made, "total_tokens": prompt + made, "prompt_tokens_details": {"cached_tokens": cached}}
@@ -2780,7 +2903,7 @@ def read_models(a):
         rows = listed["models"]
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
-    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "solid_shape": "solid_shape", "solid_colour": "solid_colour"}
+    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "raise_loops": "raise_loops", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "solid_shape": "solid_shape", "solid_colour": "solid_colour"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
@@ -2823,7 +2946,7 @@ def main():
     o("-c", "--context", type=int, default=131072, help="tokens of context (default 131072)")
     o("--mtp", help="GGUF with the MTP layer or a DFlash2 drafter")
     o("--loop", help="Qwen4: its Loop adapter (Qwen4-35B-A3B-Loop.safetensors); the core layers run again on a second pass")
-    o("--loop-passes", type=int, default=2, choices=(2, 3), help="passes with --loop (default 2)")
+    o("--loop-passes", type=int, default=2, choices=(1, 2, 3, 4), help="how often the middle layers run: 2 or 3 with --loop, 1 to 4 for Dory2.0 (default 2)")
     o("--draft", type=int, default=1, choices=(1, 2, 3, 7, 15), help="tokens per draft (default 1: best at long context; 3 is best at short; 7 with a DFlash2 drafter, 15 if its blocks are of 16)")
     o("--mmproj", help="GGUF with the model's vision encoder, for images")
     o("--template", help="a chat template file (jinja), for models whose GGUF has none")
@@ -2831,6 +2954,7 @@ def main():
     o("--image-tokens", type=int, default=1024, help="most tokens for one image, 16 to 4096; 1024 is about one megapixel (default 1024)")
     o("--workspace", help="open this project folder at the start: the model on the chat page gets tools to read, change and search files and to run commands there. The page's Workspace button does the same without a restart")
     o("--skills", help="a folder of skills (name/SKILL.md), besides the ones in skills/ and in the workspace's .balrog/skills")
+    o("--mcp", metavar="FILE", help="the list of MCP programs whose tools the chat page may offer to the model (default: mcp.json next to the start files; mcp.example.json shows the form)")
     o("--image-encoder", metavar="FILE", help="the model is MOSS-Image, which makes pictures: its prompt reader, Qwen3.5-9B in int8 (.safetensors)")
     o("--image-vae", metavar="FILE", help="with --image-encoder: FLUX.2's image decoder (.safetensors)")
     o("--image-tokenizer", metavar="FOLDER", help="with --image-encoder: the folder with vocab.json, merges.txt and tokenizer_config.json of Qwen3.5")
@@ -2879,6 +3003,7 @@ def main():
     o("--igpu", action="store_true", help="the model runs on the graphics unit inside the processor, so it may stay loaded beside one on the graphics card")
     o("--no-save-chats", action="store_true", help="leave the chats of the chat page in each browser. Otherwise they are saved in the folder chats of --keep-dir, one JSON file each, for all your browsers")
     o("--no-save-profile", action="store_true", help="do not keep which experts are used. Otherwise that is counted, and the next load places the experts by it")
+    o("--no-raise-loops", dest="raise_loops", action="store_false", help="do not go on with more loops when a reply repeats itself (models that can loop)")
     o("--allow-repeats", action="store_true", help="let a reply repeat itself without end. Otherwise thinking that goes in circles is closed, and an answer that does is ended")
     o("--no-think", action="store_true", help="do not think unless a request asks for it")
     o("--open", action=argparse.BooleanOptionalAction, default=False, help="open the chat page in the browser")

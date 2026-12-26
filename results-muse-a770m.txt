@@ -26,6 +26,9 @@ Through the server (tq4): 20 of 20 hidden numbers in 7,419 tokens (read at 362 t
   20 of 20 in 110,998 tokens (read at 182 tok/s with the card at its heat limit, 1.5 s per question); after them code 24.0 tok/s, prose 9.6 tok/s.
   Drafting does not pay on prose at that depth: 53 guesses right in 131 rounds.
 
+In use, 2026-12-25 (300,000 tokens of context in tq4, 3 layers' feed-forward parts in system RAM), as the user reports it: a prompt of 270,000 tokens, coherent answers,
+  about 12 tok/s written and 75 tok/s read at that depth.
+
 Planning test (serve/test_planning.py, 3 tasks, 2 seeds, the model's own sampling): 18 replies, 40,848 tokens, 69 tool calls;
   0 went in circles, 0 reached the limit of 8,000 tokens.
 

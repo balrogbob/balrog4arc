@@ -287,6 +287,25 @@ class Workspace:
         full.write_bytes(text.encode("utf8", "replace"))
         return f"{'Replaced' if old else 'Created'} {self.name(full)}, {len(text.splitlines())} lines."
 
+    def do_cleanup_model(self, a, _):
+        """Repairs a .glb or .stl file. Like save_file it is called by the page, for its own tool of that name."""
+        import mesh_clean  # needs numpy, so only when it is used
+        full = self.path(a["path"]); close, specks = a.get("close") or "holes", a.get("specks") is True
+        if close not in ("holes", "all", "none"): raise ToolError('close can be "holes", "all" or "none"')
+        if full.suffix.lower() not in (".glb", ".stl"): raise ToolError("only .glb and .stl files can be repaired. Export the model as .glb first")
+        if not full.is_file(): raise ToolError(f"there is no file {a['path']}")
+        if full.stat().st_size > 1 << 30: raise ToolError("the file is larger than 1 GiB")
+        out = self.path(a.get("save_as") or str(pathlib.PurePath(a["path"]).with_name(full.stem + "-repaired" + full.suffix)), change=True)
+        if out.suffix.lower() != full.suffix.lower(): raise ToolError(f"save_as has to end in {full.suffix}")
+        if out.is_dir(): raise ToolError(f"{a['save_as']} is a folder: add a file name")
+        try: new, found = mesh_clean.repair(full.read_bytes(), close, specks)
+        except mesh_clean.BadModel as x: raise ToolError(f"this model cannot be repaired: {x}")
+        said = mesh_clean.words(found, new)
+        if new is None: return said + " No new file was written."
+        if out.is_file(): self.keep(out)
+        out.parent.mkdir(parents=True, exist_ok=True); out.write_bytes(new)
+        return f"{said} Saved as {self.name(out)}" + ("." if out == full else "; the first file is as it was.")
+
     def do_save_file(self, a, _):
         """A picture or a song from the chat. The page calls this for its own save_file tool, so it is not among tools()."""
         full = self.path(a["path"], change=True)

@@ -3,34 +3,20 @@
 // LFM3 has layers of two kinds, attention (every position, or a window of the last ones) and a short convolution, and a norm after each half of a layer as well as before.
 // Matrices: Q4_K, Q5_K and Q6_K. Kernels: kernels_xe.hpp.
 #pragma once
-#include "kernels_xe.hpp"
-#include "arena.hpp"
-#include "loader.hpp"
-#include <sstream>
+#include "xe_parts.hpp"
 
 namespace b4a {
-struct KvPair { const char* name; };
-inline const KvPair& find_kv(const std::string& n) { static const KvPair k{"int8"}; if (n != "int8") throw std::runtime_error("this model's cache is always int8, not " + n); return k; }
 
-template <class C> class Engine {
+template <class C> class Engine : XeParts {
     static constexpr int E = C::EMBD, FF = C::FF, H = C::HEADS, KH = C::KV_HEADS, HD = C::HEAD_DIM, W = 8, MOST = 512, TAPS = [] { if constexpr (requires { C::TAPS; }) return C::TAPS; else return 1; }(), ROW = 2 * HD + 2 * 4 * xe::PARTS;  // W: most tokens in a pass that predicts after each of them
     static constexpr bool LFM = TAPS > 1; static constexpr int kind(int i) { if constexpr (LFM) return C::KIND[i]; else return 1; }  // 0: convolution, 1: attention, 2: attention in a window
     static constexpr int count(bool conv) { int n = 0; for (int i = 0; i < C::LAYERS; i++) n += (kind(i) == 0) == conv; return n; } static constexpr int ATT = count(false), CONVS = count(true), WIDE = LFM ? 3 * E : 0;
-    struct Mat { uint8_t* w = nullptr; sycl::half* sup = nullptr; xe::Fmt f{}; int R = 0, K = 0; }; struct Layer { Mat q, k, v, o, gate, up, down, heads; float *pn = nullptr, *pf = nullptr, *qn = nullptr, *kn = nullptr, *taps = nullptr, *ring = nullptr; float *an = nullptr, *fn = nullptr, *qb = nullptr, *kb = nullptr, *vb = nullptr; xe::Cache<HD> c{}; };
-    sycl::queue q; Gguf file; int ctx, rows, cap; std::vector<Layer> L; Mat head; float* out_norm = nullptr; std::vector<uint8_t> emb_store; uint32_t emb_type = 0; size_t emb_row = 0;
-    std::vector<void*> owned; uint64_t dense_bytes = 0, runtime_bytes = 0; bool prof = std::getenv("B4A_PROF") != nullptr;
-    bool card = false; uint64_t reserve = 0; float *IP = nullptr, *Y = nullptr, *HG = nullptr, *CW = nullptr; float *host_x, *logits_, *X, *Q, *K_, *V, *AO, *G, *U, *CS, *QS, *PART, *REC_; int8_t *QI, *XQ; size_t part_size = 0; int pos = 0, last_next = 0, proposed = 0; const float* given = nullptr; std::vector<int> best;
-    template <class T> T* take(size_t n, uint64_t& sum, bool host = false) { T* p = host ? sycl::aligned_alloc_host<T>(4096, n, q) : sycl::aligned_alloc_device<T>(4096, n, q); if (!p) throw BudgetError("the driver refused " + fmt_gib(n * sizeof(T)) + " of " + (card ? "VRAM" : "system RAM")); owned.push_back(p); sum += n * sizeof(T); return p; }
-    void release() { for (void* p : owned) sycl::free(p, q); owned.clear(); }
+    struct Layer { Mat q, k, v, o, gate, up, down, heads; float *pn = nullptr, *pf = nullptr, *qn = nullptr, *kn = nullptr, *taps = nullptr, *ring = nullptr; float *an = nullptr, *fn = nullptr, *qb = nullptr, *kb = nullptr, *vb = nullptr; xe::Cache<HD> c{}; };
+    int ctx, rows, cap; std::vector<Layer> L; Mat head; float* out_norm = nullptr; std::vector<uint8_t> emb_store; uint32_t emb_type = 0; size_t emb_row = 0;
+    bool prof = std::getenv("B4A_PROF") != nullptr;
+    uint64_t reserve = 0; float *IP = nullptr, *Y = nullptr, *HG = nullptr, *CW = nullptr; float *host_x, *logits_, *X, *Q, *K_, *V, *AO, *G, *U, *CS, *QS, *PART; int8_t *QI, *XQ; size_t part_size = 0; int pos = 0, last_next = 0, proposed = 0; const float* given = nullptr; std::vector<int> best;
 
     // ---- Loading
-    std::vector<uint8_t> raw(const std::string& n) const { const Tensor& t = file.at(n); std::vector<uint8_t> r(t.bytes); constexpr uint64_t S = 8 * MiB; parallel_for(int((t.bytes + S - 1) / S), [&](int i) { file.read(t.offset + i * S, r.data() + i * S, std::min(S, t.bytes - i * S)); }, 4); return r; }
-    float* floats(const std::string& n, int count) { const Tensor& t = file.at(n); if (t.type != 0 || t.bytes != size_t(count) * 4) throw std::runtime_error(n + ": unexpected shape"); auto r = raw(n); float* p = take<float>(count, dense_bytes); q.memcpy(p, r.data(), r.size()).wait(); return p; }
-    Mat matrix(const std::string& n, int R, int K) {
-        const Tensor& t = file.at(n); if (t.dims.size() != 2 || int(t.dims[0]) != K || int(t.dims[1]) != R || t.type < 12 || t.type > 14 || R % 16 || K % 256) throw std::runtime_error(n + ": no kernel for its format or shape"); Mat m; m.R = R; m.K = K; m.f = t.type == 12 ? xe::Fmt::Q4 : t.type == 13 ? xe::Fmt::Q5 : xe::Fmt::Q6;
-        const size_t a = xe::weight_bytes(m.f, R, K), b = xe::scale_bytes(R, K), rb = t.bytes / R; m.w = take<uint8_t>(a, dense_bytes); m.sup = take<sycl::half>(b / 2, dense_bytes); auto r = raw(n); std::vector<uint8_t> w(a); std::vector<sycl::half> s(b / 2);
-        parallel_for((R + 63) / 64, [&](int g) { for (int i = g * 64; i < std::min(R, g * 64 + 64); i++) m.f == xe::Fmt::Q4 ? xe::pack_row<xe::Fmt::Q4>(r.data() + i * rb, i, K, w.data(), s.data()) : m.f == xe::Fmt::Q5 ? xe::pack_row<xe::Fmt::Q5>(r.data() + i * rb, i, K, w.data(), s.data()) : xe::pack_row<xe::Fmt::Q6>(r.data() + i * rb, i, K, w.data(), s.data()); }, 8);
-        q.memcpy(m.w, w.data(), a); q.memcpy(m.sup, s.data(), b).wait(); return m; }
     void load() {
         auto ask = [&](const char* k, int64_t v) { if (file.arch_int(k, -1) != v) throw std::runtime_error(file.path + ": " + k + " is not " + std::to_string(v)); }; ask("block_count", C::LAYERS); ask("embedding_length", E); ask("feed_forward_length", FF); ask("attention.head_count", H); if (!LFM) ask("attention.head_count_kv", KH);
         const uint64_t cache = uint64_t(ATT) * KH * rows * ROW + uint64_t(CONVS) * xe::RING * E * 4, need = file.file_size + cache + (LFM ? 500 : 300) * MiB, have = card ? free_vram(q) : free_ram(); const uint64_t stay = card ? std::max<uint64_t>(reserve, 512 * MiB) : 2 * GiB; if (need + stay > have) throw BudgetError("this model needs " + fmt_gib(need) + (card ? " of VRAM, and only " : " of system RAM, and only ") + fmt_gib(have) + " is free (" + fmt_gib(stay) + " should stay)");
@@ -51,10 +37,7 @@ template <class C> class Engine {
     }
 
     // ---- Running
-    std::map<std::string, double> laps; double lap_t = 0; bool timing = false; int passes = 0, bulk_n = 0; double bulk_s = 0;
-    static double secs() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-    void lap(const char* n) { if (!timing) return; q.wait_and_throw(); const double t = secs(); laps[n] += t - lap_t; lap_t = t; }
-    void times(const Mat& m, const int8_t* x, float* y, int n, const float* bias = nullptr, bool add = false) { m.f == xe::Fmt::Q4 ? xe::mul<xe::Fmt::Q4>(q, m.w, m.sup, m.R, m.K, x, REC_, y, n, bias, add) : m.f == xe::Fmt::Q5 ? xe::mul<xe::Fmt::Q5>(q, m.w, m.sup, m.R, m.K, x, REC_, y, n, bias, add) : xe::mul<xe::Fmt::Q6>(q, m.w, m.sup, m.R, m.K, x, REC_, y, n, bias, add); }
+    int passes = 0, bulk_n = 0; double bulk_s = 0;
     void embed(int id, float* o) const { if (id < 0) { std::memcpy(o, given + size_t(-1 - id) * E, size_t(E) * 4); return; } if (id >= C::VOCAB) throw std::runtime_error("token " + std::to_string(id) + " is outside the vocabulary"); any_row(emb_type, emb_store.data() + size_t(id) * emb_row, E, o); }
     // Runs n tokens from position pos on. N of them in the kernels, which want 1, 2, 4, 8 or a multiple of 16: the last ones are copies, and the next pass writes over their rows.
     template <class Fn> void body(const int* t, int n, Fn&& after) {
@@ -80,7 +63,7 @@ template <class C> class Engine {
     void bulk(const int* t, int n) { const double a = secs(); body(t, n); q.wait_and_throw(); pos += n; bulk_n += n; bulk_s += secs() - a; }
 
 public:
-    Engine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int, double scale, const KvPair&, bool, int batch) : q(qq), file(path), ctx((context + 15) / 16 * 16), rows((ctx + 32 + 15) / 16 * 16), cap(std::clamp(batch / 32 * 32, 32, MOST)), card(qq.get_device().has(sycl::aspect::ext_intel_matrix)), reserve(o.reserve) {
+    Engine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int, double scale, const KvPair&, bool, int batch) : XeParts(qq, path), ctx((context + 15) / 16 * 16), rows((ctx + 32 + 15) / 16 * 16), cap(std::clamp(batch / 32 * 32, 32, MOST)), reserve(o.reserve) {
         if (file.signature() != C::signature) throw std::runtime_error(path + ": this module was built for a different file"); if (scale > 1) throw BudgetError("this model reads at most " + std::to_string(file.arch_int("context_length", 0)) + " tokens"); if (!o.mtp.empty()) throw std::runtime_error("this model has no drafter");
         try { load(); } catch (...) { release(); throw; }
     }

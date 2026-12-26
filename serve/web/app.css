@@ -63,6 +63,7 @@ details.thought div { white-space: pre-wrap; padding: 8px 0 0 16px; max-height: 
 textarea, input[type="number"], input[type="password"], input[type="text"] { width: 100%; background: var(--st-surface); border: 1px solid var(--st-line); border-radius: var(--st-r-sm); padding: 8px 10px; resize: none; }
 #input { border-radius: var(--st-r-md); padding: 12px 14px; max-height: 40vh; }
 .check { display: inline-flex; align-items: center; gap: 6px; font-size: var(--st-fs-md); padding: 0 6px; }
+#mcp h3 { margin: 14px 0 4px; font-size: var(--st-fs-md); } #mcp-list .check { display: flex; padding: 4px 0; } #mcp-list span { overflow-wrap: anywhere; } .ask code { white-space: pre-wrap; max-height: 16em; overflow: auto; }
 #space-list { display: flex; flex-direction: column; gap: 6px; max-height: 30vh; overflow: auto; }
 #space-list:empty { display: none; }
 #space-list .row { flex-wrap: nowrap; }
