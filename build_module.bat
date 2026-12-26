@@ -7,8 +7,7 @@ if "%N%"=="" (echo usage: build_module.bat name ["model.gguf"] & exit /b 1)
 if not "%~2"=="" (python -I "%~dp0tools\make_module.py" "%~2" "%N%" %3 || exit /b 1)
 if not exist "%~dp0modules\%N%\config.hpp" (echo no modules\%N%\config.hpp: give the model path too & exit /b 1)
 set /p SIG=<"%~dp0modules\%N%\signature.txt"
-set "VS2022INSTALLDIR=C:\Program Files\Microsoft Visual Studio\2022\Professional"
-call "C:\Program Files (x86)\Intel\oneAPI\2025.3\oneapi-vars.bat" --force >nul 2>&1
+call "%~dp0tools\oneapi.bat" || exit /b 1
 if not exist "%~dp0bin\modules" mkdir "%~dp0bin\modules"
 rem A module for the processor's graphics unit has the file jit.txt: this compiler cannot build for that chip, so the driver compiles the kernels when they first run.
 set GPU=icpx -fsycl -fsycl-targets=spir64_gen -Xs "-device dg2-g10"

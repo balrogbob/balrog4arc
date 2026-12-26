@@ -4,6 +4,33 @@ balrog4arc is an LLM inference engine written from scratch for the Intel Arc A77
 
 It comes with a chat page, a live monitor and an OpenAI-compatible API, so coding tools can use it.
 
+## 🧩 New: more of the model on the card, and models that do not quite fit
+
+**Windows was quietly taking video memory away.** After a day of use, the free memory on the card lies in pieces, and Windows moves large blocks to system RAM without telling anyone. The engine now asks for blocks of 32 MiB and joins them into one range. The same card, the same file and the same text:
+
+| | On the card | Experts or layers in system RAM | Writing |
+|---|---|---|---|
+| Qwen4-35B-A3B, 128K context | 10.3 → **11.8-12.3 GiB** | 3,470 → 1,630-2,113 of 10,496 experts | 37-43 → **52-55 tok/s** |
+| Qwen3.6-35B-A3B, 128K context | 10.3 → **11.8-12.3 GiB** | 3,383 → 1,734-2,180 of 10,496 experts | 55 → **56-59 tok/s** |
+| Muse-Glimmer 1.5 30B, 32K context | 11.1 → **12.8 GiB** | 14 → 3 of 48 layers | 15 → **31 tok/s** |
+
+How much fits depends on what other programs hold at the time. In the lower runs Windows Explorer alone had 2 GB of the card. Muse is compared with the same new engine using large blocks. The engine before it could not put layers in system RAM at all.
+
+**A dense model that does not fit now runs a little slower instead of not at all.** Part of its layers wait in system RAM: they are copied to the card when it is their turn, or the processor computes them while the next one is copied. The engine finds the split by itself. This makes smaller cards possible:
+
+| Muse-Glimmer 1.5 30B (12.4 GB file) and its drafter, 16K context | Layers in system RAM | Writing |
+|---|---|---|
+| 16 GB card, 32K context | 3 of 48 | 31 tok/s |
+| 16 GB card, 128K context, with the image encoder | 12 | 10 tok/s |
+| limited to what a 12 GB card has free | 16 | 12-14 tok/s |
+| limited to what an 8 GB card has free | 40 | 5-6 tok/s |
+
+The two smaller sizes were set with `--vram-gib` on the A770M. Expert models shrink further with less loss: Inkling-2-Mini writes [32 tok/s in 6.2 GiB](#models).
+
+**Arc B580 (12 GB) and Pro B60 (24 GB):** the memory side is ready for these sizes, but the engines do not run on them yet. Their matrix units need kernels of their own, and nobody here has such a card to test with. The port is on the list. It will happen much sooner if someone donates a Battlemage card :)
+
+Details and all runs: [results-spill](results-spill-a770m.txt). What we learned about the card on the way is in the [module guide](docs/MODULE_GUIDE.md).
+
 ## 🧊 New: from words to a 3D model, ready for a game or a printer
 
 **Ask for a thing, and get it as a textured 3D model.** The chat model has [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) paint the thing from its four sides, and [Pixal3D](https://github.com/TencentARC/Pixal3D) turns that sheet into a solid model on the same 16 GB card.
@@ -177,6 +204,7 @@ Each row shows a measured before and after. Numbers come from the logs linked in
 |---|---|---|---|
 | Expert lodging | 63.8 tok/s (0 cached, fixed) | 78.5 tok/s | Hot experts use the empty rows of the KV cache. See [Expert lodging](#expert-lodging). |
 | Usage profile for expert placement | 63.8-66.9 tok/s (no profile, 4 held-out prompts) | 72.1-81.0 tok/s | Places the experts that are used most often in VRAM. |
+| Video memory in blocks of 32 MiB | 37.4-43.0 tok/s (Qwen4, 128K) | 51.9-55.2 tok/s | Windows leaves small blocks on the card, so 1.5 to 2 GiB more of the model stays there. See [results-spill](results-spill-a770m.txt). |
 | Whole KV cache in VRAM | 7.6 tok/s (131,072 cached, 32,768 in VRAM) | 40.2 tok/s (all in VRAM) | Keeps the KV cache in VRAM instead of system RAM. |
 | Attention work in 4,096-token steps | 32.3 tok/s (131K, lodging) | 41.2 tok/s (131K, lodging, finer steps) | Sizes attention work in 4,096-token steps and splits cache blocks more finely. |
 | Recorded SYCL command graphs | Launch: about 4 us | 2.7 us | Records each token's kernels once and replays them. Q8_0 2048 x 512 kernel: 7.5 us to 3.9 us. |
@@ -218,7 +246,7 @@ Each point links to where it was measured.
 serve.bat "path\to\model.gguf" --mtp "path\to\mtp.gguf"
 ```
 
-Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat` do all of this with the settings that tested best for each model: copy `local-paths.example.bat` to `local-paths.bat`, put your model paths in it, and double-click. The server needs Python 3.10 or newer with `jinja2`, and a module built as described in [Build and run](#build-and-run).
+Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat` do all of this with the settings that tested best for each model: copy `local-paths.example.bat` to `local-paths.bat`, put your model paths in it, and double-click. The server needs Python 3.11 or newer with the packages in `requirements.txt`, and a module built as described in [Build and run](#build-and-run).
 
 - **Chat:** thinking shown apart, code blocks, text files and images as attachments. Chats are [saved as files](#saved-chats) and are there in all your browsers.
 - **Monitor:** reading and writing speed, GPU temperature and power, CPU use (the whole system and the engine), video memory, experts in VRAM (and how many lodge in unused cache, so you can see how far it drops as the context fills), the expert cache since loading (runs from VRAM and from RAM, experts copied in), drafts accepted, prompt cache hits, and every request with its input and output.
@@ -307,6 +335,19 @@ Good to know:
 - What a computer has read is not copied to another one yet; the next one reads it again.
 
 Tested with the relay on Linux (Ubuntu in WSL), and two servers with SmolSwarm-9B on one A770M, one of them killed in the middle of a reply. The reply went on after 2 seconds, or 11 seconds with 15,800 tokens to read again. Not tested yet between computers in different places. `python serve/test_relay.py` checks the relay without a GPU.
+
+### Download models from the page
+
+`start-all-models.bat` starts without any model, too. The tab **Downloads** lists the models of this README, with their size and where they come from on Hugging Face. **Download** fetches everything a model needs, the drafter and the vision encoder included. You see how far it is, how fast and how long it still takes. **Pause** stops it, and **Resume** goes on at the same byte, even after a restart of the server or the computer. Every large file is checked against its checksum before it is used.
+
+The paths are written into `local-paths.bat` for you. Then **Restart the server to use the new models**, and they are in the list. The files go into the folder `models`, or into another one that you choose on the tab or in the installer.
+
+- One model is fetched at a time, and the others wait in line. 5 GB of the drive always stay free.
+- Only the files in `serve/downloads.json` can be fetched, each in one exact version. Another computer in your network can start and pause downloads only with the server's API key, and can never choose a file or a folder.
+- No Hugging Face account is needed, and none is used. Each model keeps the license on its page there: read it before you use the model.
+- A few files are not on Hugging Face in the form the engine needs, such as the MTP layer that `tools/pack_flash_mtp.py` makes for Flash Next. The tab says so for these models.
+
+Without the page: `python serve/downloads.py` lists the models, and `python serve/downloads.py muse-glimmer-1.5-30b` fetches one.
 
 ### Change a model's settings
 
@@ -805,7 +846,7 @@ Each model has its own module, built for that file's quant, and its own start fi
 | Qwen4-35B-A3B Compact | `QWEN4_COMPACT` | Strata's version, downloaded by Strata | `Qwen4-35B-A3B-Compact.strata`, and beside it `Qwen4-35B-A3B-PLE-Q8_0.gguf`: its n-gram table. Its tokenizer, MTP layer and vision encoder come from the Qwen4 rows above |
 | Ternary-Bonsai-2.5-27B Loop4 | `LOOP4` | AtomicChat / Ternary-Bonsai-2.5-27B-Loop4-GGUF | `Ternary-Bonsai-2.5-27B-Loop4-PTQ1_0.gguf` |
 |  | `LOOP4_DFLASH` | troed / Qwen3.8-27B-ASCII-Condensed | `Qwen3.8-27B-ASCII-Condensed-DFlash2-Q2_K_S-MIX.gguf` |
-|  | `LOOP4_VISION` | AtomicChat / Ternary-Bonsai-2.5-27B-Loop4-GGUF | `Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf` |
+|  | `LOOP4_VISION` | prism-ml / Ternary-Bonsai-2.5-27B-GGUF | `Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf` |
 | Ternary-Bonsai-2-27B swift_unc | `SWIFT_UNC` | hotdogs / Ternary-Bonsai-2-27B-Uncensored-Heretic-swift_unc | `Ternary-Bonsai-2-27B-Uncensored-Heretic-swift_unc-PQ2_0.gguf` |
 |  | `SWIFT_UNC_VISION` | hotdogs / Ternary-Bonsai-2-27B-Uncensored-Heretic-swift_unc | `Ternary-Bonsai-2-27B-mmproj-BF16.gguf` |
 | Qwen3.8-27B ASCII-Condensed | `CONDENSED` | troed / Qwen3.8-27B-ASCII-Condensed | `Qwen3.8-27B-ASCII-Condensed-IQ4_XS-3.84bpw.gguf` |
@@ -827,10 +868,10 @@ Each model has its own module, built for that file's quant, and its own start fi
 | Muse-Glimmer-1.5-30B | `MUSE` | Xylolabs / Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF | `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` |
 |  | `MUSE_DFLASH` | Xylolabs / Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF | `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` |
 |  | `MUSE_VISION` | Xylolabs / Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF | `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` |
-| Inkling-2-Mini | `INKLING` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` |
-|  | `INKLING_DSPARK` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `dspark-Inkling-2-Mini-Q8_0.gguf` |
-|  | `INKLING_TEMPLATE` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `chat_template.jinja` |
-|  | `INKLING_VISION` | abenzerps / Inkling-2-Mini-GSQ-RCO-GGUF | `mmproj-Inkling-2-Mini-BF16.gguf` |
+| Inkling-2-Mini | `INKLING` | ISTA-DASLab / Inkling-2-Mini-GSQ-RCO-GGUF | `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` |
+|  | `INKLING_DSPARK` | ISTA-DASLab / Inkling-2-Mini-GSQ-RCO-GGUF | `dspark-Inkling-2-Mini-Q8_0.gguf` |
+|  | `INKLING_TEMPLATE` | strata-engine / Inkling-2-Mini-Strata | `chat_template.jinja` |
+|  | `INKLING_VISION` | ISTA-DASLab / Inkling-2-Mini-GSQ-RCO-GGUF | `mmproj-Inkling-2-Mini-BF16.gguf` |
 | LFM3-Omni-2B (hearing, speaking) | `OMNI` | abliter8-ai / lfm3-2b-omni-abliter8-gguf | `LFM3-Omni-2B-Abliter8-Q6_K.gguf` |
 |  | `OMNI_VISION` | abliter8-ai / lfm3-2b-omni-abliter8-gguf | `mmproj-LFM3-Omni-2B-Abliter8-BF16.gguf` |
 | LFM3-Audio-2B (answers recordings) | `LFM_AUDIO` | LiquidAI / LFM3-Audio-2B-GGUF | `LFM3-Audio-2B-Q4_K_M.gguf` |
@@ -948,7 +989,7 @@ Use its recommended sampling (temperature 1, top_p 0.95, top_k 20), which the se
 
 On the short tests above, Compact did better than Pack-of-Pups: it stays closer to the ordinary Qwen4 on every text tried and is a little faster. Pack-of-Pups keeps one advantage, its n-gram table of 4.5 GB instead of 21 ([results-compact](results-compact-a770m.txt)).
 
-**Muse-Glimmer-1.5-30B** (`start-muse-glimmer.bat`) is the default model. It wrote a [playable Doom-style game](examples/doom/README.md) from a single one-line request, with every level, monster and sound made in code. It is a dense model with 131,072 tokens of context in a tq4 cache, all in VRAM. Its drafter guesses up to 15 tokens at once. Always guessing 15 is no faster than 7 on code and slower on prose, so the engine picks 0, 3, 7 or 15 each time, from the drafter's own confidence and from how often it was right so far. It sees pictures with its own encoder (`MUSE_VISION`), about 0.9 s for one of 560 x 504 pixels; the encoder's weights take about 4 GB of system RAM. The server turns its chat format into OpenAI messages and tool calls. Details: [results-muse](results-muse-a770m.txt).
+**Muse-Glimmer-1.5-30B** (`start-muse-glimmer.bat`) is the default model. It wrote a [playable Doom-style game](examples/doom/README.md) from a single one-line request, with every level, monster and sound made in code. It is a dense model with 131,072 tokens of context in a tq4 cache. The cache is always in VRAM; if the rest does not fit, some layers wait in system RAM (see [the top of this page](#-new-more-of-the-model-on-the-card-and-models-that-do-not-quite-fit)). Its drafter guesses up to 15 tokens at once. Always guessing 15 is no faster than 7 on code and slower on prose, so the engine picks 0, 3, 7 or 15 each time, from the drafter's own confidence and from how often it was right so far. It sees pictures with its own encoder (`MUSE_VISION`), about 0.9 s for one of 560 x 504 pixels; the encoder's weights take about 4 GB of system RAM. The server turns its chat format into OpenAI messages and tool calls. Details: [results-muse](results-muse-a770m.txt).
 
 **Inkling-2-Mini** writes in its own chat format, which the server turns into OpenAI messages and tool calls; its DSpark drafter guesses up to seven tokens. It sees pictures with its own encoder (`INKLING_VISION`), about 0.15 s for a small one and 0.4 s for one of 1,200 x 1,000 pixels. The encoder loads first and takes 0.12 GiB of video memory. The suggested context is 131,072 tokens with a tq4 cache. Details: [results-inkling-a770m.txt](results-inkling-a770m.txt).
 
@@ -960,7 +1001,7 @@ On the short tests above, Compact did better than Pack-of-Pups: it stays closer 
 | 10.2 GiB, as on a 12 GB card | 65,536 | 660 | 55.3 tok/s | 32.2 tok/s | 631 tok/s |
 | 6.2 GiB, as on an 8 GB card | 32,768 | 1,890 | 32.0 tok/s | 24.3 tok/s | 463 tok/s |
 
-At the 8 GB setting it found 20 of 20 hidden numbers in 26,181 tokens. Nothing has to be set for a smaller card except a shorter context: `start-inkling.bat -c 32768`. The computer needs about 14 GB of free RAM for this, or a little less if the experts stay in fixed places. The engine still runs only on Arc A-series cards with the large chip; the 12 GB Battlemage cards need a build and tests of their own.
+At the 8 GB setting it found 20 of 20 hidden numbers in 26,181 tokens. Nothing has to be set for a smaller card except a shorter context: `start-inkling.bat -c 32768`. The computer needs about 14 GB of free RAM for this, or a little less if the experts stay in fixed places. The engine still runs only on Arc A-series cards with the large chip; Battlemage cards need kernels and tests of their own.
 
 The drafters of other models work through the vocabulary matching described above. The Qwen3.8 Distill has no MTP layer of its own and uses Qwen3.6's.
 
@@ -1028,7 +1069,9 @@ How the batch size matters, on a 3,407-token prompt:
 
 ## Build and run
 
-Requirements, as the scripts show them: Intel oneAPI 2025.3 (`oneapi-vars.bat` under `C:\Program Files (x86)\Intel\oneAPI\2025.3`), Visual Studio 2022 Professional, and Python (`build_module.bat` runs `tools\make_module.py`; 3.14 or newer for `.strata` files). The build targets `dg2-g10`.
+**You do not have to build anything:** the [releases](https://github.com/balrogbob/balrog4arc/releases) have an installer and a zip with all engines, Python and the parts of Intel's runtime they need. Start balrog4arc, open the tab **Downloads** on its page, and [get a model](#download-models-from-the-page). Model files you have already go into `local-paths.bat`. GitHub builds every engine again on each push that changes code (`.github/workflows/windows.yml`), and a tag such as `v0.1.0` makes the release.
+
+To build it yourself you need Intel oneAPI 2025.3 (in `C:\Program Files (x86)\Intel\oneAPI`), Visual Studio 2022 (any edition, or its build tools), `pip install -r requirements.txt` for the server, and Python (`build_module.bat` runs `tools\make_module.py`; 3.14 or newer for `.strata` files). The build targets `dg2-g10`.
 
 Build a module from a model file, then run it. The commands come from the Modules section of [DESIGN.md](DESIGN.md):
 
@@ -1105,6 +1148,8 @@ All measurements were made on this one machine with these model files. The lodgi
 - The comparison of prompt reading with llama.cpp on this machine is not logged yet.
 - On the command line, MTP drafting is greedy only.
 - With experts computed on the CPU (Flash Next, Swift, Hy4 Flash, Ling 3.2 Air), the same request with the same seed can give another text: which side computes an expert depends on what came before, and the two round differently. `B4A_SPLIT=0` and `B4A_SWAPS=0` together make it repeatable, and slower. Swift does not start its first reply with both set (error 39 or 40: too much system RAM reserved for the card). For Hy4 Flash and Ling, `B4A_CPU_EXPERTS=0` does. The other models repeat exactly.
+- With layers of a dense model computed on the CPU, the same request with the same seed can give another text, for the same reason. `B4A_SPILL_CPU=0` copies them all instead, which is exact and a little slower.
+- The sizes of 8 and 12 GB were only simulated on the 16 GB card.
 - The server handles one request at a time.
 - Hy4 Flash and Ling 3.2 Air keep the whole cache in VRAM and have no drafter model. They have only been run on a PC with 64 GB of RAM, not on the 128 GB they are meant for.
 - Mistral 5 Nano leaves about 8 GB of memory for everything else on a PC with 64 GB. Its speed was measured without a separate run without drafts; the figure for that is the engine's own clock.

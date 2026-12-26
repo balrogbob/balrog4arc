@@ -10,5 +10,6 @@ if not exist "%~dp0local-paths.bat" (
   exit /b 1
 )
 call "%~dp0local-paths.bat"
+if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
 python "%~dp0serve\server.py" --solid-model "%PIXAL3D%" --solid-eyes "%PIXAL3D_EYES%" --solid-shape "%PIXAL3D_SHAPE%" --solid-colour "%PIXAL3D_COLOUR%" --open %*
 if errorlevel 1 pause

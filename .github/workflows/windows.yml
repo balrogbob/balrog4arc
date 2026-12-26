@@ -1,0 +1,137 @@
+# Builds every engine and program for Windows on each push, as files to download from the run. A tag such as v0.1.0 also makes a release with the installer.
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**.md", "docs/**", "results-*.txt", "examples/**"]
+  pull_request:
+    paths-ignore: ["**.md", "docs/**", "results-*.txt", "examples/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  # Intel's own address for the oneAPI Base Toolkit 2025.3, from github.com/oneapi-src/oneapi-ci. Newer compilers are not tested with this code.
+  ONEAPI_URL: https://registrationcenter-download.intel.com/akdlm/IRC_NAS/1f18901e-877d-469d-a41a-a10f11b39336/intel-oneapi-base-toolkit-2025.3.0.372_offline.exe
+  ONEAPI_PARTS: intel.oneapi.win.cpp-dpcpp-common
+  ONEAPI_KEY: oneapi-2025.3.0.372-dpcpp-1
+
+jobs:
+  compiler:
+    runs-on: windows-2022
+    outputs:
+      targets: ${{ steps.list.outputs.targets }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: list
+        shell: bash
+        run: echo "targets=$(ls modules | python -c "import json,sys; print(json.dumps(['module ' + x.strip() for x in sys.stdin] + ['build moss', 'build pixal', 'build music', 'xe moss', 'xe music', 'vision']))")" >> "$GITHUB_OUTPUT"
+      - id: kept
+        uses: actions/cache@v6
+        with:
+          path: C:\Program Files (x86)\Intel\oneAPI
+          key: ${{ env.ONEAPI_KEY }}
+      - if: steps.kept.outputs.cache-hit != 'true'
+        shell: cmd
+        run: .github\install_oneapi.bat "%ONEAPI_URL%" "%ONEAPI_PARTS%"
+      - shell: cmd
+        run: |
+          call tools\oneapi.bat || exit /b 1
+          icpx --version
+          where ocloc || exit /b 1
+
+  build:
+    needs: compiler
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.compiler.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: kept
+        uses: actions/cache/restore@v6
+        with:
+          path: C:\Program Files (x86)\Intel\oneAPI
+          key: ${{ env.ONEAPI_KEY }}
+      - if: steps.kept.outputs.cache-hit != 'true'
+        shell: cmd
+        run: .github\install_oneapi.bat "%ONEAPI_URL%" "%ONEAPI_PARTS%"
+      - id: do
+        shell: cmd
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          for /f "tokens=1,2" %%a in ("%TARGET%") do (set "KIND=%%a" & set "NAME=%%b")
+          if not exist bin mkdir bin
+          if "%KIND%"=="module" call build_module.bat %NAME% || exit /b 1
+          if "%KIND%"=="build" call build.bat %NAME% || exit /b 1
+          if "%KIND%"=="xe" call build_xe.bat %NAME% || exit /b 1
+          if "%KIND%"=="vision" call build_vision.bat || exit /b 1
+          if "%KIND%"=="vision" call tools\collect_runtime.bat || exit /b 1
+          if "%KIND%"=="vision" call build_host.bat || exit /b 1
+          rem Every engine's build makes balrog.exe, too: only one of them is kept.
+          if "%KIND%"=="module" del bin\balrog.exe
+          >> "%GITHUB_OUTPUT%" echo artifact=%TARGET: =-%
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.do.outputs.artifact }}
+          path: |
+            bin/**/*.dll
+            bin/*.exe
+            bin/runtime/**
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    needs: build
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: bin
+          pattern: "*"
+          merge-multiple: true
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Tests that need no graphics card
+        shell: cmd
+        run: |
+          cd serve
+          for %%t in (parser chats workspace edits downloads) do (uv run --python 3.14 --no-project --with-requirements ../requirements.txt python -X utf8 test_%%t.py || exit /b 1)
+      - name: Package
+        shell: pwsh
+        run: ./setup/package.ps1 -Version "$(if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.Substring(1) } else { '0.0.' + $env:GITHUB_RUN_NUMBER })"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installer
+          path: setup/out/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: installer
+          path: out
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd out && sha256sum * > SHA256SUMS.txt)
+          notes=setup/notes/${GITHUB_REF_NAME}.md
+          if [ -f "$notes" ]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
+          gh release create "$GITHUB_REF_NAME" out/* --title "balrog4arc ${GITHUB_REF_NAME#v}" --verify-tag "$@"

@@ -11,12 +11,12 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import chats, image_files, images, link, memory, music, music_files, omni, options, pictures, relay, solid_files, solids, tunnel, workspace
+import chats, downloads, image_files, images, link, memory, music, music_files, omni, options, pictures, relay, solid_files, solids, tunnel, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 JS, CSS, FONT = "text/javascript; charset=utf-8", "text/css; charset=utf-8", "font/woff2"
-WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/audio.js": ("audio.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS),
+WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS),
        "/web/favicon.svg": ("favicon.svg", "image/svg+xml"), "/web/fonts/outfit-latin-wght.woff2": ("fonts/outfit-latin-wght.woff2", FONT), "/web/fonts/outfit-latin-ext-wght.woff2": ("fonts/outfit-latin-ext-wght.woff2", FONT)}
 BODY_LIMIT = 64 << 20
 QUIET = ":no-think"  # added to the model name: answer without thinking. Harnesses can use it for titles and summaries
@@ -123,6 +123,12 @@ class Sensors:
         return out
 
 
+def free_ram_gib():
+    m = (ctypes.c_uint64 * 8)()  # MEMORYSTATUSEX
+    ctypes.cast(m, ctypes.POINTER(ctypes.c_uint32))[0] = 64
+    return m[2] / 2**30 if os.name == "nt" and ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)) else 0.0
+
+
 class Journal:
     """What the server did and when, in a file, so that a crash can be traced afterwards. Models, sizes and engine messages, never what was said."""
     LIMIT = 1 << 20
@@ -168,6 +174,7 @@ class Engine:
         self.started, self.template, self.ink, self.efforts, self.mistral, self.tags, self.dsml, self.muse, self.lfm, self.tts, self.bos = 0.0, None, False, False, False, None, False, False, False, None, ""
         self.resume = 0.0  # load the conversations saved since this time when it starts next
         self.late = None  # a process that was stopped for loading too long
+        self.over = 0.0  # when its last process ended
         self.paced = 0  # the pause it was told to make after every step, in ms
         self.takes = self.media()  # what it understands without the omni model's help
         self.on = "xe" if self.args.igpu else None  # the graphics unit that a model of either kind has to use: xe, arc, or None for its own choice
@@ -202,6 +209,7 @@ class Engine:
         env = dict({"SYCL_CACHE_PERSISTENT": "1", "SYCL_CACHE_DIR": str(ROOT / "cache" / "kernels")} | dict(os.environ), ZES_ENABLE_SYSMAN="1", UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS="1")  # the small models' kernels are compiled at the first start, and kept
         base = pathlib.Path(os.environ.get("ONEAPI_ROOT", r"C:\Program Files (x86)\Intel\oneAPI"))
         libs = [base / p for p in ("compiler/2025.3/bin", "2025.3/bin", "umf/latest/bin", "tcm/latest/bin", "tbb/latest/bin")]
+        if (ROOT / "bin" / "runtime").is_dir(): libs = [ROOT / "bin" / "runtime"]  # the release brings the parts of oneAPI that it needs
         env["PATH"] = os.pathsep.join([str(p) for p in libs if p.is_dir()] + [env.get("PATH", "")])
         if self.args.tokenizer: env["B4A_TOKENIZER"] = self.args.tokenizer
         if self.on: env["B4A_DEVICE"] = self.on
@@ -306,6 +314,7 @@ class Engine:
 
     def ended(self, p, why):
         code = p.wait()
+        self.over = time.time()
         journal(self.name, "process", p.pid, "ended, exit code", code, "while", self.state)
         if p is not self.proc: return
         if self.state == "unloading" and code: time.sleep(1)  # a driver restart may reach the event log a moment later
@@ -1337,6 +1346,7 @@ class App:
         self.folders = workspace.Folders(keep / "workspaces.json", keep / "undo", args.skills, args.workspace)
         self.chats = None if args.no_save_chats else chats.Chats(keep / "chats")
         self.solids = solids.Shelf(keep / "solids")
+        self.downloads = downloads.Downloads(args.models) if args.models else None
         self.memory = memory.Memory(str(pathlib.Path(args.keep_dir) / "memory"), args.memory_kb) if args.memory else None
         self.omni = omni.Omni(Engine(helper_args(args)), args.omni_device, self.sensors.free_gib, plain) if args.omni else None
         threading.Thread(target=self.sample, daemon=True).start()
@@ -1351,6 +1361,7 @@ class App:
     def pick(self, name):
         """The engine for the model a request names. With one model to talk to, any name will do."""
         name = str(name or "").removesuffix(QUIET)
+        if not self.engines: raise ApiError(503, "there is no model on this computer yet: download one on the page, tab Downloads", "no_model")
         for e in self.engines:
             if name == e.name: return e
         if not name and isinstance(self.engine, Maker): return next((e for e in self.engines if not isinstance(e, Maker)), self.engine)  # whoever names no model wants to talk
@@ -1661,11 +1672,16 @@ class App:
             try: self.omni.start()
             except omni.OmniError as x: print(x, file=sys.stderr, flush=True)
         elif self.omni and self.omni.where == "gpu": self.omni.stop()  # it comes back when needed, where there is room then
+        freed = time.time() - max((o.over for o in self.all), default=0) < 10  # a model has just ended: Windows takes its memory back a moment after that
         while e.state != "loading":
             others = sorted((o for o in self.engines if o is not e and o.seat() == e.seat() and o.state in ("loading", "ready", "unloading")), key=lambda o: o.used)
             if any(o.state != "ready" for o in others): yield pause()
-            elif not others or (e.args.vram_gib and self.sensors.free_gib() >= e.args.vram_gib + (e.margin() or 1024) / 1024): e.start(); break
+            elif not others or (e.args.vram_gib and self.sensors.free_gib() >= e.args.vram_gib + (e.margin() or 1024) / 1024):
+                if freed: yield from self.emptied(e.name, pause)
+                e.start()
+                break
             else:
+                freed = True
                 t = threading.Thread(target=others[0].stop)
                 t.start()
                 while t.is_alive(): yield pause()
@@ -1677,9 +1693,21 @@ class App:
                 t = threading.Thread(target=o.stop)
                 t.start()
                 while t.is_alive(): yield pause()
+            yield from self.emptied(e.name, pause)
             e.start()
             while e.state == "loading": yield pause()
         if e.state != "ready": raise e.down()
+
+    def emptied(self, name, pause, quiet=1.0, most=15.0):
+        """Waits until the memory of a model that has just ended is free again: until neither video memory nor RAM has grown for a moment."""
+        began = since = time.time()
+        first = best = (self.sensors.free_gib(), free_ram_gib())
+        while time.time() - since < quiet and time.time() - began < most:
+            yield pause()
+            now = self.sensors.free_gib(), free_ram_gib()
+            if now[0] > best[0] + 0.05 or now[1] > best[1] + 0.25: since = time.time()
+            best = tuple(map(max, best, now))
+        journal(name, f"memory before loading: {best[0]:.2f} GiB of VRAM and {best[1]:.1f} GiB of RAM free, {best[0] - first[0]:.2f} and {best[1] - first[1]:.1f} of them came back while waiting {time.time() - began:.1f} s")
 
     def load(self, e):
         def work():
@@ -1690,6 +1718,7 @@ class App:
 
     def close(self):
         self.was_ready = self.engine.state == "ready"
+        if self.downloads: self.downloads.close()  # paused: they go on where they were
         ts = [threading.Thread(target=e.stop) for e in (*self.engines, *([self.omni] if self.omni else []))]
         for t in ts: t.start()
         for t in ts: t.join()
@@ -1699,7 +1728,7 @@ class App:
         while True:
             time.sleep(1)
             t, w = time.time(), sum(e.write_total for e in self.engines)
-            s = {"t": round(t, 2), "read": round(max(e.read_rate for e in self.engines), 1), "write": round((w - w0) / (t - t0), 1)}
+            s = {"t": round(t, 2), "read": round(max((e.read_rate for e in self.engines), default=0), 1), "write": round((w - w0) / (t - t0), 1)}
             try: s.update(self.sensors.read())
             except OSError: pass
             try: s.update(self.cpu.read([e.proc.pid for e in self.engines if e.proc and e.proc.poll() is None]))
@@ -1876,7 +1905,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def get(self, path):
         app, e = self.app, self.app.engine
-        if path in ("/pictures", "/monitor", "/model", "/image-model", "/audio", "/audio-model", "/3d", "/3d-model"): path = "/"
+        if path in ("/pictures", "/monitor", "/model", "/image-model", "/audio", "/audio-model", "/3d", "/3d-model", "/downloads"): path = "/"
         if path in WEB:
             name, kind = WEB[path]
             policy = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
@@ -1909,13 +1938,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.song(song, next(iter(parse_qs(urlsplit(self.path).query).get("format", [])), "wav"))
         if path == "/api/memory": return self.reply(200, app.memory.about() if app.memory else {"conversations": 0, "bytes": 0, "kb": 0})
         if path == "/api/tools": return self.reply(200, self.about_space())
+        if path == "/api/downloads": return self.reply(200, self.about_shelf())
         if path.startswith("/api/chats"): return self.chat_files(path)
         if path == "/api/model": return self.reply(200, self.about(app.pick(next(iter(parse_qs(urlsplit(self.path).query).get("model", [])), ""))))
         if path == "/api/state":
             m = re.search(r"(?:^|&)since=([0-9.]{1,20})(?:&|$)", urlsplit(self.path).query)
             since = float(m[1]) if m and m[1].count(".") < 2 and m[1] != "." else 0
             rows = [{k: v for k, v in r.items() if k not in ("input", "output")} for r in reversed(list(app.records))]
-            return self.reply(200, {"now": time.time(), "chats": app.chats.token if app.chats and self.may_switch() else None, "model": e.name, "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
+            return self.reply(200, {"now": time.time(), "downloads": bool(app.downloads), "empty": not app.engines, "chats": app.chats.token if app.chats and self.may_switch() else None, "model": e.name, "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
                                     "kv": "–" if isinstance(e, Maker) else "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "paints": isinstance(o, Painter), "makes": isinstance(o, Painter) and o.set_up, "enlarges": isinstance(o, Painter) and o.enlarges, "sings": isinstance(o, Musician), "composes": isinstance(o, Musician) and o.set_up, "sculpts": isinstance(o, Sculptor), "models3d": isinstance(o, Sculptor) and o.set_up, "qualities": o.quality if isinstance(o, Musician) else (), "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.folders.space.root) if app.folders.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
         if path.startswith("/api/replies/"): return self.replay(path)
         if path.startswith("/api/requests/"):
@@ -1963,6 +1993,27 @@ class Handler(BaseHTTPRequestHandler):
         except chats.ChatError as x: raise ApiError(x.status, str(x), x.code)
         except OSError as x: raise ApiError(500, f"the chat could not be saved or read: {x.strerror or x}")
         raise ApiError(404, "not found")
+
+    def about_shelf(self):
+        """The models on the list of downloads, and how far each is."""
+        if not self.app.downloads or self.relayed: raise ApiError(404, "this server was started with one model, so there is no list of downloads")
+        return self.app.downloads.about() | {"here": self.at_home(), "may": self.may_switch()}
+
+    def set_shelf(self, b):
+        """Starts or pauses a download of the fixed list. Where it goes can only be changed at this computer."""
+        d, do = self.app.downloads, b.get("do")
+        self.about_shelf()
+        if not self.may_switch(): raise ApiError(403, "downloads can only be started at the computer itself" + ("" if self.app.args.api_key else ", as this server has no API key"), "only_at_the_computer")
+        try:
+            if do == "folder":
+                if not self.at_home(): raise ApiError(403, "the models folder can only be chosen at the computer itself", "only_at_the_computer")
+                if (got := self.window("folder", "Folder for downloaded models", str(d.folder))) is None: return  # the page is gone
+                if got[0]: d.move(got[0])
+            elif do in ("start", "pause") and isinstance(b.get("model"), str): (d.start if do == "start" else d.pause)(b["model"])
+            else: raise ApiError(400, "do must be start or pause, with a model, or folder")
+        except downloads.DownloadError as x: raise ApiError(400, str(x))
+        except OSError as x: raise ApiError(500, f"the download could not be started: {x.strerror or x}")
+        return self.reply(200, self.about_shelf())
 
     def about_space(self):
         """The workspace's tools, and which folders this browser may switch to."""
@@ -2127,6 +2178,7 @@ class Handler(BaseHTTPRequestHandler):
             if not (tape := self.app.tapes.get(m[1])): raise ApiError(404, "this reply is no longer here")
             tape.stopped = True
             return self.reply(200, {"stopped": True})
+        if path == "/api/downloads": return self.set_shelf(b)
         if path == "/api/memory/forget": return self.reply(200, {"forgotten": self.app.memory.forget() if self.app.memory else 0})
         if path == "/api/tools/call":
             space = self.app.folders.space
@@ -2538,6 +2590,7 @@ class Listener(ThreadingHTTPServer):
 
 def read_models(a):
     """The models of a --models file, as options like the command line's. %NAME% stands for an environment variable."""
+    downloads.fill_in()
     try:
         listed = json.loads(pathlib.Path(a.models).read_text("utf8"))
         rows = listed["models"]
@@ -2565,7 +2618,7 @@ def read_models(a):
         if lost: print(f"left out {m.name}: cannot find {lost[0]}", file=sys.stderr, flush=True)
         elif any(m.name == o.name for o in out): sys.exit(f"{a.models}: two models are called {m.name}")
         else: out.append(m)
-    if all(m.paints or m.sings or m.sculpts for m in out): sys.exit(f"none of the models in {a.models} was found")
+    if all(m.paints or m.sings or m.sculpts for m in out): print("No model is on this computer yet. The page can download them: tab Downloads.", file=sys.stderr, flush=True)
     return out
 
 
@@ -2695,7 +2748,7 @@ def main():
     back.unlink(missing_ok=True)
     try: Handler.app = app = App(a, listed)
     except workspace.ToolError as x: sys.exit(str(x))
-    if not app.engines: sys.exit(f"{app.all[0].name} cannot start: " + "; ".join(f"{p['label']}: {p['wrong']}" for p in app.all[0].options.parts() if p["wrong"]))
+    if not app.engines and not app.downloads: sys.exit(f"{app.all[0].name} cannot start: " + "; ".join(f"{p['label']}: {p['wrong']}" for p in app.all[0].options.parts() if p["wrong"]))
     for m in app.engines:
         if not isinstance(m, Maker) and not pathlib.Path(m.args.model).is_file(): sys.exit(f"cannot find {m.args.model}")
     try: web = Listener((a.host, a.port), Handler)
@@ -2708,7 +2761,7 @@ def main():
         app.tunnel = tunnel.Kept(note) if os.environ.get("BALROG_CHILD") else tunnel.Tunnel(cloudflared, f"{'127.0.0.1' if a.host in ('0.0.0.0', 'localhost') else a.host}:{a.port}", note, a.tunnel_host, token or None)
     if target: app.link = link.Link(target, relay_key, ("127.0.0.1" if a.host in ("0.0.0.0", "localhost") else a.host, a.port), app.report)
     if last := next((e for e in app.engines if e.name == again.get("model") and time.time() - again.get("time", 0) < 900), None): app.engine, last.resume = last, again.get("since", 0)
-    app.load(app.engine)
+    if app.engines: app.load(app.engine)
     print(f"balrog4arc: http://{a.host}:{a.port}  (API: http://{a.host}:{a.port}/v1)", flush=True)
     if a.open: webbrowser.open(f"http://127.0.0.1:{a.port}/")
     if hasattr(signal, "SIGBREAK"): signal.signal(signal.SIGBREAK, signal.default_int_handler)  # Ctrl+Break and a closed window end it in order, too

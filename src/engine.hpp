@@ -12,6 +12,7 @@
 #include "loop_q4.hpp"
 #include "loader.hpp"
 #include "module_lists.hpp"
+#include "spill.hpp"
 #include <immintrin.h>
 #include <sycl/ext/oneapi/experimental/graph.hpp>
 #include <sstream>
@@ -113,7 +114,8 @@ template <class C> class Engine {
     // A token's input vector. Ternary models store their table transformed.
     const float* given = nullptr; const int* where = nullptr; int then = 0; uint8_t axis[C::ROPE_DIM / 2] = {};  // set while feed() runs: image rows and their positions
     void embed(int id, float* out) const { if (id < 0) { std::memcpy(out, given + size_t(-1 - id) * E, size_t(E) * 4); return; } embed_row(m.dense.at("token_embd.weight"), id, out); if constexpr (TERN) { hadamard1024(out, E); const float* s = m.signs.at(E).data(); for (int i = 0; i < E; i++) out[i] *= s[i]; } }
-    std::string blk_(int l, const char* n) const { if constexpr (TWIN) if (l >= C::TWICE && l < C::TWICE + C::TWICE_N) l -= C::TWICE_N; return "blk." + std::to_string(l) + "." + n; }
+    static int in_file(int l) { if constexpr (TWIN) if (l >= C::TWICE && l < C::TWICE + C::TWICE_N) l -= C::TWICE_N; return l; }
+    std::string blk_(int l, const char* n) const { return "blk." + std::to_string(in_file(l)) + "." + n; }
     const float* f32(const std::string& n) const { auto& d = m.dense.at(n); if (d.type != 0) throw std::runtime_error(n + ": expected F32"); return reinterpret_cast<const float*>(d.ptr); }
     float* state(int l) const { return reinterpret_cast<float*>(m.runtime_ptrs[part_of[l]]); }
     float* hist(int l) const { return state(l) + STATE_F; }
@@ -196,7 +198,19 @@ template <class C> class Engine {
         norm(q, n, x, y, w, sign<E>(), C::EPS, o, nf); if (!ffn) tap(l, x, n, t0);
     }
     void flush() { if (fl && prev.n) { fl->inject(prev.n, prev.pos, prev.rope); prev.n = 0; } }  // shows the DFlash2 drafter the last pass's real tokens
-    template <int T> void layer_t(int l, float* x, bool first, const Win* win, int parts, int runs) {
+    // Dense models only: layers whose feed-forward half comes from RAM (spill.hpp).
+    static constexpr bool SPILLS = !MOE && !HYPER; Spill<E, C::FF> spill; std::vector<std::unique_ptr<Graph>> split[W + 1];
+    void start_spill() { if constexpr (SPILLS) { spill.v.clear(); for (int l = 0; l < C::LAYERS; l++) for (auto& a : m.away) if (a.layer == in_file(l)) { spill.v.push_back(a); spill.v.back().layer = l; }  /* a layer that runs twice is copied twice */ spill.slot = m.away_slot; spill.places = m.away_places; spill.aim = [this](int j, uint8_t* at) { m.aim_away(in_file(spill.v[j].layer), at); }; spill.begin(q); } }
+    void run_split(int T) {
+        if constexpr (SPILLS) { auto& g = split[T]; if (g.empty()) { const double t = Model::secs(); q.wait_and_throw(); int parts, runs; shape(bucket, parts, runs); std::vector<std::unique_ptr<Graph>> made; int from = 0;
+                auto part = [&]<int N> { auto whole = [&](int to) { for (; from < to; from++) { front_t<N>(from, X, from == 0, WIN, parts, runs); half_t<N>(from); } };
+                    for (auto& a : spill.v) { made.push_back(record([&] { whole(a.layer); front_t<N>(a.layer, X, a.layer == 0, WIN, parts, runs); })); spill.aim_for(N, int(&a - &spill.v[0])); made.push_back(record([&] { half_t<N>(a.layer); })); from = a.layer + 1; }
+                    made.push_back(record([&] { whole(C::LAYERS); norm(q, N, X, Y1, f32("output_norm.weight"), sign<E>(), C::EPS, TA, nullptr); })); };
+                T == 1 ? part.template operator()<1>() : T == 2 ? part.template operator()<2>() : T == 4 ? part.template operator()<4>() : part.template operator()<8>(); g = std::move(made); record_s += Model::secs() - t; }
+            spill.pass(T, TA, Y1, [&](int j) { ex::execute_graph(q, *g[2 * j]); }, [&](int j, const sycl::event& e) { return q.ext_oneapi_graph(*g[2 * j + 1], e); }); }
+    }
+    template <int T> void layer_t(int l, float* x, bool first, const Win* win, int parts, int runs) { front_t<T>(l, x, first, win, parts, runs); if (const int j = spill.find(l); j >= 0) spill.bring_now(q, j); half_t<T>(l); }
+    template <int T> void front_t(int l, float* x, bool first, const Win* win, int parts, int runs) {  // up to the feed-forward half, whose input is then in TA
         const auto* st = win->s; auto w = [&](const char* s) { return f32(blk_(l, s)); }; const bool rec = recurrent(l); enter(l, false, T, 0, x, first ? nullptr : Y1, S2, CF, TA, rec ? NF : nullptr, O);
         if (rec) {
             mat<T>(blk_(l, "attn_qkv.weight"), TA, QK); mat<T>(blk_(l, "attn_gate.weight"), TA, Z); tern_rates<E, T>(q, w("ssm_alpha.weight"), w("ssm_beta.weight"), C::V_HEADS, NF, AL, BE);
@@ -208,7 +222,10 @@ template <class C> class Engine {
                 attend<C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, T>(q, QG, QI, QS, kcs[l], vcs[l], st, bucket, parts, runs, PM, PS, PV, GO, ROOM, ROOM_N); });
         }
         plain(q, T, GO, sign<AD>(), TO); mat<T>(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), TO, Y1);
-        enter(l, true, T, 0, x, Y1, S2, CF, TA, nullptr, nullptr); mat<T>(blk_(l, "ffn_gate.weight"), TA, G5); mat<T>(blk_(l, "ffn_up.weight"), TA, U5); swiglu(q, T, G5, U5, sign<C::FF>(), TD); mat<T>(blk_(l, "ffn_down.weight"), TD, Y1);
+        enter(l, true, T, 0, x, Y1, S2, CF, TA, nullptr, nullptr);
+    }
+    template <int T> void half_t(int l) {
+        mat<T>(blk_(l, "ffn_gate.weight"), TA, G5); mat<T>(blk_(l, "ffn_up.weight"), TA, U5); swiglu(q, T, G5, U5, sign<C::FF>(), TD); mat<T>(blk_(l, "ffn_down.weight"), TD, Y1);
     }
     // With B4A_PROF set: each kind of kernel on its own, for all layers, recorded and launched the way a real pass is. Spoils the conversation.
     template <int T> std::string time_parts() {
@@ -226,7 +243,7 @@ template <class C> class Engine {
     }
     // For prompts: n tokens, in slices that go through the whole layer one after the other.
     void layer_tb(int l, float* x, bool first, int n, bool keys_only) {
-        auto w = [&](const char* s) { return f32(blk_(l, s)); }; const bool rec = recurrent(l);
+        auto w = [&](const char* s) { return f32(blk_(l, s)); }; const bool rec = recurrent(l); if (const int j = keys_only ? -1 : spill.find(l); j >= 0) { spill.bring_now(q, j); lap("6 copies from RAM"); }
         for (int s = 0; s < n; s += SLICE) { const int k = std::min(SLICE, n - s); float *px = x + size_t(s) * E, *y = b.Y1 + size_t(s) * E; const auto* st = b.ST + s;
             float* s2 = TWIN ? b.PS + size_t(s) * 2 * E : nullptr; auto* cf = TWIN ? b.CF + s : nullptr; enter(l, false, k, s, px, first ? nullptr : y, s2, cf, b.TA, rec ? b.NF : nullptr, b.O); lap("2 transforms");
             if (rec) {
@@ -567,7 +584,7 @@ template <class C> class Engine {
     static void shape(int cap, int& parts, int& runs) { parts = std::min(256, cap / 16); runs = (cap + 16 * parts - 1) / (16 * parts); }
     void prepare(int rows) {  // rows: how many cache rows the coming pass may touch
         if (rows <= bucket) return; int b = 256; while (b < rows && b < 4096) b *= 4; if (b < rows) b = (rows + 4095) / 4096 * 4096; bucket = std::min(b, ctx);
-        q.wait_and_throw(); for (auto& k : graphs) for (auto& g : k) g.reset(); for (auto& k : pieces) for (auto& g : k) g.reset(); for (auto& c : cuts) c.clear();
+        q.wait_and_throw(); for (auto& k : graphs) for (auto& g : k) g.reset(); for (auto& s : split) s.clear(); for (auto& k : pieces) for (auto& g : k) g.reset(); for (auto& c : cuts) c.clear();
     }
     // Qwen4's body is ~1,000 kernels: submitting one graph of them costs the CPU ~2 ms, and the GPU waits for it. In pieces, the GPU
     // starts on the first while the CPU submits the rest. B4A_PIECES sets how many (default 1: 2 to 8 pieces measured slower; 4 with wide
@@ -582,6 +599,7 @@ template <class C> class Engine {
                     try { g = record([&] { kernels(k, T, parts, runs); }); } catch (...) { piece_lo = 0; piece_hi = C::LAYERS; throw; } piece_lo = 0; piece_hi = C::LAYERS; record_s += Model::secs() - t0; }
                 ex::execute_graph(q, *g); }
             if (prof) { launch_s[k] += Model::secs() - s; launches[k]++; } return; }
+        if constexpr (SPILLS) if (k == Body && !spill.v.empty()) { run_split(T); return; }
         auto& g = graphs[k][T]; if (!g) { const double t = Model::secs(); q.wait_and_throw(); int parts, runs; shape(bucket, parts, runs); g = record([&] { kernels(k, T, parts, runs); }); record_s += Model::secs() - t; }
         if (!prof) { ex::execute_graph(q, *g); return; } const double s = Model::secs(); ex::execute_graph(q, *g); launch_s[k] += Model::secs() - s; launches[k]++;
     }
@@ -717,9 +735,9 @@ public:
         if (fl && E != 2048 && E != 5120 && !TWIN) throw std::runtime_error("the DFlash2 drafter does not fit this model");
         if (fl) { fl->load(&m.runtime_ptrs[m.runtime_ptrs.size() - Flash::PARTS], batch, m.file.str_arrays.at("tokenizer.ggml.tokens"), [&](int id, float* o) { embed(id, o); });
             for (int l : fl->layers()) taps.push_back(std::getenv("B4A_TAPS_PLAIN") ? l : l < 32 || C::LAYERS < 64 ? l : l + C::LAYERS - 64); }  // Loop4 has 4 more layers than the model the drafter was made for, between its layers 20 and 34
-        start_loop(kv); reset(); prepare(1); if constexpr (HYPER) grams->warm(); if constexpr (WIDE) if (m.fetching) { host_chosen = m.template pin<int>(W * C::EXPERTS_USED); hire(); } if constexpr (WIDE) { heat_file = o.profile; if (swapping()) warm_start(); }
+        start_spill(); start_loop(kv); reset(); prepare(1); if constexpr (HYPER) grams->warm(); if constexpr (WIDE) if (m.fetching) { host_chosen = m.template pin<int>(W * C::EXPERTS_USED); hire(); } if constexpr (WIDE) { heat_file = o.profile; if (swapping()) warm_start(); }
     }
-    ~Engine() { try { q.wait(); } catch (...) {} if (sub_head) sycl::free(sub_head, q); if (sub_map) sycl::free(sub_map, q); }
+    ~Engine() { try { q.wait(); } catch (...) {} spill.end(); if (sub_head) sycl::free(sub_head, q); if (sub_map) sycl::free(sub_map, q); }
     void reset() { q.wait_and_throw(); pos = rope_pos = accepted = flip = prev.n = 0; earning = 2; resting = 0; if (fl) fl->clear(); auto clear = [&](int l) { if (recurrent(l)) q.memset(state(l), 0, REC); }; for (int l = 0; l < C::LAYERS; l++) clear(l); loop_layers(clear); think_end = INT64_MAX; if constexpr (HYPER) { past[0] = past[1] = -1; hyper_state(0, false, [&](void* p, size_t n) { q.memset(p, 0, n); }); } m.settle(); q.wait_and_throw(); }
 
     // Tokens mixed with image rows, see module_api.h. The drafters see such a stretch at plain positions, which can only cost them a few guesses.
@@ -832,7 +850,7 @@ public:
     }
     std::string stats() {
         double all, cold; expert_use(all, cold);
-        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (" << resident << " in VRAM, KV " << kv_text << (rope_scale > 1 ? ", positions scaled " + std::to_string(rope_scale).substr(0, 4) + "x" : "") << ") | VRAM " << gib(m.vram.planned()) << " GiB (runtime " << gib(m.runtime_bytes) << ", dense " << gib(m.dense_bytes); if constexpr (MOE) s << ", experts " << gib(m.hot_bytes); s << "), free " << gib(free_vram(q)) << " GiB | "; if constexpr (MOE) s << m.cold - int(m.lodging) << " of " << m.hot + m.cold << " experts in RAM (" << m.lodging << " more lodge in unused cache), used " << (moves_n ? double(missed) / moves_n : all ? cold / all * C::LAYERS * C::EXPERTS_USED : 0) << " times per token"; if (m.asked) s << ", " << 100 - 100.0 * m.fetched / m.asked << "% of choices found in VRAM, " << m.fetch_s * 1e3 / std::max<uint64_t>(m.fetched, 1) << " ms for each other (" << m.from_plain << " from ordinary RAM, " << m.from_file << " from the file, of " << m.fetched << "; from the file: reading " << m.lift_read * 1e3 / std::max(1, int(m.lift_n)) << " ms, packing " << m.lift_pack * 1e3 / std::max(1, int(m.lift_n)) << " ms)"; if (cut_n) s << "; a pass: launching " << cut_launch * 1e3 / cut_n << " ms, waiting for the routers " << cut_wait * 1e3 / cut_n << ", fetching " << cut_bring * 1e3 / cut_n; if (moves_n) s << " when writing, " << double(moved) / moves_n << " moved in per token, " << move_s * 1e3 / moves_n << " ms choosing"; if constexpr (MOE) s << " | "; s << "recording " << record_s << " s";
+        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (" << resident << " in VRAM, KV " << kv_text << (rope_scale > 1 ? ", positions scaled " + std::to_string(rope_scale).substr(0, 4) + "x" : "") << ") | VRAM " << gib(m.vram.planned()) << " GiB (runtime " << gib(m.runtime_bytes) << ", dense " << gib(m.dense_bytes); if constexpr (MOE) s << ", experts " << gib(m.hot_bytes); s << "), free " << gib(free_vram(q)) << " GiB" << m.vram.moved() << spill.about() << " | "; if constexpr (MOE) s << m.cold - int(m.lodging) << " of " << m.hot + m.cold << " experts in RAM (" << m.lodging << " more lodge in unused cache), used " << (moves_n ? double(missed) / moves_n : all ? cold / all * C::LAYERS * C::EXPERTS_USED : 0) << " times per token"; if (m.asked) s << ", " << 100 - 100.0 * m.fetched / m.asked << "% of choices found in VRAM, " << m.fetch_s * 1e3 / std::max<uint64_t>(m.fetched, 1) << " ms for each other (" << m.from_plain << " from ordinary RAM, " << m.from_file << " from the file, of " << m.fetched << "; from the file: reading " << m.lift_read * 1e3 / std::max(1, int(m.lift_n)) << " ms, packing " << m.lift_pack * 1e3 / std::max(1, int(m.lift_n)) << " ms)"; if (cut_n) s << "; a pass: launching " << cut_launch * 1e3 / cut_n << " ms, waiting for the routers " << cut_wait * 1e3 / cut_n << ", fetching " << cut_bring * 1e3 / cut_n; if (moves_n) s << " when writing, " << double(moved) / moves_n << " moved in per token, " << move_s * 1e3 / moves_n << " ms choosing"; if constexpr (MOE) s << " | "; s << "recording " << record_s << " s";
         if (bulk_n) { s << " | " << bulk_n << " prompt tokens in batches of " << batch << " at " << double(bulk_n) / bulk_s << " tok/s"; for (auto& [k, t] : laps) s << "\n    " << k << ": " << t * 1e6 / double(bulk_n) << " us per token"; }
         if constexpr (HYPER) if (prof) { q.wait_and_throw(); for (int k = 0; k < 2; k++) if (launches[k]) s << "\n    launching a " << (k ? "head" : "body") << " takes the CPU " << launch_s[k] * 1e3 / launches[k] << " ms"; s << time_hyper<1>(); if constexpr (!WIDE) s << time_hyper<4>() << time_hyper<8>(); }  // wide: passes of 4 and 8 reset the driver
         if constexpr (!MOE) if (prof) { q.wait_and_throw(); s << time_parts<1>() << time_parts<2>() << time_parts<4>() << time_parts<8>(); }

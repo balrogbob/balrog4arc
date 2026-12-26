@@ -21,3 +21,6 @@ relay-keys.new
 tuning/
 # which experts were used on this computer
 learned/
+# made by setup/package.ps1
+setup/stage/
+setup/out/

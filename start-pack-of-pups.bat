@@ -14,5 +14,6 @@ set "EYES="
 if defined QWEN4_VISION set EYES=--mmproj "%QWEN4_VISION%"
 set "GUESS="
 if defined QWEN4 set GUESS=--mtp "%QWEN4%" --draft 3
+if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
 python "%~dp0serve\server.py" "%PUPS%" %GUESS% %EYES% -c 131072 --kv int8 --batch 1024 --open %*
 if errorlevel 1 pause

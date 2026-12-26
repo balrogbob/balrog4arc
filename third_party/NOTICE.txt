@@ -178,6 +178,18 @@ DATA
       Copyright (C) 2024-2025 Iwan Kawrakow. MIT (LICENSE-ik_llama.txt), https://github.com/ikawrakow/ik_llama.cpp
       The other formats there (Q4_0, Q8_0, Q4_K, Q5_K, Q6_K) are written for balrog4arc in the same manner.
 
+BUILD AND RELEASES
+
+  .github/install_oneapi.bat
+      The unattended installation of Intel's compiler follows scripts/install_windows.bat of oneapi-ci. Copyright (c) Intel Corporation. MIT,
+      https://github.com/oneapi-src/oneapi-ci
+
+  Only in the installer and the zip, not in this repository:
+      bin/runtime     parts of the Intel oneAPI DPC++/C++ Compiler runtime, from the list of files that Intel allows to pass on (intel-redistributables.txt beside
+                      them), and of the Microsoft Visual C++ runtime
+      python          CPython (PSF License) as built by python-build-standalone, https://github.com/astral-sh/python-build-standalone, with Jinja2, MarkupSafe,
+                      NumPy, Pillow, huggingface_hub and what they need. Their licenses lie beside each package.
+
 LOOKED AT, NOTHING USED YET
 
   Oceanus (llama.cpp fork)     https://github.com/RaymondHuang210129/llama.cpp-adaptive-kv-streaming

@@ -15,5 +15,6 @@ if not exist "%~dp0local-paths.bat" (
 call "%~dp0local-paths.bat"
 set "GUESS="
 if defined FLASH_MTP set GUESS=--mtp "%FLASH_MTP%" --draft 3
+if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
 python "%~dp0serve\server.py" "%SWIFT_FLASH%" %GUESS% -c 65536 --kv int8 --batch 3072 --park-gib 1 --load-timeout 20 --open %*
 if errorlevel 1 pause

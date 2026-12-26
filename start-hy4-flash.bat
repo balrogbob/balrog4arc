@@ -10,5 +10,6 @@ if not exist "%~dp0local-paths.bat" (
   exit /b 1
 )
 call "%~dp0local-paths.bat"
+if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
 python "%~dp0serve\server.py" "%HY4%" --mmproj "%HY4_VISION%" -c 65536 --kv tq4 --batch 2048 --park-gib 2 --open %*
 if errorlevel 1 pause

@@ -11,5 +11,6 @@ if not exist "%~dp0local-paths.bat" (
 call "%~dp0local-paths.bat"
 set "EYES="
 if defined SWIFT_UNC_VISION set EYES=--mmproj "%SWIFT_UNC_VISION%"
+if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
 python "%~dp0serve\server.py" "%SWIFT_UNC%" --mtp "%LOOP4_DFLASH%" %EYES% --draft 3 -c 131072 --kv int8/int4 --batch 2048 --open %*
 if errorlevel 1 pause

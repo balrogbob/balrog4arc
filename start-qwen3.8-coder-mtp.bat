@@ -18,5 +18,6 @@ if not defined FLASH_MTP (
   pause
   exit /b 1
 )
+if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
 python "%~dp0serve\server.py" "%QWEN38_CODER%" --mtp "%FLASH_MTP%" --draft 3 -c 131072 --kv int8 --batch 4096 --open %*
 if errorlevel 1 pause

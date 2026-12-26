@@ -4,6 +4,7 @@
 #include <cmath>
 #include <filesystem>
 #include "arena.hpp"
+#include "away.hpp"
 #include "gguf.hpp"
 #include "dense_formats.hpp"
 #include "ternary_format.hpp"
@@ -104,7 +105,7 @@ struct LoadOptions {
                                       // Experts larger than this together are fetched before they run (Model::fetching), and at most this much of them is pinned
 };
 
-struct DenseTensor { const Gguf* from = nullptr; const uint8_t* ptr = nullptr; uint32_t type = 0; std::vector<uint64_t> dims; uint64_t bytes = 0, hash = 0; bool vram = true, packed = false, ternary = false, unpack = false, mixed = false, as_q8 = false; std::string src; uint64_t row0 = 0; };  // unpack: stored as floats. src, row0: rows of a larger matrix in the file
+struct DenseTensor { const Gguf* from = nullptr; const uint8_t* ptr = nullptr; uint32_t type = 0; std::vector<uint64_t> dims; uint64_t bytes = 0, hash = 0; uint8_t* home = nullptr; bool vram = true, packed = false, ternary = false, unpack = false, mixed = false, as_q8 = false; std::string src; uint64_t row0 = 0; };  // unpack: stored as floats. src, row0: rows of a larger matrix in the file
 struct ExpertLayer {
     int count = 0;  // experts in this layer
     uint32_t gu_type = 0, dn_type = 0; uint64_t gu_bytes = 0, dn_bytes = 0;  // one expert in the file
@@ -259,7 +260,7 @@ public:
         int bad = 0; uint64_t big = 0; for (auto& [n, t] : dense) big = std::max(big, t.bytes);
         for (auto& L : moe) big = std::max(big, L.blob * L.count);
         std::vector<uint8_t> b(big);
-        for (auto& [n, t] : dense) { q.memcpy(b.data(), t.ptr, t.bytes).wait_and_throw(); if (hash64(b.data(), t.bytes) != t.hash) { printf("[verify] MISMATCH %s\n", n.c_str()); bad++; } }
+        for (auto& [n, t] : dense) { q.memcpy(b.data(), t.home ? t.home : t.ptr, t.bytes).wait_and_throw(); if (hash64(b.data(), t.bytes) != t.hash) { printf("[verify] MISMATCH %s\n", n.c_str()); bad++; } }
         for (int l = 0; l < blocks; l++) { auto& L = moe[l];
             for (int e = 0; e < L.count; e++) if (L.vram[e]) q.memcpy(b.data() + e * L.blob, L.ptr[e], size_of(l * experts + e));
             q.wait_and_throw(); std::atomic<int> m{0};
@@ -345,7 +346,23 @@ private:
         return ord;
     }
 
+public:
+    // A dense model that does not fit: the feed-forward matrices of these layers stay in RAM, and take turns in one place in VRAM. See spill.hpp.
+    std::vector<Away> away; uint8_t* away_slot = nullptr; int away_places = 1;
+    void aim_away(int layer, uint8_t* at) { for (auto& a : away) if (a.layer == layer) for (int i = 0; i < 3; i++) dense.at(away_name(layer, i)).ptr = at + a.at[i]; }
+private:
+    static std::string away_name(int l, int part) { return "blk." + std::to_string(l) + (part == 0 ? ".ffn_gate.weight" : part == 1 ? ".ffn_up.weight" : ".ffn_down.weight"); }
+    void put(const std::string& n, const DenseTensor& d) {
+        for (auto& a : away) for (int i = 0; i < 3; i++) if (n == away_name(a.layer, i)) { a.at[i] = a.size; a.type[i] = d.as_q8 ? 8 : d.type; a.size += (d.bytes + 4095) / 4096 * 4096; return; }
+        dense_slot_[n] = vram.plan(d.bytes, "dense tensor " + n); dense_bytes += d.bytes;
+    }
     void place(const LoadOptions& o) {
+        if (experts) { place_with(o, 0); return; }
+        const auto empty = vram.snapshot(); const char* s = std::getenv("B4A_SPILL"); const int most = blocks, least = s && *s ? std::clamp(std::atoi(s), 0, most) : 0;  // B4A_SPILL=N: at least N layers, for tests
+        for (int k = least;; k = std::max(k + 1, 2)) try { place_with(o, k); return; } catch (FitError&) { if (k >= most) throw; vram.restore(empty); dense.clear(); dense_slot_.clear(); tails.clear(); dense_bytes = runtime_bytes = 0; }  // 1 would gain nothing: the shared place is as large
+    }
+    void place_with(const LoadOptions& o, int k) {
+        away.clear(); for (int l : spread_out(k, blocks, [&](int l) { return file.has(away_name(l, 0)); })) away.push_back({l});
         std::vector<Slot> rt; for (uint64_t b : o.runtime_parts.empty() ? std::vector<uint64_t>{o.runtime} : o.runtime_parts) { rt.push_back(vram.plan(b, "runtime memory")); runtime_bytes += b; } uint64_t ram = 0;
         std::vector<const Gguf*> all{&file, side.get()}; for (auto& r : rest) all.push_back(r.get());
         for (const Gguf* f : all) if (f) for (auto& [n, t] : f->tensors) {
@@ -358,7 +375,7 @@ private:
                 auto add = [&](const std::string& name, uint64_t row0, uint64_t rows) { DenseTensor p = d; p.src = n; p.row0 = row0; p.dims[1] = rows;
                     if (small || name.find("ssm_alpha") != std::string::npos || name.find("ssm_beta") != std::string::npos) { p.unpack = true; p.bytes = p.dims[0] * rows * 4; }
                     else { p.mixed = true; const uint64_t K = p.dims[0] = (p.dims[0] + 255) / 256 * 256; if (K != d.dims[0] || !with_mfmt(p.type, [&]<MFmt F> { p.bytes = m_bytes<F>(rows, int(K)); })) { p.as_q8 = true; p.bytes = m_bytes<MFmt::Q8_0>(rows, int(K)); } }
-                    dense_slot_[name] = vram.plan(p.bytes, "dense tensor " + name); dense_bytes += p.bytes; dense[name] = std::move(p); };
+                    put(name, p); dense[name] = std::move(p); };
                 const size_t dot = n.rfind('.', n.size() - 8) + 1; const std::string at = n.substr(0, dot), what = n.substr(dot); const uint64_t qkv = uint64_t(2 * file.arch_int("ssm.group_count", 0) + file.arch_int("ssm.time_step_rank", 0)) * uint64_t(file.arch_int("ssm.state_size", 0)), half = d.dims[1] / 2;
                 if (what == "attn_qkv_gate.weight") { if (!qkv || qkv >= d.dims[1]) throw std::runtime_error(n + ": unexpected shape"); add(at + "attn_qkv.weight", 0, qkv); add(at + "attn_gate.weight", qkv, d.dims[1] - qkv); }
                 else if (const std::string gates = n.size() > 12 && n.ends_with("_down.weight") ? n.substr(0, n.size() - 12) + "_inject.weight" : ""; wide_ && f->has(gates)) { const Tensor& g = f->at(gates); if (g.type != t.type || g.dims.size() != 2 || g.dims[0] != t.dims[0]) throw std::runtime_error(gates + ": unexpected shape"); const std::string joined = n.substr(0, n.size() - 7) + "_inject.weight"; tails[joined] = gates; add(joined, 0, d.dims[1] + g.dims[1]); }
@@ -368,7 +385,7 @@ private:
                 else { if (d.bytes > 4 * MiB) throw std::runtime_error(n + ": a ternary matrix without its transform"); d.unpack = true; d.bytes = d.dims[0] * d.dims[1] * 4; } }
             else if (folded.count(n) && d.vram) throw std::runtime_error(n + ": transformed, but not ternary");
             if (d.vram && d.dims.size() == 2 && !experts) ; else if (d.vram && d.dims.size() == 2 && dense_supported(d.type, d.dims[0], d.dims[1])) { d.packed = true; with_dfmt(d.type, [&]<DFmt F> { d.bytes = packed_bytes<F>(d.dims[1], int(d.dims[0])); }); }
-            if (d.vram) { dense_slot_[n] = vram.plan(d.bytes, "dense tensor " + n); dense_bytes += d.bytes; } else ram += d.bytes;
+            if (d.vram) put(n, d); else ram += d.bytes;
             dense[n] = std::move(d);
         }
         std::vector<std::pair<int, Slot>> hot_slots; std::vector<uint64_t> cold_count(blocks, 0); uint64_t all_bytes = 0; for (size_t i = 0; i < total(); i++) all_bytes += size_of(int(i)); for (auto& L : moe) biggest = std::max(biggest, L.blob); const uint64_t side_bytes = blocks > layers ? moe[layers].blob * moe[layers].count : 0;  /* the MTP layer stays in VRAM */ fetching = o.homes && all_bytes - side_bytes > o.homes; /* a smaller model (the Coder) is no faster with the CPU: its experts move after each token instead */ int spare = 0; std::vector<Slot> spares; if (fetching) for (; spare < 96; spare++) if (auto s = vram.try_plan(biggest)) spares.push_back(*s); else break;  // places any expert fits in
@@ -403,12 +420,14 @@ private:
             std::fprintf(stderr, "[experts] %.1f GiB in all: %d stay in VRAM, %d places there for guests, %d in pinned RAM, %d in ordinary RAM, %d only in the file\n", all_bytes / double(GiB), n[3], int(guests.size()), n[0], n[1], n[2]); return;
         }
         const bool homes = o.homes && hot && cold && (blocks == layers || std::count(moe[layers].vram.begin(), moe[layers].vram.end(), 1) == moe[layers].count) && hot_bytes - side_bytes + cold_bytes <= homes_max && ram + cold_bytes + hot_bytes - side_bytes + o.extra_ram + o.ram_reserve <= free_ram(); if (homes) ram += hot_bytes - side_bytes;
+        Slot slot{}; if (!away.empty()) { uint64_t most = 0; for (auto& a : away) { most = std::max<uint64_t>(most, a.size); ram += a.size; } away_places = places_for(int(away.size())); slot = vram.plan(most * away_places, "the place for layers from RAM"); dense_bytes += most * away_places; }
         check_shared(ram + cold_bytes, o.extra_ram); ram += cold_bytes + o.extra_ram; if (uint64_t fr = free_ram(); ram + o.ram_reserve > fr) throw BudgetError("needs " + fmt_gib(ram) + " of system RAM, but only " + fmt_gib(fr) + " is free and " + fmt_gib(o.ram_reserve) + " is reserved");
 
         vram.commit();  // from here on nothing else is allocated in VRAM except the small pointer table
         for (auto& s : rt) runtime_ptrs.push_back(vram.ptr(s));
         for (auto& g : plans) lodgers.push_back({g.id, runtime_ptrs[o.rooms[g.room].part] + g.at, g.until});
         for (auto& [n, s] : dense_slot_) dense[n].ptr = vram.ptr(s);
+        if (!away.empty()) { away_slot = vram.ptr(slot); for (auto& a : away) { a.home = host(a.size); for (int i = 0; i < 3; i++) { auto& d = dense.at(away_name(a.layer, i)); d.home = a.home + a.at[i]; d.ptr = away_slot + a.at[i]; } } }
         for (auto& [n, d] : dense) if (!d.vram) d.ptr = host(d.bytes);
         for (auto& [id, s] : hot_slots) moe[layer_of(id)].ptr[in_layer(id)] = vram.ptr(s);
         if (homes) for (int l = 0; l < layers; l++) { auto& L = moe[l]; uint8_t* p = host(L.count * L.blob); L.home.resize(L.count); for (int e = 0; e < L.count; e++, p += L.blob) { L.home[e] = p; if (!L.vram[e]) L.ptr[e] = p; } }
@@ -429,7 +448,7 @@ private:
         for (auto& p : st.p) if (!(p = sycl::malloc_host<uint8_t>(stage, q))) throw BudgetError("could not pin staging memory");
         sycl::event busy[2]; int k = 0; std::vector<uint8_t> raw;
         for (auto& [n, d] : dense) {
-            const Gguf& f = *d.from; const Tensor& t = f.at(d.src.empty() ? n : d.src); busy[k].wait(); uint8_t* b = d.vram ? st.p[k] : const_cast<uint8_t*>(d.ptr);
+            const Gguf& f = *d.from; const Tensor& t = f.at(d.src.empty() ? n : d.src); busy[k].wait(); uint8_t* b = d.home ? d.home : d.vram ? st.p[k] : const_cast<uint8_t*>(d.ptr);
             if (!d.src.empty()) { const int K = int(d.dims[0]), N = int(d.dims[1]), U = K / 256; const size_t rb = t.bytes / (t.dims.size() > 1 ? t.dims[1] : 1); raw.resize(rb * N); const std::string& whole = d.src; const int real = int(t.dims[0]); auto tail = tails.find(n); const size_t own = tail == tails.end() ? raw.size() : rb * t.dims[1]; if (f.made.count(whole)) compact::make_rows(f, whole, d.row0, uint64_t(N), raw.data(), [](int k, auto&& g, int most) { parallel_for(k, g, most); }); else read_bulk(f, t.offset + d.row0 * rb, raw.data(), own); if (own < raw.size()) read_bulk(f, f.at(tail->second).offset, raw.data() + own, raw.size() - own); const double s = secs();
                 if (d.unpack) { parallel_for(N, [&](int r) { any_row(d.type, raw.data() + r * rb, K, reinterpret_cast<float*>(b) + size_t(r) * K); }); d.type = 0; }
                 else { if (d.as_q8) { std::vector<uint8_t> q8(size_t(N) * K / 32 * 34); parallel_for(N, [&](int r) { std::vector<float> x(K); any_row(d.type, raw.data() + r * rb, real, x.data()); to_q8(x.data(), K, q8.data() + size_t(r) * K / 32 * 34); }); raw.swap(q8); d.type = 8; }
@@ -441,7 +460,7 @@ private:
             else if (!d.packed) read_bulk(f, t.offset, b, t.bytes);
             else { raw.resize(t.bytes); read_bulk(f, t.offset, raw.data(), t.bytes); double s = secs(); std::memset(b, 0, d.bytes);
                 with_dfmt(d.type, [&]<DFmt F> { const int K = int(d.dims[0]); const size_t u = d.dims[1] / rows_per_unit<F>(K); parallel_for(64, [&](int i) { pack_matrix<F>(raw.data(), b, u * i / 64, u * (i + 1) / 64, K); }); }); pack_s += secs() - s; }
-            d.hash = hash64(b, d.bytes); if (d.vram) { busy[k] = q.memcpy(const_cast<uint8_t*>(d.ptr), b, d.bytes); k ^= 1; }
+            d.hash = hash64(b, d.bytes); if (d.vram && !d.home) { busy[k] = q.memcpy(const_cast<uint8_t*>(d.ptr), b, d.bytes); k ^= 1; }
         }
         if (!file.strata_experts.empty()) {  // in the order of the file, a buffer full at a time
             std::vector<int> ids(size_t(layers) * experts); std::iota(ids.begin(), ids.end(), 0); auto from = [&](int id) { return moe[id / experts].at[id % experts]; }; std::sort(ids.begin(), ids.end(), [&](int a, int b) { return from(a) < from(b); }); auto ends = [&](int id) { auto& L = moe[id / experts]; const int e = id % experts; uint64_t n = 0; compact::with_kind(L.mix[e], [&]<MFmt A, MFmt B> { n = L.down[e] + 2048 * 2 * MTr<B>::src; }); return from(id) + n; };

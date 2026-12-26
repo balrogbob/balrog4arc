@@ -12,5 +12,6 @@ if not exist "%~dp0local-paths.bat" (
 call "%~dp0local-paths.bat"
 set "EYES="
 if defined QWEN4_VISION set EYES=--mmproj "%QWEN4_VISION%"
+if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
 python "%~dp0serve\server.py" "%QWEN4%" --mtp "%QWEN4_DFLASH%" %EYES% --draft 3 -c 131072 --kv int8 --batch 1024 --open %*
 if errorlevel 1 pause

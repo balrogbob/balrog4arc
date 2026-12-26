@@ -9,5 +9,6 @@ if not exist "%~dp0local-paths.bat" (
   exit /b 1
 )
 call "%~dp0local-paths.bat"
+if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
 python "%~dp0serve\server.py" --name seedvr2 --upscaler "%SEEDVR2%" --upscaler-vae "%SEEDVR2_VAE%" --open %*
 if errorlevel 1 pause

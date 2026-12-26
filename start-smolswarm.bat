@@ -9,5 +9,6 @@ if not exist "%~dp0local-paths.bat" (
   exit /b 1
 )
 call "%~dp0local-paths.bat"
+if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
 python "%~dp0serve\server.py" "%SMOLSWARM%" -c 131072 --kv int8 --batch 2048 --open %*
 if errorlevel 1 pause

@@ -1,4 +1,5 @@
-// Runs Muse-Glimmer 1.5 (30B, dense): 52 layers, of which every fourth sees the whole context and the others its last 2048 tokens. All of it is in VRAM; only the word
+// Runs Muse-Glimmer 1.5 (30B, dense): 52 layers, of which every fourth sees the whole context and the others its last 2048 tokens. All of it is in VRAM if it fits, or else the
+// feed-forward matrices of some layers stay in RAM (spill.hpp); the word
 // table stays in RAM. Passes of 1, 4, 8 or 16 tokens are recorded once and replayed; prompts go through the same kernels in batches.
 // Drafts with a DFlash2 drafter (draft_flash.hpp) that guesses 15 tokens at once.
 #pragma once
@@ -6,6 +7,7 @@
 #include "kernels_muse.hpp"
 #include "module_lists.hpp"
 #include "cancel.hpp"
+#include "spill.hpp"
 #include <functional>
 #include <sstream>
 #include <sycl/ext/oneapi/experimental/graph.hpp>
@@ -21,7 +23,7 @@ template <class C> class Engine {
     struct Mat { const uint8_t* w = nullptr; uint32_t type = 0; int N = 0, K = 0; };
     struct Layer { Mat q, k, v, gate, out, up, fgate, down; const float *norm = nullptr, *post = nullptr, *ffn_norm = nullptr, *ffn_post = nullptr, *qn = nullptr, *kn = nullptr; muse::Cache c; };
     bool tq = false; sycl::queue q; Gguf file; VramArenas vram; int ctx, rows, cap; bool batched; std::vector<Layer> L; Mat head; const float *out_norm = nullptr, *turns = nullptr;
-    std::vector<uint8_t> emb_store; uint32_t emb_type = 0; size_t emb_row = 0; uint64_t dense_bytes = 0, runtime_bytes = 0; std::vector<void*> pinned; std::map<uint32_t, const void*> tabs;
+    std::vector<uint8_t> emb_store; uint32_t emb_type = 0; size_t emb_row = 0; uint64_t dense_bytes = 0, runtime_bytes = 0; std::vector<void*> pinned; std::map<uint32_t, const void*> tabs; Spill<E, FF> spill;
 
     // ---- Loading. Everything is planned first; then the blocks are allocated and filled one after the other.
     struct Want { Slot slot; std::function<void(uint8_t*)> set; std::function<void()> load; };
@@ -35,26 +37,29 @@ template <class C> class Engine {
     void floats(const float*& p, const std::string& n, size_t many) {
         const Tensor& t = file.at(n); if (t.type != 0 || count(t) != many) throw std::runtime_error(n + ": unexpected shape");
         want(many * 4, n, dense_bytes, [&p](uint8_t* a) { p = reinterpret_cast<float*>(a); }, [this, &p, n] { const Tensor& t = file.at(n); std::vector<uint8_t> b(t.bytes); read(t, b.data()); send(const_cast<float*>(p), b.data(), b.size()); }); }
-    void matrix(Mat& m, const std::string& n, int N, int K) {
+    void matrix(Mat& m, const std::string& n, int N, int K, Away* away = nullptr, int part = 0) {
         const Tensor& t = file.at(n); if (t.dims.size() < 2 || int(t.dims[0]) != K || int(t.dims[1]) != N || count(t) != size_t(N) * K) throw std::runtime_error(n + ": unexpected shape"); m.type = t.type; m.N = N; m.K = K; size_t bytes = 0;
         if (!with_mfmt(t.type, [&]<MFmt F> { bytes = m_bytes<F>(N, K); })) throw std::runtime_error(n + ": no kernel for its format"); stage_size = std::max(stage_size, bytes);
-        want(bytes, n, dense_bytes, [&m](uint8_t* a) { m.w = a; }, [this, &m, n, bytes] { const Tensor& t = file.at(n); const size_t rb = t.bytes / m.N; if (raw.size() < t.bytes) raw.resize(t.bytes); read(t, raw.data()); std::memset(stage, 0, bytes); const int U = m.K / 256;
-            with_mfmt(m.type, [&]<MFmt F> { parallel_for((m.N + 63) / 64, [&](int g) { for (int r = g * 64; r < std::min(m.N, g * 64 + 64); r++) for (int u = 0; u < U; u++) m_pack<F>(raw.data() + r * rb + u * (rb / U), stage + (size_t(r / 16) * U + u) * m_unit<F>(), r % 16); }); }); send(const_cast<uint8_t*>(m.w), stage, bytes); }); }
+        auto load = [this, &m, n, bytes, away, part] { const Tensor& t = file.at(n); const size_t rb = t.bytes / m.N; if (raw.size() < t.bytes) raw.resize(t.bytes); read(t, raw.data()); std::memset(stage, 0, bytes); const int U = m.K / 256;
+            with_mfmt(m.type, [&]<MFmt F> { parallel_for((m.N + 63) / 64, [&](int g) { for (int r = g * 64; r < std::min(m.N, g * 64 + 64); r++) for (int u = 0; u < U; u++) m_pack<F>(raw.data() + r * rb + u * (rb / U), stage + (size_t(r / 16) * U + u) * m_unit<F>(), r % 16); }); }); if (away) std::memcpy(away->home + away->at[part], stage, bytes); else send(const_cast<uint8_t*>(m.w), stage, bytes); };
+        if (!away) want(bytes, n, dense_bytes, [&m](uint8_t* a) { m.w = a; }, load); else { away->at[part] = away->size; away->type[part] = t.type; away->size += (bytes + 4095) / 4096 * 4096; wants.push_back({{-1, 0}, nullptr, load}); } }
     void table(uint32_t type) {
         if (tabs.count(type)) return; auto v = std::make_shared<std::vector<uint8_t>>(m_table_data(type)); const void*& p = tabs[type]; p = nullptr; if (v->empty()) return; want(v->size(), "a codebook", dense_bytes, [&p](uint8_t* a) { p = a; }, [this, &p, v] { send(const_cast<void*>(p), v->data(), v->size()); }); }
-    void plan() {
-        L.resize(LAYERS);
+    // k: how many layers' feed-forward matrices stay in RAM.
+    void plan(int k) {
+        L.assign(LAYERS, {}); wants.clear(); tabs.clear(); dense_bytes = runtime_bytes = 0; spill.v.clear(); for (int l : spread_out(k, LAYERS, [](int) { return true; })) spill.v.push_back({l});
         for (int i = 0; i < LAYERS; i++) { Layer& l = L[i]; const std::string b = "blk." + std::to_string(i) + ".";
             matrix(l.q, b + "attn_q.weight", QD, E); matrix(l.k, b + "attn_k.weight", KV, E); matrix(l.v, b + "attn_v.weight", KV, E); matrix(l.gate, b + "attn_gate.weight", QD, E); matrix(l.out, b + "attn_output.weight", E, QD);
-            matrix(l.fgate, b + "ffn_gate.weight", FF, E); matrix(l.up, b + "ffn_up.weight", FF, E); matrix(l.down, b + "ffn_down.weight", E, FF); for (auto* m : {&l.q, &l.k, &l.v, &l.gate, &l.out, &l.fgate, &l.up, &l.down}) table(m->type);
+            const int j = spill.find(i); auto* away = j < 0 ? nullptr : &spill.v[j]; matrix(l.fgate, b + "ffn_gate.weight", FF, E, away, 0); matrix(l.up, b + "ffn_up.weight", FF, E, away, 1); matrix(l.down, b + "ffn_down.weight", E, FF, away, 2); for (auto* m : {&l.q, &l.k, &l.v, &l.gate, &l.out, &l.fgate, &l.up, &l.down}) table(m->type);
             floats(l.norm, b + "attn_norm.weight", E); floats(l.post, b + "post_attention_norm.weight", E); floats(l.ffn_norm, b + "ffn_norm.weight", E); floats(l.ffn_post, b + "post_ffw_norm.weight", E); floats(l.qn, b + "attn_q_norm.weight", muse::D); floats(l.kn, b + "attn_k_norm.weight", muse::D);
             const size_t n = window(i) ? RING : rows, part = tq && !window(i) ? 2 : 1; l.c.mask = window(i) ? RING - 1 : 0x7FFFFFFF; runtime(l.c.k, n * KV / part); runtime(l.c.v, n * KV / part); runtime(l.c.ks, n * muse::KVH); runtime(l.c.vs, n * muse::KVH); }
         matrix(head, "output.weight", C::VOCAB, E); table(head.type); floats(out_norm, "output_norm.weight", E);
         auto t = std::make_shared<std::vector<float>>(muse::turn_table(double(file.floats.at("muse-glimmer.rope.freq_base")))); want(t->size() * 4, "a table", dense_bytes, [this](uint8_t* a) { turns = reinterpret_cast<float*>(a); }, [this, t] { send(const_cast<float*>(turns), t->data(), t->size() * 4); });
+        if (k) { spill.places = places_for(int(spill.v.size())); spill.aim = [this](int j, uint8_t* a) { const Away& s = spill.v[j]; Layer& l = L[s.layer]; l.fgate.w = a + s.at[0]; l.up.w = a + s.at[1]; l.down.w = a + s.at[2]; }; want(spill.slot_size() * spill.places, "the place for layers from RAM", dense_bytes, [this](uint8_t* a) { spill.slot = a; for (int j = 0; j < int(spill.v.size()); j++) spill.aim(j, a); }); }
     }
     std::unique_ptr<Flash> fl; std::vector<int> taps; std::vector<uint8_t*> fl_at;
     void fill() {
-        vram.commit(); for (auto& w : wants) w.set(vram.ptr(w.slot)); stage = sycl::malloc_host<uint8_t>(stage_size, q); if (!stage) throw BudgetError("could not pin staging memory");
+        vram.commit(); for (auto& w : wants) if (w.set) w.set(vram.ptr(w.slot)); if (!spill.v.empty()) { const uint64_t need = spill.bytes() + stage_size + 3 * GiB, fr = free_ram(); if (need > fr) throw BudgetError("needs " + fmt_gib(need) + " of system RAM for layers that do not fit in VRAM, but only " + fmt_gib(fr) + " is free"); for (auto& s : spill.v) s.home = pin<uint8_t>(s.size); } stage = sycl::malloc_host<uint8_t>(stage_size, q); if (!stage) throw BudgetError("could not pin staging memory");
         try { for (auto& w : wants) if (w.load) w.load(); } catch (...) { sycl::free(stage, q); stage = nullptr; throw; } sycl::free(stage, q); stage = nullptr;
         const Tensor& t = file.at("token_embd.weight"); emb_type = t.type; emb_row = t.bytes / t.dims[1]; emb_store.resize(t.bytes); read(t, emb_store.data()); wants.clear(); raw.clear(); raw.shrink_to_fit();
         if (fl) { fl->load(fl_at.data(), cap, file.str_arrays.at("tokenizer.ggml.tokens"), [&](int id, float* o) { word(id, o); }); taps = fl->layers(); }
@@ -89,18 +94,24 @@ template <class C> class Engine {
         if (n > W) muse::attend<1, TQ>(q, n, 1, w, QI, QS, l.c, AO, nullptr, WIN); else { const int C_ = w ? 1 : std::max(1, SPREAD / n); muse::attend<8, TQ>(q, n, C_, w, QI, QS, l.c, AO, PARTS_, WIN); if (C_ > 1) muse::join(q, n, C_, PARTS_, AO); } if constexpr (TQ) tq_unmix<8>(q, size_t(n) * muse::H, AO); lap(w ? "attention, window" : "attention, full");
     }
     const int SPREAD = std::clamp(env("B4A_SPREAD", 16), 1, 64);  // work-groups that share one group of heads in the layers without a window
-    void layer(int i, int n) {
+    void layer(int i, int n) { front(i, n); if (const int j = spill.find(i); j >= 0) { spill.bring_now(q, j); lap("copies from RAM"); } half(i, n); }
+    void front(int i, int n) {  // up to the feed-forward half, whose input is then in A
         const Layer& l = L[i]; muse::add_norm(q, n, X, i ? Y : nullptr, i ? L[i - 1].ffn_post : nullptr, l.norm, EPS, A, nullptr); lap("norms"); if (fl) for (size_t k = 0; k < taps.size(); k++) if (taps[k] == i) { fl->tap(int(k), X, n, 0); lap("drafter's view"); }
         mats({{&l.q, QF}, {&l.k, KI}, {&l.v, VI}, {&l.gate, GT}}, A, n); lap("matrices, attention"); if (tq && !window(i)) look<true>(l, n, false); else look<false>(l, n, window(i));
         { const float *a = AO, *g = GT; mixed_input<QD>(q, n, TO, [=](const sycl::sub_group& sg, size_t j) { return blk1(sg, a + j) * sigmoid(blk1(sg, g + j)); }); } lap("gate"); mat(l.out, TO, n, Y); lap("matrices, attention");
-        muse::add_norm(q, n, X, Y, l.post, l.ffn_norm, EPS, A, nullptr); lap("norms"); mats({{&l.fgate, G}, {&l.up, U}}, A, n); lap("matrices, up"); { const float *g = G, *u = U; mixed_input<FF>(q, n, AF, [=](const sycl::sub_group& sg, size_t j) { return silu(blk1(sg, g + j)) * blk1(sg, u + j); }); } lap("gate"); mat(l.down, AF, n, Y); lap("matrices, down");
+        muse::add_norm(q, n, X, Y, l.post, l.ffn_norm, EPS, A, nullptr); lap("norms");
+    }
+    void half(int i, int n) { const Layer& l = L[i];
+        mats({{&l.fgate, G}, {&l.up, U}}, A, n); lap("matrices, up"); { const float *g = G, *u = U; mixed_input<FF>(q, n, AF, [=](const sycl::sub_group& sg, size_t j) { return silu(blk1(sg, g + j)) * blk1(sg, u + j); }); } lap("gate"); mat(l.down, AF, n, Y); lap("matrices, down");
     }
     void scores(const ActM& x, int n) { mat(head, x, n == 1 ? 1 : W, LOGIT);  // many rows: 16 tokens with one thread for each 16 rows take 4 ms, 8 with two threads 10
         float* l = LOGIT; q.parallel_for(sycl::range<1>(size_t(n) * C::VOCAB), [=](sycl::id<1> i) { l[i] = CAP * sycl::tanh(l[i] * (SCALE / CAP)); }); }
-    void body(int n, bool final, const std::function<void(int)>& after = nullptr) { for (int i = 0; i < LAYERS; i++) { layer(i, n); if (after) after(i); } if (final) { muse::add_norm(q, n, X, Y, L[LAYERS - 1].ffn_post, out_norm, EPS, A, nullptr); lap("norms"); scores(A, n); for (int t = 0; t < n; t++) argmax(q, LOGIT + size_t(t) * C::VOCAB, C::VOCAB, TMP, NEXT + t); lap("head"); } }
+    void body(int n, bool final, const std::function<void(int)>& after = nullptr) { for (int i = 0; i < LAYERS; i++) { layer(i, n); if (after) after(i); } if (final) last(n); }
+    void last(int n) { muse::add_norm(q, n, X, Y, L[LAYERS - 1].ffn_post, out_norm, EPS, A, nullptr); lap("norms"); scores(A, n); for (int t = 0; t < n; t++) argmax(q, LOGIT + size_t(t) * C::VOCAB, C::VOCAB, TMP, NEXT + t); lap("head"); }
 
     // ---- Passes.
-    using Graph = ex::command_graph<ex::graph_state::executable>; std::unique_ptr<Graph> graphs[W + 1]; double record_s = 0; int passes[W + 1] = {}; static constexpr int SLOTS = 8;
+    using Graph = ex::command_graph<ex::graph_state::executable>; std::vector<std::unique_ptr<Graph>> graphs[W + 1];  // of each size: one recording, or with layers in RAM two for each of them and one for the rest
+    double record_s = 0; int passes[W + 1] = {}; static constexpr int SLOTS = 8;
     float *host_x = nullptr, *host_logits = nullptr, *bulk_x = nullptr; muse::Win* host_win = nullptr; int* host_next = nullptr; int turn = 0, pos = 0, last_next = 0, proposed = 0, by_hint = 0; const float* given = nullptr;
     uint64_t bulk_n = 0; double bulk_s = 0, lap_t = 0; bool prof = std::getenv("B4A_PROF") != nullptr, timing = false; std::map<std::string, double> laps;
     static double secs() { return Model::secs(); }
@@ -108,11 +119,12 @@ template <class C> class Engine {
     void word(int id, float* o) const { if (id < 0 || id >= C::VOCAB) throw std::runtime_error("token " + std::to_string(id) + " is outside the vocabulary"); any_row(emb_type, emb_store.data() + size_t(id) * emb_row, E, o); }
     void embed(int id, float* o) const { if (id < 0) std::memcpy(o, given + size_t(-1 - id) * E, size_t(E) * 4); else word(id, o); double s = 0; for (int i = 0; i < E; i++) s += double(o[i]) * o[i]; const float f = float(1 / std::sqrt(s / E + EPS)); for (int i = 0; i < E; i++) o[i] *= f; }
     template <class Fn> std::unique_ptr<Graph> record(Fn&& f) { ex::command_graph g{q.get_context(), q.get_device()}; g.begin_recording(q); try { f(); } catch (...) { g.end_recording(q); throw; } g.end_recording(q); return std::make_unique<Graph>(g.finalize()); }
+    void run(int T) { auto& g = graphs[T]; if (spill.v.empty()) q.ext_oneapi_graph(*g[0]); else spill.pass(T, A, Y, [&](int j) { q.ext_oneapi_graph(*g[2 * j]); }, [&](int j, const sycl::event& e) { return q.ext_oneapi_graph(*g[2 * j + 1], e); }); }
     static int size_for(int n) { return n == 1 ? 1 : n <= 4 ? 4 : n <= 8 ? 8 : 16; }
     // n tokens, filled up to a size we have a recording for. The extra rows are overwritten by the next pass.
     void pass(const int* t, int n) {
-        if (pos + n > ctx) throw std::runtime_error("the context is full"); const int T = size_for(n), s = ++turn % SLOTS; if (!s) q.wait_and_throw(); if (!graphs[T]) { const double a = secs(); q.wait_and_throw(); graphs[T] = record([&] { body(T, true); }); record_s += secs() - a; }
-        float* x = host_x + size_t(s) * W * E; for (int i = 0; i < T; i++) embed(t[std::min(i, n - 1)], x + size_t(i) * E); host_win[s].pos = pos; q.memcpy(X, x, size_t(T) * E * 4); q.memcpy(WIN, host_win + s, sizeof(muse::Win)); q.ext_oneapi_graph(*graphs[T]); passes[T]++;
+        if (pos + n > ctx) throw std::runtime_error("the context is full"); const int T = size_for(n), s = ++turn % SLOTS; if (!s) q.wait_and_throw(); if (graphs[T].empty()) { const double a = secs(); q.wait_and_throw(); int from = 0; for (auto& s : spill.v) { graphs[T].push_back(record([&] { for (int i = from; i < s.layer; i++) { front(i, T); half(i, T); } front(s.layer, T); })); spill.aim_for(T, int(&s - &spill.v[0])); graphs[T].push_back(record([&] { half(s.layer, T); })); from = s.layer + 1; } graphs[T].push_back(record([&] { for (int i = from; i < LAYERS; i++) { front(i, T); half(i, T); } last(T); })); record_s += secs() - a; }
+        float* x = host_x + size_t(s) * W * E; for (int i = 0; i < T; i++) embed(t[std::min(i, n - 1)], x + size_t(i) * E); host_win[s].pos = pos; q.memcpy(X, x, size_t(T) * E * 4); q.memcpy(WIN, host_win + s, sizeof(muse::Win)); run(T); passes[T]++;
     }
     void kept(int n) { if (fl) fl->inject(n, pos, pos); pos += n; }  // the first n tokens of the last pass were right: the drafter sees them too
     void bulk(const int* t, int n) {
@@ -126,11 +138,12 @@ template <class C> class Engine {
 public:
     Engine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int, double, const KvPair& kv, bool, int batch) : tq(std::string(kv.name) == "tq4"), q(qq), file(path), vram(qq, o.reserve, o.limit), ctx((context + 15) / 16 * 16), rows((ctx + 64 + 63) / 64 * 64), cap(std::clamp(batch / 32 * 32, W, MOST)), batched(batch >= 32) {
         if (file.signature() != C::signature) throw std::runtime_error(path + ": this module was built for a different file"); check_device(q.get_device()); if (!o.mtp.empty()) fl = std::make_unique<Flash>(q, o.mtp);
-        try { plan(); scratch(); if (fl) { const auto sizes = fl->parts(cap); fl_at.resize(sizes.size()); for (size_t i = 0; i < sizes.size(); i++) want(sizes[i], "the drafter", dense_bytes, [this, i](uint8_t* a) { fl_at[i] = a; }); } } catch (FitError& x) { throw BudgetError(std::string(x.what()) + ". This model has to fit in VRAM: use a smaller context, or --kv tq4"); }
-        try { fill(); host_x = pin<float>(size_t(SLOTS) * W * E); host_win = pin<muse::Win>(SLOTS); host_logits = pin<float>(size_t(W) * C::VOCAB); host_next = pin<int>(W); bulk_x = pin<float>(size_t(cap) * E); reset(); } catch (...) { release(); throw; }
+        const auto empty = vram.snapshot(); const char* sp = std::getenv("B4A_SPILL"); const int least = sp && *sp ? std::clamp(std::atoi(sp), 0, LAYERS) : 0;  // B4A_SPILL=N: at least N layers' feed-forward halves in RAM, for tests
+        for (int k = least;; k = std::max(k + 1, 2)) try { vram.restore(empty); plan(k); if (int(spill.v.size()) < k) throw BudgetError("does not fit in the " + fmt_gib(vram.budget()) + " VRAM budget, even with the feed-forward halves of all layers that can be moved in system RAM: use a smaller context, or --kv tq4"); scratch(); if (fl) { const auto sizes = fl->parts(cap); fl_at.resize(sizes.size()); for (size_t i = 0; i < sizes.size(); i++) want(sizes[i], "the drafter", dense_bytes, [this, i](uint8_t* a) { fl_at[i] = a; }); } break; } catch (FitError&) { if (k == LAYERS) throw BudgetError("does not fit in VRAM: use a smaller context, or --kv tq4"); }
+        try { fill(); host_x = pin<float>(size_t(SLOTS) * W * E); host_win = pin<muse::Win>(SLOTS); host_logits = pin<float>(size_t(W) * C::VOCAB); host_next = pin<int>(W); bulk_x = pin<float>(size_t(cap) * E); spill.begin(q); reset(); } catch (...) { release(); throw; }
     }
     ~Engine() { try { q.wait(); } catch (...) {} release(); }
-    void release() { for (void* p : pinned) sycl::free(p, q); pinned.clear(); }
+    void release() { spill.end(); for (void* p : pinned) sycl::free(p, q); pinned.clear(); }
     void reset() { q.wait_and_throw(); pos = last_next = proposed = resting = tried = 0; won = spent = 0; if (fl) fl->clear(); }
     int eval(const int* t, int n, float* logits) {
         int i = 0, k = 0; while (batched && n - i > 32) { k = std::min(cap, (n - i - 1) / 32 * 32); bulk(t + i, k); i += k; } const double a = secs(); for (; i < n; i += k) { k = std::min<int>(W, n - i); pass(t + i, k); kept(k); }
@@ -202,7 +215,7 @@ public:
     struct Status { int pos, ctx, resident, experts, experts_ram, lodging; double planned, runtime, dense, hot, free, uses = 0, uses_ram = 0, copied = 0; };
     Status status() { return {pos, ctx, ctx, 0, 0, 0, gib(vram.planned()), gib(runtime_bytes), gib(dense_bytes), 0, gib(free_vram(q))}; }
     std::string stats() {
-        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (all in VRAM, KV " << (tq ? "tq4" : "int8") << ") | VRAM " << gib(vram.planned()) << " GiB (runtime " << gib(runtime_bytes) << ", weights " << gib(dense_bytes) << "), free " << gib(free_vram(q)) << " GiB | recording " << record_s << " s";
+        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (all in VRAM, KV " << (tq ? "tq4" : "int8") << ") | VRAM " << gib(vram.planned()) << " GiB (runtime " << gib(runtime_bytes) << ", weights " << gib(dense_bytes) << "), free " << gib(free_vram(q)) << " GiB" << vram.moved() << spill.about() << " | recording " << record_s << " s";
         if (bulk_n) { s << " | " << bulk_n << " prompt tokens in batches of " << cap << " at " << double(bulk_n) / bulk_s << " tok/s"; for (auto& [k, t] : laps) s << "\n    " << k << ": " << t * 1e6 / double(bulk_n) << " us per token"; }
         int all = 0, good = 0; for (int i = 0; i < W; i++) all += rounds[i], good += i * rounds[i]; if (all) { s << " | " << all << " drafts, " << double(good) / all << " right on average (by number right:"; for (int i = 0; i < W; i++) s << " " << rounds[i]; s << "), guessing " << guess_all * 1000 / std::max(1, guessed) << " ms each | checked 0, 3, 7, 15 guesses: " << chosen[0] << " " << chosen[1] << " " << chosen[2] << " " << chosen[3]; }
         s << " | ms per pass of 1, 4, 8, 16:"; for (double c : cost) s << " " << c * 1000; if (prof) for (int T : {1, 4, 8, 16}) if (passes[T]) s << parts(T); return s.str();
@@ -210,6 +223,6 @@ public:
     // With B4A_PROF set: a pass of T tokens, kernel by kernel, with a wait after each. Spoils the conversation.
     std::string parts(int T) {
         std::ostringstream s; s.precision(2); s << std::fixed << "\n  pass of " << T << ":"; auto old = laps; q.wait_and_throw(); for (int i = 0; i < 3; i++) { if (i < 2) laps.clear(); lap_t = secs(); timing = true; body(T, true); timing = false; }
-        double all = 0; for (auto& [k, t] : laps) { s << " " << k << " " << t * 500 << ","; all += t * 500; } const double a = secs(); for (int i = 0; i < 5; i++) q.ext_oneapi_graph(*graphs[T]); q.wait_and_throw(); s << " together " << all << " ms, recorded " << (secs() - a) * 200 << " ms"; laps = old; return s.str(); }
+        double all = 0; for (auto& [k, t] : laps) { s << " " << k << " " << t * 500 << ","; all += t * 500; } const double a = secs(); for (int i = 0; i < 5; i++) run(T); q.wait_and_throw(); s << " together " << all << " ms, recorded " << (secs() - a) * 200 << " ms"; laps = old; return s.str(); }
 };
 } // namespace b4a

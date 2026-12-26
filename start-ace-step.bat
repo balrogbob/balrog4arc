@@ -13,5 +13,6 @@ call "%~dp0local-paths.bat"
 set "MORE="
 if defined ACE_PLANNER set MORE=--music-planner "%ACE_PLANNER%"
 if defined ACE_FULL set MORE=%MORE% --music-full "%ACE_FULL%"
+if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
 python "%~dp0serve\server.py" "%ACE%" --name ace-step --music-encoder "%ACE_ENCODER%" --music-vae "%ACE_VAE%" %MORE% --open %*
 if errorlevel 1 pause

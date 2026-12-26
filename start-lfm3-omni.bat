@@ -9,5 +9,6 @@ if not exist "%~dp0local-paths.bat" (
   exit /b 1
 )
 call "%~dp0local-paths.bat"
+if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
 python "%~dp0serve\server.py" "%OMNI%" --mmproj "%OMNI_VISION%" --takes image,audio -c 32768 --batch 512 --park-gib 1 --open %*
 if errorlevel 1 pause

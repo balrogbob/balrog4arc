@@ -7,12 +7,12 @@
 <link rel="icon" href="/web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/web/tokens.css">
 <link rel="stylesheet" href="/web/app.css"><link rel="stylesheet" href="/web/audio.css"><link rel="stylesheet" href="/web/solids.css">
-<link rel="stylesheet" href="/web/gallery.css">
+<link rel="stylesheet" href="/web/gallery.css"><link rel="stylesheet" href="/web/downloads.css">
 <script src="/web/markdown.js" defer></script>
 <script src="/web/gallery.js" defer></script>
 <script src="/web/catalog.js" defer></script><script src="/web/edit.js" defer></script>
 <script src="/web/viewer.js" defer></script><script src="/web/solids.js" defer></script><script src="/web/audio.js" defer></script><script src="/web/chats.js" defer></script>
-<script src="/web/app.js" defer></script>
+<script src="/web/downloads.js" defer></script><script src="/web/app.js" defer></script>
 </head>
 <body>
 <header class="top">
@@ -27,6 +27,7 @@
     <button role="tab" id="tab-studio" aria-controls="studio" aria-selected="false" hidden>Image model</button>
     <button role="tab" id="tab-sound" aria-controls="sound" aria-selected="false" hidden>Audio model</button>
     <button role="tab" id="tab-sculptor" aria-controls="sculptor" aria-selected="false" hidden>3D model</button>
+    <button role="tab" id="tab-shelf" aria-controls="shelf" aria-selected="false" hidden>Downloads</button>
   </nav>
   <span class="grow"></span>
   <select class="btn" id="model" aria-label="Model" hidden></select>
@@ -336,6 +337,19 @@
       <p class="muted small" id="v-note" role="status"></p>
     </div>
   </form>
+</main>
+
+<main id="shelf" role="tabpanel" aria-labelledby="tab-shelf" hidden>
+  <div class="page narrow">
+    <div><h1>Downloads</h1><p class="muted">The model files that work with this server, from Hugging Face. Each has its own license there.</p></div>
+    <p class="error-text" id="dl-error" role="alert" hidden></p>
+    <section class="card"><h2>Models folder</h2>
+      <div class="row"><code id="dl-folder"></code><span class="muted small" id="dl-free"></span><span class="grow"></span><button class="btn small" id="dl-choose" type="button" hidden>Choose</button></div>
+      <p class="muted small" id="dl-may" hidden>Downloads can only be started at the computer itself, or with this server's API key.</p>
+      <p class="row"><button class="btn primary" id="dl-again" type="button" hidden>Restart the server to use the new models</button></p>
+    </section>
+    <ul id="dl-list"></ul>
+  </div>
 </main>
 
 <main id="options" role="tabpanel" aria-labelledby="tab-options" hidden>

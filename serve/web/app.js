@@ -10,16 +10,18 @@ function theme(t) { document.documentElement.dataset.theme = t; $("theme").textC
 theme(store.get("theme", matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
 $("theme").onclick = () => { const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; theme(t); store.set("theme", t); };
 
+let welcomed = false;  // without a model the page first shows the downloads
 function tab(name) {
-  for (const t of ["chat", "images", "audio", "solids", "monitor", "options", "studio", "sound", "sculptor"]) { $(t).hidden = t !== name; $("tab-" + t).setAttribute("aria-selected", t === name); }
+  for (const t of ["chat", "images", "audio", "solids", "monitor", "options", "studio", "sound", "sculptor", "shelf"]) { $(t).hidden = t !== name; $("tab-" + t).setAttribute("aria-selected", t === name); }
   $("machines").hidden = true;
-  history.replaceState(null, "", { chat: "/", images: "/pictures", audio: "/audio", solids: "/3d", monitor: "/monitor", options: "/model", studio: "/image-model", sound: "/audio-model", sculptor: "/3d-model" }[name]);
+  history.replaceState(null, "", { chat: "/", images: "/pictures", audio: "/audio", solids: "/3d", monitor: "/monitor", options: "/model", studio: "/image-model", sound: "/audio-model", sculptor: "/3d-model", shelf: "/downloads" }[name]);
   if (state?.relay && name !== "chat") return machines();
   if (name === "options") options(true);
   if (name === "images") painting();
   if (name === "audio") Sounds.show();
   if (name === "solids") Solids.show();
   if (name === "sculptor") solidStudio.show();
+  if (name === "shelf") Shelf.show();
   if (name === "studio") imageStudio.show();
   if (name === "sound") audioStudio.show();
   if (name === "monitor" && state) monitor(); else if (name === "chat") $("input").focus();
@@ -31,7 +33,7 @@ $("tab-options").onclick = () => tab("options");
 $("tab-studio").onclick = () => tab("studio");
 $("tab-audio").onclick = () => tab("audio");
 $("tab-sound").onclick = () => tab("sound");
-$("tab-solids").onclick = () => tab("solids"); $("tab-sculptor").onclick = () => tab("sculptor");
+$("tab-solids").onclick = () => tab("solids"); $("tab-sculptor").onclick = () => tab("sculptor"); Shelf.begin();
 
 const headers = () => ({ "Content-Type": "application/json", ...(settings.key ? { Authorization: "Bearer " + settings.key } : {}) });
 async function api(path, body, signal) {
@@ -731,7 +733,7 @@ async function poll() {
   try {
     const s = await api("/api/state?since=" + (last ? last.toFixed(2) : 0)); if (state && s.now < last) samples = []; const met = !state; state = s; Keep.tick(s); if (met && chat && !chat.msgs.length) draw(); samples.push(...s.samples); if (samples.length > 900) samples = samples.slice(-900); if (samples.length) last = samples[samples.length - 1].t;
     if (pageError.startsWith("Cannot reach") || pageError.startsWith("This server needs")) pageError = "";
-    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints); $("draw-box").hidden = s.relay || !s.models?.some(m => m.makes ?? m.paints); $("sing-box").hidden = s.relay || !s.models?.some(m => m.composes); $("sculpt-box").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-solids").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-studio").hidden = $("tab-sound").hidden = $("tab-sculptor").hidden = !!s.relay; $("tab-audio").hidden = s.relay || !(s.omni || s.models?.some(m => m.composes));
+    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints); $("draw-box").hidden = s.relay || !s.models?.some(m => m.makes ?? m.paints); $("sing-box").hidden = s.relay || !s.models?.some(m => m.composes); $("sculpt-box").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-solids").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-studio").hidden = $("tab-sound").hidden = $("tab-sculptor").hidden = !!s.relay; $("tab-shelf").hidden = s.relay || !s.downloads; if (s.empty && s.downloads && !welcomed && !$("chat").hidden) tab("shelf"); welcomed = true; $("tab-audio").hidden = s.relay || !(s.omni || s.models?.some(m => m.composes));
     $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && r.path.startsWith("/v1/images/") ? (r.path.endsWith("upscale") ? "Enlarging a picture" : "Making a picture") : r && r.path === "/v1/audio/music" ? "Making a song" : r && r.path === "/v1/3d/models" ? "Making a 3D model" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) + " tok/s" : r.state === "remembering" ? "Taking notes" : "Writing, " + one(now.write) + " tok/s") : "Ready";
     $("revive").checked = s.auto_restart; $("revive").disabled = false; $("spare").disabled = false; if (document.activeElement !== $("spare")) $("spare").value = s.reserve_ram ?? ""; $("margin").disabled = false; if (document.activeElement !== $("margin")) $("margin").value = s.reserve_vram ?? ""; $("cool").checked = s.max_temp > 0; $("cool").disabled = $("coolat").disabled = false; if (s.max_temp > 0 && document.activeElement !== $("coolat")) $("coolat").value = s.max_temp; { const w = s.samples.at(-1)?.pause_ms; $("cooling").textContent = w ? ` It is cooling now: ${w} ms after every step.` : ""; } $("again").disabled = $("off").disabled = s.leaving || s.state === "loading" || s.state === "unloading";
     showNotice(); if (chat) meter(); if (s.relay) { machines(); $("pill-text").textContent = s.state === "ready" ? "Ready" : "No computer"; } else if (!$("monitor").hidden) monitor(); if (!s.relay && !$("options").hidden) options(); if (!s.relay && !$("studio").hidden) imageStudio.check(); if (!s.relay && !$("sound").hidden) audioStudio.check(); if (!s.relay && !$("sculptor").hidden) solidStudio.check();
@@ -740,4 +742,4 @@ async function poll() {
 }
 addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 addEventListener("resize", () => { if (state && !$("monitor").hidden) CHARTS.forEach(plot); });
-{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/pictures") tab("images"); if (location.pathname === "/model") tab("options"); if (location.pathname === "/image-model") tab("studio"); if (location.pathname === "/audio") tab("audio"); Solids.begin(); if (location.pathname === "/3d") tab("solids"); if (location.pathname === "/3d-model") tab("sculptor"); if (location.pathname === "/audio-model") tab("sound"); poll(); tools(); setTimeout(() => Art.clean(), 5000); $("s-key").addEventListener("change", tools);
+{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/pictures") tab("images"); if (location.pathname === "/model") tab("options"); if (location.pathname === "/image-model") tab("studio"); if (location.pathname === "/audio") tab("audio"); Solids.begin(); if (location.pathname === "/3d") tab("solids"); if (location.pathname === "/3d-model") tab("sculptor"); if (location.pathname === "/audio-model") tab("sound"); if (location.pathname === "/downloads") tab("shelf"); poll(); tools(); setTimeout(() => Art.clean(), 5000); $("s-key").addEventListener("change", tools);

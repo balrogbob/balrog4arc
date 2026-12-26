@@ -355,9 +355,26 @@ Do not use `es::reduce` with `std::bit_or` on `uint32` values. In this code it g
 Windows silently moves large VRAM allocations to system RAM. In one test, a 3.75 GiB arena was moved with no error. Experts then ran five times slower (DESIGN.md, "Loader and VRAM").
 
 - The loader allocates in arenas. `kArena` is 256 MiB and `kMaxArena` is 1 GiB (`src/arena.hpp`). Keep blocks in that range. A single allocation must not exceed 1 GiB. DFlash2's weights are split into six blocks for this reason (DESIGN.md).
-- The arena code (`src/arena.hpp`, around line 72) checks the free VRAM after allocating. If more than 256 MiB more than expected has gone, it releases everything and throws `SpillError`. `src/module.cpp` then retries with a lower limit.
+- `VramArenas::commit()` (`src/arena.hpp`) looks after allocating at Windows' own count of what we have on the card (DXGI), and at whether more is free than there should be. Each misses something: Windows still counted an image encoder's 0.23 GiB that it had moved out, which made every pass 3 times slower, and free memory can also be what another program gave up for us. If either says that more than 96 MiB is out, it gives everything back and tries the same plan twice more, then throws `SpillError`. `src/module.cpp` then retries with a lower limit.
 
 `module.cpp` retries up to ten times, lowering the limit by 256 MiB for the first four tries and by 512 MiB after that.
+
+**Even 256 MiB can be too large.** After a day of use, what is free in VRAM lies in pieces. On 2026-12-25, of 12.86 GiB asked for with 13.86 GiB free, Windows moved 1.75 GiB to system RAM with blocks of 256 MiB, 0.69 GiB with 64 MiB and nothing with 32 MiB (`src/diag_frag.cpp`). `zeContextMakeMemoryResident` did not help. So `VramArenas` now reserves a range of addresses for each arena and fills it with blocks of 32 MiB (SYCL's virtual memory, `src/diag_vmem.cpp`): kernels still see one piece, at the same speed. `B4A_PIECE_MIB=N` sets the size, 0 goes back to one allocation per arena.
+
+**Give such memory back block by block.** One `unmap` over the whole range returns no error, but the driver then keeps stale blocks and stops the process later, with a null pointer inside `ze_intel_gpu64.dll`. `src/diag_stress.cpp` shows it within seconds. It also belongs in the check of any change to `arena.hpp`.
+
+### 4.9a Dense models with layers in system RAM
+
+`src/spill.hpp` runs the feed-forward halves of some layers from RAM when a dense model does not fit. `Model::place` (or `plan` in `engine_muse.hpp`) raises the number of such layers until the plan fits, before any context leaves VRAM. A pass is then several recordings, with a copy or the CPU's work between them.
+
+**On this card a copy does not run beside kernels that read VRAM.** Not on a second queue, not as a kernel in the same recording, not by some threads of the same kernel, and hardly while the reads are slowed to a tenth (`src/bench_overlap.cpp`). It does run beside pure arithmetic, but a layer has little of that. So the time to copy is while the CPU computes a layer.
+
+The engine estimates how many layers the CPU should compute, then times that, half of it and none on the first passes of each size, and keeps the CPU only if it saves 5%. With fewer than 12 layers in RAM it never does.
+
+**Do not judge by speed which block Windows moved.** It comes back as soon as it is touched alone. A pass touches everything, so it goes back and forth: 0.14 GiB too much made a 27B model 3.6 times slower.
+
+- `B4A_SPILL=N`: at least N layers in RAM, for tests. `B4A_SPILL_CPU=N`: the CPU computes N of them (0: none). `B4A_SPILL_PLACES=N`: how many of them have a place in VRAM at once.
+- `src/test_spill.cpp` compares all probabilities with a run that has everything in VRAM. Copied layers must give exactly the same; the CPU rounds a little differently.
 
 ### 4.10 Do not start huge numbers of tiny `dpas` threads
 
@@ -555,6 +572,8 @@ Add an object to the `models` list. The keys are checked by `read_models()` in `
 If a file is missing, the server prints `left out <name>` and carries on without that model. Two entries with the same `id` stop the server.
 
 Use an existing entry as the template. `models.json` in the repo has nine.
+
+To let the page download the model, add its files to `FILES` in `tools/make_downloads.py` and run it. It asks Hugging Face for the exact version, sizes and checksums, and writes `serve/downloads.json`. The server fetches nothing that is not in there.
 
 ### 7.2 Chat template
 

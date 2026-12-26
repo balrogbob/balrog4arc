@@ -10,5 +10,6 @@ if not exist "%~dp0local-paths.bat" (
   exit /b 1
 )
 call "%~dp0local-paths.bat"
+if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
 python "%~dp0serve\server.py" "%DEEPSEEK4%" -c 131072 --kv tq4 --batch 1024 --park-gib 2 --open %*
 if errorlevel 1 pause

@@ -1,0 +1,12 @@
+/* The Downloads tab. */
+#shelf { flex: 1; overflow: auto; }
+#shelf p { margin: 0; }
+#dl-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--st-s-3); }
+.dl { background: var(--st-surface); border: 1px solid var(--st-line); border-radius: var(--st-r-md); padding: var(--st-s-3) var(--st-s-4); display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.dl b { overflow-wrap: anywhere; }
+.dl .bar { margin: 2px 0; }
+.dl .bar i { background: var(--st-accent); transition: width .4s linear; }
+.dl p { overflow-wrap: anywhere; }
+.dl a { color: var(--st-accent-text); }
+.dl p:empty { display: none; }
+@media (prefers-reduced-motion: reduce) { .dl .bar i { transition: none; } }

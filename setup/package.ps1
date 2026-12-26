@@ -1,0 +1,34 @@
+# Puts a release together from the built bin folder: a zip that runs from anywhere, and the installer (Inno Setup).
+#   setup\package.ps1 -Version 0.1.0 [-NoInstaller]      Needs uv for the Python that comes with it. The results are in setup\out.
+param([string]$Version = "0.0.0", [switch]$NoInstaller)
+$ErrorActionPreference = "Stop"; $ProgressPreference = "SilentlyContinue"
+$root = Split-Path $PSScriptRoot; $stage = "$PSScriptRoot\stage\balrog4arc"; $out = "$PSScriptRoot\out"
+foreach ($d in "$PSScriptRoot\stage", $out) { if (Test-Path $d) { Remove-Item -Recurse -Force $d }; New-Item -ItemType Directory $d | Out-Null }
+function Run { param($exe) & $exe @args; if ($LASTEXITCODE) { throw "$exe failed with code $LASTEXITCODE" } }
+
+# Everything in the repository that is needed to run, and nothing that is only on this computer.
+$skip = '^(src|tests|probe|setup|modules|tools|\.github)/|^results-|^build|^\.git|/test_[^/]*\.py$'
+foreach ($f in (git -C $root ls-files) | Where-Object { $_ -notmatch $skip }) { $to = "$stage\$f"; New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null; Copy-Item "$root\$f" $to }
+Get-ChildItem "$root\modules" -Directory | ForEach-Object { $n = $_.Name; $sig = (Get-Content "$($_.FullName)\signature.txt" -TotalCount 1).Trim(); $dll = "$root\bin\modules\$n.$sig.dll"; if (-not (Test-Path $dll)) { throw "the engine $n is not built" }; New-Item -ItemType Directory -Force "$stage\bin\modules" | Out-Null; Copy-Item $dll "$stage\bin\modules" }
+foreach ($f in "balrog.exe", "moss.exe", "moss_xe.exe", "pixal.exe", "music.exe", "music_xe.exe", "vision_qwen.dll", "media_lfm.dll") { if (-not (Test-Path "$root\bin\$f")) { throw "bin\$f is not built" }; Copy-Item "$root\bin\$f" "$stage\bin" }
+if (-not (Test-Path "$root\bin\runtime\sycl8.dll")) { throw "bin\runtime is missing: run tools\collect_runtime.bat" }
+Copy-Item -Recurse "$root\bin\runtime" "$stage\bin\runtime"
+Set-Content "$stage\VERSION" $Version
+
+# A complete Python of its own, with the packages in requirements.txt: nothing on the computer has to be installed or is changed.
+$py = "$PSScriptRoot\stage\py"; Run uv python install 3.14 --install-dir $py --no-bin
+$found = Get-ChildItem $py -Directory | Where-Object { Test-Path "$($_.FullName)\python.exe" } | Select-Object -First 1
+Copy-Item -Recurse $found.FullName "$stage\python"; Get-ChildItem "$stage\python" -Recurse -Filter EXTERNALLY-MANAGED | Remove-Item
+Run uv pip install --python "$stage\python\python.exe" --link-mode copy -r "$root\requirements.txt"
+foreach ($d in "Lib\test", "Lib\idlelib", "Lib\ensurepip", "include", "libs") { if (Test-Path "$stage\python\$d") { Remove-Item -Recurse -Force "$stage\python\$d" } }
+Get-ChildItem "$stage\python" -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
+Run "$stage\python\python.exe" -I -c "import jinja2, numpy, PIL, huggingface_hub, tkinter, sys; print('Python', sys.version.split()[0], 'is complete')"
+Run "$stage\python\python.exe" "$stage\serve\server.py" --help | Select-Object -First 1
+Get-ChildItem $stage -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
+
+Compress-Archive "$stage" "$out\balrog4arc-$Version-windows-x64.zip" -CompressionLevel Optimal
+if (-not $NoInstaller) {
+    $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source; if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+    Run $iscc /Qp "/DVersion=$Version" "/DStage=$stage" "/O$out" "$PSScriptRoot\balrog4arc.iss"
+}
+Get-ChildItem $out | ForEach-Object { "{0}  {1:N0} MB" -f $_.Name, ($_.Length / 1MB) }

@@ -13,5 +13,6 @@ if not exist "%~dp0local-paths.bat" (
 call "%~dp0local-paths.bat"
 set "EYES="
 if defined INKLING_VISION set EYES=--mmproj "%INKLING_VISION%"
+if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
 python "%~dp0serve\server.py" "%INKLING%" --mtp "%INKLING_DSPARK%" %EYES% -c 131072 --draft 7 --kv tq4 --batch 1024 --template "%INKLING_TEMPLATE%" --open %*
 if errorlevel 1 pause

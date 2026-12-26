@@ -2,8 +2,7 @@
 rem Builds the image encoders: bin\vision_qwen.dll, and bin\media_lfm.dll, which also hears and speaks (LFM3). The graphics driver compiles the kernels of the second when it is first used,
 rem so that it runs on the card as well as on the graphics unit inside the processor.
 setlocal
-set "VS2022INSTALLDIR=C:\Program Files\Microsoft Visual Studio\2022\Professional"
-call "C:\Program Files (x86)\Intel\oneAPI\2025.3\oneapi-vars.bat" --force >nul 2>&1
+call "%~dp0tools\oneapi.bat" || exit /b 1
 set "W=-Wno-deprecated-declarations -Wno-shift-op-parentheses -Wno-bitwise-op-parentheses"
 icpx -fsycl -fsycl-targets=spir64_gen -Xs "-device dg2-g10" -O3 -std=c++20 %W% -shared "%~dp0src\vision_qwen.cpp" -o "%~dp0bin\new-vision_qwen.dll" > "%~dp0bin\build-vision.log" 2>&1
 if errorlevel 1 (type "%~dp0bin\build-vision.log" & exit /b 1)

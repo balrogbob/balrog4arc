@@ -12,5 +12,6 @@ if not exist "%~dp0local-paths.bat" (
 call "%~dp0local-paths.bat"
 set "EYES="
 if defined DISTILL38_VISION set EYES=--mmproj "%DISTILL38_VISION%"
+if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
 python "%~dp0serve\server.py" "%DISTILL38%" --mtp "%QWEN36_MTP%" %EYES% --draft 2 -c 131072 --kv int8 --batch 2048 --open %*
 if errorlevel 1 pause

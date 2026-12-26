@@ -9,5 +9,6 @@ if not exist "%~dp0local-paths.bat" (
   exit /b 1
 )
 call "%~dp0local-paths.bat"
+if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
 python "%~dp0serve\server.py" "%SWIFT15%" --mtp "%LOOP4_DFLASH%" --draft 7 -c 65536 --kv int8/int4 --batch 2048 --open %*
 if errorlevel 1 pause
