@@ -1,4 +1,4 @@
-# Puts a release together from the built bin folder: a zip that runs from anywhere, and the installer (Inno Setup).
+# Puts a release together from the built bin folder: a zip that runs from anywhere, and the installer (Inno Setup 7).
 #   setup\package.ps1 -Version 0.1.0 [-NoInstaller]      Needs uv for the Python that comes with it. The results are in setup\out.
 param([string]$Version = "0.0.0", [switch]$NoInstaller)
 $ErrorActionPreference = "Stop"; $ProgressPreference = "SilentlyContinue"
@@ -28,7 +28,8 @@ Get-ChildItem $stage -Recurse -Directory -Filter __pycache__ | Remove-Item -Recu
 
 Compress-Archive "$stage" "$out\balrog4arc-$Version-windows-x64.zip" -CompressionLevel Optimal
 if (-not $NoInstaller) {
-    $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source; if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+    $iscc = "$env:INNO7\ISCC.exe", "$env:ProgramFiles\Inno Setup 7\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe" | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $iscc) { throw "Inno Setup 7 was not found: install it, or set INNO7 to its folder" }
     Run $iscc /Qp "/DVersion=$Version" "/DStage=$stage" "/O$out" "$PSScriptRoot\balrog4arc.iss"
 }
 Get-ChildItem $out | ForEach-Object { "{0}  {1:N0} MB" -f $_.Name, ($_.Length / 1MB) }

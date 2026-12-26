@@ -1,4 +1,4 @@
-; The Windows installer, for Inno Setup 6. setup\package.ps1 calls it with the version and the folder to pack.
+; The Windows installer, for Inno Setup 7. setup\package.ps1 calls it with the version and the folder to pack.
 ; It installs for one user and needs no administrator: the server keeps its settings, chats and logs in its own folder.
 #ifndef Version
   #define Version "0.0.0"
@@ -13,10 +13,15 @@ AppName=balrog4arc
 AppVersion={#Version}
 AppPublisher=The balrog4arc authors
 AppPublisherURL=https://github.com/balrogbob/balrog4arc
+VersionInfoVersion={#Version}
+VersionInfoCopyright=Copyright (c) 2026 The balrog4arc authors, Apache License 2.0
+VersionInfoOriginalFileName=balrog4arc-{#Version}-setup.exe
 DefaultDirName={localappdata}\Programs\balrog4arc
 DefaultGroupName=balrog4arc
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
+; A 64-bit installer: all that is in it is 64-bit.
+SetupArchitecture=x64
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0

@@ -106,6 +106,15 @@ jobs:
         run: |
           cd serve
           for %%t in (parser chats workspace edits downloads) do (uv run --python 3.14 --no-project --with-requirements ../requirements.txt python -X utf8 test_%%t.py || exit /b 1)
+      - name: Inno Setup 7  # the build computers have version 6, which makes 32-bit installers only
+        shell: pwsh
+        run: |
+          $exe = "$env:RUNNER_TEMP\inno.exe"
+          Invoke-WebRequest https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe -OutFile $exe
+          if ((Get-FileHash $exe).Hash -ne "8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0") { throw "Inno Setup is not the expected file" }
+          $p = Start-Process $exe "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=$env:RUNNER_TEMP\inno7" -Wait -PassThru
+          if ($p.ExitCode) { throw "Inno Setup could not be installed: $($p.ExitCode)" }
+          "INNO7=$env:RUNNER_TEMP\inno7" >> $env:GITHUB_ENV
       - name: Package
         shell: pwsh
         run: ./setup/package.ps1 -Version "$(if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.Substring(1) } else { '0.0.' + $env:GITHUB_RUN_NUMBER })"
