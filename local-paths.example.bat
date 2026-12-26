@@ -74,6 +74,12 @@ set "PIXAL3D=C:\models\pixal3d_multiview_int8_convrot.safetensors"
 set "PIXAL3D_EYES=C:\models\dino_v3_L_naf_fp32.safetensors"
 set "PIXAL3D_SHAPE=C:\models\trellis_2_shape_vae_bf16.safetensors"
 set "PIXAL3D_COLOUR=C:\models\trellis_2_texture_vae_bf16.safetensors"
+rem LTX-2.5 makes videos with sound. The files are the ones for ComfyUI from Lightricks/LTX-2.5: the distilled model and the text encoder in int8, the two VAEs and the spatial upscaler. They can be set on the page, too: tab Video model.
+set "LTX=C:\models\ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"
+set "LTX_ENCODER=C:\models\gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"
+set "LTX_VAE=C:\models\ltx-2.5-video-vae-bf16.safetensors"
+set "LTX_SOUND_VAE=C:\models\ltx-2.5-audio-vae-bf16.safetensors"
+set "LTX_UPSCALER=C:\models\ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
 rem Runs on the graphics unit inside the processor (Iris Xe):
 set "VIBETHINKER=C:\models\VibeThinker-3B\VibeThinker-3B.i1-Q5_K_M.gguf"
 rem Cloudflare's program, for --tunnel, if it is not on the PATH:

@@ -97,9 +97,10 @@ class Downloads:
                 wants, lost, size, have = self.look(m)
                 able = not lost or m in self.optional and any(v in self.files for v in wants)
                 busy = m == self.now
-                state = "running" if busy else "waiting" if m in self.queue else "failed" if m in self.errors else "there" if not wants or m in self.optional and not size else "cannot" if not able else "paused" if have else "missing"
+                gated = [f for v in wants if self.files.get(v, {}).get("gated") for f in self.files[v]["files"]]  # only a browser that is signed in there gets these
+                state = "gated" if gated else "running" if busy else "waiting" if m in self.queue else "failed" if m in self.errors else "there" if not wants or m in self.optional and not size else "cannot" if not able else "paused" if have else "missing"
                 sources = sorted({f["repo"] for v in wants if v in self.files for f in self.files[v]["files"]})
-                rows.append({"id": m, "state": state, "size": size, "have": have, "sources": sources, "error": self.errors.get(m), **({"rate": self.rate, "note": self.note} if busy else {})})
+                rows.append({"id": m, "state": state, "size": size, "have": have, "sources": sources, "error": self.errors.get(m), **({"links": [{"name": f["path"].rsplit("/", 1)[-1], "size": f["size"], "url": f"https://huggingface.co/{f['repo']}/resolve/{f['version']}/{f['path']}?download=true"} for f in gated]} if gated else {}), **({"rate": self.rate, "note": self.note} if busy else {})})
             return {"models": rows, "folder": str(self.folder), "free": self.free(), "restart": self.fresh}
 
     def free(self):
@@ -115,6 +116,7 @@ class Downloads:
             if model == self.now or model in self.queue: return
             wants, lost, size, have = self.look(model)
             if lost and model not in self.optional: raise DownloadError(f"{model} needs a file that is not on Hugging Face ({', '.join(lost)}). The README says where it comes from.")
+            if any(self.files[v].get("gated") for v in wants if v in self.files): raise DownloadError(f"{model} can only be downloaded in a browser: sign in at Hugging Face and accept its terms there first")
             if not size: raise DownloadError(f"all files of {model} are here already")
             if size - have > self.free() - SPARE: raise DownloadError(f"{model} needs {(size - have) / 1e9:.1f} GB more, and {self.folder} has {self.free() / 1e9:.1f} GB free, of which 5 stay free")
             self.errors.pop(model, None)
@@ -196,7 +198,7 @@ def main():
     if len(sys.argv) < 2:
         a = d.about()
         print(f"models folder: {a['folder']} ({a['free'] / 1e9:.0f} GB free)")
-        for r in a["models"]: print(f"  {r['id']:32}{'here' if r['state'] == 'there' else 'a file has to be made: see the README' if r['state'] == 'cannot' else f'{(r["size"] - r["have"]) / 1e9:.1f} GB to fetch'}")
+        for r in a["models"]: print(f"  {r['id']:32}{'here' if r['state'] == 'there' else 'a file has to be made: see the README' if r['state'] == 'cannot' else 'to download in the browser, signed in: https://huggingface.co/' + r['sources'][0] if r['state'] == 'gated' else f'{(r["size"] - r["have"]) / 1e9:.1f} GB to fetch'}")
         return
     try:
         if sys.argv[1] == "--folder" and len(sys.argv) == 3:

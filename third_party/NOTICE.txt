@@ -155,6 +155,17 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       The weights have Meta's own DINOv3 License. Read it before you use or pass on the file. They are not part of this repository.
   The files we test with are made for ComfyUI: Pixal3D in int8, DINOv3 with NAF, and TRELLIS.2's two decoders. ComfyUI (GPL-3.0) was only run, to compare
       results. None of its code was read or copied for this.
+  LTX-2.5, by Lightricks    https://github.com/Lightricks/LTX-2
+      The video and sound transformer, the text connectors, the two decoders, the picture encoder and the latent upscaler (engine_video.hpp, kernels_video.hpp,
+      text_gemma.hpp, vae_video.hpp, cpu_video.hpp, pipeline_video.hpp, tests/video_reference.py) follow the model code in Hugging Face diffusers, Apache-2.0,
+      Copyright The Lightricks team and The HuggingFace Team. The code is our own. The order of the steps, their noise levels and the strength of the pictures
+      are the authors' settings for the distilled model.
+      The weights have the LTX-2.x Community License: free of charge for those with less than 10 million dollars of yearly revenue; what is made must be marked
+      as made by a machine, and such marks must not be taken out. Read it before you use them. They are not part of this repository.
+  Gemma 4, by Google
+      Reads the prompts for LTX-2.5. The forward pass and the tokenizer's rules (text_gemma.hpp, tokens_gemma.hpp) follow Hugging Face transformers, Apache-2.0.
+      The code is our own.
+  The files we test with are Lightricks' own for ComfyUI. ComfyUI's code (GPL-3.0) was not read or copied for this; only the settings in its example workflows were used.
   Garland and Heckbert, "Surface Simplification Using Quadric Error Metrics", 1997
       The method behind the choice of triangles (mesh_pixal.hpp). Written from the paper.
   ER-SDE, arXiv 2309.06169

@@ -46,11 +46,11 @@ downloads.SPARE = 0
 with tempfile.TemporaryDirectory() as t:
     t = pathlib.Path(t)
     entry = lambda *names, **k: {"to": "repo", "files": [{"repo": "o/r", "version": "v1", "path": n, "size": len(DATA[n]), "sha256": hashlib.sha256(DATA[n]).hexdigest() if n != "bad.gguf" else "0" * 64} for n in names]} | k
-    (t / "models.json").write_text(json.dumps({"models": [{"id": "one", "file": "%T_BIG%", "template": "%T_SMALL%"}, {"id": "joined", "file": "%T_X%"}, {"id": "broken", "file": "%T_BAD%"}, {"id": "own", "file": "%T_OWN%"}, {"id": "folder", "file": "%T_DIR%"}]}))
+    (t / "models.json").write_text(json.dumps({"models": [{"id": "one", "file": "%T_BIG%", "template": "%T_SMALL%"}, {"id": "joined", "file": "%T_X%"}, {"id": "broken", "file": "%T_BAD%"}, {"id": "own", "file": "%T_OWN%"}, {"id": "folder", "file": "%T_DIR%"}, {"id": "terms", "file": "%T_TERMS%"}]}))
     bat = t / "local-paths.bat"
     bat.write_bytes(b'rem mine\r\nset "OTHER=C:\\x y\\z.gguf"\r\nset "T_BIG=C:\\models\\none.gguf"\r\n')
     d = Downloads(t / "models.json", t / "models", bat)
-    d.files = {"T_BIG": entry("big.gguf"), "T_SMALL": entry("small.json"), "T_X": entry("x.part-aa", "x.part-ab", join="x.strata"), "T_BAD": entry("bad.gguf"), "T_DIR": entry("sub/dir.json", folder="sub")}
+    d.files = {"T_BIG": entry("big.gguf"), "T_SMALL": entry("small.json"), "T_X": entry("x.part-aa", "x.part-ab", join="x.strata"), "T_BAD": entry("bad.gguf"), "T_DIR": entry("sub/dir.json", folder="sub"), "T_TERMS": entry("small.json", gated=True)}
     row = lambda m: next(r for r in d.about()["models"] if r["id"] == m)
 
     def wait(f, most=60):
@@ -59,7 +59,8 @@ with tempfile.TemporaryDirectory() as t:
         return f()
 
     check("what is missing", row("one")["state"] == "missing" and row("one")["size"] == (40 << 20) + 400 and row("own")["state"] == "cannot", d.about())
-    for m, name in (("own", "a file that is not there to fetch"), ("nobody", "an unknown model")):
+    check("one with terms goes to the browser", row("terms")["state"] == "gated" and row("terms")["links"][0]["url"].endswith("/o/r/resolve/v1/small.json?download=true"), row("terms"))
+    for m, name in (("terms", "a file that needs a login"), ("own", "a file that is not there to fetch"), ("nobody", "an unknown model")):
         try: d.start(m); check(name, False)
         except DownloadError: check(name, True)
     d.start("one")

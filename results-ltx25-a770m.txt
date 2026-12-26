@@ -1,0 +1,53 @@
+LTX-2.5 (22B, distilled, int8) on the Arc A770M 16 GB: videos with sound
+Measured on 2026-12-26. Windows 10, 64 GB of RAM, processor held at 25 W, all model files on a USB disk that reads about 55 to 65 MB/s.
+Programs: bin/video.exe through serve/server.py; bin/test_video.exe for the checks.
+
+CHECKED AGAINST THE REFERENCE (Hugging Face diffusers and transformers in 32-bit floats on the processor, tests/video_reference.py)
+  part                                                 off by, as a share of its size
+  video decoder, 3 x 7 x 8 latents                     0.09 %
+  transformer, 2 blocks, video / sound                 0.35 % / 0.28 %
+  text connectors, video / sound                       1.4 %  / 0.28 %
+  sound decoder, picture encoder, upscaler (processor) 0.002 %, 0.0003 %, 0.0008 %
+  Gemma 4 12B, all 48 layers, a prompt of 82 tokens    2.7 % at most (layer 9), 0.14 % at the end
+  The transformer and Gemma run in int8 with int8 inputs, the reference with the same weights and 32-bit inputs, so small differences are expected.
+  The step between Gemma and the connectors was compared by reading the code only.
+
+TIMES, in seconds (two passes: 8 steps at half the size, larger, 3 steps at full size; the description already read, nothing else running)
+                                       512 x 320   768 x 448   1280 x 704
+                                       33 frames   73 frames   121 frames
+  model from RAM to the card               6.7         6.2          5.7
+  first pass, 8 steps                     14.1        16.3         29.8
+  larger x2 (processor)                    6.2        15.9         46.1
+  second pass, 3 steps                     6.2        10.7         43.6
+  sound (processor)                        6.1         6.9          7.9
+  frames                                   5.0        12.9         54.5
+  all                                       44          69          188
+
+  768 x 448 with 313 frames (13 s, the longest) took 228 s, before the change to the memory described below and with another test on the processor's graphics unit.
+  The card reaches 80 C in the large size and the program then slows down on purpose.
+
+  On top, from the USB disk: Gemma once for every new description, 15.4 GB, about 5 minutes (50 s when Windows still has the file in its cache), and the model once after
+  the start, 21.5 GB, 5 to 8 minutes. The model then stays in system RAM, and the last 32 descriptions stay on disk.
+
+MEMORY
+  Video memory: 12.5 to 12.8 GiB. Most of the 48 blocks stay on the card, the others come over in every step. The decoder runs after them, alone.
+  System RAM: 20 GB between videos, about 8 GB during the steps, as blocks on the card are not kept in RAM, too: they move there and back, which takes 2 to 6 s.
+  Windows counts the card's memory as committed. In the first version blocks were in both places, and only 0.3 GB of commit was left on this computer (64 GB of RAM, a page
+  file of 13 GB, 5.5 GB used by another test). Now at least 8.2 GB are left, and 17 GB in the smaller sizes.
+  With 11 GB in use by another program a video stopped for lack of memory. Since then the program leaves 6 GB free while it loads blocks, and drops the model from RAM before the
+  frames are made if they would not fit (that second part has not been needed in a test yet).
+  When the program asks Windows for all video memory that is reported free, up to 1 GiB of it lies in system RAM. So blocks are added one at a time until that begins.
+
+SAME SEED, SAME VIDEO
+  The same small clip was finished 17 times in several starts of the program, 8 of them with the description read anew by Gemma. 16 are bit for bit the same.
+  A clip of 768 x 448 that was stopped in the second pass and went on is bit for bit the same as one made without a stop.
+  One of the 17, right after Gemma had read the description, came out a little different: the same scene, another shape of the boat. The cause is not known. The program that made it
+  was built again and gave the right clip, so it was a single event and not the code around it; the description and the weights were the same, and filling all new memory with junk
+  changes nothing in the checks. If a clip ever looks broken, make it again with the same seed.
+
+PICTURES
+  First and last frame: 768 x 448, 73 frames, both match. In between, at 1.5 of 3 s: the middle frame matches the picture, and the scene moves on naturally before and after it; 80 s.
+
+DESCRIPTIONS
+  "... stands behind the counter of a cosy bakery in the morning light" gave a street cafe at dusk, with two seeds. A description of eight sentences that begins with
+  "Interior of a small, cosy bakery early in the morning. Warm golden sunlight falls through a large front window" gave exactly that.

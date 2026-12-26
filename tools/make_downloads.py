@@ -57,6 +57,11 @@ FILES = {
     "PIXAL3D_EYES": ("Comfy-Org/Pixal3D", "clip_vision/dino_v3_L_naf_fp32.safetensors"),
     "PIXAL3D_SHAPE": ("Comfy-Org/Pixal3D", "vae/trellis_2_shape_vae_bf16.safetensors"),
     "PIXAL3D_COLOUR": ("Comfy-Org/Pixal3D", "vae/trellis_2_texture_vae_bf16.safetensors"),
+    "LTX": ("Lightricks/LTX-2.5", "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"),
+    "LTX_ENCODER": ("Lightricks/LTX-2.5", "text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"),
+    "LTX_VAE": ("Lightricks/LTX-2.5", "vae/ltx-2.5-video-vae-bf16.safetensors"),
+    "LTX_SOUND_VAE": ("Lightricks/LTX-2.5", "vae/ltx-2.5-audio-vae-bf16.safetensors"),
+    "LTX_UPSCALER": ("Lightricks/LTX-2.5", "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"),
     "ACE": ("ACE-Music/Ace-Step1.5", "acestep-v15-turbo/"),
     "ACE_ENCODER": ("ACE-Music/Ace-Step1.5", "Qwen3-Embedding-0.6B/"),
     "ACE_VAE": ("ACE-Music/Ace-Step1.5", "vae/"),
@@ -65,6 +70,9 @@ FILES = {
 }
 # Two models that share their n-gram table lie in one folder. All others get a folder with the name of their repository.
 TOGETHER = {"QWEN4": "Qwen4-35B-A3B", "QWEN4_COMPACT": "Qwen4-35B-A3B"}
+
+# Hugging Face gives these only to people who are signed in and have accepted the terms there. The server uses no account, so the page sends them to the browser for these.
+GATED = {"Lightricks/LTX-2.5"}
 
 
 def ask(path): return json.load(urllib.request.urlopen(urllib.request.Request("https://huggingface.co/api/models/" + path, headers={"User-Agent": "balrog4arc"}), timeout=30))
@@ -90,6 +98,7 @@ for var, (repo, *names) in FILES.items():
         if n not in there: raise SystemExit(f"{var}: {r} has no {n}")
         files.append({"repo": r, "version": sha, "path": n, "size": there[n]["size"]} | ({"sha256": there[n]["lfs"]["oid"]} if "lfs" in there[n] else {}))
     out[var] = {"to": TOGETHER.get(var, repo.split("/")[1]), "files": files} | ({"folder": folder.strip("/")} if folder else {})
+    if repo in GATED: out[var]["gated"] = True
     if names[0].endswith(".part-aa"): out[var]["join"] = names[0][:-len(".part-aa")]
 to = pathlib.Path(__file__).parent.parent / "serve" / "downloads.json"
 to.write_text("{\n" + ",\n".join(f" {json.dumps(k)}: {json.dumps(v)}" for k, v in out.items()) + "\n}\n", "utf8")

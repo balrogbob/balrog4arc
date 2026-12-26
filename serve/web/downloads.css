@@ -8,5 +8,7 @@
 .dl .bar i { background: var(--st-accent); transition: width .4s linear; }
 .dl p { overflow-wrap: anywhere; }
 .dl a { color: var(--st-accent-text); }
+.dl ol { margin: 4px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; overflow-wrap: anywhere; }
+.dl ul { margin: 4px 0; padding-left: 18px; }
 .dl p:empty { display: none; }
 @media (prefers-reduced-motion: reduce) { .dl .bar i { transition: none; } }

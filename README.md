@@ -31,6 +31,26 @@ The two smaller sizes were set with `--vram-gib` on the A770M. Expert models shr
 
 Details and all runs: [results-spill](results-spill-a770m.txt). What we learned about the card on the way is in the [module guide](docs/MODULE_GUIDE.md).
 
+## 🎬 New: videos with sound, five seconds at 1280 x 704 in three minutes
+
+**Describe a scene, and get a video with voices and sounds.** [LTX-2.5](https://github.com/Lightricks/LTX-2), a model with 22 billion parameters, runs on a 16 GB Arc A770M.
+
+![Four frames of a video: a brass robot in a sunlit bakery sets down a tray of croissants](docs/images/ltx-video.jpg)
+
+*Made from words alone. The description also gave the robot a line to say: "Good morning! The croissants are fresh from the oven."*
+
+- **From words, or from pictures:** a picture can be the first frame, the last one, or any between, and the video moves from one to the next.
+- **On its own tab, or in a chat:** the chat model writes the description, can draw the first frame itself, and goes on from the end of an earlier video.
+- **Nothing is lost:** close the page, or restart the server, and a video goes on from its last finished pass.
+
+| Size | Length | Time |
+|---|---|---|
+| 512 x 320 | 1.4 s | 44 s |
+| 768 x 448 | 3 s | 69 s |
+| 1280 x 704 | 5 s | 3 min 8 s |
+
+Reading a new description takes up to 5 minutes more from a slow USB disk, and the first video after a start waits for the model. How to set it up: [Make videos](#make-videos). Measurements: [results-ltx25-a770m.txt](results-ltx25-a770m.txt).
+
 ## 🧊 New: from words to a 3D model, ready for a game or a printer
 
 **Ask for a thing, and get it as a textured 3D model.** The chat model has [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) paint the thing from its four sides, and [Pixal3D](https://github.com/TencentARC/Pixal3D) turns that sheet into a solid model on the same 16 GB card.
@@ -534,6 +554,42 @@ It changes how light falls on the surface, not the outline. For a smoother outli
 **Licenses:** Pixal3D and TRELLIS.2 are MIT. DINOv3's weights, in the second file, have [Meta's own license](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md): read it before you pass the file on or use it commercially.
 
 Measurements: [results-pixal3d-a770m.txt](results-pixal3d-a770m.txt).
+
+### Make videos
+
+[LTX-2.5](https://github.com/Lightricks/LTX-2) by Lightricks makes videos with sound: from words, or from pictures that become frames of them. Build it once with `build.bat video`. It needs ffmpeg in the PATH and five files from [Lightricks/LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5):
+
+| File | Size | In `local-paths.bat` |
+|---|---|---|
+| `ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors` | 21.5 GB | `LTX` |
+| `gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors` | 15.4 GB | `LTX_ENCODER` |
+| `ltx-2.5-video-vae-bf16.safetensors` | 1.5 GB | `LTX_VAE` |
+| `ltx-2.5-audio-vae-bf16.safetensors` | 0.4 GB | `LTX_SOUND_VAE` |
+| `ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors` | 1.0 GB | `LTX_UPSCALER` |
+
+Hugging Face hands them out once you are signed in and have accepted the license there, so the **Downloads** tab opens its page in your browser and links the five files instead of fetching them itself. Name them there, or on the page under **Video model**, on the computer itself. `start-ltx-video.bat` runs it alone. `start-all-models.bat` offers it beside the others; it takes turns with them on the card.
+
+- **The description:** one shot, as a camera would see it: first the place, the time of day and the light, then what happens, in order, how it looks, how the camera moves, and what is heard. Spoken words go in "quotes". Five to eight plain sentences work best. "Behind the counter of a cosy bakery in the morning light" gave a street café at dusk; "Interior of a small bakery early in the morning, golden sunlight through a large window" gave exactly that. The chat model writes such descriptions for you.
+- **Pictures:** up to eight. Each can be the first frame, the last one, or stand at any second between. They are cut to the video's shape.
+- **Size and length:** at 24 frames per second up to 5 s at 1280 x 704, 7 s at 1024 x 576 and 13 s at 768 x 448, also upright and square.
+- **Memory:** up to 12.8 GiB of VRAM and about 20 GB of system RAM, besides Windows. The chat model leaves the card while a video is made.
+- **It goes on without you:** close the page, and the video is made all the same. A stopped or failed one goes on from its last finished pass with **Go on**, also after a restart.
+- **Longer stories:** **Go on from its end** makes the last frame the start of the next video.
+- **In a chat:** tick **Make videos** under the message box. The chat model writes the description, can draw the first frame itself, and sees six frames of the result if it has vision.
+- **Kept videos:** they stay in the folder `videos` of `--keep-dir` until you press **Delete**. Prompts that were read before are kept as well, so another try starts sooner.
+
+**API**, in the form of OpenAI's:
+
+| Address | What it does |
+|---|---|
+| `POST /v1/videos` | Begins a video and answers at once with its `id`. Takes `prompt`, `size` (`1280x704`, or `landscape`, `portrait`, `square`, `auto`), `seconds`, `fps`, `seed`, `passes` (2 or 1), `image` and `last_image` (data URLs), or `pictures`: a list of `image`, `at` (`first`, `last` or seconds) and `strength` |
+| `GET /v1/videos/ID` | How far it is: `status` and `progress`. `GET /v1/videos` lists all |
+| `GET /v1/videos/ID/content` | The `.mp4`. With `part`: `poster`, `last` (the last frame) or `sheet` (six frames) |
+| `POST /v1/videos/ID/cancel`, `/resume`, `/delete` | Stops it, goes on with it, deletes it |
+
+**License:** LTX-2.5's weights have the [LTX-2.x Community License](https://github.com/Lightricks/LTX-2/blob/main/LICENSE-2_x): free of charge below 10 million dollars of yearly revenue. Videos must be marked as made by a machine, so every file says so in its comment. Leave that in.
+
+Measurements: [results-ltx25-a770m.txt](results-ltx25-a770m.txt).
 
 ### Make songs
 
@@ -1181,6 +1237,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) by the ACE-Step team (code and models MIT): the model code, prompts and planner rules the songs follow. Its sound decoder has the Oobleck design by Stability AI, as Hugging Face diffusers describes it (Apache-2.0). Its text reader is Qwen3-Embedding-0.6B by Alibaba's Qwen team.
 - [SeedVR2](https://github.com/ByteDance-Seed/SeedVR) by ByteDance Seed (Apache-2.0): the model code the upscaler follows. The int8 files are Comfy-Org's.
 - [Pixal3D](https://github.com/TencentARC/Pixal3D) by Tencent ARC Lab and Tsinghua University (MIT) and [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) by Microsoft (MIT): the model code the 3D models follow, with parts of [Direct3D-S2](https://github.com/DreamTechAI/Direct3D-S2) by DreamTech (MIT). The pictures are read by [DINOv3](https://github.com/facebookresearch/dinov3) by Meta, after Hugging Face transformers (Apache-2.0), and [NAF](https://github.com/valeoai/NAF) by valeo.ai (Apache-2.0). Fewer triangles are chosen by the method of Garland and Heckbert.
+- [LTX-2.5](https://github.com/Lightricks/LTX-2) by Lightricks (weights: LTX-2.x Community License): the video model. Our code follows the model code in Hugging Face [diffusers](https://github.com/huggingface/diffusers) (Apache-2.0), and that of its text encoder, Gemma 4 by Google, follows [transformers](https://github.com/huggingface/transformers) (Apache-2.0).
 - PrismML: the ternary formats, and the build that produced Bonsai's reference outputs.
 - [Outfit](https://github.com/Outfitio/Outfit-Fonts) (SIL Open Font License 1.1): the font of the web page.
 

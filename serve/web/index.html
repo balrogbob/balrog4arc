@@ -6,12 +6,12 @@
 <title>balrog4arc</title>
 <link rel="icon" href="/web/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/web/tokens.css">
-<link rel="stylesheet" href="/web/app.css"><link rel="stylesheet" href="/web/audio.css"><link rel="stylesheet" href="/web/solids.css">
+<link rel="stylesheet" href="/web/app.css"><link rel="stylesheet" href="/web/audio.css"><link rel="stylesheet" href="/web/solids.css"><link rel="stylesheet" href="/web/videos.css">
 <link rel="stylesheet" href="/web/gallery.css"><link rel="stylesheet" href="/web/downloads.css">
 <script src="/web/markdown.js" defer></script>
 <script src="/web/gallery.js" defer></script>
 <script src="/web/catalog.js" defer></script><script src="/web/edit.js" defer></script>
-<script src="/web/viewer.js" defer></script><script src="/web/solids.js" defer></script><script src="/web/audio.js" defer></script><script src="/web/chats.js" defer></script>
+<script src="/web/viewer.js" defer></script><script src="/web/solids.js" defer></script><script src="/web/videos.js" defer></script><script src="/web/audio.js" defer></script><script src="/web/chats.js" defer></script>
 <script src="/web/downloads.js" defer></script><script src="/web/app.js" defer></script>
 </head>
 <body>
@@ -22,11 +22,13 @@
     <button role="tab" id="tab-images" aria-controls="images" aria-selected="false" hidden>Pictures</button>
     <button role="tab" id="tab-audio" aria-controls="audio" aria-selected="false" hidden>Audio</button>
     <button role="tab" id="tab-solids" aria-controls="solids" aria-selected="false" hidden>3D</button>
+    <button role="tab" id="tab-films" aria-controls="films" aria-selected="false" hidden>Video</button>
     <button role="tab" id="tab-monitor" aria-controls="monitor" aria-selected="false">Monitor</button>
     <button role="tab" id="tab-options" aria-controls="options" aria-selected="false">Model</button>
     <button role="tab" id="tab-studio" aria-controls="studio" aria-selected="false" hidden>Image model</button>
     <button role="tab" id="tab-sound" aria-controls="sound" aria-selected="false" hidden>Audio model</button>
     <button role="tab" id="tab-sculptor" aria-controls="sculptor" aria-selected="false" hidden>3D model</button>
+    <button role="tab" id="tab-director" aria-controls="director" aria-selected="false" hidden>Video model</button>
     <button role="tab" id="tab-shelf" aria-controls="shelf" aria-selected="false" hidden>Downloads</button>
   </nav>
   <span class="grow"></span>
@@ -59,6 +61,7 @@
         <label class="check" id="draw-box" title="The model may make pictures with the image model and show them in its replies. It uses the model, VAE, speed and LoRAs chosen on the Pictures tab." hidden><input type="checkbox" id="draw"> Make pictures</label>
         <label class="check" id="sing-box" title="The model may make songs with the music model and put them in its replies, each with a player. It uses the song planner if that is ticked on the Audio tab." hidden><input type="checkbox" id="sing"> Make songs</label>
         <label class="check" id="sculpt-box" title="The model may turn pictures into 3D models and show them in its replies, each in a view that can be turned." hidden><input type="checkbox" id="sculpt"> Make 3D models</label>
+        <label class="check" id="shoot-box" title="The model may make short videos with sound and show them in its replies, each in a player." hidden><input type="checkbox" id="shoot"> Make videos</label>
         <span class="grow"></span>
         <span class="muted small" id="meter"></span>
         <button class="btn primary" id="send" type="submit">Send</button>
@@ -335,6 +338,64 @@
         <button class="btn" id="v-unload" type="button" disabled>Unload</button>
       </div>
       <p class="muted small" id="v-note" role="status"></p>
+    </div>
+  </form>
+</main>
+
+<main id="films" role="tabpanel" aria-labelledby="tab-films" hidden>
+  <div class="page paint">
+    <div class="card ask-picture">
+      <p class="muted" id="f-empty" hidden></p>
+      <form class="ask-picture" id="f-form">
+        <label>Describe the video<textarea id="f-prompt" rows="8" maxlength="32000" placeholder="One shot, as a camera would see it. First the place, the time of day and the light, then what happens, in order, how it looks, how the camera moves, and what is heard. Spoken words go in &quot;quotes&quot;."></textarea></label>
+        <div class="film-drop" id="f-drop">
+          <p class="small">Pictures become frames of the video: the first, the last or any between. Without them the video comes from the words alone.</p>
+          <div class="film-pictures" id="f-pictures"></div>
+          <div class="row"><button class="btn" id="f-choose" type="button">Add pictures</button><input type="file" id="f-file" accept="image/*" multiple hidden></div>
+        </div>
+        <div class="fields">
+          <label>Size<select class="btn" id="f-size"></select></label>
+          <label>Seconds<input id="f-seconds" type="number" min="1" max="15" step="any" value="5"></label>
+        </div>
+        <details><summary>More settings</summary>
+          <label>Name<input id="f-name" type="text" maxlength="80" placeholder="Optional"></label>
+          <label>Way<select class="btn" id="f-passes"><option value="2" selected>Small first, then the details (usual)</option><option value="1">Full size at once, slower</option></select></label>
+          <div class="fields">
+            <label>Frames per second<input id="f-fps" type="number" min="12" max="50" step="any" placeholder="24"></label>
+            <label>Seed<input id="f-seed" type="number" min="0" max="4294967295" step="1" placeholder="Random"></label>
+          </div>
+        </details>
+        <div class="row"><button class="btn primary" id="f-go" type="submit">Make video</button></div>
+      </form>
+      <p class="error-text" id="f-error" role="alert" hidden></p>
+    </div>
+    <section class="gallery" aria-label="Videos" tabindex="0">
+      <div id="f-view" class="film"></div>
+      <p class="muted small" id="f-none">Your videos appear here. They are kept on the server's computer, and each says in its file that a machine made it.</p>
+      <div class="film-cards" id="f-made"></div>
+    </section>
+  </div>
+</main>
+
+<main id="director" role="tabpanel" aria-labelledby="tab-director" hidden>
+  <form class="page narrow" id="y-form" novalidate>
+    <div><h1>Video model</h1><p class="muted" id="y-sub"></p></div>
+    <p class="error-text" id="y-error" role="alert" hidden></p>
+    <section class="card">
+      <div class="option"><label for="y-family">Kind of model</label><select class="btn" id="y-family"></select></div>
+      <div class="option"><label for="y-device">Runs on</label><select class="btn" id="y-device"></select><p class="muted small" id="y-device-note"></p></div>
+    </section>
+    <section class="card"><h2 id="y-title">Files</h2>
+      <p class="muted small" id="y-where"></p>
+      <div id="y-parts"></div>
+    </section>
+    <div class="actions">
+      <div class="row">
+        <button class="btn primary" id="y-save" type="submit" disabled>Save</button>
+        <button class="btn" id="y-load" type="button" disabled>Load</button>
+        <button class="btn" id="y-unload" type="button" disabled>Unload</button>
+      </div>
+      <p class="muted small" id="y-note" role="status"></p>
     </div>
   </form>
 </main>

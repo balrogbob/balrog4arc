@@ -80,20 +80,21 @@ MOSS_FN void rotate256(es::simd<float, 256>& v) {
 }
 // x[token][K], float or fp16. mul, add: with NORM, y = x / rms(x) * mul + add. One thread per token; the rotation is done twice, once to find the largest value.
 // NORM 2 takes the mean away first: y = (x - mean) / deviation * mul + add. PICK: token t is row order[t] of x, or row 0 where order is negative, and rms has SeedVR2's small constant.
-template <int K, int NORM, class In, bool PICK = false> sycl::event quantize(sycl::queue& q, const In* x, const float* mul, const float* add, int PS, int8_t* out, float* scale, const int* order = nullptr) {
+// NORM 3 only scales and shifts. BY: token t takes the factors and shifts number order[t], each K long.
+template <int K, int NORM, class In, bool PICK = false, bool BY = false> sycl::event quantize(sycl::queue& q, const In* x, const float* mul, const float* add, int PS, int8_t* out, float* scale, const int* order = nullptr) {
     static_assert(K % 256 == 0);
     return launch<1, 0>(q, size_t(PS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        const int t = int(it.get_global_linear_id()); int from = t; if constexpr (PICK) if (order) { from = es::block_load<int, 1>(order + t, es::properties{es::alignment<4>})[0]; if (from < 0) from = 0; } const In* X = x + size_t(from) * K; float r = 1.0f, mean = 0.0f;
+        const int t = int(it.get_global_linear_id()); int from = t; if constexpr (PICK) if (order) { from = es::block_load<int, 1>(order + t, es::properties{es::alignment<4>})[0]; if (from < 0) from = 0; } size_t set = 0; if constexpr (BY) set = size_t(es::block_load<int, 1>(order + t, es::properties{es::alignment<4>})[0]) * K; const In* X = x + size_t(from) * K; float r = 1.0f, mean = 0.0f;
         auto load = [&](int g, es::simd<float, 256>& v) SYCL_ESIMD_FUNCTION {
 #pragma unroll
             for (int c = 0; c < 4; c++) { if constexpr (std::is_same_v<In, float>) v.template select<64, 1>(c * 64) = loadf<64>(X + g * 256 + c * 64); else v.template select<64, 1>(c * 64) = es::convert<float>(loadh<64>(X + g * 256 + c * 64)); } };
         if constexpr (NORM == 2) { es::simd<float, 64> sum = 0.0f; for (int c = 0; c < K / 64; c++) { if constexpr (std::is_same_v<In, float>) sum += loadf<64>(X + c * 64); else sum += es::convert<float>(loadh<64>(X + c * 64)); } mean = es::reduce<float>(sum, std::plus<>()) * (1.0f / K); }
-        if constexpr (NORM) { es::simd<float, 64> sum = 0.0f; for (int c = 0; c < K / 64; c++) { es::simd<float, 64> v; if constexpr (std::is_same_v<In, float>) v = loadf<64>(X + c * 64); else v = es::convert<float>(loadh<64>(X + c * 64)); if constexpr (NORM == 2) v -= mean; sum += v * v; }
+        if constexpr (NORM == 1 || NORM == 2) { es::simd<float, 64> sum = 0.0f; for (int c = 0; c < K / 64; c++) { es::simd<float, 64> v; if constexpr (std::is_same_v<In, float>) v = loadf<64>(X + c * 64); else v = es::convert<float>(loadh<64>(X + c * 64)); if constexpr (NORM == 2) v -= mean; sum += v * v; }
             es::simd<float, 1> m = es::reduce<float>(sum, std::plus<>()) * (1.0f / K) + (PICK ? 1e-5f : 1e-6f); m = es::rsqrt(m); r = m[0]; }
         auto turned = [&](int g, es::simd<float, 256>& v) SYCL_ESIMD_FUNCTION { load(g, v);
             if constexpr (NORM) {
 #pragma unroll
-                for (int c = 0; c < 4; c++) { es::simd<float, 64> y = v.template select<64, 1>(c * 64); if constexpr (NORM == 2) y -= mean; y *= r; y *= loadf<64>(mul + g * 256 + c * 64); y += loadf<64>(add + g * 256 + c * 64); v.template select<64, 1>(c * 64) = y; } }
+                for (int c = 0; c < 4; c++) { es::simd<float, 64> y = v.template select<64, 1>(c * 64); if constexpr (NORM == 2) y -= mean; y *= r; y *= loadf<64>(mul + set + g * 256 + c * 64); y += loadf<64>(add + set + g * 256 + c * 64); v.template select<64, 1>(c * 64) = y; } }
             rotate256(v); };
         es::simd<float, 64> top = 0.0f; es::simd<float, 256> v;
         for (int g = 0; g < K / 256; g++) { turned(g, v);
@@ -114,8 +115,9 @@ template <int K, int NORM, class In, bool PICK = false> sycl::event quantize(syc
 // LOW adds a LoRA before the tail: lx holds the inputs times its first matrix, [token][rank], and lb its second, packed as for dense().
 // Weights: [n / 8][k / 32][4 columns][n % 8][4], as the instruction wants them. Bands of 2048 rows (6 MB) stay in the card's cache while all tokens pass by.
 constexpr float SWISH_SCALE = 1.0f / (XMX ? 16 : 64);  // without XMX eight products are summed in fp16: ACE-Step's planner reaches 123,000 there at 1 / 16, beyond fp16's 65,504
-enum class Tail { Store, Add, Situ, Swish, Gelu, Join };  // Store: fp16 [token][N]. Add: x[token][N] += gate * y. Situ: the feed-forward's gated curve, fp16 [token][N / 2]. Swish: the same for x g / (1 + exp(-g)) times SWISH_SCALE
+enum class Tail { Store, Add, Situ, Swish, Gelu, Join, By };  // Store: fp16 [token][N]. Add: x[token][N] += gate * y. Situ: the feed-forward's gated curve, fp16 [token][N / 2]. Swish: the same for x g / (1 + exp(-g)) times SWISH_SCALE
 // Gelu: fp16 [token][N], the curve gelu (tanh) of y + gate. Join: x[order[token]][N] += gate * y + gate[N ..], tokens with a negative order are left out; no order: token after token
+// By: x[token][N] += gate * y + shift, with the pair number order[token] of gate[..][gate of N | shift of N]
 // Without XMX every thread works alone: 32 rows by 16 tokens, all tokens for a strip of rows before the next.
 constexpr int kMatSlm = 49152;
 template <int K, Tail F, bool LOW = false> sycl::event matrix(sycl::queue& q, const int8_t* w, const float* ws, int N, const int8_t* x, const float* xs, int PS, void* out, const float* gate = nullptr, const half* lb = nullptr, const half* lx = nullptr, int rank = 0, const int* order = nullptr) {
@@ -177,6 +179,7 @@ template <int K, Tail F, bool LOW = false> sycl::event matrix(sycl::queue& q, co
             else if constexpr (F == Tail::Gelu) { y += gt; es::simd<float, 32> u = y * y * 0.044715f + 1.0f; u *= y * -1.5957691216057308f; u = es::exp(es::max(es::min(u, es::simd<float, 32>(80.0f)), es::simd<float, 32>(-80.0f))); y *= es::inv(es::simd<float, 32>(u + 1.0f));
                 es::simd<half, 32> h = es::convert<half>(y); es::block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(static_cast<half*>(out) + row + row0), es::simd<uint32_t, 16>(h.template bit_cast_view<uint32_t>()), es::properties{es::alignment<STORE>}); }
             else if constexpr (F == Tail::Join) { int to = tok0 + t; if (order) to = es::block_load<int, 1>(order + tok0 + t, es::properties{es::alignment<4>})[0]; if (to >= 0) { float* p = static_cast<float*>(out) + size_t(to) * N + row0; es::simd<float, 32> old = loadf<32>(p); old += y * gt + more; es::block_store<float, 32>(p, old, es::properties{es::alignment<STORE>}); } }
+            else if constexpr (F == Tail::By) { const float* g = gate + size_t(es::block_load<int, 1>(order + tok0 + t, es::properties{es::alignment<4>})[0]) * 2 * N + row0; float* p = static_cast<float*>(out) + row + row0; es::simd<float, 32> old = loadf<32>(p); old += y * loadf<32>(g) + loadf<32>(g + N); es::block_store<float, 32>(p, old, es::properties{es::alignment<STORE>}); }
             else {  // The packing puts 16 hidden rows and their 16 gates side by side. 4 tanh(g / 4) sigmoid(g) * 25 tanh(h / 25), with e = exp(g / 2).
                 es::simd<float, 16> h = y.template select<16, 1>(0) * 0.08f, gg = y.template select<16, 1>(16) * 0.5f; h = es::max(es::min(h, es::simd<float, 16>(40.0f)), es::simd<float, 16>(-40.0f)); gg = es::max(es::min(gg, es::simd<float, 16>(20.0f)), es::simd<float, 16>(-40.0f));
                 es::simd<float, 16> e = es::exp(gg), e2 = e * e, a = 4.0f - 8.0f * es::inv(es::simd<float, 16>(e + 1.0f)); a *= e2 * es::inv(es::simd<float, 16>(e2 + 1.0f)); es::simd<float, 16> u = es::exp(h); a *= 25.0f - 50.0f * es::inv(es::simd<float, 16>(u + 1.0f));
@@ -368,11 +371,12 @@ template <Out F> sycl::event dense(sycl::queue& q, const half* w, const float* b
     });
 }
 // y = x / rms(x) * mul + add, as fp16; NORM 2 takes the mean away first. Without NORM only the format changes. K is a multiple of 64.
-template <int NORM> sycl::event to_half(sycl::queue& q, const float* x, const float* mul, const float* add, int K, int T, half* out) {
+// by: token t takes the factors and shifts number by[t].
+template <int NORM> sycl::event to_half(sycl::queue& q, const float* x, const float* mul, const float* add, int K, int T, half* out, const int* by = nullptr) {
     return launch<1, 0>(q, size_t(T), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        const int t = int(it.get_global_linear_id()); const float* X = x + size_t(t) * K; float r = 1.0f, mean = 0.0f; if constexpr (NORM == 2) { es::simd<float, 64> sum = 0.0f; for (int c = 0; c < K; c += 64) sum += loadf<64>(X + c); mean = es::reduce<float>(sum, std::plus<>()) * (1.0f / K); }
+        const int t = int(it.get_global_linear_id()); const float* X = x + size_t(t) * K; const size_t set = by ? size_t(es::block_load<int, 1>(by + t, es::properties{es::alignment<4>})[0]) * K : 0; float r = 1.0f, mean = 0.0f; if constexpr (NORM == 2) { es::simd<float, 64> sum = 0.0f; for (int c = 0; c < K; c += 64) sum += loadf<64>(X + c); mean = es::reduce<float>(sum, std::plus<>()) * (1.0f / K); }
         if constexpr (NORM) { es::simd<float, 64> sum = 0.0f; for (int c = 0; c < K; c += 64) { es::simd<float, 64> v = loadf<64>(X + c); if constexpr (NORM == 2) v -= mean; sum += v * v; } es::simd<float, 1> m = es::reduce<float>(sum, std::plus<>()) * (1.0f / K) + 1e-6f; m = es::rsqrt(m); r = m[0]; }
-        for (int c = 0; c < K; c += 64) { es::simd<float, 64> v = loadf<64>(X + c); if constexpr (NORM) { if constexpr (NORM == 2) v -= mean; v *= r; v *= loadf<64>(mul + c); if (add) v += loadf<64>(add + c); }
+        for (int c = 0; c < K; c += 64) { es::simd<float, 64> v = loadf<64>(X + c); if constexpr (NORM) { if constexpr (NORM == 2) v -= mean; v *= r; v *= loadf<64>(mul + set + c); if (add) v += loadf<64>(add + set + c); }
             es::simd<half, 64> o = es::convert<half>(v); es::block_store<uint32_t, 32>(reinterpret_cast<uint32_t*>(out + size_t(t) * K + c), es::simd<uint32_t, 32>(o.template bit_cast_view<uint32_t>()), es::properties{es::alignment<STORE>}); }
     });
 }

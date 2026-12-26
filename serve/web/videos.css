@@ -1,0 +1,30 @@
+/* The Video tab and videos in the chat. The form looks like the one for pictures. */
+#films { flex: 1; min-height: 0; overflow: auto; }
+#director { flex: 1; overflow: auto; }
+#films p { margin: 0; }
+#films .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: var(--st-s-2); align-items: end; }
+#films .fields > * { min-width: 0; }
+#films .fields input, #films .fields select { width: 100%; min-width: 0; }
+#films [hidden] { display: none; }
+.film-drop { display: flex; flex-direction: column; gap: var(--st-s-3); padding: var(--st-s-4); border: 1px dashed var(--st-line); border-radius: var(--st-r-md); }
+.film-drop.over { border-color: var(--st-accent); background: var(--st-accent-tint); }
+.film-pictures { display: flex; flex-direction: column; gap: var(--st-s-2); }
+.film-pictures:empty { display: none; }
+.film-picture { display: grid; grid-template-columns: 72px minmax(0, 1fr) auto; gap: var(--st-s-2); align-items: center; }
+.film-picture img { width: 72px; height: 54px; object-fit: contain; border-radius: var(--st-r-sm); background: #000; }
+.film-picture div { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.film-picture select { max-width: 100%; min-width: 0; }
+.film-picture input { width: 76px; }
+.film-chat > p { margin: 0 0 8px; }
+.film { display: flex; flex-direction: column; gap: var(--st-s-3); min-width: 0; }
+.film video, .film .film-wait { width: 100%; max-height: min(64vh, 720px); border-radius: var(--st-r-md); background: #000; }
+.film .film-wait { display: grid; place-items: center; min-height: 180px; padding: var(--st-s-4); color: #dfe5ee; text-align: center; }
+.film pre { margin: 6px 0 0; white-space: pre-wrap; font-family: inherit; font-size: var(--st-fs-sm); }
+.film-chat .film video { max-height: min(56vh, 420px); }
+.film-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(136px, 1fr)); gap: var(--st-s-2); }
+.film-card { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; padding: 8px; font: inherit; font-size: var(--st-fs-sm); color: inherit; text-align: left; background: var(--st-surface); border: 1px solid var(--st-line); border-radius: var(--st-r-sm); cursor: pointer; }
+.film-card[aria-pressed="true"] { border-color: var(--st-accent); }
+.film-card span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.film-card .film-face { width: 100%; aspect-ratio: 16 / 9; border-radius: 6px; background: #000; overflow: hidden; }
+.film-card img { width: 100%; height: 100%; object-fit: contain; display: block; }
+@media (min-width: 960px) { #films { overflow: hidden; } }
