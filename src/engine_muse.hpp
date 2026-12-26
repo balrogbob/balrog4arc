@@ -15,14 +15,14 @@
 namespace b4a {
 namespace ex = sycl::ext::oneapi::experimental;
 struct KvPair { const char* name; };
-inline const KvPair& find_kv(const std::string& n) { static const KvPair k[] = {{"int8"}, {"tq4"}}; for (auto& x : k) if (n == x.name) return x; throw std::runtime_error("this model's cache is int8 or tq4, not " + n); }  // tq4: the layers with a window stay int8
+inline const KvPair& find_kv(const std::string& n) { static const KvPair k[] = {{"int8"}, {"tq4"}, {"tq3"}, {"tq2"}}; for (auto& x : k) if (n == x.name) return x; throw std::runtime_error("this model's cache is int8, tq4, tq3 or tq2, not " + n); }  // all but int8: the layers with a window stay int8
 
 template <class C> class Engine {
     static constexpr int E = muse::E, FF = muse::FF, QD = muse::QD, KV = muse::KV, LAYERS = 52, RING = 4096, KEPT = muse::SEEN + 16, W = 16, MOST = 1024; static constexpr float EPS = C::EPS, SCALE = 0.1961161345243454f, CAP = 20.0f;
     using Draft = flash::Sized<E, FF, 32, 8, 5, 5, 2048, false, W>; using Flash = typename Draft::Flash; static constexpr bool window(int l) { return l % 4 != 3; }
     struct Mat { const uint8_t* w = nullptr; uint32_t type = 0; int N = 0, K = 0; };
     struct Layer { Mat q, k, v, gate, out, up, fgate, down; const float *norm = nullptr, *post = nullptr, *ffn_norm = nullptr, *ffn_post = nullptr, *qn = nullptr, *kn = nullptr; muse::Cache c; };
-    bool tq = false; sycl::queue q; Gguf file; VramArenas vram; int ctx, rows, cap; bool batched; std::vector<Layer> L; Mat head; const float *out_norm = nullptr, *turns = nullptr;
+    int bits = 8; sycl::queue q; Gguf file; VramArenas vram; int ctx, rows, cap; bool batched; std::vector<Layer> L; Mat head; const float *out_norm = nullptr, *turns = nullptr;
     std::vector<uint8_t> emb_store; uint32_t emb_type = 0; size_t emb_row = 0; uint64_t dense_bytes = 0, runtime_bytes = 0; std::vector<void*> pinned; std::map<uint32_t, const void*> tabs; Spill<E, FF> spill;
 
     // ---- Loading. Everything is planned first; then the blocks are allocated and filled one after the other.
@@ -52,7 +52,7 @@ template <class C> class Engine {
             matrix(l.q, b + "attn_q.weight", QD, E); matrix(l.k, b + "attn_k.weight", KV, E); matrix(l.v, b + "attn_v.weight", KV, E); matrix(l.gate, b + "attn_gate.weight", QD, E); matrix(l.out, b + "attn_output.weight", E, QD);
             const int j = spill.find(i); auto* away = j < 0 ? nullptr : &spill.v[j]; matrix(l.fgate, b + "ffn_gate.weight", FF, E, away, 0); matrix(l.up, b + "ffn_up.weight", FF, E, away, 1); matrix(l.down, b + "ffn_down.weight", E, FF, away, 2); for (auto* m : {&l.q, &l.k, &l.v, &l.gate, &l.out, &l.fgate, &l.up, &l.down}) table(m->type);
             floats(l.norm, b + "attn_norm.weight", E); floats(l.post, b + "post_attention_norm.weight", E); floats(l.ffn_norm, b + "ffn_norm.weight", E); floats(l.ffn_post, b + "post_ffw_norm.weight", E); floats(l.qn, b + "attn_q_norm.weight", muse::D); floats(l.kn, b + "attn_k_norm.weight", muse::D);
-            const size_t n = window(i) ? RING : rows, part = tq && !window(i) ? 2 : 1; l.c.mask = window(i) ? RING - 1 : 0x7FFFFFFF; runtime(l.c.k, n * KV / part); runtime(l.c.v, n * KV / part); runtime(l.c.ks, n * muse::KVH); runtime(l.c.vs, n * muse::KVH); }
+            const size_t n = window(i) ? RING : rows, per = row(i); l.c.mask = window(i) ? RING - 1 : 0x7FFFFFFF; runtime(l.c.k, n * per); runtime(l.c.v, n * per); runtime(l.c.ks, n * muse::KVH); runtime(l.c.vs, n * muse::KVH); }
         matrix(head, "output.weight", C::VOCAB, E); table(head.type); floats(out_norm, "output_norm.weight", E);
         auto t = std::make_shared<std::vector<float>>(muse::turn_table(double(file.floats.at("muse-glimmer.rope.freq_base")))); want(t->size() * 4, "a table", dense_bytes, [this](uint8_t* a) { turns = reinterpret_cast<float*>(a); }, [this, t] { send(const_cast<float*>(turns), t->data(), t->size() * 4); });
         if (k) { spill.places = places_for(int(spill.v.size())); spill.aim = [this](int j, uint8_t* a) { const Away& s = spill.v[j]; Layer& l = L[s.layer]; l.fgate.w = a + s.at[0]; l.up.w = a + s.at[1]; l.down.w = a + s.at[2]; }; want(spill.slot_size() * spill.places, "the place for layers from RAM", dense_bytes, [this](uint8_t* a) { spill.slot = a; for (int j = 0; j < int(spill.v.size()); j++) spill.aim(j, a); }); }
@@ -88,16 +88,16 @@ template <class C> class Engine {
         while (!v.empty()) { std::vector<std::pair<const Mat*, float*>> same, rest; for (auto& p : v) (p.first->type == v[0].first->type ? same : rest).push_back(p); if (same.size() == 1) mat(*same[0].first, x, n, same[0].second);
             else { const Mat& m = *same[0].first; int N = 0; for (auto& p : same) N += p.first->N; const int Q = split(m.K, N); const void* tab = tabs.at(m.type); if (!pick(typename C::Mixed{}, [&](auto f) { return uint32_t(MTr<decltype(f)::F>::type) == m.type; }, [&](auto f) { constexpr MFmt F = decltype(f)::F; few(n, [&]<int T>(int t) { std::array<MvPart, 4> a{}; for (size_t i = 0; i < same.size(); i++) a[i] = {same[i].first->w, same[i].first->N, same[i].second + size_t(t) * same[i].first->N}; mixed_mvs<F, T, 4>(q, a, m.K, Q, from(x, t, m.K), tab); }); })) throw std::logic_error("no kernel for a matrix"); }
             v = rest; } }
-    template <bool TQ> void look(const Layer& l, int n, bool w) {
+    template <int BITS> void look(const Layer& l, int n, bool w) {
         const float* where = w ? turns : nullptr;  // the layers that see the whole context have no positions
-         muse::keep<TQ>(q, n, KI, VI, l.kn, where, EPS, l.c, WIN); muse::ask<TQ>(q, n, QF, l.qn, where, EPS, QI, QS, WIN); lap("keys");
-        if (n > W) muse::attend<1, TQ>(q, n, 1, w, QI, QS, l.c, AO, nullptr, WIN); else { const int C_ = w ? 1 : std::max(1, SPREAD / n); muse::attend<8, TQ>(q, n, C_, w, QI, QS, l.c, AO, PARTS_, WIN); if (C_ > 1) muse::join(q, n, C_, PARTS_, AO); } if constexpr (TQ) tq_unmix<8>(q, size_t(n) * muse::H, AO); lap(w ? "attention, window" : "attention, full");
+         muse::keep<BITS>(q, n, KI, VI, l.kn, where, EPS, l.c, WIN); muse::ask<BITS != 8>(q, n, QF, l.qn, where, EPS, QI, QS, WIN); lap("keys");
+        if (n > W) muse::attend<1, BITS>(q, n, 1, w, QI, QS, l.c, AO, nullptr, WIN); else { const int C_ = w ? 1 : std::max(1, SPREAD / n); muse::attend<8, BITS>(q, n, C_, w, QI, QS, l.c, AO, PARTS_, WIN); if (C_ > 1) muse::join(q, n, C_, PARTS_, AO); } if constexpr (BITS != 8) tq_unmix<8>(q, size_t(n) * muse::H, AO); lap(w ? "attention, window" : "attention, full");
     }
     const int SPREAD = std::clamp(env("B4A_SPREAD", 16), 1, 64);  // work-groups that share one group of heads in the layers without a window
     void layer(int i, int n) { front(i, n); if (const int j = spill.find(i); j >= 0) { spill.bring_now(q, j); lap("copies from RAM"); } half(i, n); }
     void front(int i, int n) {  // up to the feed-forward half, whose input is then in A
         const Layer& l = L[i]; muse::add_norm(q, n, X, i ? Y : nullptr, i ? L[i - 1].ffn_post : nullptr, l.norm, EPS, A, nullptr); lap("norms"); if (fl) for (size_t k = 0; k < taps.size(); k++) if (taps[k] == i) { fl->tap(int(k), X, n, 0); lap("drafter's view"); }
-        mats({{&l.q, QF}, {&l.k, KI}, {&l.v, VI}, {&l.gate, GT}}, A, n); lap("matrices, attention"); if (tq && !window(i)) look<true>(l, n, false); else look<false>(l, n, window(i));
+        mats({{&l.q, QF}, {&l.k, KI}, {&l.v, VI}, {&l.gate, GT}}, A, n); lap("matrices, attention"); switch (window(i) ? 8 : bits) { case 4: look<4>(l, n, false); break; case 3: look<3>(l, n, false); break; case 2: look<2>(l, n, false); break; default: look<8>(l, n, window(i)); }
         { const float *a = AO, *g = GT; mixed_input<QD>(q, n, TO, [=](const sycl::sub_group& sg, size_t j) { return blk1(sg, a + j) * sigmoid(blk1(sg, g + j)); }); } lap("gate"); mat(l.out, TO, n, Y); lap("matrices, attention");
         muse::add_norm(q, n, X, Y, l.post, l.ffn_norm, EPS, A, nullptr); lap("norms");
     }
@@ -136,10 +136,10 @@ template <class C> class Engine {
     }
 
 public:
-    Engine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int, double, const KvPair& kv, bool, int batch) : tq(std::string(kv.name) == "tq4"), q(qq), file(path), vram(qq, o.reserve, o.limit), ctx((context + 15) / 16 * 16), rows((ctx + 64 + 63) / 64 * 64), cap(std::clamp(batch / 32 * 32, W, MOST)), batched(batch >= 32) {
+    Engine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int, double, const KvPair& kv, bool, int batch) : bits(std::string(kv.name) == "int8" ? 8 : kv.name[2] - '0'), q(qq), file(path), vram(qq, o.reserve, o.limit), ctx((context + 15) / 16 * 16), rows((ctx + 64 + 63) / 64 * 64), cap(std::clamp(batch / 32 * 32, W, MOST)), batched(batch >= 32) {
         if (file.signature() != C::signature) throw std::runtime_error(path + ": this module was built for a different file"); check_device(q.get_device()); if (!o.mtp.empty()) fl = std::make_unique<Flash>(q, o.mtp);
         const auto empty = vram.snapshot(); const char* sp = std::getenv("B4A_SPILL"); const int least = sp && *sp ? std::clamp(std::atoi(sp), 0, LAYERS) : 0;  // B4A_SPILL=N: at least N layers' feed-forward halves in RAM, for tests
-        for (int k = least;; k = std::max(k + 1, 2)) try { vram.restore(empty); plan(k); if (int(spill.v.size()) < k) throw BudgetError("does not fit in the " + fmt_gib(vram.budget()) + " VRAM budget, even with the feed-forward halves of all layers that can be moved in system RAM: use a smaller context, or --kv tq4"); scratch(); if (fl) { const auto sizes = fl->parts(cap); fl_at.resize(sizes.size()); for (size_t i = 0; i < sizes.size(); i++) want(sizes[i], "the drafter", dense_bytes, [this, i](uint8_t* a) { fl_at[i] = a; }); } break; } catch (FitError&) { if (k == LAYERS) throw BudgetError("does not fit in VRAM: use a smaller context, or --kv tq4"); }
+        for (int k = least;; k = std::max(k + 1, 2)) try { vram.restore(empty); plan(k); if (int(spill.v.size()) < k) throw BudgetError("does not fit in the " + fmt_gib(vram.budget()) + " VRAM budget, even with the feed-forward halves of all layers that can be moved in system RAM: use a smaller context, or a smaller --kv (tq4, tq3, tq2)"); scratch(); if (fl) { const auto sizes = fl->parts(cap); fl_at.resize(sizes.size()); for (size_t i = 0; i < sizes.size(); i++) want(sizes[i], "the drafter", dense_bytes, [this, i](uint8_t* a) { fl_at[i] = a; }); } break; } catch (FitError&) { if (k == LAYERS) throw BudgetError("does not fit in VRAM: use a smaller context, or a smaller --kv (tq4, tq3, tq2)"); }
         try { fill(); host_x = pin<float>(size_t(SLOTS) * W * E); host_win = pin<muse::Win>(SLOTS); host_logits = pin<float>(size_t(W) * C::VOCAB); host_next = pin<int>(W); bulk_x = pin<float>(size_t(cap) * E); spill.begin(q); reset(); } catch (...) { release(); throw; }
     }
     ~Engine() { try { q.wait(); } catch (...) {} release(); }
@@ -185,12 +185,13 @@ public:
 
     // ---- Checkpoints. They hold what is overwritten as the conversation goes on: the rows of the layers with a window. The drafter has its window back after 2048 tokens.
     struct MarkTop { int pos, last; bool whole; }; struct Mark : MarkTop { std::unique_ptr<uint8_t[]> data; size_t size = 0; };
-    static size_t row_bytes(bool four) { return 2 * KV / (four ? 2 : 1) + 4 * muse::KVH; }
+    size_t row(int i) const { return size_t(KV) * (window(i) ? 8 : bits) / 8; }  // bytes of one position's keys in layer i, or of its values
+    size_t row_bytes(int i) const { return 2 * row(i) + 4 * muse::KVH; }
     size_t mark_bytes(bool whole) const { return mark_bytes(whole, pos); }
-    size_t mark_bytes(bool whole, int p) const { size_t n = 0; for (int i = 0; i < LAYERS; i++) if (window(i)) n += size_t(KEPT) * row_bytes(false); else if (whole) n += size_t((p + 15) / 16 * 16) * row_bytes(tq); return n; }
+    size_t mark_bytes(bool whole, int p) const { size_t n = 0; for (int i = 0; i < LAYERS; i++) if (window(i)) n += size_t(KEPT) * row_bytes(i); else if (whole) n += size_t((p + 15) / 16 * 16) * row_bytes(i); return n; }
     void move(uint8_t* at, bool out, int p, bool whole) {
         auto copy = [&](void* g, size_t n) { if (out) q.memcpy(at, g, n); else q.memcpy(g, at, n); at += n; };
-        for (int i = 0; i < LAYERS; i++) { const auto& c = L[i].c; const size_t row = tq && !window(i) ? KV / 2 : KV; auto span = [&](int a, int n) { copy(c.k + size_t(a) * row, size_t(n) * row); copy(c.v + size_t(a) * row, size_t(n) * row); copy(c.ks + size_t(a) * muse::KVH, size_t(n) * muse::KVH * 2); copy(c.vs + size_t(a) * muse::KVH, size_t(n) * muse::KVH * 2); };
+        for (int i = 0; i < LAYERS; i++) { const auto& c = L[i].c; const size_t row = this->row(i); auto span = [&](int a, int n) { copy(c.k + size_t(a) * row, size_t(n) * row); copy(c.v + size_t(a) * row, size_t(n) * row); copy(c.ks + size_t(a) * muse::KVH, size_t(n) * muse::KVH * 2); copy(c.vs + size_t(a) * muse::KVH, size_t(n) * muse::KVH * 2); };
             if (window(i)) { const int a = (std::max(0, p - muse::SEEN) / 16 * 16) & (RING - 1), n = std::min<int>(KEPT, RING - a); span(a, n); if (n < KEPT) span(0, KEPT - n); } else if (whole && p) span(0, (p + 15) / 16 * 16); }
         q.wait_and_throw();
     }
@@ -199,7 +200,7 @@ public:
         auto k = std::make_unique<Mark>(); if (hn != sizeof(MarkTop)) throw std::runtime_error("a checkpoint of another version"); std::memcpy(static_cast<MarkTop*>(k.get()), h, hn); if (k->pos < 0 || k->pos >= ctx || k->last < 0 || k->last >= C::VOCAB || size != mark_bytes(k->whole, k->pos)) throw std::runtime_error("a damaged checkpoint"); k->data = std::make_unique_for_overwrite<uint8_t[]>(size); k->size = size; return k.release(); }
     void rewind(Mark& k) { if (!k.whole && k.pos > pos) throw std::logic_error("cannot go forward to a checkpoint"); q.wait_and_throw(); move(k.data.get(), false, k.pos, k.whole); pos = k.pos; last_next = k.last; proposed = 0; if (fl) fl->back(pos); }
     int session(const std::string& path, bool save) {
-        std::unique_ptr<FILE, int (*)(FILE*)> f(fopen(path.c_str(), save ? "wb" : "rb"), fclose); if (!f) throw std::runtime_error("cannot open " + path); char magic[32] = {}; snprintf(magic, sizeof magic, "%s %s", tq ? "B4AMUST" : "B4AMUS1", C::signature); uint64_t size = 0; auto need = [&](bool ok) { if (!ok) throw std::runtime_error(path + (save ? ": could not write" : ": not a session of this model, or damaged")); };
+        std::unique_ptr<FILE, int (*)(FILE*)> f(fopen(path.c_str(), save ? "wb" : "rb"), fclose); if (!f) throw std::runtime_error("cannot open " + path); char magic[32] = {}; snprintf(magic, sizeof magic, "%s %s", bits == 8 ? "B4AMUS1" : bits == 4 ? "B4AMUST" : bits == 3 ? "B4AMUS3" : "B4AMUS2", C::signature); uint64_t size = 0; auto need = [&](bool ok) { if (!ok) throw std::runtime_error(path + (save ? ": could not write" : ": not a session of this model, or damaged")); };
         if (save) { std::unique_ptr<Mark> k(mark(true)); size = k->size; need(fwrite(magic, 32, 1, f.get()) == 1 && fwrite(static_cast<MarkTop*>(k.get()), sizeof(MarkTop), 1, f.get()) == 1 && fwrite(&size, 8, 1, f.get()) == 1 && fwrite(k->data.get(), 1, size, f.get()) == size); }
         else { char m[32]; MarkTop h{}; need(fread(m, 32, 1, f.get()) == 1 && !std::memcmp(m, magic, 32) && fread(&h, sizeof h, 1, f.get()) == 1 && fread(&size, 8, 1, f.get()) == 1 && h.whole); std::unique_ptr<Mark> k(unpack(&h, sizeof h, size)); need(fread(k->data.get(), 1, size, f.get()) == size); rewind(*k); if (fl) fl->clear(pos); } return last_next;
     }
@@ -215,7 +216,7 @@ public:
     struct Status { int pos, ctx, resident, experts, experts_ram, lodging; double planned, runtime, dense, hot, free, uses = 0, uses_ram = 0, copied = 0; };
     Status status() { return {pos, ctx, ctx, 0, 0, 0, gib(vram.planned()), gib(runtime_bytes), gib(dense_bytes), 0, gib(free_vram(q))}; }
     std::string stats() {
-        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (all in VRAM, KV " << (tq ? "tq4" : "int8") << ") | VRAM " << gib(vram.planned()) << " GiB (runtime " << gib(runtime_bytes) << ", weights " << gib(dense_bytes) << "), free " << gib(free_vram(q)) << " GiB" << vram.moved() << spill.about() << " | recording " << record_s << " s";
+        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (all in VRAM, KV " << (bits == 8 ? "int8" : bits == 4 ? "tq4" : bits == 3 ? "tq3" : "tq2") << ") | VRAM " << gib(vram.planned()) << " GiB (runtime " << gib(runtime_bytes) << ", weights " << gib(dense_bytes) << "), free " << gib(free_vram(q)) << " GiB" << vram.moved() << spill.about() << " | recording " << record_s << " s";
         if (bulk_n) { s << " | " << bulk_n << " prompt tokens in batches of " << cap << " at " << double(bulk_n) / bulk_s << " tok/s"; for (auto& [k, t] : laps) s << "\n    " << k << ": " << t * 1e6 / double(bulk_n) << " us per token"; }
         int all = 0, good = 0; for (int i = 0; i < W; i++) all += rounds[i], good += i * rounds[i]; if (all) { s << " | " << all << " drafts, " << double(good) / all << " right on average (by number right:"; for (int i = 0; i < W; i++) s << " " << rounds[i]; s << "), guessing " << guess_all * 1000 / std::max(1, guessed) << " ms each | checked 0, 3, 7, 15 guesses: " << chosen[0] << " " << chosen[1] << " " << chosen[2] << " " << chosen[3]; }
         s << " | ms per pass of 1, 4, 8, 16:"; for (double c : cost) s << " " << c * 1000; if (prof) for (int T : {1, 4, 8, 16}) if (passes[T]) s << parts(T); return s.str();

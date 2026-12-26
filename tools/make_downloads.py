@@ -3,10 +3,13 @@ Usage: python tools/make_downloads.py        It asks Hugging Face for the lists 
 import json, pathlib, urllib.request
 
 # variable in local-paths.bat: repository, then the files it needs (the first is the one the variable names; "folder/": the variable names that folder), and what else belongs in there
+SPEECH = ("config.json", "model.safetensors", "vocab.json", "merges.txt", "tokenizer_config.json", "speech_tokenizer/config.json", "speech_tokenizer/model.safetensors")
 FILES = {
     "MUSE": ("Xylolabs/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf"),
     "MUSE_DFLASH": ("Xylolabs/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"),
     "MUSE_VISION": ("Xylolabs/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"),
+    "QWEN36_REAP50": ("anik-jha/Qwen3.6-35B-A3B-coding-reap50-GGUF", "qwen36-reap50-Q4_K_M-imat.gguf"),
+    "QWEN3_CODER_NEXT": ("mradermacher/Qwen3-Coder-Next-REAM-GGUF", "Qwen3-Coder-Next-REAM.Q4_K_S.gguf"),
     "QWEN36": ("mudler/Qwen3.6-35B-A3B-APEX-GGUF", "Qwen3.6-35B-A3B-APEX-I-Mini.gguf"),
     "QWEN36_VISION": ("mudler/Qwen3.6-35B-A3B-APEX-GGUF", "mmproj.gguf"),
     "QWEN36_MTP": ("MrFuzzihead/Qwen3.8-35B-A3B-Distill-APEX-GGUF", "MTP/mtp-Qwen3.8-35B-A3B-Distill-Q4_K_M.gguf"),
@@ -39,6 +42,7 @@ FILES = {
     "INKLING_TEMPLATE": ("strata-engine/Inkling-2-Mini-Strata", "chat_template.jinja"),
     "QWEN38_CODER": ("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF", "IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf", "IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00002-of-00002.gguf"),
     "QWEN38_FLASH": ("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", "IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf", "IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf"),
+    "DORY2": ("Xylolabs/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF", "NVIDIA-Nemotron-Labs-Dory2.0-4B-Q5_K_M.gguf"),
     "VIBETHINKER": ("mradermacher/VibeThinker-3B-i1-GGUF", "VibeThinker-3B.i1-Q5_K_M.gguf"),
     "OMNI": ("abliter8-ai/lfm3-2b-omni-abliter8-gguf", "LFM3-Omni-2B-Abliter8-Q6_K.gguf"),
     "OMNI_VISION": ("abliter8-ai/lfm3-2b-omni-abliter8-gguf", "mmproj-LFM3-Omni-2B-Abliter8-BF16.gguf"),
@@ -67,6 +71,9 @@ FILES = {
     "ACE_VAE": ("ACE-Music/Ace-Step1.5", "vae/"),
     "ACE_PLANNER": ("ACE-Music/Ace-Step1.5", "acestep-5Hz-lm-1.7B/"),
     "ACE_FULL": ("ACE-Music/acestep-v15-base", "/"),
+    "QWEN_TTS": ("Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "/", *SPEECH),
+    "QWEN_TTS_DESIGN": ("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "/", *SPEECH),
+    "QWEN_TTS_CLONE": ("Qwen/Qwen3-TTS-12Hz-1.7B-Base", "/", *SPEECH),
 }
 # Two models that share their n-gram table lie in one folder. All others get a folder with the name of their repository.
 TOGETHER = {"QWEN4": "Qwen4-35B-A3B", "QWEN4_COMPACT": "Qwen4-35B-A3B"}

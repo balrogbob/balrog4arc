@@ -132,6 +132,14 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       Its sound decoder has the Oobleck design by Stability AI, after autoencoder_oobleck.py in Hugging Face diffusers, Apache-2.0 (vae_oobleck.hpp).
       tests/ace_reference.py runs ACE-Step's own model code to compare results; that code is not part of this repository.
       License: LICENSE-ace-step.txt.
+  Qwen3-TTS, Apache-2.0 (code and models)    https://github.com/QwenLM/Qwen3-TTS
+      Copyright 2026 The Alibaba Qwen Team
+      The forward passes (host_tts.hpp, talker_tts.hpp, vae_qwen_tts.hpp), the form of the prompts and the rules for choosing codes (pipeline_tts.hpp) follow
+      modeling_qwen3_tts.py, modeling_qwen3_tts_tokenizer_v2.py and the package around them; the descriptions of the ready-made voices (serve/speech.py) follow its
+      model card, in our own words. Written anew.
+      The encoder for recordings is Kyutai's Mimi, as Hugging Face transformers describes it (modeling_mimi.py, Apache-2.0).
+      The network that tells voices apart is ECAPA-TDNN by Brecht Desplanques and others.
+      tests/tts_reference.py is our own and uses the Qwen3 and Mimi models in transformers to compare results.
   SeedVR2, Apache-2.0    https://github.com/ByteDance-Seed/SeedVR
       Copyright (c) 2025 Bytedance Ltd. and/or its affiliates; its VAE is partly Copyright (c) 2023 The HuggingFace Team, Apache-2.0.
       The forward pass, the windows and the positions (engine_seedvr.hpp, vae_seedvr.hpp, tests/seedvr_reference.py) follow its model code. The code is our own.
@@ -189,6 +197,13 @@ DATA
       Copyright (C) 2024-2025 Iwan Kawrakow. MIT (LICENSE-ik_llama.txt), https://github.com/ikawrakow/ik_llama.cpp
       The other formats there (Q4_0, Q8_0, Q4_K, Q5_K, Q6_K) are written for balrog4arc in the same manner.
 
+DORY 2.0
+
+  src/kernels_dory.hpp, src/engine_dory.hpp
+      What the model calculates (layers, loops, conditioning, the three updates of its gated delta nets) was read from the draft for llama.cpp by shan18,
+      src/models/dory2.cpp at commit c7a2009 (pull request 32766), and from ggml's gated delta net. The code was written anew for this engine.
+      Copyright (c) 2023-2026 The ggml authors. MIT (LICENSE-ggml.txt), https://github.com/ggml-org/llama.cpp
+
 BUILD AND RELEASES
 
   .github/install_oneapi.bat
@@ -204,6 +219,10 @@ BUILD AND RELEASES
 LOOKED AT, NOTHING USED YET
 
   Oceanus (llama.cpp fork)     https://github.com/RaymondHuang210129/llama.cpp-adaptive-kv-streaming
-                               KV cache streaming for full attention (license to be checked before any use)
+                               KV cache streaming for full attention (MIT). Its measurements led to src/cpu_attn.hpp,
+                               which works another way (the CPU attends to the rows in RAM); no code was taken
+  StrideKV                     https://github.com/iPPLab/StrideKV (Apache-2.0; arXiv 2612.35527)
+                               picks the cached rows to read only every few tokens and uses them again in between: the idea
+                               behind B4A_CPU_REUSE (src/cpu_attn.hpp, written anew); no code was taken
 
 Models keep their own licenses. No model weights are part of this repository.

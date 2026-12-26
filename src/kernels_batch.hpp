@@ -159,7 +159,7 @@ template <DFmt F, int K> void dense_batch(sycl::queue& q, const uint8_t* w, int 
 }
 
 // ---- Experts. A job is one expert and up to 128 of the (token, slot) pairs that chose it: entries first .. first + count - 1.
-// An entry is token * 8 + slot. Each expert has a multiple of 8 entries, the last one repeated as needed, so that groups of 8 are whole.
+// An entry is token * U + slot, U being the experts per token. Each expert has a multiple of 8 entries, the last one repeated as needed, so that groups of 8 are whole.
 // The experts' inputs and the values between the two kernels are kept in entry order.
 struct Job { const uint8_t* at; int first, count; };
 constexpr int kJob = 128;
@@ -172,9 +172,9 @@ B4A_ESIMD void store_rows(half* to, U8 at, es::simd<float, 64> acc) {
     es::scatter<uint32_t, 32, 4>(reinterpret_cast<uint32_t*>(to), at, es::simd<uint32_t, 32>(o.template bit_cast_view<uint32_t>()));
 }
 // Copies each entry's token from x to entry order.
-inline void collect(sycl::queue& q, const uint32_t* ent, int total, ActB x, ActB o) {
+template <int U> void collect(sycl::queue& q, const uint32_t* ent, int total, ActB x, ActB o) {  // U: experts per token
     q.parallel_for(sycl::range<1>(size_t(total / 8) * 4), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
-        const size_t g = id[0] >> 2; U8 tok = ld<8>(ent + g * 8) >> 3, from = (tok >> 3) * 16384 + (tok & 7) * 4, sc = (tok >> 3) * 4096 + (tok & 7) * 4;
+        const size_t g = id[0] >> 2; U8 tok = ld<8>(ent + g * 8) / uint32_t(U), from = (tok >> 3) * 16384 + (tok & 7) * 4, sc = (tok >> 3) * 4096 + (tok & 7) * 4;
         for (int p = int(id[0] & 3) * 16, c = 0; c < 16; p++, c++) { es::simd<uint32_t, 64> v; es::simd<float, 16> s;
 #pragma unroll
             for (int k = 0; k < 8; k++) v.template select<8, 1>(k * 8) = es::gather<uint32_t, 8>(reinterpret_cast<const uint32_t*>(x.q), U8(from + uint32_t(p * 256 + k * 32)));
@@ -205,12 +205,12 @@ inline void quant_batch(sycl::queue& q, const half* v, int a, int b, ActB o) {
     q.parallel_for(sycl::nd_range<1>(size_t(b - a) * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), sb = sg.get_group_linear_id(), e = a + int(it.get_group_linear_id()); const half* x = v + size_t(e) * 512 + sb * 32; store_block<512>(sg, ln, sb, float(x[ln]), float(x[16 + ln]), o.at(e, 512)); });
 }
-// Adds up each token's 8 experts.
-inline void sum_batch(sycl::queue& q, const half* v, int n, float* y) {
+// Adds up each token's U experts.
+template <int U> void sum_batch(sycl::queue& q, const half* v, int n, float* y) {
     q.parallel_for(sycl::nd_range<1>(size_t(n) * 256, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         auto sg = it.get_sub_group(); const size_t t = it.get_global_linear_id() >> 4; float a[8];
         _Pragma("unroll") for (int j = 0; j < 8; j++) a[j] = 0; const size_t tok = t / 16, at = t % 16 * 128;
-        _Pragma("unroll") for (int s = 0; s < 8; s++) { const auto x = blk<half, 8>(sg, v + (tok * 8 + s) * 2048 + at); _Pragma("unroll") for (int j = 0; j < 8; j++) a[j] += float(x[j]); }
+        _Pragma("unroll") for (int s = 0; s < U; s++) { const auto x = blk<half, 8>(sg, v + (tok * U + s) * 2048 + at); _Pragma("unroll") for (int j = 0; j < 8; j++) a[j] += float(x[j]); }
         sycl::vec<float, 8> o; _Pragma("unroll") for (int j = 0; j < 8; j++) o[j] = a[j]; sg.store<8>(sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(y + tok * 2048 + at), o); });
 }
 
@@ -239,10 +239,10 @@ template <int D, int KH, int VH> void gdn_conv_batch(sycl::queue& q, const float
 inline void gdn_rates(sycl::queue& q, float* alpha, float* beta, const float* dt, const float* a, int VH, int n) {
     q.parallel_for(sycl::range<1>(size_t(n) * VH), [=](sycl::id<1> id) { const size_t i = id[0], h = i % VH; alpha[i] = sycl::exp(sycl::log1p(sycl::exp(alpha[i] + dt[h])) * a[h]); beta[i] = sigmoid(beta[i]); });
 }
-template <int D, int KH, int VH> void gdn_state_batch(sycl::queue& q, const float* qkv, const float* decay, const float* rate, float* state, float* out, int n) {
+template <int D, int KH, int VH, bool BY_KEY = false> void gdn_state_batch(sycl::queue& q, const float* qkv, const float* decay, const float* rate, float* state, float* out, int n) {
     q.parallel_for(sycl::nd_range<1>(VH * D * 16, 256), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         auto sg = it.get_sub_group(); const int ln = sg.get_local_linear_id(), t = it.get_global_linear_id() >> 4, h = t / D, r = t % D; constexpr int V = 8, C = (2 * KH + VH) * D; float* row = state + size_t(t) * D; auto s = blk<float, V>(sg, row);
-        for (int i = 0; i < n; i++) { const float* x = qkv + size_t(i) * C; const auto k = blk<float, V>(sg, x + (KH + h % KH) * D), qq = blk<float, V>(sg, x + (h % KH) * D); const float f = decay[i * VH + h];
+        for (int i = 0; i < n; i++) { const float* x = qkv + size_t(i) * C; const auto k = blk<float, V>(sg, x + (KH + key_head<KH, VH, BY_KEY>(h)) * D), qq = blk<float, V>(sg, x + key_head<KH, VH, BY_KEY>(h) * D); const float f = decay[i * VH + h];
             float sk = 0; _Pragma("unroll") for (int j = 0; j < V; j++) { s[j] *= f; sk = sycl::mad(s[j], k[j], sk); } const float d = (x[(2 * KH + h) * D + r] - sum_sg(sg, sk)) * rate[i * VH + h];
             float o = 0; _Pragma("unroll") for (int j = 0; j < V; j++) { s[j] = sycl::mad(k[j], d, s[j]); o = sycl::mad(s[j], qq[j], o); } o = sum_sg(sg, o); if (ln == 0) out[size_t(i) * VH * D + t] = o; }
         sg.store<V>(sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(row), s);

@@ -6,8 +6,8 @@ const Sounds = (() => {
   const choices = (id, rows, none) => { const old = at(id).value; at(id).replaceChildren(...(none ? [pick("", none)] : []), ...rows.map(([v, t]) => pick(v, t))); at(id).value = old; if (at(id).selectedIndex < 0) at(id).selectedIndex = 0; };
   const say = (id, text) => { at(id).textContent = text; at(id).hidden = !text; };
   function kind() {
-    const both = can.music && can.voice; at("a-kinds").hidden = !both; const voice = both ? at("a-voice").checked : !can.music;
-    at("m-form").hidden = voice; at("t-form").hidden = !voice;
+    const both = can.music && (can.voice || can.speech); at("a-kinds").hidden = !both; const voice = both ? at("a-voice").checked : !can.music, own = voice && !!can.speech;
+    at("m-form").hidden = voice; at("t-form").hidden = !voice || own; at("s-form").hidden = at("s-made").hidden = !own; at("a-made").hidden = own;
   }
   function notes() {
     const plan = at("m-plan").checked; at("m-lyrics-box").hidden = at("m-quiet").checked; at("m-enhance").disabled = !plan;
@@ -23,14 +23,14 @@ const Sounds = (() => {
       at("m-quality-box").hidden = !both(); at("m-quality").value = store.get("song-quality", "fast");
     }
     if (can.voice) choices("t-voice", can.voice.voices.map(v => [v, v[0].toUpperCase() + v.slice(1)]));
-    kind(); notes();
+    if (store.get("audio-kind", "music") === "voice") at("a-voice").checked = true; Speech.show(can.speech); kind(); notes();
   }
   const time = s => Math.floor(s / 60) + ":" + String(Math.round(s % 60)).padStart(2, "0");
   // A card with a player. s: { src, name, kind: "wav" or "mp3", title, facts, text }
   function player(s) {
     const box = el("article", "track"), play = el("audio"), row = el("div", "row"), save = el("a", "btn small", "Download " + s.kind.toUpperCase()); play.controls = true; play.src = s.src; play.preload = "metadata"; play.setAttribute("aria-label", s.title);
     save.href = s.src; save.download = s.name + "." + s.kind; row.append(save); box.append(el("p", "track-name", s.title), play, el("p", "muted small", s.facts), row);
-    if (s.text) { const d = el("details"); d.append(el("summary", "small", "Description and lyrics"), el("pre", "", s.text)); box.append(d); }
+    if (s.text) { const d = el("details"); d.append(el("summary", "small", s.what || "Description and lyrics"), el("pre", "", s.text)); box.append(d); }
     return { box, play, row };
   }
   // The same on the Audio tab. s: also { blob, more: [buttons], other(format): the same in another format }
@@ -86,7 +86,7 @@ const Sounds = (() => {
     try { card({ blob: await (await ask("wav")).blob(), name: "speech", title: text.length > 200 ? text.slice(0, 200) + "…" : text, facts: at("t-voice").selectedOptions[0].textContent + " voice", more: [], text: "" }); } catch (x) { say("t-error", failed(x)); }
     at("t-go").disabled = false; at("t-note").textContent = "";
   };
-  for (const id of ["a-music", "a-voice"]) at(id).onchange = kind;
+  for (const id of ["a-music", "a-voice"]) at(id).onchange = () => { store.set("audio-kind", at("a-voice").checked ? "voice" : "music"); kind(); };
   at("m-quality").onchange = () => store.set("song-quality", at("m-quality").value);
   at("m-quiet").onchange = notes; at("m-plan").onchange = () => { store.set("plan-songs", at("m-plan").checked); notes(); };
 
@@ -138,16 +138,17 @@ You cannot hear the result. The user sees it with a player right away, with the 
     } finally { clearInterval(timer); }
   }
   async function sing(c, m, k, stop) {
-    const a = k.args || {}, redraw = () => { if (c === chat) fill(m, true); }, end = (state, text, song) => { delete k.note; k.state = state; k.output = text; c.msgs.push({ role: "tool", id: k.id, content: text, ...(song ? { song } : {}) }); if (c === chat) fill(m); if (chats.includes(c)) save(); };
-    const title = String(a.title || "Song").trim().slice(0, 120), prompt = String(a.description || "").trim();
-    if (!prompt) return end("failed", "Error: the description is missing. Describe the music.");
-    if (c.msgs.slice(c.msgs.findLastIndex(x => x.role === "user") + 1).filter(x => x.song).length >= 20) return end("failed", "Error: 20 songs were made for this message already, the most possible. Stop now and ask the user how to go on: with their next message you can make more.");
+    const speech = k.name === "speak", a = k.args || {}, redraw = () => { if (c === chat) fill(m, true); }, end = (state, text, song) => { delete k.note; k.state = state; k.output = text; c.msgs.push({ role: "tool", id: k.id, content: text, ...(song ? { song } : {}) }); if (c === chat) fill(m); if (chats.includes(c)) save(); };
+    const title = String(a.title || (speech ? "Speech" : "Song")).trim().slice(0, 120), prompt = String((speech ? a.text : a.description) || "").trim();
+    if (!prompt) return end("failed", speech ? "Error: the text is missing." : "Error: the description is missing. Describe the music.");
+    if (c.msgs.slice(c.msgs.findLastIndex(x => x.role === "user") + 1).filter(x => x.song).length >= 20) return end("failed", "Error: 20 songs or speeches were made for this message already, the most possible. Stop now and ask the user how to go on: with their next message you can make more.");
     try {
-      can = await api("/api/audio"); if (!can.music) throw new Error("The music model is not available.");
+      can = await api("/api/audio"); if (speech) { const r = await Speech.produce(a, title, Math.max(0, ...songs(c).map(s => s.n)) + 1, text => { k.note = text; redraw(); }, stop.signal); k.song = r.song; return end("done", Speech.told(r), r.song.id); }
+      if (!can.music) throw new Error("The music model is not available.");
       const quality = String(a.quality || "").trim().toLowerCase(); if (both() && !can.music.qualities.includes(quality)) return end("failed", "Error: no song was made yet. Ask the user first whether they want fast mode or full quality, which sounds better but takes longer. Then call this again with their answer as quality.");
       const { v, song } = await produce(a, title, Math.max(0, ...songs(c).map(s => s.n)) + 1, text => { k.note = text; redraw(); }, stop.signal); k.song = song;
       end("done", `Song ${song.n}, "${title}", is ready: ${[time(v.duration), v.bpm && v.bpm + " bpm", v.key, "seed " + v.seed].filter(Boolean).join(", ")}. The user sees it with a player.`, song.id);
-    } catch (e) { if (e.name === "AbortError") throw e; end("failed", "Error: no song was made. " + failed(e)); }
+    } catch (e) { if (e.name === "AbortError") throw e; end("failed", `Error: no ${speech ? "speech" : "song"} was made. ` + failed(e)); }
     finally { delete k.note; }
   }
   // "Regenerate" makes the song again from the model's own words with another seed. The new take stands first and is what "song 3" now means, for saving, too; earlier ones stay below until they are removed.
@@ -155,8 +156,8 @@ You cannot hear the result. The user sees it with a player right away, with the 
   async function again(c, m, k, say) {
     if (redo.has(k)) return redo.get(k).abort(); const stop = new AbortController(); redo.set(k, stop); say("");
     try {
-      can = await api("/api/audio"); if (!can.music) throw new Error("The music model is not available.");
-      const { song } = await produce(k.args || {}, k.song.title, k.song.n, text => say(text), stop.signal, true); if (!chats.includes(c)) return;
+      can = await api("/api/audio"); const speech = k.name === "speak"; if (!speech && !can.music) throw new Error("The music model is not available.");
+      const { song } = await (speech ? Speech.produce : produce)(k.args || {}, k.song.title, k.song.n, text => say(text), stop.signal, true); if (!chats.includes(c)) return;
       const t = m.calls.find(x => x.id === k.id), old = t.song; t.takes = [old, ...(t.takes || [])]; t.song = song; const r = c.msgs.find(x => x.role === "tool" && x.id === k.id); if (r) r.song = song.id; save(); redo.delete(k); if (c === chat) fill(m);
     } catch (e) { redo.delete(k); say(null, failed(e)); }
   }
@@ -165,10 +166,10 @@ You cannot hear the result. The user sees it with a player right away, with the 
       const had = players.get(k); if (had?.id === s.id && had.takes === (k.takes || []).length) return had.box; const box = el("div", "sung"), c = chat; players.set(k, { box, id: s.id, takes: (k.takes || []).length });  // made once, so that redrawing the message does not start it over
       const all = [s, ...(k.takes || [])], put = (s, i) => Art.get(s.id).then(v => {
         const name = s.title.replace(/[^\p{L}\p{N} _-]+/gu, "").trim() || "song", title = all.length > 1 ? `${s.title} (take ${all.length - i})` : s.title;
-        if (!v) return el("p", "muted small", `(The song “${title}” is no longer in this browser.)`); const p = player({ ...s, title, src: v.src, name: all.length > 1 ? `${name} take ${all.length - i}` : name });
+        if (!v) return el("p", "muted small", `(The song “${title}” is no longer in this browser.)`); const p = player({ ...s, what: s.made ? "Text" : "", title, src: v.src, name: all.length > 1 ? `${name} take ${all.length - i}` : name });
         if (!i) {
-          const b = el("button", "btn small", "Regenerate"), n = el("span", "muted small"), bad = el("p", "error-text"); b.type = "button"; b.title = "Makes it again from the same description and lyrics, with another seed"; n.setAttribute("role", "status"); bad.setAttribute("role", "alert"); bad.hidden = true;
-          b.onclick = () => again(c, m, k, (text, error) => { b.textContent = text === null ? "Regenerate" : "Stop"; n.textContent = text ? text[0].toUpperCase() + text.slice(1) : ""; bad.hidden = !error; bad.textContent = error || ""; }); p.row.append(b, n); p.box.append(bad);
+          const b = el("button", "btn small", "Regenerate"), n = el("span", "muted small"), bad = el("p", "error-text"); b.type = "button"; b.title = "Makes it again from the same words, with another seed"; n.setAttribute("role", "status"); bad.setAttribute("role", "alert"); bad.hidden = true;
+          b.onclick = () => again(c, m, k, (text, error) => { b.textContent = text === null ? "Regenerate" : "Stop"; n.textContent = text ? text[0].toUpperCase() + text.slice(1) : ""; bad.hidden = !error; bad.textContent = error || ""; }); p.row.append(b, n); if (s.made && !["clone", "saved"].includes(s.voice) && Speech.mayKeep()) p.row.append(Speech.keeper(s.made)); p.box.append(bad);
         }
         if (all.length > 1) { const b = el("button", "btn small", "Remove"); b.type = "button"; b.setAttribute("aria-label", "Remove " + title); b.onclick = () => { if (redo.has(k)) return; p.play.pause(); const left = all.filter(x => x !== s); k.song = left[0]; if (left.length > 1) k.takes = left.slice(1); else delete k.takes; const r = c.msgs.find(x => x.role === "tool" && x.id === k.id); if (r) r.song = k.song.id; save(); if (c === chat) fill(m); }; p.row.append(b); }
         return p.box;
@@ -176,7 +177,7 @@ You cannot hear the result. The user sees it with a player right away, with the 
       Promise.all(all.map(put)).then(v => box.replaceChildren(...v)); return box;
     }
     const box = el("div", "tool"), d = el("details"); d.open = !!k.open; d.ontoggle = () => { if (d.isConnected) k.open = d.open; };
-    d.append(el("summary", "", k.state === "failed" ? "No song was made" : "Making a song" + (k.note ? ": " + k.note : "…")), el("pre", "", [a.title, a.description, a.lyrics].filter(Boolean).join("\n\n"))); if (k.output !== undefined) d.append(el("pre", "", k.output)); box.append(d); return box;
+    d.append(el("summary", "", k.state === "failed" ? (k.name === "speak" ? "Nothing was spoken" : "No song was made") : (k.name === "speak" ? "Speaking" : "Making a song") + (k.note ? ": " + k.note : "…")), el("pre", "", [a.title, a.voice_description || a.description, a.lyrics || a.text].filter(Boolean).join("\n\n"))); if (k.output !== undefined) d.append(el("pre", "", k.output)); box.append(d); return box;
   }
-  return { show, tool, sing, songBox };
+  return { show, tool, sing, songBox, player, file, formats: () => can?.formats || ["wav"] };
 })();

@@ -1,0 +1,49 @@
+NVIDIA Nemotron-Labs-Dory2.0-4B (Q5_K_M, 3.03 GB) on the Iris Xe of an i7-12700H, 2026-12-26. CPU power cap 50 W, 64 GB DDR4.
+The model runs its middle layers 1 to 4 times for each token (--loop-passes, 2 is the usual count).
+
+Agreement with a calculation of the same weights in 32-bit floats (torch, CPU), on 172 tokens of prose and code. Score: mean log probability of the text.
+| Loops | Reference | Here | Same top token | Mean difference per token |
+|---|---|---|---|---|
+| 1 | -1.5642 | -1.5649 | 170 of 171 | 0.01-0.02 |
+| 2 | -1.5487 | -1.5444 | 170 of 171 | 0.01-0.02 |
+| 4 | -1.5384 | -1.5325 | 171 of 171 | 0.01-0.02 |
+One token at a time, in passes of guesses and in batches: the same within that. Largest single difference 0.19.
+Taking back wrong guesses (src/test_hint.cpp, 2 loops): KL 0.000000 against one token at a time, 35 of 35 top tokens, 0 of 34 drafted tokens differ.
+Tokenizer: 53,149 tokens of mixed text, code and languages, the same as the reference in Python.
+
+Speed, engine clock, short context:
+| Loops | One token | 8 tokens (guesses) | 512 tokens (reading) |
+|---|---|---|---|
+| 2 | 127 ms (7.9 tok/s) | 137 ms | 2.6 s (194 tok/s) |
+| 4 | 197 ms (5.1 tok/s) | 209 ms | 4.2 s (123 tok/s) |
+Loading: 6-7 s from the file cache. The first use is slower, while the driver compiles the kernels.
+System RAM with 65,536 tokens of context: 4.5 GiB at 2 loops, 5.4 GiB at 4.
+
+Long text: 17,914 tokens of text with 20 hidden numbers, context 65,536, int8 cache, thinking off, greedy.
+| Loops | Reading | Numbers found | Code after it | Prose after it |
+|---|---|---|---|---|
+| 2 | 143 tok/s | 20 of 20 | 7.4 tok/s | 7.0 tok/s |
+| 4 | 90 tok/s | 20 of 20 | 4.8 tok/s | 4.5 tok/s |
+Another program was at work on the A770M during these runs, so the speeds may be a little low.
+
+Going on with another number of loops, without reading the text again. Each loop takes over the memory of the loop that was as far along.
+Score of 120 tokens after 1,100 tokens of code (mean negative log likelihood, lower is better), and KL against reading the text with the same count:
+| Text read with | Runs 1 loop | Runs 2 loops | Runs 4 loops |
+|---|---|---|---|
+| 1 | 2.423 | 2.280 (KL 0.048) | 2.226 (KL 0.080) |
+| 2 | 2.283 (KL 0.076) | 2.205 | 2.159 (KL 0.032) |
+| 4 | 2.266 (KL 0.109) | 2.220 (KL 0.056) | 2.146 |
+Long text of 17,914 tokens read at 2 loops, then changed to 4: 20 of 20 hidden numbers found, all 17,915 tokens from memory. The change took 13 s, with saving 0.5 GB.
+Text of 10,984 tokens read at 4 loops, then changed to 2: 20 of 20, all from memory.
+
+More loops in the middle of a reply (a reply made to repeat one sentence, with the limit set to 60 tokens of repeats instead of 500):
+raised from 2 to 3 and to 4, about 6 s of loading each time. The repetition went on at 3 and at 4 loops, as the prompt itself had begun it; then the guard closed the thinking
+and the answer was right. Back to 2 loops after the finished answer; still 3 after a reply that the token limit had cut, and back to 2 after the next finished one.
+
+Planning test (serve/test_planning.py, one seed, 2 loops, thinking on, at most 8,000 tokens a reply), run without interruption:
+| Task | Tokens | Time | Tool calls | End |
+|---|---|---|---|---|
+| 1 | 8,000 | 969 s | 0 | the limit, still thinking |
+| 2 | 6,234 | 757 s | 0 | finished |
+| 3 | 8,000 | 852 s | 0 | the limit, still thinking |
+No reply went in circles, but none called a tool either: this model is not one for long agent work on its own.

@@ -1,0 +1,29 @@
+Qwen3.6-35B-A3B coding REAP50 (half of the experts pruned, 128 of 256 per layer, Q4_K_M) on an Arc A770M 16 GB, 50 W CPU limit, 2026-12-26
+Compared with the whole Qwen3.6-35B-A3B (APEX-I-Mini, a smaller format), of which 6 to 13 % of the experts did not fit on the card.
+The drafter is the MTP layer of Qwen3.6, with all of its 256 experts.
+
+All experts fit on the card, with 262,144 tokens of context too: 12.87 GiB with an int8 cache, 12.79 GiB with tq4 (12.89 GiB with the image encoder).
+
+Writing 400 tokens, greedy, 131,072 tokens of context, int8    code           prose
+  no drafts                                                     87.3 tok/s     87.1 tok/s
+  1 draft                                                       114.4          109.3
+  2 drafts                                                      121.0          111.6
+  3 drafts                                                      119.1          101.7
+The text was the same with and without drafts.
+
+Reading 124,890 tokens (tq4, 262,144 of context, 2 drafts): 609 tok/s. 20 of 20 hidden numbers found; after them code 66.5 tok/s, prose 48.6 tok/s.
+
+Perplexity (lower is better), and how often the likeliest token was right    REAP50              whole Qwen3.6
+  our own code                                                               3.60   70.1 %       3.66   69.6 %
+  our documentation                                                          8.38   55.8 %       8.43   55.1 %
+  general knowledge                                                          16.8   41.1 %       2.96   69.7 %
+  other languages                                                            69.1   25.5 %       2.76   73.6 %
+Quiz                                                                         REAP50              whole Qwen3.6
+  facts                                                                      7 of 30             30 of 30
+  sums                                                                       30 of 30            29 of 30
+  small programs that were run                                               12 of 12            12 of 12
+
+Planning test (serve/test_planning.py, 2 seeds): 14 replies, 33,899 tokens, 17 tool calls; none went in circles, 2 reached the limit of 8,000 tokens while thinking.
+
+So: as good as the whole model at code and sums, faster, and with twice the context on the card. It has lost most of what it knew about the world and
+of languages other than English: use the whole Qwen3.6 for anything but programming.

@@ -60,7 +60,7 @@ In `src/balrog.cpp` (around lines 96 to 100), the host:
 
 ### Modules for the graphics unit inside the processor
 
-A `jit.txt` in the module's folder (`make_module.py` writes it for the Qwen2 architecture) makes `build_module.bat` leave the kernels to the graphics driver, which compiles them at the first start. Such a module uses `src/engine_xe.hpp` and runs on a GPU without XMX. The register check is skipped, because there is no finished kernel to look at.
+A `jit.txt` in the module's folder (`make_module.py` writes it for the Qwen2, LFM3 and Dory2 architectures) makes `build_module.bat` leave the kernels to the graphics driver, which compiles them at the first start. Such a module uses `src/engine_xe.hpp`, or `src/engine_dory.hpp` for Dory2.0, and runs on a GPU without XMX. The register check is skipped, because there is no finished kernel to look at.
 
 ### Vision encoders
 
@@ -82,7 +82,7 @@ Do not `import` `make_module.py` from another script. The file calls `main()` at
 
 Look at these keys first:
 
-- `general.architecture`. This picks the path in `make_module.py`: `qwen35`, `qwen35moe`, `qwen4exp` or `inkling2_loop`.
+- `general.architecture`. This picks the path in `make_module.py`: `qwen35`, `qwen35moe`, `qwen3next`, `qwen4exp` or `inkling2_loop`.
 - `<arch>.block_count` and `<arch>.nextn_predict_layers`. The second one counts MTP layers at the end of the model.
 - `<arch>.expert_count`, `<arch>.expert_used_count`, `<arch>.expert_feed_forward_length`. These are present for MoE models.
 - `<arch>.embedding_length`, `<arch>.feed_forward_length`, `<arch>.attention.head_count`, `<arch>.attention.head_count_kv`, `<arch>.attention.key_length`, `<arch>.rope.dimension_count`, `<arch>.rope.freq_base`, `<arch>.attention.layer_norm_rms_epsilon`.
@@ -100,6 +100,7 @@ Then list the tensors and their type numbers. The type table is `FMT` in `make_m
 | `qwen35` with `prism.hadamard.version` = 1 | `ternary()` | `engine.hpp` (dense, ternary) | Bonsai ternary files. Width 5120, FF 17408. |
 | `qwen35` | `mixed()` | `engine.hpp` (dense) | Dense models in any mix of formats. An MTP layer in the file is not used. |
 | `qwen35moe` | the MoE branch in `main()` | `engine.hpp` (MoE) | Qwen3.6 and the Qwen3.8 MoE files. Experts are 2048 by 512. |
+| `qwen3next` | the same | the same | Qwen3-Coder-Next. As `qwen35moe`, but the recurrent layers' beta and alpha are one matrix, `ssm_ba.weight` (for each key head two rows of beta, then two of alpha), which the loader splits, and their value heads are in the original order: `HEADS_BY_KEY` in the config says so. |
 | `qwen4exp` | `qwen4()` | `engine.hpp` with `HYPER` on | Qwen4, and Pack-of-Pups. Adds the n-gram table fields. Give the ordinary Qwen4 file as a third argument when its MTP layer should draft for a file that has none. |
 | `qwen4_moe_text` (a .strata file) | `compact()` | `engine.hpp` with `HYPER` and `COMPACT` on | Qwen4 as made by Strata. The third argument is required: a GGUF of the ordinary Qwen4, for the settings the pack does not name and for its MTP layer. |
 | `inkling2_loop` | `inkling()` | `engine_inkling.hpp` | Inkling 2 only. The script checks exact sizes. |
@@ -349,6 +350,20 @@ Do not use `es::reduce` with `std::bit_or` on `uint32` values. In this code it g
 ### 4.8 `OUT` is a Windows macro
 
 `windows.h` defines `OUT` as a macro. `src/gguf.hpp` includes that header on Windows. Do not name a variable, parameter or field `OUT`. Use another name, such as `out`.
+
+### 4.8a A flag in host memory can arrive before the data copied ahead of it
+
+The card copies results to pinned RAM, then a flag, all in order. The CPU sees the flag and reads the results: in up to 290 of 1,600 cases they were still the old ones. The text then differed from run to run, and a model that finds 20 of 20 hidden codes found one.
+
+Either wait for the submission's event (`run_far()` in `engine.hpp`), or fill the whole buffer with a value that the card never writes and wait until none is left (`Arrivals` in `cpu_experts.hpp`, for where launching with events is too slow). Do not add a flag.
+
+### 4.8b Queries lie in another order for every cache format but int8
+
+`store_query()` puts them in the order of the bit planes; `query_at(i)` says where value `i` is. Code that reads queries itself, as the CPU's attention does, has to undo that. A test that makes up its own queries does not notice.
+
+### 4.8c Not every model uses 8 experts per token
+
+Qwen3.6 uses 8, Qwen3-Coder-Next 10. The kernels for K-quant experts take the number as a template argument (`U`, from `EXPERTS_USED`); those for IQ experts are written for 8, and a module with another number does not compile. With the wrong number each token silently lost two of its experts, and the text still read well. So compare a new model with an exact reference on ordinary text, at least 192 tokens: the KL divergence was 0.28 with the fault and 0.012 without.
 
 ### 4.9 Windows moves big allocations to system RAM without an error
 

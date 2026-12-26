@@ -38,6 +38,14 @@ template <int R = 8> inline float store_tq4(const sycl::sub_group& sg, const flo
     const int ln = sg.get_local_linear_id(), sh = (ln & 3) * 8 + (ln >> 2) * 2; uint32_t id[R]; const float q = tq_codes<4, R>(sg, v, id); uint32_t* w = reinterpret_cast<uint32_t*>(to);
     _Pragma("unroll") for (int j = 0; j < R; j++) { const uint32_t lo = sum_sg(sg, (id[j] & 3) << sh), hi = sum_sg(sg, (id[j] >> 2) << sh); const int at = j / 8 * 16 + j % 8; if (ln == 0) { w[at * step] = lo; w[(at + 8) * step] = hi; } } return q;
 }
+// The same for 4, 3 or 2 bits: 4 * BITS words. 3 bits: the third bits of two times 16 values share a word; 2 bits: only the first 8 words.
+template <int BITS> inline float store_tq(const sycl::sub_group& sg, const float* v, int8_t* to, int step = 1) {
+    if constexpr (BITS == 4) return store_tq4(sg, v, to, step);
+    else { const int ln = sg.get_local_linear_id(), sh = (ln & 3) * 8 + (ln >> 2) * 2; uint32_t id[8]; const float q = tq_codes<BITS, 8>(sg, v, id); uint32_t* w = reinterpret_cast<uint32_t*>(to);
+        _Pragma("unroll") for (int j = 0; j < 8; j++) { const uint32_t lo = sum_sg(sg, (id[j] & 3) << sh); if (ln == 0) w[j * step] = lo; }
+        if constexpr (BITS == 3) _Pragma("unroll") for (int j = 0; j < 4; j++) { const uint32_t hi = sum_sg(sg, (id[2 * j] >> 2) << ln | (id[2 * j + 1] >> 2) << (16 + ln)); if (ln == 0) w[(8 + j) * step] = hi; }
+        return q; }
+}
 // R rows of 128 values as signed bytes, in plain order. raw: their 16 words each.
 template <int R> B4A_ESIMD es::simd<uint32_t, 32 * R> open_tq4(es::simd<uint32_t, 16 * R> raw) {
     es::simd<uint32_t, 8 * R> lo, hi; es::simd<uint32_t, 32 * R> o;

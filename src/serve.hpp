@@ -36,7 +36,7 @@ struct ServeOptions { const B4aSoundModule* sounds = nullptr; int draft = 1, bat
 class Server {
     struct Picture { std::string key; int w = 0, h = 0; std::vector<uint8_t> rgb; /* or, with h = 0, the w samples of a recording */ };
     static constexpr int LONGEST = 16000 * 320;  // samples in one recording
-    struct Job { std::vector<Picture> pictures; std::string kind; long long id = 0; int max = 0, top_k = 20; double temp = 0, top_p = 1, min_p = 0, presence = 0, frequency = 0; unsigned long long seed = 0; bool cold = false; std::string text; };
+    struct Job { std::vector<Picture> pictures; std::string kind; long long id = 0; int max = 0, top_k = 20; double temp = 0, top_p = 1, min_p = 0, presence = 0, frequency = 0; unsigned long long seed = 0; bool cold = false, raise = false; /* raise: hand a reply that goes in circles back, to go on with more loops */ std::string text; };
     // B4A_DRAFTS names a file with a number of drafts, read before every step: for comparing them without loading the model each time.
     int drafts() const { static const char* path = std::getenv("B4A_DRAFTS"); int n = o.draft; if (path) if (FILE* f = std::fopen(path, "r")) { if (std::fscanf(f, "%d", &n) != 1) n = o.draft; std::fclose(f); } return n; }
     // Guesses from the conversation's own text (echo.hpp). B4A_ECHO=0 turns them off; the name of a file with 0 or 1 in it: read before every request, for comparing.
@@ -66,7 +66,7 @@ class Server {
             std::vector<std::string> w; for (size_t i = 0; i < s.size();) { size_t k = std::min(s.find(' ', i), s.size()); if (k > i) w.push_back(s.substr(i, k - i)); i = k + 1; } if (w.empty()) continue;
             if (w[0] == "quit") break; if (w[0] == "stop" && w.size() == 2) { stopped = std::atoll(w[1].c_str()); continue; } if (w[0] == "pace" && w.size() == 2) { pause_ms = std::clamp(std::atoi(w[1].c_str()), 0, 5000); continue; }
             Job j; j.kind = w[0]; size_t bytes = 0;
-            if (w[0] == "gen" && w.size() == 13) { j.id = std::atoll(w[1].c_str()); j.max = std::atoi(w[2].c_str()); j.temp = std::atof(w[3].c_str()); j.top_k = std::atoi(w[4].c_str()); j.top_p = std::atof(w[5].c_str()); j.min_p = std::atof(w[6].c_str()); j.presence = std::atof(w[7].c_str()); j.frequency = std::atof(w[8].c_str()); j.seed = std::strtoull(w[9].c_str(), nullptr, 10); j.cold = w[10] == "1"; bytes = std::strtoull(w[11].c_str(), nullptr, 10); j.pictures.resize(std::min(256ull, std::strtoull(w[12].c_str(), nullptr, 10))); }
+            if (w[0] == "gen" && w.size() == 14) { j.id = std::atoll(w[1].c_str()); j.max = std::atoi(w[2].c_str()); j.temp = std::atof(w[3].c_str()); j.top_k = std::atoi(w[4].c_str()); j.top_p = std::atof(w[5].c_str()); j.min_p = std::atof(w[6].c_str()); j.presence = std::atof(w[7].c_str()); j.frequency = std::atof(w[8].c_str()); j.seed = std::strtoull(w[9].c_str(), nullptr, 10); j.cold = w[10] == "1"; bytes = std::strtoull(w[11].c_str(), nullptr, 10); j.pictures.resize(std::min(256ull, std::strtoull(w[12].c_str(), nullptr, 10))); j.raise = w[13] == "1"; }
             else if (w[0] == "speak" && w.size() == 6) { j.id = std::atoll(w[1].c_str()); j.max = std::atoi(w[2].c_str()); j.temp = std::atof(w[3].c_str()); j.seed = std::strtoull(w[4].c_str(), nullptr, 10); bytes = std::strtoull(w[5].c_str(), nullptr, 10); }
             else if (w[0] == "tok" && w.size() == 3) { j.id = std::atoll(w[1].c_str()); bytes = std::strtoull(w[2].c_str(), nullptr, 10); } else { fprintf(stderr, "bad command\n"); break; }
             j.text.resize(bytes); if (bytes && fread(j.text.data(), 1, bytes, stdin) != bytes) break;
@@ -141,7 +141,8 @@ class Server {
     // Writes the conversations in RAM and the one in the context to files. Called when the engine is about to close.
     void keep_all() {
         if (!files.on()) return; const double t0 = now();
-        if (int(have.size()) >= Keeper::LEAST) { const uint64_t need = M->bytes(e); MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (GlobalMemoryStatusEx(&ms) && std::min(ms.ullAvailPhys, ms.ullAvailPageFile) > need + (4ull << 30)) if (std::shared_ptr<B4aMark> m(M->mark(e, 1, err, sizeof err), [f = M->unmark](B4aMark* k) { if (k) f(k); }); m) parked.push_back({have, marks, m, need}); else fprintf(stderr, "could not copy the last conversation from the GPU: %s\n", err), copied = false; }
+        if (int(have.size()) >= Keeper::LEAST) { const uint64_t need = M->bytes(e); MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (GlobalMemoryStatusEx(&ms) && std::min(ms.ullAvailPhys, ms.ullAvailPageFile) > need + (4ull << 30)) if (std::shared_ptr<B4aMark> m(M->mark(e, 1, err, sizeof err), [f = M->unmark](B4aMark* k) { if (k) f(k); }); m) parked.push_back({have, marks, m, need}); else fprintf(stderr, "could not copy the last conversation from the GPU: %s\n", err), copied = false;
+            else fprintf(stderr, "the last conversation is not saved: a copy needs %.1f GiB, and %.1f GiB of memory is free, of which 4 stay free\n", need / 1073741824.0, std::min(ms.ullAvailPhys, ms.ullAvailPageFile) / 1073741824.0); }
         // Each with its first checkpoint and its last three. The newest conversations that fit together are written, newest last.
         struct Out { const Parked* p; std::vector<int> at; std::vector<Keeper::Blob> b; }; std::vector<Out> all; uint64_t sum = 0;
         for (size_t i = parked.size(); i--;) {
@@ -223,6 +224,7 @@ class Server {
         const double t2 = now(); double t3 = t2; int made = 0; const char* why = "cancel"; Sampler s(j); std::vector<float> own; long long rounds = 0, right = 0; int next = t[P - 1]; const bool greedy = s.greedy(); bool go = !stop;
         const int hints = echoes() ? std::min(hint_module(e, nullptr, 0), 15) : 0; if (hints > 0) { const int pays = hint_module(e, nullptr, -1); echo.bar = pays > 0 ? pays / 100.0 : 1.6; echo.begin(hints, std::min(drafts(), 15)); }
         // A reply that goes in circles is stopped. If that happens while the model thinks, its thinking is closed first, once, so that it can still answer.
+        static const int raise_after = [] { const char* s = std::getenv("B4A_RAISE_AFTER"); return s ? std::clamp(std::atoi(s), 50, int(Circles::THINKING)) : int(Circles::RAISE); }();
         Circles turns; int open = -1, close = -1, closed = 0; bool thinking = false; for (auto& [a, b] : {std::pair{"<think>", "</think>"}, {"<think:opensource>", "</think:opensource>"}, {"[THINK]", "[/THINK]"}}) if (open < 0 || close < 0) { open = tok.find(a); close = tok.find(b); }
         const int eom = tok.find("<|eom|>"), says = eom < 0 ? -1 : tok.find("<|message|>"); int before = t[P - 1];  // Muse-Glimmer: a message to itself is thinking
         if (open >= 0 && close >= 0) for (int i = P; i-- > 0;) if (t[i] == open || t[i] == close) { thinking = t[i] == open; break; }
@@ -238,6 +240,7 @@ class Server {
             for (int i = 0; i < n && go; i++) { if (tok.is_end(got[i])) { why = "stop"; go = false; break; } out += tok.decode_marked(got[i]); sent++; if (++made >= j.max) { why = "length"; go = false; } }
             if (sent) say("{\"ev\":\"text\",\"id\":%lld,\"n\":%d,\"hex\":\"%s\"}", j.id, sent, hex(out).c_str()); next = got[n - 1]; if (go && gone()) { why = "cancel"; go = false; }
             if (o.circles || !go) continue; for (int i = 0; i < n; i++) { if (got[i] == open || got[i] == close) { thinking = got[i] == open; turns.clear(); } if (eom >= 0) { if (got[i] == says) { const std::string to = tok.decode(before); thinking = to.size() >= 4 && to.compare(to.size() - 4, 4, "self") == 0; turns.clear(); } before = got[i]; } turns.add(got[i]); }
+            if (j.raise && turns.stuck(thinking ? raise_after : Circles::REPLY)) { why = "loops"; break; }
             if (!turns.stuck(thinking ? Circles::THINKING : Circles::REPLY)) continue;
             std::vector<int> last; if (thinking && !closed) { last = tok.encode("\n\nI am going in circles, so I stop thinking here and go on with what I have.\n"); if (eom >= 0) { for (int x : tok.encode("<|eom|><|start|>assistant")) last.push_back(x); } else { last.push_back(close); for (int x : tok.encode("\n\n")) last.push_back(x); } }
             if (last.empty() || int(have.size() + last.size()) + 1 > st.context || made + int(last.size()) >= j.max) { why = "circles"; break; }
@@ -245,6 +248,7 @@ class Server {
             std::string told; for (int x : last) { told += tok.decode_marked(x); s.seen[x]++; } made += int(last.size()); next = last.back(); thinking = false; turns.clear();
             say("{\"ev\":\"text\",\"id\":%lld,\"n\":%d,\"hex\":\"%s\"}", j.id, int(last.size()), hex(told).c_str()); fprintf(stderr, "a reply went in circles while thinking: closed its thinking after %d tokens\n", made);
         }
+        if (!std::strcmp(why, "loops")) fprintf(stderr, "a reply went in circles: handed back after %d tokens, to go on with more loops\n", made);
         if (!std::strcmp(why, "circles")) fprintf(stderr, "a reply went in circles: ended it after %d tokens\n", made);
         // Drafted tokens past the end of the reply can be in the context too. rewind() compares tokens, so that is harmless.
         const double t4 = now(); say("{\"ev\":\"end\",\"id\":%lld,\"reason\":\"%s\",\"prompt\":%d,\"cached\":%d,\"made\":%d,\"read_ms\":%.1f,\"first_ms\":%.1f,\"write_ms\":%.1f,\"rounds\":%lld,\"drafted\":%lld,\"see_ms\":%.1f}", j.id, why, P, kept, made, (t2 - t1) * 1e3 - see_ms, (t3 - t0) * 1e3, (t4 - t3) * 1e3, rounds, right, see_ms); status();

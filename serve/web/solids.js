@@ -37,7 +37,7 @@ const Solids = (() => {
         const b = await get(v.id, t, x, k, me.signal, s => { doing = STAGES[s.stage] || doing; }); if (gone || t !== v.triangles || x !== v.texture) { gone = false; v = { ...v, triangles: t, texture: x }; p.turnTo(where(v.id, t, x)); made?.(v); } if (save) give(b, named(v.title, t, k)); note.textContent = "";
       } catch (e) { note.textContent = failed(e); if (!save || e.name === "AbortError") { count.value = v.triangles; size.value = v.texture; } } finally { clearInterval(tick); stop = null; busy_(false); }
     }
-    count.onchange = size.onchange = () => run(false); go.onclick = () => run(true); p.failed = e => { gone = e.code === "make_again"; if (gone && !stop) run(false); }; return p;
+    count.onchange = size.onchange = () => run(false); go.onclick = () => run(true); p.failed = e => { gone = e.code === "make_again"; if (gone && !stop) run(false); }; p.is = () => [v.triangles, v.texture]; return p;
   }
 
   // ---------------------------------------------------------------- the page
@@ -52,9 +52,11 @@ const Solids = (() => {
     })); at("d-none").hidden = !!can.made.length;
   }
   function look(m, t, x) {
-    now = m.id; const last = m.models?.at(-1) || [100000, 2048]; open_?.stop(); open_ = panel({ id: m.id, title: m.title || "model", triangles: t || last[0], texture: x || last[1] }); const h = el("h2", "", m.title || "3D model"), gone = el("button", "btn small", "Delete"); gone.type = "button";
+    now = m.id; const last = m.models?.at(-1) || [100000, 2048]; open_?.stop(); open_ = panel({ id: m.id, title: m.title || "model", triangles: t || last[0], texture: x || last[1] }); const h = el("h2", "", m.title || "3D model"), fix = el("button", "btn small", "Repair"), note = el("p", "muted small"), gone = el("button", "btn small", "Delete"); gone.type = "button";
     gone.onclick = async () => { if (gone.textContent === "Delete") { gone.textContent = "Delete for good?"; setTimeout(() => { gone.textContent = "Delete"; }, 4000); return; } try { await api(`/v1/3d/models/${m.id}/delete`, {}); now = null; open_.stop(); at("d-view").replaceChildren(); show(); } catch (e) { toast(e.message); } };
-    const top = el("div", "row"); top.append(h, el("span", "grow"), gone); at("d-view").replaceChildren(top, open_.box, el("p", "muted small", ["detail " + m.resolution, "seed " + m.seed, "made from " + (m.sides.length === 1 ? "one picture" : m.sides.length + " sides")].join(" · "))); for (const b of at("d-made").children) b.setAttribute("aria-pressed", can.made[[...at("d-made").children].indexOf(b)]?.id === now);
+    fix.type = "button"; fix.title = "Looks for holes and other errors in the mesh and repairs them, as a new model beside this one"; note.setAttribute("role", "status"); note.hidden = true; const seen = open_;
+    fix.onclick = async () => { fix.disabled = true; note.hidden = false; note.textContent = "Checking…"; try { const [t, x] = seen.is(), v = await mend(m.id, t, x, {}); if (v.changed) { can = await api("/api/3d"); shelf(); const made = can.made.find(q => q.id === v.id); if (made && now === m.id) { look(made, t, x); at("d-view").querySelector("[role=status]").hidden = false; at("d-view").querySelector("[role=status]").textContent = plainly(v.says); } } else note.textContent = plainly(v.says); } catch (e) { note.textContent = failed(e); } fix.disabled = false; };
+    const top = el("div", "row"); top.append(h, el("span", "grow"), fix, gone); at("d-view").replaceChildren(top, note, open_.box, el("p", "muted small", ["detail " + m.resolution, "seed " + m.seed, "made from " + (m.sides.length === 1 ? "one picture" : m.sides.length + " sides")].join(" · "))); for (const b of at("d-made").children) b.setAttribute("aria-pressed", can.made[[...at("d-made").children].indexOf(b)]?.id === now);
   }
   const url = blob => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => no(r.error); r.readAsDataURL(blob); });
   async function take(blob, name) {  // a picture for the next model
@@ -113,12 +115,42 @@ Triangles: 1,000-3,000 for small or distant things in real time, 5,000-10,000 fo
       end("done", `3D model ${n} is ready: "${title}", ${num(v.made ?? t)} triangles, maps of ${x} x ${x} pixels${v.sides ? ", made from " + (v.sides.length === 1 ? "one view" : v.sides.length + " views") : ""}. The user sees it in a view they can turn and download from.` + (seen ? " Four sides of it are attached for you: if something important is wrong, such as a missing part or a wrong back, say so or try again with a better sheet." : "") + ` Save it with save_file, what: "model ${n}", when the user or the work needs the file.`, seen);
     } catch (e) { if (e.name === "AbortError") throw e; end("failed", "Error: no 3D model was made. " + failed(e)); } finally { clearInterval(timer); delete k.note; }
   }
+  // Repairs: a model of this chat becomes a new one beside it, a file of the workspace gets a repaired copy
+  // Blender (MCP) is the next step when the repair does not do: the model is told so in the tool's description and in every result.
+  const inBlender = () => {
+    const t = mcpTools().map(t => t.function.name).find(n => n.endsWith("__execute_blender_code")); if (t) return { on: true, tool: t };
+    const s = (space?.mcp?.servers || []).find(s => /blender/i.test(s.name) && s.here); return s ? { on: false, name: s.name } : null;
+  };
+  const beyond = () => { const b = inBlender(); return !b ? "" : b.on ? ` If this does not satisfy the user, do not give up and do not just repeat it: work on the mesh yourself in Blender, with ${b.tool}.` : ` If this does not satisfy the user, the mesh can be worked on in Blender: ask the user to open Blender and to tick "${b.name}" in the Workspace panel, then you get its tools.`; };
+  const cleanup = work => ({ type: "function", function: { name: "cleanup_model", description: `Checks a 3D model and repairs its mesh, on this computer, within seconds: closes holes, separates edges and points where more than two faces meet ("non-manifold"), removes double and empty faces, turns faces the right way round. Textures, maps and everything that is not broken stay as they are, and the first model is kept. Use it only when the user asks for a repair or reports a problem with the mesh, such as holes, or errors in a slicer or a game engine. Do not run it on your own after making a model. It says what it found and did, also when nothing was wrong. It does not change the design: a missing leg or a wrong shape needs a new model, and parts that pass through each other stay that way.${beyond()}${inBlender()?.on ? ` Blender needs a file: ${work ? "save a model of this chat with save_file first and import it by its whole path" : "ask the user for the whole path of the downloaded model"}, look at what is wrong, change it, and export it under a new name.` : ""}`,
+    parameters: { type: "object", properties: {
+      model: { type: "string", description: 'The number of a 3D model made in this chat, such as "model 1"' },
+      ...(work ? { file: { type: "string", description: "Instead of model: a .glb or .stl file in the workspace, from any program" }, save_as: { type: "string", description: "With file: where the repaired copy goes. Default: beside it, with -repaired in its name" } } : {}),
+      close: { type: "string", enum: ["holes", "all", "none"], description: "holes (default): closes holes, but leaves openings that look meant, such as the border of a flat sheet or of an open bowl. all: closes those, too, which printing needs. none: closes nothing" },
+      specks: { type: "boolean", description: "Also remove loose parts smaller than 1% of the model. Default: false" } }, required: [] } } });
+  const plainly = t => t.replace(/; "specks": true removes them/g, "").replace(/: "close": "all" closes everything/g, "");
+  const mend = (id, t, x, how, signal) => api(`/v1/3d/models/${id}/clean`, { ...(t ? { triangles: t } : {}), ...(x ? { texture: x } : {}), ...how }, signal);
+  async function tidy(c, m, k, stop) {
+    const a = k.args || {}, end = (state, text) => { delete k.note; k.state = state; k.output = text; c.msgs.push({ role: "tool", id: k.id, content: text + (/[.!?:]\s*$/.test(text) || !beyond() ? "" : ".") + beyond() }); if (c === chat) fill(m); if (chats.includes(c)) save(); }, how = { close: ["all", "none"].includes(a.close) ? a.close : "holes", specks: a.specks === true || a.specks === "true" };
+    k.note = "checking"; if (c === chat) fill(m, true);
+    try {
+      if (a.file) {
+        if (!settings.ws || !space?.folder) throw new Error("no workspace is in use, so files cannot be reached. Name a model of this chat.");
+        const r = await api("/api/tools/call", { name: "cleanup_model", arguments: { path: a.file, ...(a.save_as ? { save_as: a.save_as } : {}), ...how }, folder: space.folder }, stop.signal); return end(r.ok ? "done" : "failed", r.output);
+      }
+      const all = mine(c), n = Number(String(a.model ?? "").match(/\d+/)?.[0]), s = a.model == null && all.length === 1 ? all[0] : all.find(s => s.n === n); if (!s) throw new Error(`${a.model == null ? "name the model" : `there is no 3D model "${a.model}"`}. Made in this chat: ${all.map(s => "model " + s.n).join(", ") || "none"}.`);
+      let v; try { v = await mend(s.id, s.triangles, s.texture, how, stop.signal); } catch (e) { if (e.name === "AbortError") throw e; await get(s.id, s.triangles, s.texture, "glb", stop.signal); v = await mend(s.id, s.triangles, s.texture, how, stop.signal); }  // it may have to be made again first
+      if (!v.changed) return end("done", `Model ${s.n}: ${v.says} No new model was made.`);
+      const next = Math.max(...all.map(s => s.n)) + 1; k.solid = { n: next, id: v.id, title: v.title, triangles: s.triangles, texture: s.texture };
+      end("done", `${v.says} The result is 3D model ${next}, which the user sees in a view they can turn and download from. Model ${s.n} is still there. Save the new one with save_file, what: "model ${next}", when the user or the work needs the file.`);
+    } catch (e) { if (e.name === "AbortError") throw e; end("failed", "Error: nothing was repaired: " + failed(e)); } finally { delete k.note; }
+  }
   const boxes = new WeakMap();
   function box(k, m) {
     const s = k.solid; if (s) {
-      if (boxes.has(k)) { const b = boxes.get(k); setTimeout(() => b.ask()); return b.wrap; } const p = panel(s), w = el("div", "tool solid-chat"); w.append(el("p", "", `${s.title} (model ${s.n})`), p.box); p.wrap = w; boxes.set(k, p); return w;
+      if (boxes.has(k)) { const b = boxes.get(k); setTimeout(() => b.ask()); return b.wrap; } const p = panel(s), w = el("div", "tool solid-chat"); w.append(el("p", "", `${s.title} (model ${s.n})`), ...(k.name === "cleanup_model" ? [el("p", "muted small", plainly((k.output || "").split(" The result is ")[0]))] : []), p.box); p.wrap = w; boxes.set(k, p); return w;
     }
-    const b = el("div", "tool"), d = el("details"); d.open = !!k.open; d.ontoggle = () => { if (d.isConnected) k.open = d.open; }; d.append(el("summary", "", k.state === "failed" ? "No 3D model was made" : "Making a 3D model" + (k.note ? ": " + k.note : "…"))); if (k.output !== undefined) d.append(el("pre", "", k.output)); b.append(d); return b;
+    const b = el("div", "tool"), d = el("details"); d.open = !!k.open; d.ontoggle = () => { if (d.isConnected) k.open = d.open; }; if (k.name === "cleanup_model") d.append(el("summary", "", k.state === "failed" ? "The 3D model was not repaired" : k.output !== undefined ? "Checked the 3D model" : "Checking the 3D model…")); else d.append(el("summary", "", k.state === "failed" ? "No 3D model was made" : "Making a 3D model" + (k.note ? ": " + k.note : "…"))); if (k.output !== undefined) d.append(el("pre", "", k.output)); b.append(d); return b;
   }
   // For save_file: a model or one of its maps. Returns the file, its name and what to tell the model about it
   const PARTS = { model: "", relief: "normal", normal: "normal", relief_directx: "normal_dx", color: "color", colour: "color", roughness: "roughness", metal: "metallic", metallic: "metallic", occlusion: "occlusion", ao: "occlusion", height: "height", displacement: "height", bump: "height", parallax: "height" };
@@ -137,5 +169,5 @@ Triangles: 1,000-3,000 for small or distant things in real time, 5,000-10,000 fo
     part: { type: "string", enum: ["model", "relief", "relief_directx", "color", "roughness", "metal", "occlusion", "height"], description: "3D models only. model (default): the whole model. relief: only the relief (normal) map, as .png, for OpenGL-style engines (Unity, Blender, Godot, three.js). relief_directx: the same for Unreal and DirectX. occlusion: ambient occlusion. height: for displacement, parallax or bump. " + RELIEF + MAPS },
     triangles: { type: "integer", description: "3D models only: how many triangles the saved model has, 500 to 2,000,000. Default: as made. For a map, the same number as its model" },
     texture: { type: "integer", enum: [512, 1024, 2048, 4096], description: "3D models only: width of the maps in pixels. Default: as made" } };
-  return { show, take, begin, tool, sculpt, box, export: export_, FIELDS, saves, made: mine };
+  return { show, take, begin, tool, cleanup, sculpt, tidy, box, export: export_, FIELDS, saves, made: mine };
 })();

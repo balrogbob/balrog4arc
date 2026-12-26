@@ -2,7 +2,7 @@
 The model list (models.json) or the command line holds the suggested values and is never written. Paths can only be seen: whoever may use the page over
 the network must not be able to choose which files are opened or which program is started."""
 import argparse, json, os, pathlib, struct, threading
-import image_files, music_files, solid_files, video_files
+import image_files, music_files, solid_files, video_files, speech_files
 
 KV = {"int8": "int8 (most exact)", "int8/int4": "int8/int4", "int4": "int4 (half the size)", "tq4": "tq4 (TurboQuant, half the size)", "tq4/tq3": "tq4/tq3", "tq3": "tq3", "tq4/tq2": "tq4/tq2", "tq3/tq2": "tq3/tq2", "tq2": "tq2 (smallest, least exact)"}
 ROWS16 = "16-bit floats (most exact)"
@@ -10,9 +10,10 @@ ROWS16 = "16-bit floats (most exact)"
 FIXED = {
     "nemochonk": ({"int8": KV["int8"], "tq4": KV["tq4"]}, "tq4 fits twice the context into the same video memory and is less exact."),
     "inkling": ({"int8": KV["int8"], "tq4": KV["tq4"]}, "tq4 fits almost twice the context into the same video memory and is less exact. Layers that only see the last 1,024 tokens stay int8."),
-    "muse-glimmer": ({"int8": KV["int8"], "tq4": KV["tq4"]}, "tq4 fits almost twice the context into the same video memory and is less exact. Layers that only see the last 2,048 tokens stay int8."),
+    "muse-glimmer": ({"int8": KV["int8"], "tq4": KV["tq4"], "tq3": KV["tq3"], "tq2": KV["tq2"]}, "Smaller formats fit more context into the same video memory (tq4 almost twice as much as int8, tq2 almost four times) and are less exact. Layers that only see the last 2,048 tokens stay int8."),
     "hy_v4": ({"int8": ROWS16, "tq4": "tq4 (about a third of the size)", "tq3": "tq3", "tq2": "tq2 (smallest, least exact)"}, "Smaller formats fit more context into video memory and are less exact. Layers that only see the last 512 tokens stay as they are."),
     "bailing": ({"int8": ROWS16, "tq4": "tq4 (less than a third of the size)"}, "tq4 fits about three times the context into the same video memory and is less exact."),
+    "dory2": ({"int8": KV["int8"]}, "This model has only one format."),
     "deepseek4": ({"int8": KV["int8"], "tq4": KV["tq4"]}, "For the compressed rows of older text; the latest 2,048 tokens are always int8. tq4 leaves more video memory to the experts, most of all with a long context."),
 }
 
@@ -78,7 +79,7 @@ class Options:
         if self.about is None:
             h, d = head(self.base.model), head(self.base.mtp) if self.base.mtp else {}
             arch = str(h.get("general.architecture", ""))
-            self.about = {"arch": arch, "trained": h.get(arch + ".context_length"), "spills": not self.base.guest and not any(x in arch.lower() for x in FIXED), "fixed": next((v for x, v in FIXED.items() if x in arch.lower()), None), "steps": arch == "qwen4exp" or "dflash" in str(d.get("general.architecture", "")) or self.base.draft == 7}
+            self.about = {"arch": arch, "trained": h.get(arch + ".context_length"), "spills": not self.base.guest and not any(x in arch.lower() for x in FIXED), "fixed": next((v for x, v in FIXED.items() if x in arch.lower()), None), "loops": int(h.get(arch + ".loop_conditioning.max_loops") or 0) if arch == "dory2" else 0, "steps": arch == "qwen4exp" or "dflash" in str(d.get("general.architecture", "")) or self.base.draft == 7}
         return self.about
 
     def fields(self):
@@ -96,6 +97,8 @@ class Options:
             add("use_drafter", "Speed", "Draft tokens ahead", "switch", "Guesses the next tokens and checks them together.")
             add("draft", "Speed", "Tokens per draft", "choice", choices=[[n, str(n)] for n in sorted({*((1, 3, 7, 15) if b.draft == 15 else (1, 3, 7) if f["steps"] else (1, 2, 3)), b.draft})])
         if b.loop: add("use_loop", "Abilities", "Loop adapter", "switch", "Runs the core layers again. Slower, and meant to answer better."); add("loop_passes", "Abilities", "Passes with the Loop adapter", "choice", choices=[[2, "2"], [3, "3"]])
+        if f["loops"]: add("loop_passes", "Abilities", "Loops", "choice", "How often the model runs its middle layers for each token. More answers better and is slower; the maker advises 2, or 4 for hard work with tools.", choices=[[n, str(n)] for n in range(1, f["loops"] + 1)])
+        if b.loop or f["loops"]: add("raise_loops", "Abilities", "More loops when a reply repeats itself", "switch", "The model is loaded again with one more loop in the middle of the reply, and goes on from where the repeats began. It goes back once the model has finished its answer.")
         if b.mmproj and own:
             add("use_vision", "Abilities", "See images", "switch", "Off: the encoder's video memory goes to the model.")
             add("image_tokens", "Abilities", "Most tokens for one image", "number", "1,024 is about one megapixel.", min=16, max=4096, step=1, whole=True)
@@ -119,11 +122,11 @@ class Options:
         return None if key in ("kv_in_vram", "vram_gib") and not v else v
 
     LIMITS = {"context": (256, 1 << 20, True), "kv_in_vram": (256, 1 << 20, True), "image_tokens": (16, 4096, True), "checkpoints": (0, 256, True), "temp": (0, 5, False), "vram_gib": (1, 1024, False), "reserve_system_ram": (2, 1024, False), "reserve_vram": (512, 8192, False), "park_gib": (0, 1024, False), "load_timeout": (0, 1440, False)}
-    LISTS = {"kv": tuple(KV), "batch": tuple(range(32, 8193, 32)), "draft": (1, 2, 3, 7, 15), "loop_passes": (2, 3)}
+    LISTS = {"kv": tuple(KV), "batch": tuple(range(32, 8193, 32)), "draft": (1, 2, 3, 7, 15), "loop_passes": (1, 2, 3, 4)}
 
     def check(self, key, v):
         """The value to keep, or a ValueError that says what is wrong with it."""
-        if key in self.SWITCH or key == "think":
+        if key in self.SWITCH or key in ("think", "raise_loops"):
             if not isinstance(v, bool): raise ValueError(f"{key} must be true or false")
         elif key in self.LISTS:
             if isinstance(v, bool) or v not in self.LISTS[key]: raise ValueError(f"{key} cannot be {v}")
@@ -142,8 +145,27 @@ class Options:
             now.pop(k, None)
             if v is not None and (v := self.check(k, v)) != self.suggested(k): now[k] = v
             if k == "kv" and v is not None and v not in [c[0] for c in there[k]["choices"]]: raise ValueError(f"this model's cache cannot be {v}")
+            if k == "loop_passes" and v is not None and v not in [c[0] for c in there[k]["choices"]]: raise ValueError(f"this model cannot run {v} loops")
         self.store.put(self.name, now)
         self.changes = now
+
+    def loops(self):
+        """For the choice on the chat page: how often the middle layers run now, and the counts this model can. None: it has no loop. A model with a Loop adapter runs them once without it. keeps: what was read stays in memory over a change, close to what reading it again would give."""
+        if self.base.loop: v = self.values(); return {"now": v["loop_passes"] if v["use_loop"] else 1, "choices": [1, 2, 3], "keeps": False}
+        most = 0 if self.base.guest else self.facts().get("loops", 0)
+        return {"now": self.changes.get("loop_passes", self.base.loop_passes), "choices": list(range(1, most + 1)), "keeps": True} if most else None
+
+    def with_loops(self, a, n):
+        """The settings a, with n loops."""
+        a = argparse.Namespace(**vars(a))
+        a.loop, a.loop_passes = self.base.loop if n > 1 else None, n if n > 1 or not self.base.loop else a.loop_passes
+        return a
+
+    def set_loops(self, n):
+        there = self.loops()
+        if not there: raise ValueError("this model has no loop")
+        if isinstance(n, bool) or n not in there["choices"]: raise ValueError(f"this model can run its loop {there['choices'][0]} to {there['choices'][-1]} times")
+        self.set({"loop_passes": n} if not self.base.loop else {"use_loop": True, "loop_passes": n} if n > 1 else {"use_loop": False})
 
     def values(self): return {f["key"]: self.changes.get(f["key"], f["suggested"]) for f in self.fields()}
 
@@ -217,6 +239,14 @@ class PictureOptions(Options):
 class MusicOptions(PictureOptions):
     """The same for a music model."""
     FILES, DEVICE, ARCH, WORKS = music_files, "music_device", "ace-step", "songs"
+
+
+class SpeechOptions(PictureOptions):
+    """The same for a speech model. Any one of its three folders is enough."""
+    DEVICES = {k: v for k, v in PictureOptions.DEVICES.items() if k != "cpu"}
+    FILES, DEVICE, ARCH, WORKS = speech_files, "speech_device", "qwen3-tts", "speech"
+
+    def complete(self): return any(p["value"] for p in self.parts()) and not any(p["value"] and p["wrong"] for p in self.parts())
 
 
 class SolidOptions(PictureOptions):

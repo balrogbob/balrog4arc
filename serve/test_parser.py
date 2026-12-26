@@ -33,6 +33,7 @@ assert "<|" not in json.dumps(s.plain(m)), "control tokens must not survive in m
 # Pictures in tool results: as they are where the template takes them, otherwise in a message after them
 good = s.compile_template("{% for m in messages %}<{{ m.role }}>{% if m.content is string %}{{ m.content }}{% else %}{% for x in m.content %}{{ '<IMG>' if x.type == 'image' else x.text }}{% endfor %}{% endif %}{% endfor %}")
 poor = s.compile_template("{% for m in messages %}<{{ m.role }}>{% if m.content is string %}{{ m.content }}{% elif m.role == 'tool' %}{{ m.content | tojson }}{% else %}{% for x in m.content %}{{ '<IMG>' if x.type == 'image' else x.text }}{% endfor %}{% endif %}{% endfor %}")
+assert s.can_think("{% if enable_thinking %}<think>{% endif %}") and not s.can_think("<|im_start|>assistant\n")  # an answer must not be taken for thinking
 assert s.tools_show(lambda m: good.render(messages=m)) and not s.tools_show(lambda m: poor.render(messages=m))
 class Eyes:
     def image(self, url, hint): self.got = getattr(self, "got", []) + [url]; return [{"type": "image"}]
@@ -141,4 +142,10 @@ arg("a</think>b</think:opensource>Hi.<tool_calls:opensource>" + two * 2 + "</too
 assert s.plain("<role> <\uff5chy_end:opensource\uff5c> </role> <roles>") == f"<{U}role> <{U}\uff5chy_end:opensource\uff5c> <{U}/role> <roles>"
 t = s.compile_template("{% for m in messages %}{% generation %}{{ m.a | tojson(sort_keys=true, separators=(',', ':')) }}{% endgeneration %}{% endfor %}")
 assert t.render(messages=[{"a": {"b": 1, "a": 2}}]) == '{"a":2,"b":1}'
+# a reply that went in circles, cut back to the first copy: it must end in the same words, or stay as it is
+cut, plan, turn = s.App.unrepeat, "<think>\nFirst a plan.\n", "We should check the third case again, because the sum may be wrong there. Let me go over it step by step once more. "
+assert cut(plan + turn * 20) == plan + turn
+assert cut(plan + turn + "</think>" + turn * 9).startswith(plan + turn + "</think>" + turn[:80])  # what was thought is not a copy of the answer
+assert cut("short") == "short" and cut(plan + turn * 5 + "and now for something that never came before in it")[-20:] == "ver came before in it"[-20:]
+assert cut("a <tool_call>\n<function=f>\n" * 30) == "a <tool_call>\n<function=f>\n" * 30  # not across tool calls
 print("parser: all checks pass")

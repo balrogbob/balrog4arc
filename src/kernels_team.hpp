@@ -136,4 +136,11 @@ template <int D, int H, int KVH, KvQ KF, KvQ VF, int T, class Out, int ROT> void
     else attn_score<D, H, KVH, KF, VF, T>(q, qv, qs, kc, vc, st, parts, runs, pmax, psum, pval);
     attn_out<D, H, VF, T, Out>(q, qg, st, parts, runs, pmax, psum, pval, out);
 }
+// The same in two steps, for when the CPU attends to the rows in system RAM meanwhile: the card's own rows (st: their last), and the sum of both.
+template <int D, int H, int KVH, KvQ KF, KvQ VF, int T, int ROT> bool attend_near(sycl::queue& q, const int8_t* qv, const float* qs, KvHalf kc, KvHalf vc, const Step<ROT>* st, int rows, int& parts, int& runs, float* pmax, float* psum, float* pval, float* room, size_t room_floats) {
+    if (!(rows >= team_from<H, KVH, KF, T> && rows % 8 == 0 && team_floats<H, KVH, T>(rows) <= room_floats)) { attn_score<D, H, KVH, KF, VF, T>(q, qv, qs, kc, vc, st, parts, runs, pmax, psum, pval); return false; }
+    const TeamShape s = attn_team<D, H, KVH, KF, VF, T>(q, qv, qs, kc, vc, st, rows, pmax, psum, pval, room); parts = s.parts; runs = s.sub * s.span / 16;
+    constexpr int R = H / KVH, CG = team_groups<H, KVH, T>; const float* top = room + size_t(KVH) * CG * 544; const int P = parts;  // attn_team leaves its weights relative to this, and 0 in pmax
+    q.parallel_for(sycl::range<1>(size_t(T) * H * P), [=](sycl::id<1> i) { const int t = int(i[0]) / P, h = t % H, c = t / H * R + h % R; pmax[i[0]] = top[(size_t(h / R) * CG + c / 8) * 8 + c % 8]; }); return true;
+}
 } // namespace b4a
