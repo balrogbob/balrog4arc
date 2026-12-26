@@ -9,7 +9,7 @@ import ctypes, ctypes.wintypes as w, msvcrt, os, re, shutil, subprocess, tempfil
 k, a = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.WinDLL("advapi32", use_last_error=True)
 H, P = w.HANDLE, ctypes.c_void_p
 for f, r, t in ((k.GetCurrentProcess, H, []), (k.CreateJobObjectW, H, [P, w.LPCWSTR]), (k.SetInformationJobObject, w.BOOL, [H, ctypes.c_int, P, w.DWORD]), (k.AssignProcessToJobObject, w.BOOL, [H, H]),
-                (k.ResumeThread, w.DWORD, [H]), (k.CloseHandle, w.BOOL, [H]), (k.WaitForSingleObject, w.DWORD, [H, w.DWORD]), (k.GetExitCodeProcess, w.BOOL, [H, ctypes.POINTER(w.DWORD)]), (k.TerminateJobObject, w.BOOL, [H, w.UINT]),
+                (k.ResumeThread, w.DWORD, [H]), (k.CloseHandle, w.BOOL, [H]), (k.WaitForSingleObject, w.DWORD, [H, w.DWORD]), (k.GetExitCodeProcess, w.BOOL, [H, ctypes.POINTER(w.DWORD)]), (k.TerminateJobObject, w.BOOL, [H, w.UINT]), (k.QueryInformationJobObject, w.BOOL, [H, ctypes.c_int, P, w.DWORD, P]),
                 (k.TerminateProcess, w.BOOL, [H, w.UINT]), (k.LocalFree, P, [P]), (a.OpenProcessToken, w.BOOL, [H, w.DWORD, ctypes.POINTER(H)]), (a.DuplicateTokenEx, w.BOOL, [H, w.DWORD, P, ctypes.c_int, ctypes.c_int, ctypes.POINTER(H)]),
                 (a.ConvertStringSidToSidW, w.BOOL, [w.LPCWSTR, ctypes.POINTER(P)]), (a.GetLengthSid, w.DWORD, [P]), (a.SetTokenInformation, w.BOOL, [H, ctypes.c_int, P, w.DWORD]),
                 (a.CreateProcessAsUserW, w.BOOL, [H, w.LPCWSTR, w.LPWSTR, P, P, w.BOOL, w.DWORD, P, w.LPCWSTR, P, P])):
@@ -60,8 +60,14 @@ def prepare(folder):
     if r.returncode: raise SandboxError("the folder could not be opened to the sandbox: " + r.stdout.decode("oem", "replace").strip()[-300:] + r.stderr.decode("oem", "replace").strip()[-300:])
 
 
-def run(command, cwd, scratch, seconds=120, gone=lambda: False, most=200_000):
-    """command: list of arguments. Returns (exit code or None if it was ended, why, output)."""
+def members(job):
+    """The numbers of the processes in a job."""
+    ids = (ctypes.c_uint64 * 130)()  # JOBOBJECT_BASIC_PROCESS_ID_LIST
+    return list(ids[1:1 + (ids[0] >> 32)]) if k.QueryInformationJobObject(job, 3, ids, ctypes.sizeof(ids), None) else []
+
+
+def run(command, cwd, scratch, seconds=120, gone=lambda: False, most=200_000, during=None):
+    """command: list of arguments. Returns (exit code or None if it was ended, why, output). during: called ten times a second with the numbers of the running processes; when it returns True, they are ended."""
     env = {n: v for n, v in os.environ.items() if n.upper() in KEEP}
     env |= {"TEMP": str(scratch), "TMP": str(scratch), "TMPDIR": str(scratch), "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "PAGER": "cat", "NO_COLOR": "1"}
     env["PATH"] = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep) if not re.search(r"\\(usr|mingw64)\\bin\\?$", d, re.I))  # those need bash's shared objects
@@ -91,6 +97,7 @@ def run(command, cwd, scratch, seconds=120, gone=lambda: False, most=200_000):
                 while k.WaitForSingleObject(p.process, 100) == 258:
                     if time.time() > end: why = f"ended after {seconds} seconds"
                     elif gone(): why = "stopped"
+                    elif during and during(members(job)): why = "done"
                     elif os.fstat(out.fileno()).st_size > 50 << 20: why = "ended: it wrote more than 50 MB"
                     if why: break
                 code = w.DWORD()
@@ -111,4 +118,7 @@ def run(command, cwd, scratch, seconds=120, gone=lambda: False, most=200_000):
 
 def shell():
     """PowerShell 7 if it is installed, otherwise the one in Windows. Git's bash cannot start at the low level: it needs to create shared objects."""
-    return [shutil.which("pwsh") or "powershell", "-NoProfile", "-NonInteractive", "-Command"], bool(shutil.which("pwsh"))
+    # Not the one from the Microsoft Store: what a store app starts is not in the job, so it could go on after its time and without limits.
+    found = (shutil.which("pwsh", path=d) for d in [*os.environ.get("PATH", "").split(os.pathsep), os.path.expandvars(r"%PROGRAMFILES%\PowerShell\7")] if d)
+    new = next((p for p in found if p and "windowsapps" not in p.lower()), None)
+    return [new or "powershell", "-NoProfile", "-NonInteractive", "-Command"], bool(new)

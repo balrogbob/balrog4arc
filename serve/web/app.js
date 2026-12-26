@@ -106,12 +106,12 @@ function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a
   box.append(foot);
 }
 // One use of a tool: what was asked for, what came back, and the question when it needs the user's consent.
-const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", view_image: "Looked at", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", save_file: "Saved", run: "Ran", git: "Ran git", skill: "Read the skill" };
+const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", view_image: "Looked at", screenshot: "Took a picture of", list_windows: "Listed the open windows", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", save_file: "Saved", run: "Ran", git: "Ran git", skill: "Read the skill" };
 function callBox(k, m) {
   if (PAINTS.includes(k.name)) return drawBox(k, m);
   if (k.name === "make_song") return Sounds.songBox(k, m);
   if (k.name === "make_3d_model") return Solids.box(k, m);
-  const box = el("div", "tool"), d = el("details"), a = k.args || {}, what = a.command || a.arguments || a.path || a.pattern || a.name || a.what || "";
+  const box = el("div", "tool"), d = el("details"), a = k.args || {}, what = a.command || a.arguments || a.path || a.pattern || a.name || a.what || a.window || (k.name === "screenshot" ? "the screen" : "");
   d.append(el("summary", "", (k.state === "failed" ? "Failed: " : k.state === "refused" ? "Not allowed: " : k.output === undefined ? "Wants: " : "") + (TELL[k.name] || k.name) + " " + String(what).split("\n")[0].slice(0, 160)));
   const more = Object.entries(a).filter(([n, v]) => v !== what || String(v).includes("\n")).map(([n, v]) => n + ": " + (typeof v === "string" ? v : JSON.stringify(v))).join("\n\n"); if (more) d.append(el("pre", "", more)); if (k.output !== undefined) d.append(el("pre", "", k.output));
   if (k.picture) { const i = pictureNode(m, "seen", k.picture, () => [k.picture]); i.classList.add("draft"); d.append(i); }
@@ -150,7 +150,7 @@ async function useTool(c, m, k, stop) {
   if (k.name === "make_3d_model") return Solids.sculpt(c, m, k, stop);
   if (k.name === "save_file") return saveFile(c, m, k, stop);
   const folder = space?.folder, call = approved => api("/api/tools/call", { name: k.name, arguments: k.args, approved, folder }, stop.signal), redraw = () => { if (c === chat) fill(m); };
-  let r = await call($("free").checked);
+  let r = await call($("free").checked && k.name !== "list_windows" && (k.name !== "screenshot" || !!k.args?.command));  // the user's own windows are never shown without asking
   if (r.ask) {
     const yes = await new Promise((ok, no) => { k.asks = r.ask; k.decide = ok; redraw(); $("scroll").scrollTop = $("scroll").scrollHeight; stop.signal.addEventListener("abort", () => no(new DOMException("", "AbortError")), { once: true }); }).finally(() => { delete k.decide; delete k.asks; });
     redraw(); r = yes ? await call(true) : { ok: false, refused: true, output: "The user did not allow this. Do not try it again in another way; ask them or go on without it." };

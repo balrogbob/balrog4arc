@@ -618,12 +618,14 @@ Press **Workspace** under the message box and choose a folder. The model then ha
 
 **The model can look at images.** `view_image` opens a PNG, JPEG, WebP, GIF or BMP file of the workspace: a cover you ask about, or a screenshot or chart that the model has just made and wants to check. You see the picture in the chat, too. It gets a number there, so the tools that change pictures or make 3D models from them can take it.
 
+**The model can take screenshots.** `screenshot` with a command starts a program in the sandbox, takes a picture of its window and ends it, so the model can check an app it has just written. Without a command it takes a picture of the whole screen or of one of your windows, also one that others cover. That and the list of open windows (`list_windows`) always ask you first, even if commands may run without asking. What it sees goes to your model only, and stays with the chat.
+
 **Over the API** a tool result may hold pictures as well, next to its text. Three forms work, all with the picture itself as base64: OpenAI's `image_url`, Anthropic's `source`, and MCP's `data` with `mimeType`. If a model's chat template has no place for pictures in tool results, the server puts them into a message right after. `/v1/models` says what a model takes (`architecture.input_modalities`). Some programs have to be told: for opencode, set `attachment` and `modalities` as in [tests/coding-task/opencode.example.json](tests/coding-task/opencode.example.json).
 
 What the tools may do:
 
 - **It asks first** before it runs a command, deletes something, or uses git to change something. Settings has a switch to stop asking; it is off again when the page is reloaded.
-- **Commands run in a sandbox.** They run at Windows' low integrity level and can write only to the workspace. They get a time limit, 8 GiB of memory and none of your environment's other variables.
+- **Commands run in a sandbox.** They run at Windows' low integrity level and can write only to the workspace. They get a time limit, 8 GiB of memory and none of your environment's other variables. They run in PowerShell 7 if it is installed, but not in the one from the Microsoft Store: programs started by that one leave the sandbox's limits, so the PowerShell of Windows is used instead.
 - **The sandbox does not stop reading.** A command can still read your files and use the network. Look at what you allow.
 - **The folder is marked** so that low-integrity programs can write to it. To undo that: `icacls C:\path\to\project /setintegritylevel (OI)(CI)M /T`.
 - **Undo:** files that the file tools change or delete are copied to `cache/undo` first. Changes made by commands are not.

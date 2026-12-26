@@ -2,7 +2,7 @@
 
 File tools check every path themselves. Commands run in the sandbox (sandbox.py). Whatever is changed or deleted is copied to the undo folder first.
 """
-import base64, datetime, fnmatch, io, json, os, pathlib, re, shutil, sys, threading
+import base64, datetime, fnmatch, io, json, os, pathlib, re, shutil, subprocess, sys, threading, time
 
 MOST, SKIP = 20_000, {".git", "node_modules", "__pycache__", ".venv", "venv", ".balrog"}
 IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
@@ -13,8 +13,11 @@ class ToolError(Exception): pass
 
 
 def tool(name, text, need=(), /, **args):
-    kinds = {k: {"type": t, "description": d} for k, (t, d) in args.items()}
+    kinds = {k: {"type": t, "description": d} | ({"items": {"type": "number"}} if t == "array" else {}) for k, (t, d) in args.items()}
     return {"type": "function", "function": {"name": name, "description": text, "parameters": {"type": "object", "properties": kinds, "required": list(need)}}}
+
+
+AREA = ("array", "only this part, larger: [left, top, right, bottom] from 0 to 1000")
 
 
 def tools(shell):
@@ -24,7 +27,10 @@ def tools(shell):
         tool("find_files", "Find files by name.", ["pattern"], pattern=("string", "for example *.py or src/*test*")),
         tool("grep", "Search the text of files with a regular expression. Returns file:line: text.", ["pattern"], pattern=("string", "Python regular expression"), path=("string", "file or folder, default the whole workspace"), glob=("string", "only files with this name, for example *.js"), ignore_case=("boolean", "default false")),
         tool("read_file", "Read a text file. Each line starts with its number and a tab; these are not part of the file.", ["path"], path=path, first_line=("integer", "default 1"), lines=("integer", "how many lines, default 400")),
-        tool("view_image", "Look at an image file: PNG, JPEG, WebP, GIF or BMP. Use it for pictures the user names, and to check what you made, such as a screenshot or a chart.", ["path"], path=("string", "path inside the workspace, for example art/cover.png")),
+        tool("view_image", "Look at an image file: PNG, JPEG, WebP, GIF or BMP. Use it for pictures the user names, and to check what you made, such as a screenshot or a chart.", ["path"], path=("string", "path inside the workspace, for example art/cover.png"), area=AREA),
+        tool("screenshot", "Take a picture of a window or of the screen, and look at it. With command, it starts a program with a window, for example one you wrote, takes a picture of that window and ends the program: use this to check your own work. Without command it shows the user's own windows, and they are asked first.",
+             window=("string", "a part of the window's title. Without window and command: the whole screen"), command=("string", f"a {shell} command that opens a window, started in the workspace"), wait=("integer", "with command: seconds until the picture is taken, default 3"), area=AREA),
+        tool("list_windows", "The titles of the windows that are open on the user's screen. They are asked first."),
         tool("write_file", "Create a file, or replace all of it. To change a part of a file, use edit_file.", ["path", "content"], path=path, content=("string", "the whole new content")),
         tool("edit_file", "Replace text in a file. old has to be in the file exactly once, unless all is true.", ["path", "old", "new"], path=path, old=("string", "the exact text to replace, without line numbers"), new=("string", "the text to put there"), all=("boolean", "replace every occurrence, default false")),
         tool("delete_file", "Delete a file or folder.", ["path"], path=path),
@@ -87,7 +93,7 @@ class Workspace:
         if skills: text += "\n\nSkills, each with instructions for one kind of work (read them with the skill tool first):\n" + "\n".join(f"- {n}: {s['about']}" for n, s in skills.items())
         notes = self.root / "AGENTS.md"
         if notes.is_file() and not notes.is_symlink(): text += "\n\nThe project's notes for agents (AGENTS.md):\n" + notes.read_text("utf8", "replace")[:8000]
-        return {"folder": str(self.root), "system": text, "tools": [t for t in tools(self.shell_name) if self.sandbox or t["function"]["name"] not in ("run", "git", "grep")]}
+        return {"folder": str(self.root), "system": text, "tools": [t for t in tools(self.shell_name) if self.sandbox or t["function"]["name"] not in ("run", "git", "grep", "screenshot", "list_windows")]}
 
     # ---- paths
     def path(self, p, change=False):
@@ -119,6 +125,10 @@ class Workspace:
     def asks(self, name, a):
         """What the user has to agree to first, or None."""
         if name == "run": return str(a.get("command", ""))
+        if name == "list_windows": return "see the titles of all open windows"
+        if name == "screenshot":
+            if a.get("command"): return str(a["command"])
+            return f"take a picture of the window with “{a['window']}” in its title" if a.get("window") else "take a picture of the whole screen"
         if name == "delete_file": return f"delete {a.get('path', '')}"
         if name == "git":
             g = split(str(a.get("arguments", "")))
@@ -189,8 +199,62 @@ class Workspace:
         last = at + len(out) - 1
         return "\n".join(out) + (f"\n[the file goes on: {len(lines)} lines, next first_line {last + 1}]" if last < len(lines) else "")
 
+    def look(self, name, a, gone=lambda: False):
+        """view_image and screenshot: (what to tell the model, the picture as a data URL, its name). Not through call(), since the picture goes to the model beside the text."""
+        with self.lock: return self.view(a) if name == "view_image" else self.screenshot(a, gone)
+
+    def part(self, im, a):
+        """The area that was asked for, at most 2048 pixels wide or high, as a data URL."""
+        from PIL import Image
+        if (area := a.get("area")) is not None:
+            if isinstance(area, str):
+                try: area = json.loads(area)
+                except ValueError: area = None
+            if not (isinstance(area, list) and len(area) == 4 and all(isinstance(v, (int, float)) and 0 <= v <= 1000 for v in area) and area[0] < area[2] and area[1] < area[3]): raise ToolError("area is [left, top, right, bottom], from 0 to 1000")
+            l, t = int(area[0] * im.width / 1000), int(area[1] * im.height / 1000)
+            im = im.crop((l, t, max(l + 1, round(area[2] * im.width / 1000)), max(t + 1, round(area[3] * im.height / 1000))))
+        im.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        im.save(out, "PNG", compress_level=4)
+        return "data:image/png;base64," + base64.b64encode(out.getvalue()).decode()
+
+    def capture(self, *what):
+        """What capture.py says, and the picture."""
+        try: p = subprocess.run([sys.executable, str(pathlib.Path(__file__).with_name("capture.py")), *what], capture_output=True, stdin=subprocess.DEVNULL, timeout=20, creationflags=0x08000000)
+        except subprocess.TimeoutExpired: raise ToolError("no picture could be taken: the window does not answer")
+        head, _, png = p.stdout.partition(b"\n")
+        try: return json.loads(head), png
+        except ValueError: raise ToolError("no picture could be taken: " + (p.stderr.decode("utf8", "replace").strip().splitlines() or ["no reason was given"])[-1][:300])
+
+    def do_list_windows(self, a, _):
+        return "\n".join(x["title"] + (" (minimized)" if x["minimized"] else "") for x in self.capture("list")[0]) or "No window is open."
+
+    def screenshot(self, a, gone):
+        from PIL import Image
+        if not self.sandbox: raise ToolError("screenshots work under Windows only")
+        if a.get("command"):
+            got, began, wait, last = [], time.time(), max(0, min(60, int(a.get("wait") or 3))), [0.0]
+
+            def during(pids):
+                now = time.time()
+                if now - began < wait or now - last[0] < 1: return False
+                last[0] = now
+                head, png = self.capture("pids", ",".join(map(str, pids)))
+                if "error" in head: return now - began > wait + 20  # it may still be starting
+                got.append((head, png))
+                return True
+
+            said = self.command([*self.shell, str(a["command"])], wait + 45, gone, during)
+            if not got: raise ToolError("the command opened no window that could be seen. Its output:\n" + said)
+            (head, png), name = got[0], "screenshot"
+            more = "" if said.startswith("(no output)") else " The program wrote: " + cut(said)[:3000]
+        else:
+            (head, png), more, name = self.capture(*(("window", str(a["window"])) if a.get("window") else ("screen",))), "", "screenshot"
+            if "error" in head: raise ToolError(head["error"])
+        im = Image.open(io.BytesIO(png))
+        return f"Screenshot of {json.dumps(head['title'], ensure_ascii=False)}, {im.width} x {im.height} pixels." + (" It is all one colour: the window may be protected, or not have drawn anything yet." if head["blank"] else "") + more, self.part(im, a), name
+
     def view(self, a):
-        """view_image: (what to tell the model, the picture as a data URL, its name). The page and not call() uses it, since the picture goes to the model beside the text."""
         from PIL import Image, ImageOps
         try: full = self.path(a["path"])
         except KeyError: raise ToolError("view_image needs path")
@@ -201,19 +265,18 @@ class Workspace:
             with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG", "WEBP", "GIF", "BMP")) as im:
                 w, h, kind = *im.size, im.format
                 if w * h > 100_000_000: raise ToolError("the image is larger than 100 megapixels")
-                if kind != "PNG" or max(w, h) > 2048:
+                if kind != "PNG" or max(w, h) > 2048 or a.get("area") is not None:
                     im = ImageOps.exif_transpose(im)
                     w, h = im.size
                     im = im.convert("RGBA" if im.has_transparency_data else "RGB")
-                    im.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
-                    out = io.BytesIO()
-                    im.save(out, "PNG")
-                    raw = out.getvalue()
-                else: im.load()  # a damaged file is found here
+                    url = self.part(im, a)
+                else:
+                    im.load()  # a damaged file is found here
+                    url = "data:image/png;base64," + base64.b64encode(raw).decode()
         except ToolError: raise
         except OSError as x: raise ToolError(f"{self.name(full)} cannot be shown: " + (x.strerror or "it is not an image, or it is damaged. PNG, JPEG, WebP, GIF and BMP work"))
         except (ValueError, SyntaxError, Image.DecompressionBombError): raise ToolError(f"{self.name(full)} cannot be shown: it is damaged")
-        return f"{self.name(full)}, {kind}, {w} x {h} pixels.", "data:image/png;base64," + base64.b64encode(raw).decode(), self.name(full)
+        return f"{self.name(full)}, {kind}, {w} x {h} pixels.", url, self.name(full)
 
     def do_write_file(self, a, _):
         full, text = self.path(a["path"], change=True), str(a["content"])
@@ -268,13 +331,13 @@ class Workspace:
         self.scratch.mkdir(parents=True, exist_ok=True)
         return self.scratch
 
-    def command(self, c, seconds, gone):
+    def command(self, c, seconds, gone, during=None):
         if not self.ready:
             self.sandbox.prepare(self.root)
             self.ready = True
-        try: code, why, out = self.sandbox.run(c, self.root, self.tmp(), seconds, gone)
+        try: code, why, out = self.sandbox.run(c, self.root, self.tmp(), seconds, gone, during=during)
         except self.sandbox.SandboxError as x: raise ToolError(str(x))
-        return cut(out.strip() or "(no output)", "filter the output") + (f"\n[{why}]" if why else f"\n[exit code {code}]" if code else "")
+        return cut(out.strip() or "(no output)", "filter the output") + (f"\n[{why}]" if why and why != "done" else f"\n[exit code {code}]" if code else "")
 
     def do_run(self, a, gone): return self.command([*self.shell, str(a["command"])], max(1, min(1800, int(a.get("seconds") or 120))), gone)
 

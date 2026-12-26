@@ -2219,8 +2219,8 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(a, str): a = json.loads(a or "{}")
                 if not isinstance(a, dict): raise ValueError
                 if b.get("approved") is not True and (what := space.asks(b.get("name"), a)): return self.reply(200, {"ask": what})
-                if b.get("name") == "view_image":
-                    said, url, name = space.view(a)
+                if b.get("name") in ("view_image", "screenshot"):
+                    said, url, name = space.look(b["name"], a, self.gone)
                     return self.reply(200, {"ok": True, "output": said, "image": url, "name": name})
                 return self.reply(200, {"ok": True, "output": space.call(b.get("name"), a, self.gone)})
             except workspace.ToolError as x: return self.reply(200, {"ok": False, "output": f"Error: {x}"})
