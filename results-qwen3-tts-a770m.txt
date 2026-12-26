@@ -1,0 +1,31 @@
+Qwen3-TTS on the Arc A770M (16 GB) and the Iris Xe of an i7-12700H, 2026-12-26
+Files: the folders of Qwen3-TTS-12Hz (CustomVoice, VoiceDesign, Base). Weights in 16 bits. Programs: speech.exe, speech_xe.exe. One frame is 80 ms of speech.
+
+SPEED (test_tts, 100 frames; "times" is how much faster than spoken)
+  model   device    weights   a frame   times   talker's memory
+  1.7B    Arc       16 bit    43.5 ms   1.8     3.01 GiB   (Base: 40.4 ms, 2.0 times)
+  1.7B    Arc        8 bit    37.3 ms   2.1     1.69 GiB
+  0.6B    Arc       16 bit    35.5 ms   2.3     1.20 GiB
+  0.6B    Arc        8 bit    31.5 ms   2.5     0.78 GiB
+  0.6B    Iris Xe   16 bit   122.8 ms   0.7     (system RAM)
+  In speech.exe with 1.7B: 1.9 times, the first sound after 0.50 s, or 1.44 s for a recording it has not heard yet; 3.25 GiB with the sound decoder.
+  8 bits save little time and are further from the original, so the program uses 16.
+
+AGAINST A 32-BIT REFERENCE ON THE CPU (tests/tts_reference.py, src/test_tts.cpp), given the same codes
+                                        0.6B CustomVoice   1.7B CustomVoice   1.7B Base, from a recording
+  First codes, the best is the same     60 of 60           40 of 40           25 of 25
+  Other codes, the best is the same     892 of 900         598 of 600         373 of 375
+  The chances differ by at most         0.0001 nats        0.0000 nats        0.0000 nats
+  Sound decoder, rms error              0.06 %             0.05 %
+  Recording to codes (0.6B Base)        960 of 960 codes the same
+  Who speaks, bands of pitch            cosine 1.000000
+  (0.6B CustomVoice: codes and sound from the Iris Xe; the Arc passed the same checks.)
+  In 8 bits, 1.7B: first codes 39 of 40, other codes 569 of 600, 0.0011 and 0.0024 nats.
+
+A SCRAP OF TEXT IN A VOICE FROM ANOTHER LANGUAGE ("One more, kept.", Sohee, a different seed each time, written down again by LFM3-Omni)
+  0.6B, this engine: 7 of 37 turned into Korean-sounding babble. 0.6B, 32-bit reference: 2 of 36, and one the listening model could not take. 1.7B, this engine: 0 of 24.
+  With the reference's own codes, one of its babbling runs included, the chances are the same to 0.0001 nats, and both choose by the same rules.
+  So few runs cannot tell whether the two rates differ.
+
+FROM A CHAT (Qwen3.6-35B-A3B on the same card, 1.7B models): it described a voice, saved it and used it for a second line. Each speech of 2 to 3 s took
+  1.2 to 1.5 s to make, and 12 to 13 s to load the speech model after the chat model had left.

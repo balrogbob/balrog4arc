@@ -583,12 +583,17 @@ One folder is enough. Only one of the models is loaded at a time.
 - **In a chat:** with **Speak texts** ticked under the message box, the chat model can speak with your saved voices or make up new ones and save them. Each speech appears with its player and has a **Regenerate** button.
 - **Everything is kept** on the computer, in `cache/speech` and `cache/voices`, until you delete it on the page.
 - **Long texts** of up to 20,000 characters are spoken in parts of about 700 that end where a sentence ends. A text for a described voice can have 1,500, as every part would get a voice of its own: save the voice first.
-- **Short scraps can go astray.** A few words without a full sentence, in a language that is not the voice's own, sometimes come out as babble. It is in the model, not the engine: the published model computed in 32 bits does the same. Set the language, choose a voice native in it, or try another seed.
+- **Short scraps can go astray with the 0.6B model.** A few words without a full sentence, in a language that is not the voice's own, sometimes come out as babble: "One more, kept." in Sohee's voice did so in 7 of 37 tries, and in at least 2 of 36 when the model is computed in 32 bits with PyTorch. The 1.7B model kept to English in all 24. With 0.6B, write a full sentence, choose a voice native in the language, or try another seed.
 - **API:** `/v1/audio/speech` as OpenAI has it, with `input`, `voice` (a ready-made or saved one, or OpenAI's names), `instructions`, `response_format` (`wav`, `pcm`, and with ffmpeg `mp3`, `flac` and `opus`) and `"stream_format": "sse"` for sound while it is being made. Also: `description` for a described voice, `language`, `seed`, and `"keep": true` to keep it for the page. `GET /v1/audio/voices` lists the voices. Where an omni model is set up, a request that names none of these voices still goes to it, so that a chat model can stay on the card.
 
-@@TABLE@@
+| On the A770M | Compared with speaking | First sound after |
+|---|---|---|
+| 1.7B | 1.8 to 2 times as fast | 0.5 s; 1.4 s for a new recording |
+| 0.6B | 2.3 times as fast | |
 
-**On the Iris Xe:** choose it under **Speech model** as "Runs on", or with `--speech-device xe`, and build it with `build_xe.bat speech`. A chat model can stay on the card then, but speech takes about twice as long to make as to say.
+The 1.7B model takes 3.3 GiB of VRAM with its sound decoder. Measurements and checks: [results-qwen3-tts-a770m.txt](results-qwen3-tts-a770m.txt).
+
+**On the Iris Xe:** choose it under **Speech model** as "Runs on", or with `--speech-device xe`, and build it with `build_xe.bat speech`. A chat model can stay on the card then, but speech takes about 1.5 times as long to make as to say with the 0.6B models, and more than twice as long with 1.7B.
 
 ### Hearing, speaking, video, and images for models without vision
 
