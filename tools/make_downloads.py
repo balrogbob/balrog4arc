@@ -45,6 +45,8 @@ FILES = {
     "DORY2": ("Xylolabs/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF", "NVIDIA-Nemotron-Labs-Dory2.0-4B-Q5_K_M.gguf"),
     "VIBETHINKER": ("mradermacher/VibeThinker-3B-i1-GGUF", "VibeThinker-3B.i1-Q5_K_M.gguf"),
     "QWEN3_SMALL": ("unsloth/Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q5_K_M.gguf"),
+    "QWEN3_17B": ("unsloth/Qwen3-1.7B-GGUF", "Qwen3-1.7B-Q5_K_M.gguf"),
+    "QWEN25_CODER_15B": ("unsloth/Qwen2.5-Coder-1.5B-Instruct-GGUF", "Qwen2.5-Coder-1.5B-Instruct-Q5_K_M.gguf"),
     "OMNI": ("abliter8-ai/lfm3-2b-omni-abliter8-gguf", "LFM3-Omni-2B-Abliter8-Q6_K.gguf"),
     "OMNI_VISION": ("abliter8-ai/lfm3-2b-omni-abliter8-gguf", "mmproj-LFM3-Omni-2B-Abliter8-BF16.gguf"),
     "LFM_AUDIO": ("LiquidAI/LFM3-Audio-2B-GGUF", "LFM3-Audio-2B-Q4_K_M.gguf"),

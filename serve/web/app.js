@@ -238,6 +238,26 @@ const ENHANCE = { type: "function", function: { name: "enhance_picture", descrip
   parameters: { type: "object", properties: {
     picture: { type: "string", description: 'The number of a picture made in this chat, such as "2", or "user 1" for the first picture the user attached' },
     scale: { type: "number", enum: [1, 2, 4], description: "How many times as large. 1 only cleans the picture. Default: 4" } }, required: ["picture"] } } };
+// The tools for making and changing pictures, with the image models and LoRAs there are. Those chosen on the Pictures tab stay the usual ones.
+const Choice = {
+  loras: () => (paint?.loras || []).filter(n => ![paint.fast?.lora, paint.fast4?.lora, paint.mask?.lora].includes(n)),
+  tool(t) {
+    const models = (paint?.models || []).map(plainName), loras = this.loras().map(plainName), more = {}, edits = t === EDIT, again = edits ? " Or if the picture to change was made with it at the user's wish." : "", names = l => l.length <= 100 ? { enum: l } : {};
+    if (models.length > 1) more.model = { type: "string", ...names(models), description: "The image model. Only if the user names one or asks for another one." + again + " Otherwise leave it out: then the one the user has set is used" };
+    if (loras.length) more.loras = { type: "array", description: "LoRAs, which add a style or a subject. Only if the user names one, asks for one, or wants none: then give an empty list, []." + again + " Otherwise leave this out: then those the user has set are used. What you give replaces them", items: { type: "object", properties: { name: { type: "string", ...names(loras) }, strength: { type: "number", description: "Default: 1. Weaker: 0.5" } }, required: ["name"] } };
+    return { ...t, function: { ...t.function, parameters: { ...t.function.parameters, properties: { ...t.function.parameters.properties, ...more } } } };
+  },
+  find(all, name, what) {  // the file a model means: its name, or the only one that contains what it wrote
+    const plain = s => plainName(String(s ?? "")).toLowerCase().replace(/[\s_-]+/g, " ").trim(), want = plain(name), hit = all.filter(n => plain(n) === want), near = want ? all.filter(n => plain(n).includes(want)) : [];
+    if (hit.length) return hit[0]; if (near.length === 1) return near[0];
+    throw new Error(`there is ${near.length ? "more than one" : "no"} ${what} "${name}". There ${all.length === 1 ? "is" : "are"}: ${(near.length ? near : all).slice(0, 100).map(plainName).join(", ") || "none"}.`);
+  },
+  read(a) {  // what a call chooses, as a part of the request
+    const out = {}; let l = a.loras; if (typeof l === "string") try { l = JSON.parse(l || "null"); } catch { l = l.split(","); }
+    if (a.model != null && a.model !== "") out.checkpoint = this.find(paint.models, a.model, "image model");
+    if (l != null) out.loras = (Array.isArray(l) ? l : [l]).slice(0, 16).map(x => { const o = x && typeof x === "object" ? x : { name: x }, k = Number(o.strength ?? 1); return { name: this.find(this.loras(), o.name, "LoRA"), strength: Number.isFinite(k) ? Math.min(4, Math.max(-4, k)) : 1 }; });
+    return out;
+  } };
 const PAINTS = ["make_picture", "edit_picture", "enhance_picture"], isBox = b => Array.isArray(b) && b.length === 4 && b.every(n => Number.isFinite(Number(n)));
 async function original(c, which) {  // the picture an edit starts from, as a data URL
   const s = String(which ?? ""), n = Number(s.match(/\d+/)?.[0]); if (/user|attach/i.test(s)) return c.msgs.flatMap(m => m.role === "user" && m.images || [])[(n || 1) - 1];
@@ -282,7 +302,7 @@ async function draw1(c, m, k, stop) {
   const began = performance.now(); let words = "waiting for its turn", timer = 0;
   try {
     if (!paint) await painting(); if (!paint) throw new Error("The image model is not available.");
-    const [w, h] = sizeFor(a.shape), prompt = larger ? (old?.prompt || "An attached picture") : a.prompt.trim(), body = larger ? { image: source, scale: [1, 2, 4].includes(Number(a.scale)) ? Number(a.scale) : 4, stream: true } : edits ? { ...order(prompt), size: undefined, image: base, ...(areas ? { areas } : {}), strength: Math.min(1, Math.max(0.05, amount || (areas ? 1 : 0.7))) } : { ...order(list?.length ? laidOut(prompt, list, w, h) : prompt), size: w + "x" + h }; if (Number.isInteger(a.seed) && a.seed >= 0) body.seed = a.seed % 4294967296;
+    const [w, h] = sizeFor(a.shape), prompt = larger ? (old?.prompt || "An attached picture") : a.prompt.trim(), body = larger ? { image: source, scale: [1, 2, 4].includes(Number(a.scale)) ? Number(a.scale) : 4, stream: true } : edits ? { ...order(prompt), size: undefined, image: base, ...(areas ? { areas } : {}), strength: Math.min(1, Math.max(0.05, amount || (areas ? 1 : 0.7))) } : { ...order(list?.length ? laidOut(prompt, list, w, h) : prompt), size: w + "x" + h }; if (!larger) Object.assign(body, Choice.read(a)); if (Number.isInteger(a.seed) && a.seed >= 0) body.seed = a.seed % 4294967296;
     const tick = () => { k.note = (state?.state === "loading" ? "loading the model" : words) + ", " + secs((performance.now() - began) / 1000); redraw(); }; timer = setInterval(tick, 500); tick();
     let got = null; await paintNow(body, stop.signal, v => { words = larger ? `${v.step}%` : `step ${v.step} of ${v.steps}`; }, v => { got = pictured(v, body, prompt); }, larger ? "upscale" : "generations"); if (!got) throw new Error("No picture came back.");
     const n = Math.max(0, ...inChat(c).map(p => p.n)) + 1, id = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8), { blob, src, ...rest } = got; URL.revokeObjectURL(src); await Art.put(id, { png: blob, seen: await picture(blob) }); k.picture = { ...rest, n, id };
@@ -442,7 +462,8 @@ async function turn(c, stop, back) {  // back: a message whose reply went on wit
   const messages = [...(system ? [{ role: "system", content: system }] : []), ...c.msgs.filter(x => !x.error || x.content || x.calls).map(x => x.role === "tool" ? { role: "tool", tool_call_id: x.id, content: views.has(x.picture) ? [{ type: "text", text: x.content }, { type: "image_url", image_url: { url: views.get(x.picture) } }] : x.content } : ({ role: x.role, ...(x.calls ? { reasoning_content: x.think || "", tool_calls: x.calls.map(k => ({ id: k.id, type: "function", function: { name: k.name, arguments: JSON.stringify(k.args) } })) } : {}), content: x.images ? [...x.images.map(url => ({ type: "image_url", image_url: { url } })), ...(x.content ? [{ type: "text", text: x.content }] : [])] : x.content }))];
   const body = { model: wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think } };
   if (settings.temp !== "") body.temperature = Number(settings.temp); if (settings.max !== "") body.max_tokens = Number(settings.max);
-  const mend = !state?.relay && (work || solid || Solids.made(c).length > 0); if (work || draws || sings || speaks || solid || films || mend || mcpTools().length) body.tools = [...(work ? space.tools : []), ...mcpTools(), ...(draws ? [DRAW, EDIT, ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(speaks ? [speaks] : []), ...(solid ? [Solids.tool(draws)] : []), ...(films ? [Films.tool(draws)] : []), ...(mend ? [Solids.cleanup(work)] : []), ...(draws || sings || speaks || solid || films ? [SAVE(work, draws, sings || speaks, solid, films)] : [])];
+  if (draws && !paint) await painting();
+  const mend = !state?.relay && (work || solid || Solids.made(c).length > 0); if (work || draws || sings || speaks || solid || films || mend || mcpTools().length) body.tools = [...(work ? space.tools : []), ...mcpTools(), ...(draws ? [Choice.tool(DRAW), Choice.tool(EDIT), ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(speaks ? [speaks] : []), ...(solid ? [Solids.tool(draws)] : []), ...(films ? [Films.tool(draws)] : []), ...(mend ? [Solids.cleanup(work)] : []), ...(draws || sings || speaks || solid || films ? [SAVE(work, draws, sings || speaks, solid, films)] : [])];
   if (back) { m.content = m.think = ""; delete m.error; delete m.calls; } else { c.msgs.push(m); if (c === chat) $("log").append(message(m)); } m.note = "Waiting…";
   const scroll = $("scroll"), show = () => { if (!dirty) return; dirty = false; const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m, true); if (end) scroll.scrollTop = scroll.scrollHeight; };
   timer = setInterval(show, 100); show(); scroll.scrollTop = scroll.scrollHeight;

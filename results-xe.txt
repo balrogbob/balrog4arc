@@ -43,3 +43,11 @@ Mean KL divergence from an exact float32 calculation with the same file, before 
   Twelve calculation problems with VibeThinker on the A770M, greedy: 12 right before, 12 after.
 Qwen3-0.6B as the drafter, on the A770M: Dory2.0 with 3 loops 46.9 tok/s without, 54.2 with; tokens guessed right for Qwen3-Coder-Next's replies unchanged (code 82 %, C++ 72, explanation 52, story 44).
 On the processor (i7-12700H, 10 threads): Qwen3-0.6B 73 tok/s, VibeThinker-3B 15.2.
+
+2026-12-27: Qwen3-1.7B and Qwen2.5-Coder-1.5B Instruct (Q5_K_M), 255 positions against an exact float32 calculation, processor / Iris Xe:
+  Qwen3-1.7B: mean KL 0.0037 / 0.0039, likeliest token the same 98.4 / 97.7 %, largest 0.18 / 0.21. Writing 26.4 / 23.3 tok/s.
+  Qwen2.5-Coder-1.5B: 0.0013 / 0.0013, 96.5 / 97.3 %, largest 0.04 / 0.11. Writing 28.4 / 25.6 tok/s. It writes tool calls as bare JSON, without the tags its template asks for.
+On the A770M: Qwen3-1.7B 0.0047, 98.8 %, largest 0.17, 121.8 tok/s; Qwen2.5-Coder-1.5B 0.0013, 95.7 %, largest 0.02, 125.6 tok/s.
+As drafters on the A770M for Dory2.0, 3 loops, greedy, 90 tokens for each of four questions, two rounds, same text each time: without 45.9 tok/s; Qwen3-0.6B 52.3; Qwen3-1.7B 48.3; Qwen2.5-Coder-1.5B 45.4.
+Coder-Next's tokens guessed right, code / C++ / explanation / story: 0.6B 81/72/52/43 %, 1.7B 85/80/56/47, Coder-1.5B 83/85/50/41, VibeThinker-3B 84/77/61/38. Up to 3 guesses at a time: 1.7 to 3.1 tokens a pass.
+Planning test (serve/test_planning.py, 2 seeds, 3 tasks, at most 6,000 tokens a reply, A770M): Qwen3-1.7B 10 replies, none in circles, 3 reached the limit; Qwen2.5-Coder-1.5B 6 replies, none in circles, no real tool calls.

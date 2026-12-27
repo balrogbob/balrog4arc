@@ -476,7 +476,7 @@ Build the encoders once with `build_vision.bat` and give the server the model's 
 - **Looking at them:** every picture gets a card with its prompt, size, steps, seed, model, VAE and LoRAs. A click shows it large: zoom with the buttons, the mouse wheel or two fingers, drag to move, and download it there. The page keeps the pictures only until it is closed.
 - **Download catalog** saves all of them in a folder you choose: a page named by date and time (`2026-12-25-041500-balrog.html`) with the same cards and large view, and an `images` folder beside it. It works without the server. Only Chrome and Edge can write into a folder, on the computer itself or over https; elsewhere the same files come as one zip.
 - **Start from a picture:** choose or drop one, or press **Edit** on a card. Paint over what should change and describe the whole picture as it should be; everything outside the marks keeps its pixels. Without marks, the whole picture is made anew over the old one, and the slider says how far it may move away. With the [AnyPaint LoRA](https://huggingface.co/yijunwang2/moss-anypaint) set under **Image model**, marked places look at a small copy of the rest of the picture while they are filled.
-- **In a chat** ([example](#-new-ask-for-make-pretty-beach-and-the-chat-model-paints-it-checks-it-and-changes-it))**:** with **Make pictures** ticked under the message box, the chat model can make pictures and show them in its replies. It turns a short wish into a full prompt, gets the picture to check before you see it, and can change a part of one step by step, also of a picture you attached. It uses the model, speed and LoRAs chosen on the Pictures tab. On one card the two models take turns, so each picture also costs the time for swapping. A model without vision cannot check. These pictures stay in the browser with the chat. Ask for a file, and the model saves it: into the workspace if it works in one, for example into the web page it is building, otherwise as a download in your browser, as PNG, JPEG or WebP.
+- **In a chat** ([example](#-new-ask-for-make-pretty-beach-and-the-chat-model-paints-it-checks-it-and-changes-it))**:** with **Make pictures** ticked under the message box, the chat model can make pictures and show them in its replies. It turns a short wish into a full prompt, gets the picture to check before you see it, and can change a part of one step by step, also of a picture you attached. It uses the model, speed and LoRAs chosen on the Pictures tab. Name another image model or a LoRA in your message, and it takes that one instead, also with a strength ("with the ink LoRA at half strength"); it is told not to choose by itself. On one card the two models take turns, so each picture also costs the time for swapping. A model without vision cannot check. These pictures stay in the browser with the chat. Ask for a file, and the model saves it: into the workspace if it works in one, for example into the web page it is building, otherwise as a download in your browser, as PNG, JPEG or WebP.
 - **LoRAs:** applied beside the int8 weights, so these are not rounded again. Several can be combined, each with its strength. DoRA files are refused.
 - **API:** `/v1/images/generations`, like OpenAI's, with `prompt`, `size` and `n`. It also takes `negative_prompt`, `steps`, `cfg`, `sampler` (`euler` or `er_sde`), `seed`, `loras` (`[{"name": ..., "strength": ...}]`), `checkpoint` and `vae` (names from `GET /api/images`), and `fast`: 8, 4, or false for the 25 steps. To start from a picture: `image` (a data URL), `strength` (0.05 to 1), and either `mask` (a data URL, white may change) or `areas` (boxes `[left, top, right, bottom]` from 0 to 1000). Pictures come back as PNG in base64; the server keeps none.
 - **Sizes:** both sides in multiples of 64, from 256, up to about 1.18 megapixels together.
@@ -967,7 +967,14 @@ On the A770M, greedy, four questions (code, C++, a story, an explanation):
 - **It pays for models that are wholly on the card.** With experts in RAM each guessed token needs its own experts from there, and nothing is gained.
 - **On the processor it was slower for both.** A guess takes about 14 ms there, against 6 on the card. The setting **The universal drafter runs on** is there for computers with faster RAM: it leaves about 1 GiB more video memory to the model.
 - **Same text?** All replies in this test were character for character the same with and without it. In an earlier Dory2.0 run, two of four longer replies went another way at a near-tie.
-- **A bigger drafter guesses little better:** against Coder-Next's own replies, VibeThinker-3B guessed 39 to 86% of the tokens right and Qwen3-0.6B 43 to 81%, but it takes twice as long for each.
+- **A bigger drafter guesses a little better, but not fast enough.** Share of Coder-Next's own tokens guessed right, and the speed of Dory2.0 (3 loops, 90 tokens a reply, 45.9 tok/s without a drafter):
+
+| Drafter | Code | C++ | Explanation | Story | Dory2.0 with it |
+|---|---|---|---|---|---|
+| **Qwen3-0.6B** | 81% | 72% | 52% | 43% | **52.3 tok/s** |
+| Qwen3-1.7B | 85% | 80% | 56% | 47% | 48.3 |
+| Qwen2.5-Coder-1.5B | 83% | 85% | 50% | 41% | 45.4 |
+| VibeThinker-3B | 84% | 77% | 61% | 38% | not measured |
 
 ### Leaving experts out (experimental)
 
@@ -1068,6 +1075,8 @@ Each model has its own module, built for that file's quant, and its own start fi
 | Nemotron-Labs-Dory2.0-4B (runs on the Iris Xe) | `DORY2` | Xylolabs / NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF | `NVIDIA-Nemotron-Labs-Dory2.0-4B-Q5_K_M.gguf` |
 | VibeThinker-3B (runs on the Iris Xe) | `VIBETHINKER` | mradermacher / VibeThinker-3B-i1-GGUF | `VibeThinker-3B.i1-Q5_K_M.gguf` |
 | Qwen3-0.6B (runs on the Iris Xe; also drafts for others) | `QWEN3_SMALL` | unsloth / Qwen3-0.6B-GGUF | `Qwen3-0.6B-Q5_K_M.gguf` |
+| Qwen3-1.7B (the same, larger) | `QWEN3_17B` | unsloth / Qwen3-1.7B-GGUF | `Qwen3-1.7B-Q5_K_M.gguf` |
+| Qwen2.5-Coder-1.5B (the same, for code) | `QWEN25_CODER_15B` | unsloth / Qwen2.5-Coder-1.5B-Instruct-GGUF | `Qwen2.5-Coder-1.5B-Instruct-Q5_K_M.gguf` |
 | Muse-Glimmer-1.5-30B | `MUSE` | Xylolabs / Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF | `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` |
 |  | `MUSE_DFLASH` | Xylolabs / Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF | `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` |
 |  | `MUSE_VISION` | Xylolabs / Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF | `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` |
@@ -1244,11 +1253,13 @@ The first model that needs no graphics card at all. It runs on the Iris Xe of th
 
 ### Small models on the processor
 
-VibeThinker-3B and Qwen3-0.6B also run on the processor alone, with no graphics unit at all: **Runs on**, **Processor**, or `--device cpu`. Both the card and the Iris Xe stay free. The processor needs AVX2, and is faster with AVX-VNNI (Intel from the 12th generation on).
+VibeThinker-3B, Qwen3-0.6B, Qwen3-1.7B and Qwen2.5-Coder-1.5B also run on the processor alone, with no graphics unit at all: **Runs on**, **Processor**, or `--device cpu`. Both the card and the Iris Xe stay free. The processor needs AVX2, and is faster with AVX-VNNI (Intel from the 12th generation on).
 
 | Model | i7-12700H, 10 threads | Iris Xe in it | KL divergence, processor / Xe |
 |---|---|---|---|
 | Qwen3-0.6B | 73 tok/s | 61 | 0.0017 / 0.0016 |
+| Qwen3-1.7B | 26 tok/s | 23 | 0.0037 / 0.0039 |
+| Qwen2.5-Coder-1.5B | 28 tok/s | 26 | 0.0013 / 0.0013 |
 | VibeThinker-3B | 15.2 tok/s | 15.4-16.5 | 0.031 / 0.029 |
 
 - **KL divergence** is measured against an exact 32-bit calculation with the same file. It was 0.011 and 0.072 until 2026-12-27: single huge numbers in the keys of these two models spoiled the 8-bit cache around them. VibeThinker lost a little accuracy, but Qwen3-0.6B wrote nonsense after `</think>` and `<tool_call>`. Now keys and queries are balanced against each other while loading ([key_balance.hpp](src/key_balance.hpp)). The other models here do not have such keys.
@@ -1262,8 +1273,17 @@ VibeThinker-3B and Qwen3-0.6B also run on the processor alone, with no graphics 
 A file of 0.4 GB, for quick small jobs and as the drafter for larger models. `start-qwen3-0.6b.bat` runs it on the Iris Xe, on port 8487; `--device arc` runs it on the card, `--device cpu` on the processor.
 
 - **Speed:** 183 tok/s on the Arc A770M, 73 on the processor, 61 on the Iris Xe.
-- **Accuracy:** compared with an exact calculation from the same file, the mean KL divergence is 0.011 to 0.012 on all three, and the most likely next token is the same in 98% of 255 places. One place was far off (0.9 to 1.3).
+- **Accuracy:** compared with an exact calculation from the same file, the mean KL divergence was 0.0016 to 0.0017 on the processor and the Iris Xe.
 - **What it is good for:** short, simple questions. It knows little, and it thinks before it answers unless you turn that off.
+
+### Qwen3-1.7B and Qwen2.5-Coder-1.5B: two larger small ones
+
+Files of 1.3 and 1.1 GB, for the same jobs as Qwen3-0.6B: `start-qwen3-1.7b.bat` (port 8488) and `start-qwen2.5-coder-1.5b.bat` (port 8489) run them on the Iris Xe. Both can also [draft for larger models](#a-drafter-for-any-model-experimental), but Qwen3-0.6B does that faster. Qwen3-1.7B can use tools. Qwen2.5-Coder-1.5B writes its tool calls as plain text, so they are not carried out: use it for code and questions only.
+
+| Q5_K_M | Arc A770M | Processor | Iris Xe | KL divergence from an exact calculation |
+|---|---|---|---|---|
+| Qwen3-1.7B | 122 tok/s | 26 | 23 | 0.004 to 0.005 |
+| Qwen2.5-Coder-1.5B | 126 tok/s | 28 | 26 | 0.0013 |
 
 ### Dory2.0-4B: a looped model on either unit
 
@@ -1427,7 +1447,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - [SeedVR2](https://github.com/ByteDance-Seed/SeedVR) by ByteDance Seed (Apache-2.0): the model code the upscaler follows. The int8 files are Comfy-Org's.
 - [Pixal3D](https://github.com/TencentARC/Pixal3D) by Tencent ARC Lab and Tsinghua University (MIT) and [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) by Microsoft (MIT): the model code the 3D models follow, with parts of [Direct3D-S2](https://github.com/DreamTechAI/Direct3D-S2) by DreamTech (MIT). The pictures are read by [DINOv3](https://github.com/facebookresearch/dinov3) by Meta, after Hugging Face transformers (Apache-2.0), and [NAF](https://github.com/valeoai/NAF) by valeo.ai (Apache-2.0). Fewer triangles are chosen by the method of Garland and Heckbert.
 - [LTX-2.5](https://github.com/Lightricks/LTX-2) by Lightricks (weights: LTX-2.x Community License): the video model. Our code follows the model code in Hugging Face [diffusers](https://github.com/huggingface/diffusers) (Apache-2.0), and that of its text encoder, Gemma 4 by Google, follows [transformers](https://github.com/huggingface/transformers) (Apache-2.0).
-- [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) by Alibaba's Qwen team (Apache-2.0), in Unsloth's [GGUF](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF): the small model that drafts for others.
+- [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B), [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) and [Qwen2.5-Coder-1.5B](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct) by Alibaba's Qwen team (Apache-2.0), in Unsloth's GGUF files: the small models that draft for others.
 - PrismML: the ternary formats, and the build that produced Bonsai's reference outputs.
 - [Outfit](https://github.com/Outfitio/Outfit-Fonts) (SIL Open Font License 1.1): the font of the web page.
 
