@@ -39,10 +39,11 @@ $("tab-utter").onclick = () => tab("utter");
 $("tab-sound").onclick = () => tab("sound");
 $("tab-solids").onclick = () => tab("solids"); $("tab-sculptor").onclick = () => tab("sculptor"); $("tab-films").onclick = () => tab("films"); $("tab-director").onclick = () => tab("director"); Shelf.begin();
 
-const headers = () => ({ "Content-Type": "application/json", ...(settings.key ? { Authorization: "Bearer " + settings.key } : {}) });
+const headers = () => ({ "Content-Type": "application/json", ...(apiKey ? { Authorization: "Bearer " + apiKey } : {}) });
+const keyless = () => apiKey ? "The server does not accept the API key under Settings. Capital and small letters matter." : "This server needs an API key. Enter it under Settings.";
 async function api(path, body, signal) {
   const r = await fetch(path, { headers: headers(), cache: "no-store", signal, ...(body ? { method: "POST", body: JSON.stringify(body) } : {}) }), v = await r.json();
-  if (!r.ok) throw new Error(r.status === 401 ? "This server needs an API key. Enter it under Settings." : v.error?.message || "HTTP " + r.status);
+  if (!r.ok) throw new Error(r.status === 401 ? keyless() : v.error?.message || "HTTP " + r.status);
   return v;
 }
 let pageError = "";
@@ -53,7 +54,16 @@ function showNotice() { const t = pageError || (state?.state === "failed" ? "The
 
 // ---------------------------------------------------------------- settings
 const settings = Object.assign({ system: "", temp: "", max: "", key: "", think: true }, store.get("settings", {}));
-for (const [id, k] of [["s-system", "system"], ["s-temp", "temp"], ["s-max", "max"], ["s-key", "key"]]) { $(id).value = settings[k]; $(id).oninput = () => { settings[k] = $(id).value; store.set("settings", settings); }; }
+for (const [id, k] of [["s-system", "system"], ["s-temp", "temp"], ["s-max", "max"]]) { $(id).value = settings[k]; $(id).oninput = () => { settings[k] = $(id).value; store.set("settings", settings); }; }
+// The key is saved with every letter, but used only once it is finished: the page asks the server every second, and half a key would be a wrong one each time.
+let apiKey = settings.key.trim();
+{ // a link that ends in #key=.. brings the key along. Browsers keep that part to themselves, and it leaves the address bar at once
+  const m = /^#key=(.+)$/.exec(location.hash); if (m) { try { apiKey = settings.key = decodeURIComponent(m[1]).trim(); store.set("settings", settings); } catch {} history.replaceState(null, "", location.pathname + location.search); }
+  let wait = 0; const f = $("s-key"), say = t => { $("s-key-note").textContent = t; };
+  const take = () => { clearTimeout(wait); if (f.value.trim() === apiKey) return; apiKey = f.value.trim(); say(apiKey ? "Checking…" : ""); if (apiKey) api("/api/state").then(() => { say("The server accepts this key."); poll(); }, e => say(e.message)); else poll(); };
+  f.value = settings.key; f.onchange = take; f.onpaste = () => setTimeout(take); f.oninput = () => { settings.key = f.value.trim(); store.set("settings", settings); say(""); clearTimeout(wait); wait = setTimeout(take, 2500); };
+  $("s-key-show").onchange = () => { f.type = $("s-key-show").checked ? "text" : "password"; };
+}
 $("think").checked = settings.think; $("think").onchange = () => { settings.think = $("think").checked; store.set("settings", settings); };
 $("settings-btn").onclick = () => { const s = $("settings"); s.hidden = !s.hidden; $("settings-btn").setAttribute("aria-expanded", !s.hidden); };
 
@@ -443,7 +453,7 @@ async function turn(c, stop, back) {  // back: a message whose reply went on wit
       const quiet = most => { if (m.rid && Date.now() - heard > most) end1(); }, seen1 = () => { if (!document.hidden) quiet(8000); }, watch = setInterval(quiet, 2000, m.rid ? 12000 : 30000)  /* a reply taken up again gives a sign every 5 seconds */; document.addEventListener("visibilitychange", seen1);
       try {
         const r = await (m.rid ? fetch("/api/replies/" + m.rid + "?from=" + (at + 1), { headers: headers(), cache: "no-store", signal: link.signal }) : fetch("/v1/chat/completions", { method: "POST", headers: headers(), body: JSON.stringify(body), signal: link.signal }));
-        if (!r.ok) { const v = await r.json().catch(() => ({})); throw new Error(r.status === 401 ? "This server needs an API key. Enter it under Settings." : r.status === 404 && m.rid ? "The connection was lost, and the server no longer has this reply." : v.error?.message || "HTTP " + r.status); }
+        if (!r.ok) { const v = await r.json().catch(() => ({})); throw new Error(r.status === 401 ? keyless() : r.status === 404 && m.rid ? "The connection was lost, and the server no longer has this reply." : v.error?.message || "HTTP " + r.status); }
         const reader = r.body.pipeThrough(new TextDecoderStream()).getReader(); let buf = "";
         while (!done) {
           const x = await reader.read(); if (x.done) break; buf += x.value; lost = 0; heard = Date.now();
@@ -786,7 +796,7 @@ async function poll() {
   if (polling) return; polling = true; clearTimeout(pollTimer);
   try {
     const s = await api("/api/state?since=" + (last ? last.toFixed(2) : 0)); if (state && s.now < last) samples = []; const met = !state; state = s; Keep.tick(s); if (met && chat && !chat.msgs.length) draw(); samples.push(...s.samples); if (samples.length > 900) samples = samples.slice(-900); if (samples.length) last = samples[samples.length - 1].t;
-    if (pageError.startsWith("Cannot reach") || pageError.startsWith("This server needs")) pageError = "";
+    if (pageError.startsWith("Cannot reach") || pageError.startsWith("This server needs") || pageError.startsWith("The server does not accept")) pageError = "";
     const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); loops(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints); $("draw-box").hidden = s.relay || !s.models?.some(m => m.makes ?? m.paints); $("sing-box").hidden = s.relay || !s.models?.some(m => m.composes); $("speak-box").hidden = s.relay || !s.models?.some(m => m.speaks?.length); $("sculpt-box").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-solids").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-studio").hidden = $("tab-sound").hidden = $("tab-utter").hidden = $("tab-sculptor").hidden = $("tab-director").hidden = !!s.relay; $("tab-films").hidden = $("shoot-box").hidden = s.relay || !s.models?.some(m => m.films); $("tab-shelf").hidden = s.relay || !s.downloads; if (s.empty && s.downloads && !welcomed && !$("chat").hidden) tab("shelf"); welcomed = true; $("tab-audio").hidden = s.relay || !(s.omni || s.models?.some(m => m.composes || m.speaks?.length));
     $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && r.path.startsWith("/v1/images/") ? (r.path.endsWith("upscale") ? "Enlarging a picture" : "Making a picture") : r && r.path === "/v1/audio/speech" ? "Speaking" : r && r.path === "/v1/audio/music" ? "Making a song" : r && r.path === "/v1/3d/models" ? "Making a 3D model" : r && r.path === "/v1/videos" ? "Making a video" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) + " tok/s" : r.state === "remembering" ? "Taking notes" : "Writing, " + one(now.write) + " tok/s") : "Ready";
     $("revive").checked = s.auto_restart; $("revive").disabled = false; $("spare").disabled = false; if (document.activeElement !== $("spare")) $("spare").value = s.reserve_ram ?? ""; $("margin").disabled = false; if (document.activeElement !== $("margin")) $("margin").value = s.reserve_vram ?? ""; $("cool").checked = s.max_temp > 0; $("cool").disabled = $("coolat").disabled = false; if (s.max_temp > 0 && document.activeElement !== $("coolat")) $("coolat").value = s.max_temp; { const w = s.samples.at(-1)?.pause_ms; $("cooling").textContent = w ? ` It is cooling now: ${w} ms after every step.` : ""; } $("again").disabled = $("off").disabled = s.leaving || s.state === "loading" || s.state === "unloading";

@@ -86,7 +86,8 @@
           <label>Temperature<input id="s-temp" type="number" min="0" max="5" step="0.1" placeholder="Model default"></label>
           <label>Longest reply, in tokens<input id="s-max" type="number" min="1" step="1" placeholder="No limit"></label>
           <label class="check" id="free-box" hidden><input type="checkbox" id="free"> Run commands and delete files without asking</label>
-          <label>API key<input id="s-key" type="password" autocomplete="off" placeholder="Only if the server has one"></label>
+          <label>API key<input id="s-key" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="Only if the server has one"></label>
+          <label class="check"><input id="s-key-show" type="checkbox">Show the key</label><p id="s-key-note" class="small muted" role="status"></p>
         </div>
       </div>
     </form>

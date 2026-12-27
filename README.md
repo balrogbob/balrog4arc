@@ -310,7 +310,8 @@ start-all-models.bat --tunnel
 - **Whoever has the address and the key can use the server**, read recent requests on the monitor page, and shut it down. Cloudflare can see what passes through.
 - Workspace tools do not work through the tunnel, so nobody can change files or run commands from outside.
 - **Let your program stream its replies.** Cloudflare gives up when nothing arrives for about two minutes (error 524). With streaming the server keeps the connection alive while it reads a long prompt or waits its turn: a reply of 143 s came through whole. Without streaming, one that took longer failed after 125 s. Tested with a quick tunnel.
-- After ten wrong keys an address has to wait a minute.
+- **No typing on a phone:** open the address with `#key=YOUR-KEY` at its end once. The browser keeps that part to itself, and the page saves the key and removes it from the address bar.
+- After ten different wrong keys an address has to wait a minute.
 - The address stays the same when you restart the server from the monitor page.
 
 ### Many computers behind one address

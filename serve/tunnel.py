@@ -2,7 +2,7 @@
 
 Two kinds: a quick tunnel needs no account and gets a new random address at each start; Cloudflare offers it for tests, without a promise that it stays up.
 A named tunnel, made in Cloudflare's dashboard, keeps its address. Its token comes from the environment, never from the command line."""
-import collections, json, os, pathlib, re, shutil, subprocess, sys, threading, time
+import collections, hashlib, json, os, pathlib, re, shutil, subprocess, sys, threading, time
 from omni import HIDDEN, tie
 
 ADDRESS = re.compile(r"https://([a-z0-9-]+\.trycloudflare\.com)\b")
@@ -104,7 +104,8 @@ class Kept:
 
 
 class Guard:
-    """Stops an address from guessing keys: after ten wrong ones it is turned away for a minute, even with the right one."""
+    """Stops an address from guessing keys: after ten different wrong ones it is turned away for a minute, even with the right one. The same wrong key again is no
+    guess: the page asks every second with what stands in its field."""
     EACH, SPAN = 10, 60
 
     def __init__(self): self.wrong, self.lock = collections.deque(maxlen=10000), threading.Lock()
@@ -112,10 +113,12 @@ class Guard:
     def full(self, who):
         with self.lock:
             while self.wrong and time.time() - self.wrong[0][0] > self.SPAN: self.wrong.popleft()
-            return sum(w == who for _, w in self.wrong) >= self.EACH
+            return len({k for _, w, k in self.wrong if w == who}) >= self.EACH
 
-    def miss(self, who):
-        with self.lock: self.wrong.append((time.time(), who))
+    def miss(self, who, given):
+        k = hashlib.sha256(given.encode("utf8", "replace")).digest()  # not the key itself: it may be nearly right
+        with self.lock:
+            if not any(w == who and x == k for _, w, x in self.wrong): self.wrong.append((time.time(), who, k))
 
 
 def through(headers, host, about):

@@ -2096,12 +2096,12 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin and urlsplit(origin).netloc != host: raise ApiError(403, "requests from other web sites are not allowed")
         if a.api_key and path.startswith(("/v1/", "/api/", "/chat/", "/completions", "/models")):
-            given = self.headers.get("Authorization", "").removeprefix("Bearer ")
+            given = self.headers.get("Authorization", "").strip().removeprefix("Bearer ").strip()
             who = self.headers.get("Cf-Connecting-Ip", "") if self.outside else None
             right = hmac.compare_digest(given.encode("utf8", "replace"), a.api_key.encode())
             if self.outside and self.app.guard.full(who): raise ApiError(429, "too many wrong API keys: wait a minute", "rate_limited")
             if not right:
-                if self.outside and given: self.app.guard.miss(who)
+                if self.outside and given: self.app.guard.miss(who, given)
                 raise ApiError(401, "wrong or missing API key", "invalid_api_key")
         if self.outside and path.startswith("/api/tools/"): raise ApiError(403, "the workspace cannot be used through the tunnel")
 
