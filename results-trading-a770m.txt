@@ -17,3 +17,27 @@ tok/s (uses of experts in RAM per token)
 
 The text was the same, byte for byte, in all runs of a prompt, with and without trading.
 The 8 GiB rows were set with --vram-gib on the A770M; no 8 GB card was tested.
+
+THE DRAFT LAYER (MTP) OUTSIDE THE CARD, WHILE EXPERTS TRADE PLACES, 2026-12-27
+While experts are copied the card cannot draft (results-spill-a770m.txt, 3), but the processor or the Iris Xe could. Would that be faster?
+
+src/bench_mtp.cpp: Qwen3.6's MTP layer with its real weights and random inputs, once every 20 ms, 2,000 tokens of context. i7-12700H with 10 threads, middle of 40, ms.
+                                             processor    while copying     Iris Xe    while copying
+  the layer alone                              1.5            1.8             2.6         2.4
+  with the head, 32,768 most common tokens     -              3.5             -           4.3
+  with the head, 65,536 tokens                 -              5.3             -           6.1
+  with the whole head (248,320, 417 MB)        12.5           14.8            17.0        16.7
+The copies kept 8 to 9.9 GB/s meanwhile. The A770M needs 2.2 ms with the whole head. Of code and prose, 4 to 12% of the tokens are not among the first 32,768.
+
+Then in the engine: 8 GiB of video memory, 16K context, 300 tokens, greedy. The guesses were recorded once on the card and played back, while the processor or the
+Xe did the real amount of work in another process and the engine traded experts and waited for it. So the speeds are real, but no finished drafter was built.
+"Moved out": the layer and its experts leave video memory to the main model. The text was the same in all runs. tok/s, one or two runs:
+                                               A770M          processor     processor, moved out   Xe, moved out
+  code, 1 guess, 32,768 tokens                 63.5 64.1*     60.4          64.4 63.4              60.3 60.0
+  code, 1 guess, whole head                    63.5 64.1      49.1          -                      -
+  code, 2 guesses, 32,768 tokens               64.1*          -             62.2                   54.2
+  prose, 1 guess, 32,768 tokens                63.6*          -             64.3                   59.5
+  * with the whole head, as it is today
+Why it does not pay: a round of 29 ms has about 7 ms of copying (about 19 trades), but drafting on the card is only 2.2 ms of it, so 8% is the most there is to win.
+Against that stand the smaller head (31 of 165 first guesses wrong instead of 23 of 161), a slower pass afterwards, and on the Xe 8.7 ms a round instead of 4.5.
+With all 16 GB there are fewer trades, so less to win; not measured. Choosing the experts takes 0.2 ms a token, and running that beside the drafting changed nothing.

@@ -9,7 +9,8 @@ function Run { param($exe) & $exe @args; if ($LASTEXITCODE) { throw "$exe failed
 # Everything in the repository that is needed to run, and nothing that is only on this computer.
 $skip = '^(src|tests|probe|setup|modules|tools|\.github)/|^results-|^build|^\.git|/test_[^/]*\.py$'
 foreach ($f in (git -C $root ls-files) | Where-Object { $_ -notmatch $skip }) { $to = "$stage\$f"; New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null; Copy-Item "$root\$f" $to }
-Get-ChildItem "$root\modules" -Directory | ForEach-Object { $n = $_.Name; $sig = (Get-Content "$($_.FullName)\signature.txt" -TotalCount 1).Trim(); $dll = "$root\bin\modules\$n.$sig.dll"; if (-not (Test-Path $dll)) { throw "the engine $n is not built" }; New-Item -ItemType Directory -Force "$stage\bin\modules" | Out-Null; Copy-Item $dll "$stage\bin\modules" }
+Get-ChildItem "$root\modules" -Directory | ForEach-Object { $n = $_.Name; $sig = (Get-Content "$($_.FullName)\signature.txt" -TotalCount 1).Trim(); $dll = "$root\bin\modules\$n.$sig.dll"; if (-not (Test-Path $dll)) { throw "the engine $n is not built" }; New-Item -ItemType Directory -Force "$stage\bin\modules" | Out-Null; Copy-Item $dll "$stage\bin\modules"
+    if (Test-Path "$($_.FullName)\cpu.txt") { $dll = "$root\bin\modules\cpu\$n.$sig.dll"; if (-not (Test-Path $dll)) { throw "the engine $n for the processor is not built" }; New-Item -ItemType Directory -Force "$stage\bin\modules\cpu" | Out-Null; Copy-Item $dll "$stage\bin\modules\cpu" } }
 foreach ($f in "balrog.exe", "moss.exe", "moss_xe.exe", "pixal.exe", "music.exe", "music_xe.exe", "vision_qwen.dll", "media_lfm.dll") { if (-not (Test-Path "$root\bin\$f")) { throw "bin\$f is not built" }; Copy-Item "$root\bin\$f" "$stage\bin" }
 if (-not (Test-Path "$root\bin\runtime\sycl8.dll")) { throw "bin\runtime is missing: run tools\collect_runtime.bat" }
 Copy-Item -Recurse "$root\bin\runtime" "$stage\bin\runtime"

@@ -48,6 +48,23 @@ template <class C> class Engine {
     static constexpr bool MOE = C::EXPERTS > 0, HYPER = requires { C::GRAM_HEADS; }, TERN = requires { typename C::Ternary; }, FOLDS = [] { if constexpr (requires { typename C::GateUpIQ; }) return []<class... F>(List<F...>) { return ((F::F == Fmt::PTQ1_S) || ...); }(typename C::GateUpIQ{}); else return false; }(); using ActD = std::conditional_t<TERN, ActT, ActM>;  // ActD: inputs of a dense model's matrices
     static constexpr int MTPX = [] { if constexpr (requires { C::MTP_EXPERTS; }) return C::MTP_EXPERTS; else return C::EXPERTS; }(), MOSTX = MTPX > C::EXPERTS ? MTPX : C::EXPERTS;  // experts of the MTP layer, and of the largest layer
     template <class F> static void with_count(int l, F&& f) { if constexpr (MTPX != C::EXPERTS) if (l >= C::LAYERS) { f.template operator()<MTPX>(); return; } f.template operator()<C::EXPERTS>(); }
+    // Pruning while the model runs, an experiment: the router never takes the experts that are left out, by a score that nothing can make up for. The file stays as it is.
+    // At 0 percent the recorded passes hold no trace of it.
+    float* unwanted = nullptr; int pruned = 0; std::vector<uint8_t> left_out; std::string counts;
+    template <int X_> void unwant(int l, float* score, int n) { if (!pruned || l >= C::LAYERS) return; const float* b = unwanted + size_t(l) * C::EXPERTS; q.parallel_for(sycl::range<1>(size_t(n) * X_), [=](sycl::id<1> i) { score[i] += b[i % X_]; }); }
+    // percent: how many of the experts that are not in VRAM go, the least used first, by the usage profile and by what was used since loading. Returns how many are left out.
+    int prune(int percent) requires (C::EXPERTS > 0) {
+        percent = std::clamp(percent, 0, 100); if (percent == pruned) return int(std::count(left_out.begin(), left_out.end(), 1)); q.wait_and_throw(); const size_t N = size_t(C::LAYERS) * C::EXPERTS; left_out.assign(N, 0); size_t out = 0, ram = 0; std::vector<int> order;
+        if (percent) {
+            std::vector<uint32_t> was(N), now(N); if (std::unique_ptr<FILE, int (*)(FILE*)> f(counts.empty() ? nullptr : fopen(counts.c_str(), "rb"), [](FILE* x) { return x ? fclose(x) : 0; }); !f || fseek(f.get(), 4, SEEK_SET) || fread(was.data(), 4, N, f.get()) != N) was.assign(N, 0);
+            q.memcpy(now.data(), USES, N * 4).wait_and_throw(); std::vector<int> kept(C::LAYERS, C::EXPERTS); for (size_t i = 0; i < N; i++) if (!m.moe[i / C::EXPERTS].vram[i % C::EXPERTS]) order.push_back(int(i)); ram = order.size();
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return uint64_t(was[a]) + now[a] < uint64_t(was[b]) + now[b]; }); const size_t most = (ram * size_t(percent) + 99) / 100;
+            for (int i : order) { if (out == most) break; if (kept[i / C::EXPERTS] > 2 * C::EXPERTS_USED) { kept[i / C::EXPERTS]--; left_out[i] = 1; out++; } }
+            std::vector<float> b(N); for (size_t i = 0; i < N; i++) b[i] = left_out[i] ? -1e30f : 0.0f; if (!unwanted) { unwanted = sycl::malloc_device<float>(N, q); if (!unwanted) throw std::runtime_error("no memory to prune with"); } q.memcpy(unwanted, b.data(), N * 4).wait_and_throw();
+        }
+        if (!percent != !pruned) { const int rows = bucket; bucket = 0; pruned = percent; prepare(rows); } pruned = percent;
+        std::fprintf(stderr, "[experiment] pruning at %d%%: %zu of the %zu experts outside VRAM are left out\n", percent, out, ram); return int(out);
+    }
     static constexpr bool BY_KEY = requires { C::HEADS_BY_KEY; };  // Qwen3-Next: the order of the value heads (key_head)
     static constexpr bool WIDE = requires { typename C::WideDown; };  // experts of 2560 x 640 (kernels_wide.hpp)
     static constexpr bool COMPACT = requires { C::STRATA_EXPERTS; }; static constexpr int JOB_N = WIDE || COMPACT ? 16 : 32;  // Strata's Qwen4 (kernels_compact.hpp); entries that share a job
@@ -333,7 +350,7 @@ template <class C> class Engine {
                 attn_out<C::HEAD_DIM, C::HEADS, V, T, float*>(q, QG, st, parts, runs, PM, PS, PV, GO, some ? PICKS : nullptr); });
         }
         plain(q, T, GO, nullptr, TO); mat<T>(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), TO, Y1); if (lora) loop->lora(0, loop_pass, l, NF, Y1, T, FLAG); mix<T>(blk_(l, "hc_ffn"), *this, T, X, Y1, nullptr, LO, {TA, plain_k(l), {}, NF});
-        const float* router = w("ffn_gate_inp.weight"); with_count(l, [&]<int X_> { if constexpr (WIDE) b4a::wide::route_mv<E, T>(q, router, X_, NF, LG); else if constexpr (T == 1) float_mv<float, E, 16>(q, router, X_, NF, LG); else float_mv_n<E, 16, T>(q, router, X_, NF, LG); route<X_, C::EXPERTS_USED, T>(q, LG, IDS, WT, USES + l * C::EXPERTS); }); if (cut) { cut(l, T, false); if (experts_now == l) experts<T>(l); } else experts<T>(l);
+        const float* router = w("ffn_gate_inp.weight"); with_count(l, [&]<int X_> { if constexpr (WIDE) b4a::wide::route_mv<E, T>(q, router, X_, NF, LG); else if constexpr (T == 1) float_mv<float, E, 16>(q, router, X_, NF, LG); else float_mv_n<E, 16, T>(q, router, X_, NF, LG); unwant<X_>(l, LG, T); route<X_, C::EXPERTS_USED, T>(q, LG, IDS, WT, USES + l * C::EXPERTS); }); if (cut) { cut(l, T, false); if (experts_now == l) experts<T>(l); } else experts<T>(l);
         mats<T, 2>({blk_(l, "ffn_gate_shexp.weight"), blk_(l, "ffn_up_shexp.weight")}, TA, {G5, U5}); q4::shared_act(q, T, G5, U5, w("ffn_gate_inp_shexp.weight"), NF, TD); mat<T>(blk_(l, "ffn_down_shexp.weight"), TD, Y2); if (lora) loop->lora(1, loop_pass, l, NF, Y2, T, FLAG); if (cut) { cut(l, T, true); if (experts_now != l) experts<T>(l); if (after) after(l, T); }
     }
     // cut(layer, tokens, whether its experts run next): when experts are fetched, a recording is cut after the router's choice and again before the experts.
@@ -390,7 +407,7 @@ template <class C> class Engine {
             }
             plain(q, k, b.GO, nullptr, b.TO); mat_b(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), b.TO, k, y); if (lora) loop->lora(0, loop_pass, l, nf, y, k, FLAG + s); lap("1 dense"); const ActD in = [&]() -> ActD { if constexpr (WIDE) return {b.WA.q + size_t(s) * E, b.WA.d + size_t(s) * (E / 128), b.WA.s + size_t(s) * (E / 16)}; else return b.TA; }(); ActB plain_b{}; if (!WIDE && !COMPACT && !(FOLDS && m.moe[l].folded)) plain_b = b.A.at(s, E); mix<0>(blk_(l, "hc_ffn"), b, k, px, y, nullptr, lo, {in, {}, plain_b, nf}); lap("2 streams");
             mat_b(blk_(l, "ffn_gate_shexp.weight"), in, k, b.G5); mat_b(blk_(l, "ffn_up_shexp.weight"), in, k, b.U5); q4::shared_act(q, k, b.G5, b.U5, w("ffn_gate_inp_shexp.weight"), nf, b.TD); mat_b(blk_(l, "ffn_down_shexp.weight"), b.TD, k, y2); if (lora) loop->lora(1, loop_pass, l, nf, y2, k, FLAG + s); lap("1 dense"); }
-        if (keys_only) return; with_count(l, [&]<int X_> { float_batch<E>(q, w("ffn_gate_inp.weight"), X_, b.NF, n, b.LG); route<X_, C::EXPERTS_USED, 1>(q, b.LG, b.IDS, b.WT, USES + l * C::EXPERTS, n); }); if constexpr (WIDE) experts_w(l, n); else if constexpr (COMPACT) experts_c(l, n); else experts_b(l, n);
+        if (keys_only) return; with_count(l, [&]<int X_> { float_batch<E>(q, w("ffn_gate_inp.weight"), X_, b.NF, n, b.LG); unwant<X_>(l, b.LG, n); route<X_, C::EXPERTS_USED, 1>(q, b.LG, b.IDS, b.WT, USES + l * C::EXPERTS, n); }); if constexpr (WIDE) experts_w(l, n); else if constexpr (COMPACT) experts_c(l, n); else experts_b(l, n);
     }
     // The layers with the Loop adapter on: pass 0 over layers 0 .. LC1 - 1, the extra passes over the core from its input streams, then the coda.
     template <int T> void looped(const Win* win, int parts, int runs) {
@@ -449,7 +466,7 @@ template <class C> class Engine {
             dense<T>(blk_(l, "attn_output.weight"), AO, Y1);
         }
         add_norm_quant<E, T>(q, x, Y1, nullptr, f32(blk_(l, "post_attention_norm.weight")), C::EPS, A, NF); const float* router = f32(blk_(l, "ffn_gate_inp.weight"));
-        with_count(l, [&]<int X_> { if constexpr (T == 1) float_mv<float, E, 16>(q, router, X_, NF, LG); else float_mv_n<E, 16, T>(q, router, X_, NF, LG); route<X_, C::EXPERTS_USED, T>(q, LG, IDS, WT, USES + l * C::EXPERTS); }); experts<T>(l);
+        with_count(l, [&]<int X_> { if constexpr (T == 1) float_mv<float, E, 16>(q, router, X_, NF, LG); else float_mv_n<E, 16, T>(q, router, X_, NF, LG); unwant<X_>(l, LG, T); route<X_, C::EXPERTS_USED, T>(q, LG, IDS, WT, USES + l * C::EXPERTS); }); experts<T>(l);
         dense<T>(blk_(l, "ffn_gate_shexp.weight"), A, G5); dense<T>(blk_(l, "ffn_up_shexp.weight"), A, U5); gated_act<C::FF, E, T>(q, G5, U5, f32(blk_(l, "ffn_gate_inp_shexp.weight")), NF, AS); dense<T>(blk_(l, "ffn_down_shexp.weight"), AS, Y2);
     }
     std::string mtp(const char* n) const { return blk_(C::LAYERS, n); }
@@ -590,7 +607,7 @@ template <class C> class Engine {
                 if (!keys_only) { dense_b(blk_(l, "attn_output.weight"), b.AO, k, y); lap("1 dense"); }
             } }
         if (keys_only) return;
-        add_norm_quant<E, 1>(q, x, b.Y1, nullptr, w("post_attention_norm.weight"), C::EPS, b.A, b.NF, n); lap("9 the rest"); float_batch<E>(q, w("ffn_gate_inp.weight"), C::EXPERTS, b.NF, n, b.LG); route<C::EXPERTS, C::EXPERTS_USED, 1>(q, b.LG, b.IDS, b.WT, USES + l * C::EXPERTS, n);
+        add_norm_quant<E, 1>(q, x, b.Y1, nullptr, w("post_attention_norm.weight"), C::EPS, b.A, b.NF, n); lap("9 the rest"); float_batch<E>(q, w("ffn_gate_inp.weight"), C::EXPERTS, b.NF, n, b.LG); unwant<C::EXPERTS>(l, b.LG, n); route<C::EXPERTS, C::EXPERTS_USED, 1>(q, b.LG, b.IDS, b.WT, USES + l * C::EXPERTS, n);
         experts_b(l, n); dense_b(blk_(l, "ffn_gate_shexp.weight"), b.A, n, b.G5); dense_b(blk_(l, "ffn_up_shexp.weight"), b.A, n, b.U5); gated_act<C::FF, E, 1>(q, b.G5, b.U5, w("ffn_gate_inp_shexp.weight"), b.NF, b.AS, n); dense_b(blk_(l, "ffn_down_shexp.weight"), b.AS, n, b.Y2); lap("1 dense");
     }
     void bulk(const int* t, int n) {
@@ -671,7 +688,7 @@ template <class C> class Engine {
     static int swaps_most() { static const int n = [] { const char* s = std::getenv("B4A_SWAPS"); return s ? std::clamp(std::atoi(s), 0, 512) : 32; }(); return n; }
     std::vector<double> heat; std::vector<uint32_t> heat_was; uint32_t* host_uses = nullptr; uint8_t** host_table = nullptr; int fed = 0; uint64_t moved = 0, missed = 0, moves_n = 0, moved_n = 0; double move_s = 0; std::string heat_file;
     static constexpr bool TRADES = MOE && !HYPER && !WIDE;  // experts of 2048 x 512 have no second copy in RAM: a pair trades places
-    bool swapping() const { return m.trade || WIDE && !m.fetching && swaps_most() > 0 && m.hot && m.cold && !m.moe[0].home.empty(); }
+    bool swapping() const { return (m.trade || WIDE && !m.fetching && swaps_most() > 0 && m.hot && m.cold && !m.moe[0].home.empty()); }
     void warm_start() {  // scores from the profile, as if it had been the last few dozen tokens
         const size_t N = size_t(C::LAYERS) * C::EXPERTS; heat.assign(N, 0.0); heat_was.assign(N, 0); host_uses = m.pin<uint32_t>(N); host_table = m.pin<uint8_t*>(N); std::vector<uint32_t> c(N); double sum = 0;
         if (std::unique_ptr<FILE, int (*)(FILE*)> f(heat_file.empty() ? nullptr : fopen(heat_file.c_str(), "rb"), [](FILE* x) { return x ? fclose(x) : 0; }); f && !fseek(f.get(), 4, SEEK_SET) && fread(c.data(), 4, N, f.get()) == N) for (auto x : c) sum += x;
@@ -683,7 +700,7 @@ template <class C> class Engine {
         std::vector<uint8_t> lodged(N); std::vector<uint8_t*> lodge(N); for (size_t i = 0; i < m.lodging; i++) { const auto& g = m.lodgers[i]; if (g.id < N) { lodged[g.id] = 1; lodge[g.id] = g.at; } }
         if (n == 1) { moves_n++; for (int i = 0; i < N; i++) if (delta[i] && !lodged[i] && !m.moe[i / C::EXPERTS].vram[i % C::EXPERTS]) missed++; }
         static const double least = [] { const char* s = std::getenv("B4A_TRADE_WORTH"); return s ? std::clamp(std::atof(s), 0.0, 100.0) : 1.0; }(); const double worth = m.trade ? least : 0.2;  /* a trade sends two experts over the bus: it has to save more uses than that */ struct Pair { double win; int in, out; }; std::vector<Pair> pairs_; const int most = std::min(swaps_most() * n, 768); std::map<uint64_t, std::pair<std::vector<int>, std::vector<int>>> sizes;  // by size: wanted, and those with a place
-        for (int i = 0; i < N; i++) { auto& L = m.moe[i / C::EXPERTS]; auto& s = sizes[L.blob]; if (L.vram[i % C::EXPERTS]) s.second.push_back(i); else if (!lodged[i] && heat[i] > 0.25) s.first.push_back(i); }
+        for (int i = 0; i < N; i++) { auto& L = m.moe[i / C::EXPERTS]; auto& s = sizes[L.blob]; if (L.vram[i % C::EXPERTS]) s.second.push_back(i); else if (!lodged[i] && heat[i] > 0.25 && !(pruned && left_out[i])) s.first.push_back(i); }
         for (auto& [bytes, s] : sizes) { auto& [in, out] = s; const size_t k = std::min({in.size(), out.size(), size_t(most)}); std::partial_sort(in.begin(), in.begin() + k, in.end(), [&](int a, int b) { return heat[a] > heat[b]; }); std::partial_sort(out.begin(), out.begin() + k, out.end(), [&](int a, int b) { return heat[a] < heat[b]; });
             for (size_t i = 0; i < k && heat[in[i]] > heat[out[i]] * 1.1 + worth; i++) pairs_.push_back({(heat[in[i]] - heat[out[i]]) * double(bytes), in[i], out[i]}); }
         if (pairs_.empty()) { move_s += Model::secs() - t0; return; } std::sort(pairs_.begin(), pairs_.end(), [](auto& a, auto& b) { return a.win > b.win; }); if (int(pairs_.size()) > most) pairs_.resize(most);
@@ -772,7 +789,7 @@ public:
         if (fl && E != 2048 && E != 5120 && !TWIN) throw std::runtime_error("the DFlash2 drafter does not fit this model");
         if (fl) { fl->load(&m.runtime_ptrs[m.runtime_ptrs.size() - Flash::PARTS], batch, m.file.str_arrays.at("tokenizer.ggml.tokens"), [&](int id, float* o) { embed(id, o); });
             for (int l : fl->layers()) taps.push_back(std::getenv("B4A_TAPS_PLAIN") ? l : l < 32 || C::LAYERS < 64 ? l : l + C::LAYERS - 64); }  // Loop4 has 4 more layers than the model the drafter was made for, between its layers 20 and 34
-        start_spill(); start_loop(kv); reset(); prepare(1); if constexpr (HYPER) grams->warm(); if constexpr (WIDE) if (m.fetching) { host_chosen = m.template pin<int>(W * C::EXPERTS_USED); hire(); } if constexpr (WIDE || TRADES) { heat_file = o.profile; if (swapping()) warm_start(); }
+        counts = o.profile; start_spill(); start_loop(kv); reset(); prepare(1); if constexpr (HYPER) grams->warm(); if constexpr (WIDE) if (m.fetching) { host_chosen = m.template pin<int>(W * C::EXPERTS_USED); hire(); } if constexpr (WIDE || TRADES) { heat_file = o.profile; if (swapping()) warm_start(); }
     }
     ~Engine() { try { q.wait(); } catch (...) {} spill.end(); if (sub_head) sycl::free(sub_head, q); if (sub_map) sycl::free(sub_map, q); }
     void reset() { q.wait_and_throw(); away.age = 0; pos = rope_pos = accepted = flip = prev.n = 0; earning = 2; resting = 0; if (fl) fl->clear(); auto clear = [&](int l) { if (recurrent(l)) q.memset(state(l), 0, REC); }; for (int l = 0; l < C::LAYERS; l++) clear(l); loop_layers(clear); think_end = INT64_MAX; if constexpr (HYPER) { past[0] = past[1] = -1; hyper_state(0, false, [&](void* p, size_t n) { q.memset(p, 0, n); }); } m.settle(); q.wait_and_throw(); }
@@ -802,6 +819,7 @@ public:
     }
     // Guesses that come from outside, for the next draft() or propose(): see echo.hpp. Returns how many of them that will check.
     int hints[W], hint_n = 0;
+    int leave_out(int percent) requires (C::EXPERTS > 0) { return prune(percent); }  // see prune()
     int hint(const int* g, int n) { hint_n = 0; if (!g) return W - 1; n = std::min({n, W - 1, ctx - pos - 1, WIDE ? wide_pass() - 1 : W - 1}); while (n > 0 && pass_size(n + 1) != n + 1) n--; hint_n = std::max(n, 0); std::copy(g, g + hint_n, hints); return hint_n; }
     int hinted(int token, int* t) { const int n = std::exchange(hint_n, 0); if (n) { t[0] = token; std::copy(hints, hints + n, t + 1); pass(t, n + 1); launch(Head, n + 1); } return n; }
     int draft(int token, int size, int* out) {
@@ -882,7 +900,7 @@ public:
         if constexpr (MOE) add_norm_quant<E, 1>(q, X, Y1, Y2, f32("output_norm.weight"), C::EPS, A, nullptr); else norm(q, 1, X, Y1, f32("output_norm.weight"), sign<E>(), C::EPS, TA, nullptr); kernels<1>(Head, parts, runs); int nx; q.memcpy(&nx, NEXT, 4).wait_and_throw(); printf("next %d\n", nx); fflush(stdout); settle(1); }
     }
     void save_profile(const std::string& path) {
-        if (!MOE) throw std::runtime_error("this model has no experts");
+        if (!MOE) throw std::runtime_error("this model has no experts"); if (!left_out.empty()) return;  // pruning changed what was used
         std::vector<uint32_t> c(size_t(C::LAYERS) * C::EXPERTS); q.memcpy(c.data(), USES, c.size() * 4).wait_and_throw(); FILE* f = fopen(path.c_str(), "wb"); uint32_t magic = 0x50453451u; bool ok = f && fwrite(&magic, 4, 1, f) == 1 && fwrite(c.data(), 4, c.size(), f) == c.size(); if (f) ok = fclose(f) == 0 && ok; if (!ok) throw std::runtime_error("could not write " + path);
     }
     std::string stats() {

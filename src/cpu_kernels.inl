@@ -116,26 +116,26 @@ template <int T> B4A_CPU_FN void q4_0(const uint8_t* w, int K, const Act* x, flo
 // Q4_K and Q5_K, 8 x 256 weights: fp16 scale[8], fp16 offset scale[8], scales [8 groups][8 rows], offsets [8][8], codes [8][4][32]; Q5_K: their fifth bits, [8][8 registers][4 bytes].
 template <int T, bool FIVE> B4A_CPU_FN void q45_k(const uint8_t* w, int K, const Act* x, float* const* y) {
     __m256 acc[T]; for (int t = 0; t < T; t++) acc[t] = _mm256_setzero_ps(); const __m256i m4 = _mm256_set1_epi8(15), pick = _mm256_set_epi64x(0x0303030303030303, 0x0202020202020202, 0x0101010101010101, 0), bit = _mm256_set1_epi64x(int64_t(0x8040201008040201ull));
-    for (int b = 0; b < K / 256; b++, w += FIVE ? 1440 : 1184) { const __m256 d = half8(w), dm = half8(w + 16); __m256i sum[T]; __m256 off[T]; for (int t = 0; t < T; t++) { sum[t] = _mm256_setzero_si256(); off[t] = _mm256_setzero_ps(); }
+    for (int b = 0; b < K / 256; b++, w += FIVE ? 1440 : 1184) { const __m256 d = half8(w), dm = half8(w + 16); __m256 sum[T], off[T]; for (int t = 0; t < T; t++) { sum[t] = _mm256_setzero_ps(); off[t] = _mm256_setzero_ps(); }
         for (int g = 0; g < 8; g++) { __m256i o[T]; for (int t = 0; t < T; t++) o[t] = _mm256_setzero_si256();
             for (int j = 0; j < 4; j++) { const __m256i p = load32(w + 160 + g * 128 + j * 32); __m256i v[2] = {_mm256_and_si256(p, m4), _mm256_and_si256(_mm256_srli_epi16(p, 4), m4)};
                 if constexpr (FIVE) for (int h = 0; h < 2; h++) { int32_t z; std::memcpy(&z, w + 1184 + g * 32 + j * 8 + h * 4, 4); v[h] = _mm256_or_si256(v[h], _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(z), pick), bit), bit), _mm256_set1_epi8(16))); }
                 for (int t = 0; t < T; t++) { const int c = b * 256 + g * 32 + j * 8; o[t] = dot4(dot4(o[t], v[0], four(x[t], c)), v[1], four(x[t], c + 4)); } }
             const __m256i ls = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + 32 + g * 8))); const __m256 lm = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + 96 + g * 8))));
-            for (int t = 0; t < T; t++) { sum[t] = _mm256_add_epi32(sum[t], _mm256_mullo_epi32(ls, o[t])); off[t] = _mm256_fmadd_ps(lm, _mm256_set1_ps(x[t].s[b * 8 + g]), off[t]); } }
-        for (int t = 0; t < T; t++) acc[t] = _mm256_fnmadd_ps(dm, off[t], _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_set1_ps(x[t].d[b * 8])), _mm256_cvtepi32_ps(sum[t]), acc[t])); }
+            for (int t = 0; t < T; t++) { sum[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_mullo_epi32(ls, o[t])), _mm256_set1_ps(x[t].d[b * 8 + g]), sum[t]); off[t] = _mm256_fmadd_ps(lm, _mm256_set1_ps(x[t].s[b * 8 + g]), off[t]); } }
+        for (int t = 0; t < T; t++) acc[t] = _mm256_fnmadd_ps(dm, off[t], _mm256_fmadd_ps(d, sum[t], acc[t])); }
     for (int t = 0; t < T; t++) _mm256_storeu_ps(y[t], acc[t]);
 }
 // Q6_K, 8 x 256 weights: fp16 scale[8], scales [16 groups][8 rows], then for each 16 columns two times two registers of low bits and one of high bits (2 for each of the 4 registers).
 template <int T> B4A_CPU_FN void q6_k(const uint8_t* w, int K, const Act* x, float* const* y) {
     __m256 acc[T]; for (int t = 0; t < T; t++) acc[t] = _mm256_setzero_ps(); const __m256i m4 = _mm256_set1_epi8(15), m2 = _mm256_set1_epi8(0x30), m32 = _mm256_set1_epi8(32);
-    for (int b = 0; b < K / 256; b++, w += 1680) { const __m256 d = half8(w); __m256i sum[T]; for (int t = 0; t < T; t++) sum[t] = _mm256_setzero_si256();
+    for (int b = 0; b < K / 256; b++, w += 1680) { const __m256 d = half8(w); __m256 sum[T]; __m256i two[T]; for (int t = 0; t < T; t++) sum[t] = _mm256_setzero_ps();
         for (int g = 0; g < 16; g++) { const uint8_t* u = w + 144 + g * 96; const __m256i p = load32(u), r = load32(u + 32), h = load32(u + 64);
             const __m256i v[4] = {_mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(p, m4), _mm256_and_si256(_mm256_slli_epi16(h, 4), m2)), m32), _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(p, 4), m4), _mm256_and_si256(_mm256_slli_epi16(h, 2), m2)), m32),
                 _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(r, m4), _mm256_and_si256(h, m2)), m32), _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(r, 4), m4), _mm256_and_si256(_mm256_srli_epi16(h, 2), m2)), m32)}, a[4] = {_mm256_abs_epi8(v[0]), _mm256_abs_epi8(v[1]), _mm256_abs_epi8(v[2]), _mm256_abs_epi8(v[3])};
             const __m256i mul = _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + 16 + g * 8)));
-            for (int t = 0; t < T; t++) sum[t] = _mm256_add_epi32(sum[t], _mm256_mullo_epi32(mul, dot16(v, a, twice(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x[t].q + b * 256 + g * 16)))))); }
-        for (int t = 0; t < T; t++) acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(d, _mm256_set1_ps(x[t].d[b * 8])), _mm256_cvtepi32_ps(sum[t]), acc[t]); }
+            for (int t = 0; t < T; t++) { const __m256i o = _mm256_mullo_epi32(mul, dot16(v, a, twice(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x[t].q + b * 256 + g * 16))))); if (g % 2) sum[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_add_epi32(two[t], o)), _mm256_set1_ps(x[t].d[b * 8 + g / 2]), sum[t]); else two[t] = o; } }
+        for (int t = 0; t < T; t++) acc[t] = _mm256_fmadd_ps(d, sum[t], acc[t]); }
     for (int t = 0; t < T; t++) _mm256_storeu_ps(y[t], acc[t]);
 }
 

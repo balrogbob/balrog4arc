@@ -35,21 +35,17 @@ template <Fmt F> void pack_row(const uint8_t* row, int r, int K, uint8_t* w, hal
             if constexpr (F != Fmt::Q6) { w[PIECE<F> - 32 + l] = sc[b]; w[PIECE<F> - 16 + l] = mn[b]; } else { w[384 + l] = sc[2 * b]; w[400 + l] = sc[2 * b + 1]; } } } }
 }
 
-// y[n][R] = w x + bias (+ what is in y, with `add`), for N rows of x, T of them at a time. The rows of y start S floats apart.
-// This is the work of one thread: rows 16 g to 16 g + 15 of the matrix, for rows n to n + T - 1 of x.
-template <Fmt F, int T> SYCL_ESIMD_FUNCTION inline void rows(const uint8_t* w, const half* sup, int K, const int8_t* x, const float* rec, float* y, const float* bias, bool add, int S, int g, int n) {
-        const int U = K / SUPER; const uint8_t* p = w + size_t(g) * U * 8 * PIECE<F>; const half* u = sup + size_t(g) * U * 32;
-        constexpr int SV = F != Fmt::Q6 ? 8 : 16, SD = SV - 8, LO = F == Fmt::Q8 ? 128 : 64, REST = F == Fmt::Q4 || F == Fmt::Q8 ? 8 : F == Fmt::Q5 ? 24 : 40; es::simd<float, RT * T> acc = 0.f;
-        for (int s = 0; s < U; s++, u += 32) { es::simd<float, 32> dm = es::block_load<half, 32>(u); es::simd<float, SV * T> sv;  // Q5: 4 scales, 4 sums of 32 inputs. Q6: 8 sums of 16 before them
-            for (int b = 0; b < 8; b++, p += PIECE<F>) {
-                if (b % 4 == 0) {
-#pragma unroll
-                    for (int t = 0; t < T; t++) sv.template select<SV, 1>(t * SV) = es::block_load<float, SV>(rec + (size_t(n + t) * U + s) * REC + b / 4 * 16 + 16 - SV); }
-                es::simd<uint32_t, LO> lo = es::block_load<uint32_t, LO>(reinterpret_cast<const uint32_t*>(p)); es::simd<uint32_t, REST> rest = es::block_load<uint32_t, REST>(reinterpret_cast<const uint32_t*>(p + LO * 4));
-                es::simd<int32_t, 8 * T> xv; const size_t at = size_t(s) * SUPER + b * 32;
-#pragma unroll
-                for (int t = 0; t < T; t++) xv.template select<8, 1>(t * 8) = es::block_load<int32_t, 8>(reinterpret_cast<const int32_t*>(x + size_t(n + t) * K + at));
-                es::simd<uint8_t, 32> sm = rest.template bit_cast_view<uint8_t>().template select<32, 1>((REST - 8) * 4);
+// How many threads the unit runs at once. One thread is slow, and a launch takes as long as its longest one: where there are too few of them, the columns are divided among several, too.
+inline int threads = 768;
+inline int split(int groups, int U) { int best = 1; for (int g = 2; g <= 16; g++) if (U % g == 0 && groups * g <= threads) best = g; return best; }
+// The words of a piece: the low bits (Q8: all), then the rest.
+template <Fmt F> constexpr int LOW = F == Fmt::Q8 ? 128 : 64;
+template <Fmt F> constexpr int REST = F == Fmt::Q4 || F == Fmt::Q8 ? 8 : F == Fmt::Q5 ? 24 : 40;
+template <Fmt F> constexpr int SVS = F != Fmt::Q6 ? 8 : 16;  // of the inputs' scales and sums
+// What 16 rows of 32 columns (piece b of 8, its words in lo and rest) add to the sums of T rows of inputs. xv: the inputs. sv: their scales and sums, as in rec. dm: the scales of the scales.
+template <Fmt F, int T> SYCL_ESIMD_FUNCTION inline void piece(es::simd<uint32_t, LOW<F>> lo, es::simd<uint32_t, REST<F>> rest, es::simd<float, 32>& dm, es::simd<int32_t, 8 * T> xv, es::simd<float, SVS<F> * T>& sv, int b, es::simd<float, RT * T>& acc) {
+        constexpr int SV = SVS<F>, SD = SV - 8;
+                es::simd<uint8_t, 32> sm = rest.template bit_cast_view<uint8_t>().template select<32, 1>((REST<F> - 8) * 4);
 #pragma unroll
                 for (int part = 0; part < (F != Fmt::Q6 ? 1 : 2); part++) { constexpr int CS = F != Fmt::Q6 ? 8 : 4; es::simd<int32_t, RT * T> sum = 0; es::simd<uint32_t, 16> hb; if constexpr (F == Fmt::Q5 || F == Fmt::Q6) hb = rest.template select<16, 1>(part * 16);
 #pragma unroll
@@ -65,36 +61,70 @@ template <Fmt F, int T> SYCL_ESIMD_FUNCTION inline void rows(const uint8_t* w, c
                     if constexpr (F == Fmt::Q8) { sc = rest.template bit_cast_view<half>(); mn = 0.f; } else if constexpr (F != Fmt::Q6) { sc = es::simd<float, 16>(sm.template select<16, 1>(0)) * dm.template select<16, 1>(0); mn = es::simd<float, 16>(sm.template select<16, 1>(16)) * dm.template select<16, 1>(16); }
                     else { es::simd<int8_t, 16> i = sm.template bit_cast_view<int8_t>().template select<16, 1>(part * 16); sc = es::simd<float, 16>(i) * dm.template select<16, 1>(0); mn = sc * 32.f; }
 #pragma unroll
-                    for (int t = 0; t < T; t++) { es::simd<float, 16> f = sum.template select<16, 1>(t * 16), d = sc * float(sv[t * SV + SD + b % 4]); const float z = sv[t * SV + (F != Fmt::Q6 ? 4 + b % 4 : b % 4 * 2 + part)]; acc.template select<16, 1>(t * 16) += f * d - mn * z; } } } }
-        es::simd<float, 16> extra = 0.f; if (bias) extra = es::block_load<float, 16>(bias + g * RT);
-#pragma unroll
-        for (int t = 0; t < T; t++) { float* to = y + size_t(n + t) * S + size_t(g) * RT; es::simd<float, 16> o = acc.template select<16, 1>(t * 16) + extra; if (add) o += es::block_load<float, 16>(to); es::block_store(to, o); }
+                    for (int t = 0; t < T; t++) { es::simd<float, 16> f = sum.template select<16, 1>(t * 16), d = sc * float(sv[t * SV + SD + b % 4]); const float z = sv[t * SV + (F != Fmt::Q6 ? 4 + b % 4 : b % 4 * 2 + part)]; acc.template select<16, 1>(t * 16) += f * d - mn * z; } }
 }
-template <Fmt F, int T> void mul(sycl::queue& q, const uint8_t* w, const half* sup, int R, int K, const int8_t* x, const float* rec, float* y, int N, const float* bias, bool add, int S) {
-    q.parallel_for(sycl::nd_range<2>({size_t(N / T), size_t(R / RT)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { rows<F, T>(w, sup, K, x, rec, y, bias, add, S, int(it.get_group(1)), int(it.get_group(0)) * T); });
+// w x for rows 16 g to 16 g + 15 of the matrix and rows n to n + T - 1 of x.
+template <Fmt F, int T> SYCL_ESIMD_FUNCTION inline void sums(const uint8_t* w, const half* sup, int K, const int8_t* x, const float* rec, int g, int n, es::simd<float, RT * T>& acc, int part = 0, int parts = 1) {  // the part of the columns that one of `parts` threads takes
+        const int U = K / SUPER, S0 = U / parts * part, S1 = S0 + U / parts; const uint8_t* p = w + (size_t(g) * U + S0) * 8 * PIECE<F>; const half* u = sup + (size_t(g) * U + S0) * 32;
+        constexpr int SV = SVS<F>, AHEAD = T <= 2 ? 4 : T == 4 ? 2 : 1; acc = 0.f;  // AHEAD: pieces read together, because a thread waits long for each read
+        for (int s = S0; s < S1; s++, u += 32) { es::simd<float, 32> dm = es::block_load<half, 32>(u); es::simd<float, SV * T> sv;  // Q5: 4 scales, 4 sums of 32 inputs. Q6: 8 sums of 16 before them
+            for (int b = 0; b < 8; b += AHEAD, p += AHEAD * PIECE<F>) {
+                if (b % 4 == 0) {
+#pragma unroll
+                    for (int t = 0; t < T; t++) sv.template select<SV, 1>(t * SV) = es::block_load<float, SV>(rec + (size_t(n + t) * U + s) * REC + b / 4 * 16 + 16 - SV); }
+                es::simd<int32_t, 8 * T * AHEAD> xv; es::simd<uint32_t, LOW<F> * AHEAD> lo; es::simd<uint32_t, REST<F> * AHEAD> rest; const size_t at = size_t(s) * SUPER + b * 32;
+#pragma unroll
+                for (int t = 0; t < T; t++) { es::simd<int32_t, 8 * AHEAD> v = es::block_load<int32_t, 8 * AHEAD>(reinterpret_cast<const int32_t*>(x + size_t(n + t) * K + at));
+#pragma unroll
+                    for (int i = 0; i < AHEAD; i++) xv.template select<8, 1>((i * T + t) * 8) = v.template select<8, 1>(i * 8); }
+#pragma unroll
+                for (int i = 0; i < AHEAD; i++) { const uint32_t* from = reinterpret_cast<const uint32_t*>(p + i * PIECE<F>); lo.template select<LOW<F>, 1>(i * LOW<F>) = es::block_load<uint32_t, LOW<F>>(from); rest.template select<REST<F>, 1>(i * REST<F>) = es::block_load<uint32_t, REST<F>>(from + LOW<F>); }
+#pragma unroll
+                for (int i = 0; i < AHEAD; i++) piece<F, T>(lo.template select<LOW<F>, 1>(i * LOW<F>), rest.template select<REST<F>, 1>(i * REST<F>), dm, xv.template select<8 * T, 1>(i * 8 * T), sv, b + i, acc); } }
+}
+// Adds up what the threads of a work-group have, in its first one. False for the others.
+template <int M> SYCL_ESIMD_FUNCTION inline bool gather(es::simd<float, M>& acc, int me, int parts) {
+    if (parts == 1) return true;
+    es::slm_block_store<float, M>(me * M * 4, acc); es::barrier(); if (me) return false;
+    for (int i = 1; i < parts; i++) acc += es::slm_block_load<float, M>(i * M * 4);
+    return true;
+}
+// y[n][R] = w x + bias (+ what is in y, with `add`), for N rows of x, T of them at a time. The rows of y start S floats apart. gate: numbers to multiply w x with, or null.
+// This is the work of one thread.
+template <Fmt F, int T> SYCL_ESIMD_FUNCTION inline void rows(const uint8_t* w, const half* sup, int K, const int8_t* x, const float* rec, float* y, const float* bias, bool add, int S, int g, int n, const float* gate = nullptr, int me = 0, int parts = 1) {
+        es::simd<float, RT * T> acc; sums<F, T>(w, sup, K, x, rec, g, n, acc, me, parts); if (!gather<RT * T>(acc, me, parts)) return;
+        es::simd<float, 16> extra = 0.f; if (bias) extra = es::block_load<float, 16>(bias + g * RT); es::simd<float, 16> by = 1.f; if (gate) by = es::block_load<float, 16>(gate + g * RT);
+#pragma unroll
+        for (int t = 0; t < T; t++) { float* to = y + size_t(n + t) * S + size_t(g) * RT; es::simd<float, 16> o = acc.template select<16, 1>(t * 16) + extra; if (gate) o *= by; if (add) o += es::block_load<float, 16>(to); es::block_store(to, o); }
+}
+template <Fmt F, int T> void mul(sycl::queue& q, const uint8_t* w, const half* sup, int R, int K, const int8_t* x, const float* rec, float* y, int N, const float* bias, bool add, int S, const float* gate) {
+    if (const int parts = split(N / T * (R / RT), K / SUPER); parts > 1) { q.parallel_for(sycl::nd_range<2>({size_t(N / T), size_t(R / RT) * parts}, {1, size_t(parts)}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { es::slm_init<16 * RT * T * 4>(); rows<F, T>(w, sup, K, x, rec, y, bias, add, S, int(it.get_group(1)), int(it.get_group(0)) * T, gate, int(it.get_local_id(1)), parts); }); return; }
+    q.parallel_for(sycl::nd_range<2>({size_t(N / T), size_t(R / RT)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL { rows<F, T>(w, sup, K, x, rec, y, bias, add, S, int(it.get_group(1)), int(it.get_group(0)) * T, gate); });
 }
 // Several matrices with the same inputs in one launch, so that small ones do not leave the others waiting.
-struct Part { const uint8_t* w = nullptr; const half* sup = nullptr; float* y = nullptr; int R = 0, S = 0; Fmt f{}; };
+struct Part { const uint8_t* w = nullptr; const half* sup = nullptr; float* y = nullptr; int R = 0, S = 0; Fmt f{}; const float* bias = nullptr; };
 template <int M, int T> void mul_all(sycl::queue& q, const std::array<Part, M>& parts, int K, const int8_t* x, const float* rec, int N) {
-    int all = 0; for (auto& p : parts) all += p.R / RT; q.parallel_for(sycl::nd_range<2>({size_t(N / T), size_t(all)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
-        int g = it.get_group(1), i = 0; while (g >= parts[i].R / RT) g -= parts[i++].R / RT; const Part p = parts[i]; const int n = int(it.get_group(0)) * T;
-        if (p.f == Fmt::Q4) rows<Fmt::Q4, T>(p.w, p.sup, K, x, rec, p.y, nullptr, false, p.S, g, n); else if (p.f == Fmt::Q5) rows<Fmt::Q5, T>(p.w, p.sup, K, x, rec, p.y, nullptr, false, p.S, g, n);
-        else if (p.f == Fmt::Q6) rows<Fmt::Q6, T>(p.w, p.sup, K, x, rec, p.y, nullptr, false, p.S, g, n); else rows<Fmt::Q8, T>(p.w, p.sup, K, x, rec, p.y, nullptr, false, p.S, g, n); });
+    int all = 0; for (auto& p : parts) all += p.R / RT; const int cut = split(N / T * all, K / SUPER);
+    auto go = [&]<bool CUT>(std::bool_constant<CUT>) { q.parallel_for(sycl::nd_range<2>({size_t(N / T), size_t(all) * cut}, {1, size_t(cut)}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        if constexpr (CUT) es::slm_init<16 * RT * T * 4>();  // not where it is not needed: it leaves room for fewer threads
+        const int me = CUT ? int(it.get_local_id(1)) : 0, of = CUT ? cut : 1; int g = it.get_group(1), i = 0; while (g >= parts[i].R / RT) g -= parts[i++].R / RT; const Part p = parts[i]; const int n = int(it.get_group(0)) * T;
+        auto run = [&]<Fmt F>() SYCL_ESIMD_FUNCTION { if constexpr (CUT) rows<F, T>(p.w, p.sup, K, x, rec, p.y, p.bias, false, p.S, g, n, nullptr, me, of); else rows<F, T>(p.w, p.sup, K, x, rec, p.y, p.bias, false, p.S, g, n); };
+        if (p.f == Fmt::Q4) run.template operator()<Fmt::Q4>(); else if (p.f == Fmt::Q5) run.template operator()<Fmt::Q5>(); else if (p.f == Fmt::Q6) run.template operator()<Fmt::Q6>(); else run.template operator()<Fmt::Q8>(); }); };
+    if (cut > 1) go(std::true_type{}); else go(std::false_type{});
 }
 template <int M> void mul_all(sycl::queue& q, const std::array<Part, M>& parts, int K, const int8_t* x, const float* rec, int N) { if (N % 8 == 0) mul_all<M, 8>(q, parts, K, x, rec, N); else if (N % 4 == 0) mul_all<M, 4>(q, parts, K, x, rec, N); else if (N % 2 == 0) mul_all<M, 2>(q, parts, K, x, rec, N); else mul_all<M, 1>(q, parts, K, x, rec, N); }
-template <Fmt F> void mul(sycl::queue& q, const uint8_t* w, const half* sup, int R, int K, const int8_t* x, const float* rec, float* y, int N, const float* bias, bool add, int S = 0) {
-    if (!S) S = R; auto go = [&]<int T>(std::integral_constant<int, T>) { mul<F, T>(q, w, sup, R, K, x, rec, y, N, bias, add, S); };
+template <Fmt F> void mul(sycl::queue& q, const uint8_t* w, const half* sup, int R, int K, const int8_t* x, const float* rec, float* y, int N, const float* bias, bool add, int S = 0, const float* gate = nullptr) {
+    if (!S) S = R; auto go = [&]<int T>(std::integral_constant<int, T>) { mul<F, T>(q, w, sup, R, K, x, rec, y, N, bias, add, S, gate); };
     constexpr bool WIDE = F == Fmt::Q4 || F == Fmt::Q5; if (N % 8 == 0) { if (WIDE && N % 16 == 0) go(std::integral_constant<int, WIDE ? 16 : 8>{}); else go(std::integral_constant<int, 8>{}); } else if (N % 4 == 0) go(std::integral_constant<int, 4>{}); else if (N % 2 == 0) go(std::integral_constant<int, 2>{}); else go(std::integral_constant<int, 1>{});
 }
 
 // 256 numbers to int8, and their scales and sums.
-SYCL_ESIMD_FUNCTION inline void to_int8(es::simd<float, SUPER> v, int8_t* x, float* rec) {
-    es::simd<float, REC> r; es::simd<int8_t, SUPER> o;
+SYCL_ESIMD_FUNCTION inline void to_int8(es::simd<float, SUPER>& v, es::simd<int8_t, SUPER>& o, es::simd<float, REC>& r) {
 #pragma unroll
     for (int b = 0; b < 8; b++) { es::simd<float, 32> y = v.template select<32, 1>(b * 32), ab = es::abs(y); const float most = es::hmax<float>(ab), d = most / 127.f, inv = most > 0 ? 127.f / most : 0.f; es::simd<int32_t, 32> w = es::rnde<float>(es::simd<float, 32>(y * inv)); o.template select<32, 1>(b * 32) = w;
         es::simd<int32_t, 16> w0 = w.template select<16, 1>(0), w1 = w.template select<16, 1>(16); const float s0 = float(es::reduce<int32_t>(w0, std::plus<>())) * d, s1 = float(es::reduce<int32_t>(w1, std::plus<>())) * d; const int at = b / 4 * 16, j = b % 4; r[at + 2 * j] = s0; r[at + 2 * j + 1] = s1; r[at + 8 + j] = d; r[at + 12 + j] = s0 + s1; }
-    es::block_store(x, o); es::block_store(rec, r);
 }
+SYCL_ESIMD_FUNCTION inline void to_int8(es::simd<float, SUPER> v, int8_t* x, float* rec) { es::simd<float, REC> r; es::simd<int8_t, SUPER> o; to_int8(v, o, r); es::block_store(x, o); es::block_store(rec, r); }
 // Rows of floats to int8. norm: weights of an RMS norm to apply first, or null. gate: rows to multiply with, after SiLU, or null.
 // by: numbers to multiply every row with, or null. square: the squares of what is above 0, and 0 for the rest.
 inline void quant(sycl::queue& q, const float* in, const float* norm, float eps, const float* gate, int K, int N, int8_t* x, float* rec, const float* by = nullptr, bool square = false) {
@@ -114,13 +144,13 @@ inline void quant(sycl::queue& q, const float* in, const float* norm, float eps,
 constexpr int PARTS = 4;
 template <int HD> struct Cache { int8_t *k, *v; float *ks, *vs; int rows; };  // [key/value head][rows][HD]; scales: [head][rows][PARTS]
 // Turns queries and keys to their positions (cs: [position][HD / 2] cosines, then as many sines, or null to leave them) and stores keys and values.
-// qn, kn: weights of an RMS norm over each head's queries and keys, before that, or null.
+// qn, kn: weights of an RMS norm over each head's queries and keys, before that, or null. With eps < 0 they are numbers for all heads, only to be multiplied by.
 template <int HD> void prepare(sycl::queue& q, const float* qf, const float* kf, const float* vf, const float* cs, int pos, int N, int H, int KH, int8_t* qi, float* qs, Cache<HD> c, const float* qn = nullptr, const float* kn = nullptr, float eps = 0) {
     static_assert(HD == 128);
     q.parallel_for(sycl::nd_range<2>({size_t(N), size_t(H + 2 * KH)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         const int n = it.get_group(0), j = it.get_group(1), what = j < H ? 0 : j < H + KH ? 1 : 2, h = what == 0 ? j : what == 1 ? j - H : j - H - KH; const size_t p = size_t(pos) + n;
         es::simd<float, HD> x = es::block_load<float, HD>(what == 0 ? qf + (size_t(n) * H + h) * HD : what == 1 ? kf + (size_t(n) * KH + h) * HD : vf + (size_t(n) * KH + h) * HD);
-        const float* nw = what == 0 ? qn : what == 1 ? kn : nullptr; if (nw) { es::simd<float, HD> sq = x * x, w = es::block_load<float, HD>(nw); const float f = es::rsqrt(es::reduce<float>(sq, std::plus<>()) / HD + eps); x *= w; x *= f; }
+        const float* nw = what == 0 ? qn : what == 1 ? kn : nullptr; if (nw) { es::simd<float, HD> sq = x * x, w = es::block_load<float, HD>(eps < 0 ? nw + size_t(h) * HD : nw); x *= w; if (eps >= 0) { const float f = es::rsqrt(es::reduce<float>(sq, std::plus<>()) / HD + eps); x *= f; } }
         if (cs && what < 2) { es::simd<float, HD> r = es::block_load<float, HD>(cs + p * HD); es::simd<float, HD / 2> a = x.template select<HD / 2, 1>(0), b = x.template select<HD / 2, 1>(HD / 2), co = r.template select<HD / 2, 1>(0), si = r.template select<HD / 2, 1>(HD / 2); x.template select<HD / 2, 1>(0) = a * co - b * si; x.template select<HD / 2, 1>(HD / 2) = b * co + a * si; }
         es::simd<int8_t, HD> o; es::simd<float, PARTS> d;
 #pragma unroll
@@ -133,7 +163,13 @@ template <int HD> void prepare(sycl::queue& q, const float* qf, const float* kf,
 // Each thread takes P heads that share their keys and up to `chunk` rows, reads those once, and leaves the sum of values under weights relative to its own largest score.
 // Then the chunks are put together. part: [n][head][chunks][132], 128 sums, the largest score, the sum of the weights.
 // window: how many positions a token sees, itself included.
-template <int HD, int P = 2> void attend(sycl::queue& q, const int8_t* qi, const float* qs, Cache<HD> c, int pos, int N, int H, int KH, int chunk, float* part, float* out, int window = 1 << 30) {
+template <int HD> SYCL_ESIMD_FUNCTION inline void joined(const float* p, int chunks, es::simd<float, HD>& a) {
+    float top = -1e30f, z = 0; for (int i = 0; i < chunks; i++) { const float m = p[size_t(i) * 132 + 128]; if (m > top) top = m; }
+    a = 0.f; for (int i = 0; i < chunks; i++) { es::simd<float, 132> x = es::block_load<float, 132>(p + size_t(i) * 132); es::simd<float, 1> e = es::exp2(es::simd<float, 1>(float(x[128]) - top)); a += x.template select<HD, 1>(0) * float(e[0]); z += float(x[129]) * float(e[0]); }
+    a *= 1.f / z;
+}
+// out may be null: then the chunks stay in `part`, for join_quant(). Returns how many there are.
+template <int HD, int P = 2> int attend(sycl::queue& q, const int8_t* qi, const float* qs, Cache<HD> c, int pos, int N, int H, int KH, int chunk, float* part, float* out, int window = 1 << 30) {
     const int skip = std::max(0, pos + 1 - window) / chunk, chunks = (pos + N + chunk - 1) / chunk - skip; const float f0 = 1.4426950408889634f / std::sqrt(float(HD));
     q.parallel_for(sycl::nd_range<3>({size_t(N), size_t(chunks), size_t(H / P)}, {1, 1, 1}), [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
         const int n = it.get_group(0), ci = it.get_group(1), ch = ci + skip, p = it.get_group(2), kh = p * P / (H / KH), most = pos + n + 1, from = most > window ? most - window : 0, first = from / 16 * 16 > ch * chunk ? from / 16 * 16 : ch * chunk, end = most < (ch + 1) * chunk ? most : (ch + 1) * chunk; const size_t base = size_t(kh) * c.rows;
@@ -164,10 +200,10 @@ template <int HD, int P = 2> void attend(sycl::queue& q, const int8_t* qi, const
 #pragma unroll
         for (int h = 0; h < P; h++) { float* to = part + ((size_t(n) * H + p * P + h) * chunks + ci) * 132; es::simd<float, HD> a = acc.template select<HD, 1>(h * HD); es::block_store(to, a); es::simd<float, 4> t = 0.f; t[0] = m[h]; t[1] = z[h]; es::block_store(to + HD, t); }
     });
+    if (!out) return chunks;
     q.parallel_for(sycl::nd_range<2>({size_t(N), size_t(H)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
-        const size_t n = it.get_group(0), h = it.get_group(1); const float* p = part + (n * H + h) * chunks * 132; float top = -1e30f, z = 0; for (int i = 0; i < chunks; i++) { const float m = p[size_t(i) * 132 + 128]; if (m > top) top = m; }
-        es::simd<float, HD> a = 0.f; for (int i = 0; i < chunks; i++) { es::simd<float, 132> x = es::block_load<float, 132>(p + size_t(i) * 132); es::simd<float, 1> e = es::exp2(es::simd<float, 1>(float(x[128]) - top)); a += x.template select<HD, 1>(0) * float(e[0]); z += float(x[129]) * float(e[0]); }
-        a *= 1.f / z; es::block_store(out + (n * H + h) * HD, a); });
+        const size_t n = it.get_group(0), h = it.get_group(1); es::simd<float, HD> a; joined<HD>(part + (n * H + h) * chunks * 132, chunks, a); es::block_store(out + (n * H + h) * HD, a); });
+    return chunks;
 }
 
 // ---- For LFM3.
@@ -203,5 +239,13 @@ template <int HD> void gate_heads(sycl::queue& q, float* x, const float* gate, i
     q.parallel_for(sycl::nd_range<2>({size_t(N), size_t(H)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         const size_t at = it.get_group(0) * H + it.get_group(1); es::simd<float, 1> g(gate + at), e = es::exp2(es::simd<float, 1>(g * -1.4426950408889634f)); const float f = 1.f / (1.f + float(e[0])); es::simd<float, HD> v = es::block_load<float, HD>(x + at * HD); v *= f; es::block_store(x + at * HD, v);
     });
+}
+// The end of attend() with one chunk or more: puts the chunks together, for two heads, and leaves them as int8.
+template <int HD> void join_quant(sycl::queue& q, const float* part, int chunks, int H, int N, int8_t* xq, float* rec) {
+    static_assert(2 * HD == SUPER); q.parallel_for(sycl::nd_range<2>({size_t(N), size_t(H / 2)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+        const size_t n = it.get_group(0), k = it.get_group(1); es::simd<float, SUPER> v;
+#pragma unroll
+        for (int h = 0; h < 2; h++) { es::simd<float, HD> a; joined<HD>(part + (n * H + k * 2 + h) * chunks * 132, chunks, a); v.template select<HD, 1>(h * HD) = a; }
+        to_int8(v, xq + (n * (H / 2) + k) * SUPER, rec + (n * (H / 2) + k) * REC); });
 }
 } // namespace b4a::xe

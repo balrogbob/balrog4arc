@@ -171,16 +171,16 @@ class Engine:
         self.info, self.status, self.live = {}, {}, {}
         self.ids, self.log = iter(range(1, 1 << 62)), collections.deque(maxlen=200)
         self.write_total, self.read_rate = 0, 0.0  # tokens written so far; speed of the latest batch read
-        self.started, self.template, self.ink, self.efforts, self.mistral, self.tags, self.dsml, self.muse, self.lfm, self.tts, self.bos = 0.0, None, False, False, False, None, False, False, False, None, ""
+        self.json_calls, self.started, self.template, self.ink, self.efforts, self.mistral, self.tags, self.dsml, self.muse, self.lfm, self.tts, self.bos = False, 0.0, None, False, False, False, None, False, False, False, None, ""
         self.thinks = True
         self.resume = 0.0  # load the conversations saved since this time when it starts next
         self.late = None  # a process that was stopped for loading too long
         self.over = 0.0  # when its last process ended
         self.paced = 0  # the pause it was told to make after every step, in ms
         self.takes = self.media()  # what it understands without the omni model's help
-        self.on = "xe" if self.args.igpu else None  # the graphics unit that a model of either kind has to use: xe, arc, or None for its own choice
+        self.on = None  # the graphics unit that omni.py chose for its helper: xe or arc. Other models: args.device
 
-    def seat(self): return "cpu" if self.args.image_device == "cpu" else "igpu" if self.args.igpu else "card"  # models on different ones do not get in each other's way
+    def seat(self): return "cpu" if self.args.image_device == "cpu" or self.args.device == "cpu" else "igpu" if self.args.igpu else "card"  # models on different ones do not get in each other's way
 
     def media(self): return set(self.args.takes) if self.args.takes else {"image"} if self.args.mmproj else set()
 
@@ -190,6 +190,8 @@ class Engine:
         if (r := a.reserve_system_ram if a.reserve_system_ram is not None else shared["reserve_ram"]) is not None: c += ["--reserve-system-ram", f"{r:g}"]
         if (r := self.margin()) is not None: c += ["--reserve-gib", f"{r / 1024:g}"]
         if a.mtp: c += ["--mtp", a.mtp, "--draft", str(a.draft)]
+        if a.draft_model: c += ["--draft-model", a.draft_model, "--draft-most", str(a.draft_most), "--draft-sure", str(a.draft_sure), "--draft-device", a.draft_device]
+        if a.prune: c += ["--prune", str(a.prune)]
         if a.loop: c += ["--loop", a.loop, "--loop-passes", str(a.loop_passes)]
         elif self.options.facts()["loops"]: c += ["--loop-passes", str(a.loop_passes)]
         if a.mmproj: c += ["--mmproj", a.mmproj, "--image-tokens", str(a.image_tokens)]
@@ -212,7 +214,7 @@ class Engine:
         if (ROOT / "bin" / "runtime").is_dir(): libs = [ROOT / "bin" / "runtime"]  # the release brings the parts of oneAPI that it needs
         env["PATH"] = os.pathsep.join([str(p) for p in libs if p.is_dir()] + [env.get("PATH", "")])
         if self.args.tokenizer: env["B4A_TOKENIZER"] = self.args.tokenizer
-        if self.on: env["B4A_DEVICE"] = self.on
+        if on := self.on or self.args.device: env["B4A_DEVICE"] = on
         return env
 
     def wanted(self):
@@ -235,6 +237,17 @@ class Engine:
             if new == self.args: return
             self.args = new
             if not new.guest: self.takes = self.media()
+
+    def tell(self):
+        """Settings that a running engine takes at once, even in the middle of a reply."""
+        if self.state != "ready" or isinstance(self, (Guest, Maker)): return
+        new, said = self.wanted(), set()
+        for k, word in options.LIVE.items():
+            if getattr(new, k) == getattr(self.args, k): continue
+            setattr(self.args, k, getattr(new, k))
+            said.add(word)
+        if "prune" in said: self.send(b"prune %d\n" % new.prune)
+        if "guide" in said: self.send(b"guide %d %d\n" % (new.draft_sure, new.draft_most))
 
     def start(self):
         with self.lock:
@@ -312,11 +325,13 @@ class Engine:
                 try:
                     if self.args.template: source = pathlib.Path(self.args.template).read_text("utf8")
                     self.template, self.ink, self.info, self.efforts, self.mistral, self.tags = compile_template(source), INK in source, m, "('xhigh', 'high', 'low', 'off')" in source, "[MODEL_SETTINGS]" in source, ":opensource" if "':opensource'" in source else "" if "<arg_key>" in source and "<|role_end|>" in source else None  # Hy4, Ling
+                    self.json_calls = "<tool_call>" in source and "<args-json-object>" in source  # Qwen3, Qwen2.5
                     self.dsml, self.muse = DsmlParser.D in source, MuseParser.CALLS in source  # DeepSeek V4, Muse-Glimmer
                     self.thinks = self.muse or self.args.open_think or can_think(source)
                     self.lfm, self.tts = "<|audio_out|>" in source or '"<|audio|>"' in source, compile_template(tts) if tts and m.get("can", 0) & 4 else None  # LFM3
                     with self.lock:
                         if self.state == "loading": self.state = "ready"
+                    self.tell()  # what was set while it loaded
                 except jinja2.TemplateError as x:
                     why = f"the model's chat template does not compile: {x}"
                     self.send(b"quit\n")
@@ -1174,6 +1189,18 @@ class Parser:
         return {"index": self.calls, "id": "call_" + uuid.uuid4().hex[:24], "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
 
 
+class JsonParser(Parser):
+    """The same for Qwen3 and VibeThinker's kind: <tool_call>{"name": .., "arguments": {..}}</tool_call>."""
+    THINK_CALL, END = '<tool_call>\n{"name"', re.compile(r"\}\s*</tool_call>")
+
+    def call(self, raw, complete):
+        if not complete: return None
+        try: v = json.loads(raw[len(self.CALL):raw.rindex("</tool_call>")])
+        except ValueError: return None
+        if not isinstance(v, dict) or not isinstance(v.get("name"), str) or not isinstance(v.get("arguments", {}), dict): return None
+        return {"index": self.calls, "id": "call_" + uuid.uuid4().hex[:24], "type": "function", "function": {"name": v["name"], "arguments": json.dumps(v.get("arguments", {}), ensure_ascii=False)}}
+
+
 class ArgParser(Parser):
     """The same for Ling and Hy4: <tool_call>name, then <arg_key>..</arg_key><arg_value>..</arg_value> for each argument. Hy4 adds :opensource to every tag."""
 
@@ -1447,7 +1474,7 @@ class Tape:
 def helper_args(a):
     """The omni model's options: a small context, and nothing kept, since every question to it stands alone."""
     m = argparse.Namespace(**vars(a))
-    vars(m).update(name="omni-helper", model=a.omni, mmproj=a.omni_mmproj, takes=["image", "audio"], context=8192, kv="int8", batch=512, image_tokens=512, checkpoints=2, park_gib=0, keep_gib=0, mtp=None, loop=None, template=None, tokenizer=None, guest=None, igpu=False, open_think=False, kv_in_vram=0, vram_gib=0, no_think=True)
+    vars(m).update(name="omni-helper", model=a.omni, mmproj=a.omni_mmproj, takes=["image", "audio"], context=8192, kv="int8", batch=512, image_tokens=512, checkpoints=2, park_gib=0, keep_gib=0, mtp=None, draft_model=None, loop=None, template=None, tokenizer=None, guest=None, device=None, igpu=False, open_think=False, kv_in_vram=0, vram_gib=0, no_think=True)
     return m
 
 
@@ -1901,6 +1928,7 @@ class App:
             return None
         while e.state == "unloading": yield pause()
         if e.state == "ready": return
+        e.settle()  # it may be meant for other hardware now, and so have others in its way
         if not asked:
             if e.state == "failed" or (e.held and e.state == "stopped"): raise e.down()
             if any(o.state == "failed" and RESET in o.error for o in self.engines): raise ApiError(503, "no model is loaded automatically after a graphics driver restart: check the machine, then load one by hand", "engine_failed")
@@ -2061,7 +2089,7 @@ class App:
         if e.muse: text = text.replace("<|patch|>", "<|image_start|><|patch|><|image_end|>")
         if e.muse and not think and not tools: text += " to=user<|message|>"  # with tools it has to choose whom it speaks to, and thinks briefly
         if e.mistral and not think: text += "[THINK][/THINK]"  # its lowest effort still thinks
-        if e.args.open_think: text += "<think>" if think else "<think>\n\n</think>\n\n"  # its template leaves that to the model
+        if e.args.open_think and not text.endswith("</think>\n\n"): text += "<think>" if think else "<think>\n\n</think>\n\n"  # its template leaves that to the model
         return text, bool(think), tools, see.images
 
 
@@ -2148,7 +2176,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def get(self, path):
         app, e = self.app, self.app.engine
-        if path in ("/pictures", "/monitor", "/model", "/image-model", "/audio", "/audio-model", "/speech-model", "/3d", "/3d-model", "/video", "/video-model", "/downloads"): path = "/"
+        if path in ("/pictures", "/monitor", "/model", "/experimental", "/image-model", "/audio", "/audio-model", "/speech-model", "/3d", "/3d-model", "/video", "/video-model", "/downloads"): path = "/"
         if path in WEB:
             name, kind = WEB[path]
             policy = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
@@ -2210,7 +2238,7 @@ class Handler(BaseHTTPRequestHandler):
     def about(e):
         """A model's settings for the Model tab. pending: it runs, but with others than those."""
         o = e.options
-        return {"model": e.name, "state": e.state, "error": e.error, "trained_context": o.facts()["trained"], "spills": o.facts()["spills"], "loops": (l := o.loops()) and l | {"chosen": l["now"], "now": e.raised or l["now"]}, "files": o.files(), "fields": o.fields(), "values": o.values(), "changed": sorted(o.changes),
+        return {"model": e.name, "state": e.state, "error": e.error, "trained_context": o.facts()["trained"], "spills": o.facts()["spills"], "loops": (l := o.loops()) and l | {"chosen": l["now"], "now": e.raised or l["now"]}, "igpu": e.args.igpu, "cpu": e.args.device == "cpu", "files": o.files(), "fields": o.fields(), "values": o.values(), "changed": sorted(o.changes),
                 "pending": e.state in ("loading", "ready") and (e.pending() if isinstance(e, Maker) else e.wanted() != e.args)}
 
     def at_home(self):
@@ -2522,6 +2550,8 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as x: raise ApiError(500, f"the settings could not be saved: {x}")
             if new or "loops" in b: journal(e.name, "settings:", json.dumps(e.options.changes))
             e.settle()
+            try: e.tell()
+            except (OSError, ValueError): pass  # it is just ending
             if b.get("reload") is True: self.app.reload_engine(e)
             return self.reply(200, self.about(e))
         if path == "/api/engine/start": self.app.load(e)
@@ -2922,7 +2952,7 @@ class Handler(BaseHTTPRequestHandler):
         app.records.append(rec)
         base = {"id": rid, "object": "chat.completion.chunk" if chat and stream else "chat.completion" if chat else "text_completion", "created": int(time.time()), "model": e.name}
         guest = isinstance(e, Guest)
-        parse = lambda: Sorted() if guest else InkParser(tools, stops, not chat, chat and not think and not tools) if e.ink else MuseParser(tools, stops, not chat, chat and not think and not tools) if e.muse else MistralParser(tools, stops) if e.mistral else ArgParser(think, tools, stops, e.tags) if e.tags is not None else DsmlParser(think, tools, stops) if e.dsml else Parser(think, tools, stops)
+        parse = lambda: Sorted() if guest else InkParser(tools, stops, not chat, chat and not think and not tools) if e.ink else MuseParser(tools, stops, not chat, chat and not think and not tools) if e.muse else MistralParser(tools, stops) if e.mistral else ArgParser(think, tools, stops, e.tags) if e.tags is not None else DsmlParser(think, tools, stops) if e.dsml else JsonParser(think, tools, stops) if e.json_calls else Parser(think, tools, stops)
         parser, said = parse(), {"reasoning": [], "content": [], "call": []}
         opt, end, finish = b.get("stream_options") or {}, None, "stop"
 
@@ -3051,12 +3081,13 @@ def read_models(a):
         rows = listed["models"]
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
-    known = {"id": "name", "file": "model", "drafter": "mtp", "draft": "draft", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "raise_loops": "raise_loops", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "video_model": "video_model", "video_encoder": "video_encoder", "video_vae": "video_vae", "video_sound_vae": "video_sound_vae", "video_upscaler": "video_upscaler", "solid_shape": "solid_shape", "solid_colour": "solid_colour"}
+    small = os.path.expandvars(listed.get("small_drafter", ""))
+    known = {"id": "name", "prune": "prune", "draft_most": "draft_most", "draft_sure": "draft_sure", "draft_device": "draft_device", "file": "model", "drafter": "mtp", "draft": "draft", "draft_model": "draft_model", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "device": "device", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "raise_loops": "raise_loops", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "video_model": "video_model", "video_encoder": "video_encoder", "video_vae": "video_vae", "video_sound_vae": "video_sound_vae", "video_upscaler": "video_upscaler", "solid_shape": "solid_shape", "solid_colour": "solid_colour"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
         m = argparse.Namespace(**vars(a))
-        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "loras", "fast_lora", "fast4_lora", "mask_lora", "upscaler", "upscaler_vae", "music_full", "music_encoder", "music_vae", "music_planner", "speech_ready", "speech_design", "speech_clone", "solid_model", "solid_eyes", "solid_shape", "solid_colour", "video_model", "video_encoder", "video_vae", "video_sound_vae", "video_upscaler") else v)
+        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "draft_model", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "loras", "fast_lora", "fast4_lora", "mask_lora", "upscaler", "upscaler_vae", "music_full", "music_encoder", "music_vae", "music_planner", "speech_ready", "speech_design", "speech_clone", "solid_model", "solid_eyes", "solid_shape", "solid_colour", "video_model", "video_encoder", "video_vae", "video_sound_vae", "video_upscaler") else v)
         if "llama_server" in r:
             m.guest, m.vram_gib = m.guest or "llama-server.exe", m.vram_gib or 3  # beside another model only if there is room for it
             m.kv, m.mtp = "llama.cpp", None
@@ -3069,6 +3100,8 @@ def read_models(a):
             out.append(m)
             continue
         if not m.name or not m.model: sys.exit(f"{a.models}: each model needs an id and a file")
+        if not m.draft_model and small and small != m.model: m.draft_model, m.small_on = small, False  # can be turned on, on the page
+        if m.draft_model and not pathlib.Path(m.draft_model).is_file(): m.draft_model = None  # the model runs without it
         lost = [f for f in (m.model, m.mtp, m.mmproj, m.template, m.tokenizer, m.loop, m.guest) if f and not pathlib.Path(f).is_file()]
         if lost: print(f"left out {m.name}: cannot find {lost[0]}", file=sys.stderr, flush=True)
         elif any(m.name == o.name for o in out): sys.exit(f"{a.models}: two models are called {m.name}")
@@ -3093,6 +3126,12 @@ def main():
     o("--relay-ca", metavar="FILE", help="the certificate to trust (PEM), if the relay has made its own")
     o("-c", "--context", type=int, default=131072, help="tokens of context (default 131072)")
     o("--mtp", help="GGUF with the MTP layer or a DFlash2 drafter")
+    o("--draft-model", metavar="FILE", help="GGUF of an ordinary small model that writes ahead for a model without a drafter of its own, such as Qwen3-0.6B. It may have another vocabulary. It takes about 0.9 GiB of the memory the model runs in")
+    a.set_defaults(small_on=True)
+    o("--draft-most", type=int, default=3, choices=range(0, 8), metavar="N", help="most tokens that the model of --draft-model writes ahead (default 3; 0: it rests until the page turns it on)")
+    o("--draft-device", choices=("auto", "cpu"), default="auto", help="where the universal drafter runs: auto, on the same as the model (default); cpu, on the processor, which leaves about 1 GiB more video memory")
+    o("--draft-sure", type=int, default=60, choices=range(1, 100), metavar="P", help="it stops when the chance that all its guesses are right falls below this, in percent (default 60)")
+    o("--prune", type=int, default=0, choices=range(0, 101), metavar="P", help="an experiment, for Qwen3.6, Qwen3-Coder-Next, Qwen4 and their kin: leave out this many percent of the experts outside video memory, the least used first. Faster, and the answers get worse. The file is not changed")
     o("--loop", help="Qwen4: its Loop adapter (Qwen4-35B-A3B-Loop.safetensors); the core layers run again on a second pass")
     o("--loop-passes", type=int, default=2, choices=(1, 2, 3, 4), help="how often the middle layers run: 2 or 3 with --loop, 1 to 4 for Dory2.0 (default 2)")
     o("--draft", type=int, default=1, choices=(1, 2, 3, 7, 15), help="tokens per draft (default 1: best at long context; 3 is best at short; 7 with a DFlash2 drafter, 15 if its blocks are of 16)")
@@ -3153,7 +3192,8 @@ def main():
     o("--auto-restart", action=argparse.BooleanOptionalAction, help="after a crash of the engine or the graphics driver, load the model again and go on with the reply: once per request, at most 3 times in 10 minutes (default: as last set on the monitor page, at first off)")
     o("--temp", type=float, help="default temperature (default: the model's own)")
     o("--open-think", action="store_true", help="the model thinks, but its chat template does not begin the thinking (VibeThinker)")
-    o("--igpu", action="store_true", help="the model runs on the graphics unit inside the processor, so it may stay loaded beside one on the graphics card")
+    o("--device", choices=tuple(options.UNITS), help="what a model for either graphics unit runs on (Dory2.0, VibeThinker, LFM3): arc, the graphics card; xe, the graphics unit inside the processor, so that it may stay loaded beside a model on the card; cpu, the processor itself (VibeThinker and Qwen3 only); auto (default), the card if there is room. The Model tab can change it")
+    o("--igpu", action="store_true", help="the same as --device xe")
     o("--no-save-chats", action="store_true", help="leave the chats of the chat page in each browser. Otherwise they are saved in the folder chats of --keep-dir, one JSON file each, for all your browsers")
     o("--no-save-profile", action="store_true", help="do not keep which experts are used. Otherwise that is counted, and the next load places the experts by it")
     o("--no-raise-loops", dest="raise_loops", action="store_false", help="do not go on with more loops when a reply repeats itself (models that can loop)")
@@ -3185,6 +3225,10 @@ def main():
     if a.speaks: a.name = a.name or "qwen3-tts"
     if a.paints and a.sings: sys.exit("one model cannot make both pictures and songs: use --models")
     listed = read_models(a) if a.models else [a]
+    for m in listed:
+        if m.device not in (None, *options.UNITS): sys.exit(f"{m.name}: the device can be " + ", ".join(options.UNITS))
+        m.device = m.device or ("xe" if m.igpu else None)
+        m.igpu = m.device == "xe"
     for m in listed:
         if m.reserve_vram is not None and not (isinstance(m.reserve_vram, (int, float)) and VRAM_MARGIN[0] <= m.reserve_vram <= VRAM_MARGIN[1]): sys.exit("the video memory to leave free must be {} to {} MiB".format(*VRAM_MARGIN))
     for m in listed:

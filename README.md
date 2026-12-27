@@ -278,6 +278,8 @@ Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat
 |---|---|
 | `-c N` | Context size (default 131,072). |
 | `--mtp F`, `--draft N` | Drafting, with an MTP layer (up to 3 tokens) or a DFlash2 drafter (up to 7, or 15 if it was made for blocks of 16). Works with sampling too. |
+| `--draft-model F` | An ordinary small model writes ahead, for models without a drafter: see [A drafter for any model](#a-drafter-for-any-model-experimental). |
+| `--prune P` | Leaves out P percent of the experts in system RAM: see [Leaving experts out](#leaving-experts-out-experimental). |
 | `--batch N` | 2,048 reads 5 to 12% faster than the default 1,024, for about 0.1 GiB of VRAM. |
 | `--checkpoints N` | Points a conversation can go back to, in system RAM (default 16). |
 | `--park-gib X` | System RAM for conversations put aside while another runs (default 8). |
@@ -379,6 +381,8 @@ The start files and [models.json](models.json) hold the settings that tested bes
 - **Limits:** Mistral and Inkling keep the whole cache in video memory (their experts give way to it), so a context that does not fit there is refused. So is one that would put more into system RAM than the graphics driver bears, about 26 GiB on a 64 GB computer. Beyond the length a model was trained for, positions are stretched and recall suffers.
 - **Conversations:** those saved with another context length, cache format or drafter are read again.
 - **Loops:** for models that run their middle layers more than once, the chat page has a **Loops** choice beside **Think first**, with the counts that model can do: 1 to 4 for Dory2.0, 1 to 3 for a model with a Loop adapter (1 leaves the adapter out). A change loads the model again, after the reply at work. Dory2.0 keeps long conversations (1,024 tokens and more) over a change, close to what reading them again would give; the models with a Loop adapter read them again. As an API call: `POST /api/model` with `{"model": NAME, "loops": 3, "reload": true}`.
+- **What it runs on:** Dory2.0, VibeThinker, Qwen3-0.6B and the LFM3 models have a choice, **Runs on**: the graphics card, the graphics unit inside the processor, or the card if there is room. VibeThinker and Qwen3-0.6B can also run on [the processor itself](#small-models-on-the-processor). On the unit in the processor a model uses system RAM and is slower, but stays loaded while the card has a large model or makes pictures, videos, sound or 3D models. On the card it takes the place of the model there. All other text models need the matrix units of the card. As options: `--device arc`, `xe` or `auto`, and `"device"` in `models.json`.
+- **Experimental:** a tab of its own holds what can make a model faster but is not proven for all: a drafter for any model, and leaving experts out.
 - **Back to the start:** "Use suggested settings". Your own are kept in `cache/model-options.json`. File paths can be seen but not changed there, because the page can be open to a network.
 - **As API calls:** `GET /api/model?model=NAME`, and `POST /api/model` with `{"model": NAME, "options": {"context": 262144}, "reload": true}`. A value of `null` goes back to the suggested one.
 
@@ -945,6 +949,49 @@ Measured with VibeThinker-3B on the Iris Xe, greedy. The text was the same with 
 - **Qwen3.8 Coder's figures are rough:** experts were still being read from the drive during the first runs. Mistral 5 Nano gained nothing measurable, for the same reason and because its own drafter was already right most of the time.
 - `B4A_ECHO=0` turns it off.
 
+### A drafter for any model (experimental)
+
+A small ordinary model can write a few tokens ahead for a large one that has no drafter of its own. The large one checks them in one pass and picks every token itself, so the text stays its own. We use Qwen3-0.6B (0.4 GB file, about 1 GiB of video memory).
+
+- **To turn it on:** tab **Experimental**, **Universal drafter**. Or `--draft-model "Qwen3-0.6B-Q5_K_M.gguf"` for a start file.
+- **Any vocabulary:** Qwen3-Coder-Next has the same tokens as the small model. For others, such as Dory2.0, the guesses go over as text and are cut into tokens again.
+- **How far it guesses:** until the chance that all its guesses are right falls below 60%, and at most 3 tokens. Both can be changed while the model runs, and 0 tokens turns it off.
+
+On the A770M, greedy, four questions (code, C++, a story, an explanation):
+
+| Model | Without | Drafter on the card | Drafter on the processor |
+|---|---|---|---|
+| Dory2.0-4B, 3 loops | 46.9 tok/s | **54.2** | 33.6 |
+| Qwen3-Coder-Next, 12,000 of its 18,432 experts in RAM | 25.9 to 26.9 tok/s | 25.5 | 16.0 |
+
+- **It pays for models that are wholly on the card.** With experts in RAM each guessed token needs its own experts from there, and nothing is gained.
+- **On the processor it was slower for both.** A guess takes about 14 ms there, against 6 on the card. The setting **The universal drafter runs on** is there for computers with faster RAM: it leaves about 1 GiB more video memory to the model.
+- **Same text?** All replies in this test were character for character the same with and without it. In an earlier Dory2.0 run, two of four longer replies went another way at a near-tie.
+- **A bigger drafter guesses little better:** against Coder-Next's own replies, VibeThinker-3B guessed 39 to 86% of the tokens right and Qwen3-0.6B 43 to 81%, but it takes twice as long for each.
+
+### Leaving experts out (experimental)
+
+Mixture-of-experts models that do not fit on the card keep some experts in system RAM, and each one used has to come over the bus. This setting leaves out a share of them, the least used first: the router then takes its next best choice. The model file is not changed.
+
+- **To set it:** tab **Experimental**, **Prune experts in system RAM**, 0 to 100 percent. It works at once, also in the middle of a reply. 0 brings all experts back.
+- **For scripts:** `POST /api/model` with `{"model": NAME, "options": {"prune": 40}}`. A script can watch the text and turn the share up or down as it goes. `draft_most` and `draft_sure` work the same way.
+- **Which models:** Qwen3.6, Qwen3-Coder-Next, Qwen3.8 Coder, Flash Next, Swift Flash Next, Qwen4 and Pack-of-Pups.
+
+Qwen3-Coder-Next on the A770M, with 12,277 of 18,432 experts in RAM. The questions are 20 short ones on facts and arithmetic; the programs are three small Python functions, which were run. This is a small test: a question more or less means nothing.
+
+| Pruned | Questions right | Programs that work | Writing code |
+|---|---|---|---|
+| 0% | 18 of 20 | 3 of 3 | 24.6 tok/s |
+| 15% | 18 | 3 | 25.9 |
+| 25% | 18 | 3 | 27.3 |
+| 35% | 17 | 3 | 30.3 |
+| 50% | 17 | 2 | 35.7 |
+| 75% | 12 | 2 | 46.5 |
+| 90% | 5 | 0 | 53.3 |
+| 100% | 7 | 1 | about 49, and some replies end in blanks |
+
+So up to about a third cost next to nothing here, and more than half is only for text where mistakes do not matter. Other models will differ: test your own work.
+
 ### Replies that go in circles
 
 A model can fall into repeating the same thoughts until its context is full. The server watches for that. When at least 95% of the last 1,500 tokens of thinking are passages that already came three times before, it closes the thinking with a short note, once, so that the model still gives its answer. If the answer itself repeats that way for 4,000 tokens, or the thinking does it again, the reply ends, with `length` as the reason.
@@ -1020,6 +1067,7 @@ Each model has its own module, built for that file's quant, and its own start fi
 |  | `LING_VISION` | Strata's version, downloaded by Strata | `Ling-3.2-Air-Vision.strata` |
 | Nemotron-Labs-Dory2.0-4B (runs on the Iris Xe) | `DORY2` | Xylolabs / NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF | `NVIDIA-Nemotron-Labs-Dory2.0-4B-Q5_K_M.gguf` |
 | VibeThinker-3B (runs on the Iris Xe) | `VIBETHINKER` | mradermacher / VibeThinker-3B-i1-GGUF | `VibeThinker-3B.i1-Q5_K_M.gguf` |
+| Qwen3-0.6B (runs on the Iris Xe; also drafts for others) | `QWEN3_SMALL` | unsloth / Qwen3-0.6B-GGUF | `Qwen3-0.6B-Q5_K_M.gguf` |
 | Muse-Glimmer-1.5-30B | `MUSE` | Xylolabs / Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF | `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` |
 |  | `MUSE_DFLASH` | Xylolabs / Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF | `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` |
 |  | `MUSE_VISION` | Xylolabs / Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF | `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` |
@@ -1034,7 +1082,7 @@ Each model has its own module, built for that file's quant, and its own start fi
 | LFM3-VL-2B (answers pictures) | `LFM_VL` | lmstudio-community / LFM3-VL-2B-GGUF | `LFM3-VL-2B-Q6_K.gguf` |
 |  | `LFM_VL_VISION` | lmstudio-community / LFM3-VL-2B-GGUF | `mmproj-LFM3-VL-2B-BF16.gguf` |
 
-The LFM3 models run on the graphics card or on the graphics unit inside the processor, whichever has room (`--igpu`: always there).
+The LFM3 models run on the graphics card or on the graphics unit inside the processor, whichever has room. `--device arc` or `--device xe` decides it, and so does **Runs on** in the Model tab.
 
 Writing speed after a short prompt, greedy, alone and with the drafter. Long context: the most text read through the server, the reading speed, and how many of 20 hidden numbers the model found afterwards.
 
@@ -1166,7 +1214,7 @@ The drafters of other models work through the vocabulary matching described abov
 
 LFM3 Omni, Audio and VL run in this engine on the card or on the Iris Xe, with their picture encoder, sound encoder and speech output. Their kernels need no XMX. Build them with `build_module.bat lfm3-2b`, `build_module.bat lfm3-audio-2b` and `build_vision.bat`; Omni and VL share a module.
 
-- **Speed:** Omni writes at 71 tok/s on the A770M and 21.5 on the Xe. Five minutes of speech are written down in 28 s on the Xe.
+- **Speed:** VL writes at 121-133 tok/s on the A770M. Omni wrote at 71 there and at 21.5 on the Xe, before the kernels were made faster. Five minutes of speech are written down in 28 s on the Xe.
 - **Accuracy:** the language model picks the same top token as llama.cpp 97.5 to 97.75% of the time (mean KL 0.001). Pictures are within 0.4% and sound within 0.03% of llama.cpp with 32-bit weights.
 - **Memory:** 2.8 GiB for Omni with 8,192 tokens of context.
 - **What to expect of a 2B model:** it sometimes repeats a request instead of doing it, and it misses details.
@@ -1175,7 +1223,7 @@ Details: [results-lfm3](results-lfm3.txt).
 
 ### VibeThinker-3B on the graphics unit inside the processor
 
-The first model that needs no graphics card at all. It runs on the Iris Xe of the i7-12700H, with its own kernels ([kernels_xe.hpp](src/kernels_xe.hpp)), because that unit has no XMX. It takes about 3 GB of system RAM and no video memory. So it can stay loaded beside a large model: in `models.json` it has `"igpu": true`, and the server then never swaps one for the other. Requests still take turns. Tried with Qwen3.6 on the card: both stayed loaded, and wrote at 16 and 101 tok/s.
+The first model that needs no graphics card at all. It runs on the Iris Xe of the i7-12700H, with its own kernels ([kernels_xe.hpp](src/kernels_xe.hpp)), because that unit has no XMX. It takes about 3 GB of system RAM and no video memory. So it can stay loaded beside a large model: in `models.json` it has `"igpu": true` (the same as `"device": "xe"`), and the server then never swaps one for the other. Requests still take turns. Tried with Qwen3.6 on the card: both stayed loaded, and wrote at 16 and 101 tok/s.
 
 | On the Iris Xe, Q5_K_M | balrog4arc | llama.cpp (Vulkan, b13368) |
 |---|---|---|
@@ -1185,31 +1233,57 @@ The first model that needs no graphics card at all. It runs on the Iris Xe of th
 | Writing after 14,800 tokens | 12.5 tok/s | 10.0 |
 | Hidden numbers found in them, of 20 | 12 | 12 |
 
-- **What it is good for:** maths and code. It thinks before it answers. Its tool calls are not usable (it does not follow the format of its own template), and it cannot continue plain text without a chat template; llama.cpp gives the same kind of nonsense there.
-- **Accuracy:** the inputs of each matrix are rounded to 8 bits, with a scale for every 32 numbers. This model is sensitive to that. Against a calculation without 8-bit inputs, the mean KL divergence is 0.046 here, 0.022 in llama.cpp on the Xe and 0.176 in llama.cpp on the CPU, which has a scale for every 256. Perplexity: 9.07 here, 9.04 for the reference.
+- **What it is good for:** maths and code. It thinks before it answers. Its tool calls are not usable (it does not follow the format of its own template, and an exact calculation gives the same), and it cannot continue plain text without a chat template; llama.cpp gives the same kind of nonsense there.
+- **Accuracy:** the inputs of each matrix are rounded to 8 bits, with a scale for every 32 numbers. This model is sensitive to that. Against a calculation without 8-bit inputs, the mean KL divergence is 0.044 here, 0.022 in llama.cpp on the Xe and 0.176 in llama.cpp on the CPU, which has a scale for every 256.
 - **The first start takes a few seconds longer.** Intel's offline compiler no longer builds for this chip, so the graphics driver compiles the kernels when they first run.
 - **Other chips:** only this one was tested. Files of the same kind (Qwen2 architecture, Q5_K and Q6_K matrices, 128 numbers per attention head) can be tried with `build_module.bat <name> "model.gguf"`.
 
+**On the Arc A770M** it writes at 69-70 tok/s (`--device arc`), and takes 3 GiB of video memory there.
+
 `start-vibethinker-3b.bat` starts it on port 8485, so that it can run next to a server for a large model on 8484.
 
-### Dory2.0-4B: a looped model on the same unit
+### Small models on the processor
 
-NVIDIA's Nemotron-Labs-Dory2.0-4B runs its middle layers up to four times for each token, so a file of 3 GB does more work than its size suggests. It also runs on the Iris Xe alone, with its own kernels ([kernels_dory.hpp](src/kernels_dory.hpp)), beside a large model on the card. Unlike VibeThinker it can use tools.
+VibeThinker-3B and Qwen3-0.6B also run on the processor alone, with no graphics unit at all: **Runs on**, **Processor**, or `--device cpu`. Both the card and the Iris Xe stay free. The processor needs AVX2, and is faster with AVX-VNNI (Intel from the 12th generation on).
 
-| On the Iris Xe, Q5_K_M | 2 loops | 4 loops |
-|---|---|---|
-| Writing after a short prompt | 7.9 tok/s | 5.1 tok/s |
-| Reading 512 tokens | 194 tok/s | 123 tok/s |
-| Reading 17,900 tokens | 143 tok/s | 90 tok/s |
-| Writing code after them | 7.4 tok/s | 4.8 tok/s |
-| Hidden numbers found in them, of 20 | 20 | 20 |
-| System RAM with 65,536 tokens of context | 4.5 GiB | 5.4 GiB |
+| Model | i7-12700H, 10 threads | Iris Xe in it | KL divergence, processor / Xe |
+|---|---|---|---|
+| Qwen3-0.6B | 73 tok/s | 61 | 0.0017 / 0.0016 |
+| VibeThinker-3B | 15.2 tok/s | 15.4-16.5 | 0.031 / 0.029 |
+
+- **KL divergence** is measured against an exact 32-bit calculation with the same file. It was 0.011 and 0.072 until 2026-12-27: single huge numbers in the keys of these two models spoiled the 8-bit cache around them. VibeThinker lost a little accuracy, but Qwen3-0.6B wrote nonsense after `</think>` and `<tool_call>`. Now keys and queries are balanced against each other while loading ([key_balance.hpp](src/key_balance.hpp)). The other models here do not have such keys.
+- **Why so close:** both wait for the same system RAM most of the time.
+- **Threads:** all but two of those on the fast cores, which was the quickest here. `B4A_CPU_THREADS` sets another number.
+- **For other programs:** the engine ([engine_cpu.hpp](src/engine_cpu.hpp), [cpu_attend.hpp](src/cpu_attend.hpp)) contains no graphics code and needs no SYCL. A module of it is a DLL of 1 MB.
+- **Limits:** text only, and the cache is always int8.
+
+### Qwen3-0.6B: the smallest one
+
+A file of 0.4 GB, for quick small jobs and as the drafter for larger models. `start-qwen3-0.6b.bat` runs it on the Iris Xe, on port 8487; `--device arc` runs it on the card, `--device cpu` on the processor.
+
+- **Speed:** 183 tok/s on the Arc A770M, 73 on the processor, 61 on the Iris Xe.
+- **Accuracy:** compared with an exact calculation from the same file, the mean KL divergence is 0.011 to 0.012 on all three, and the most likely next token is the same in 98% of 255 places. One place was far off (0.9 to 1.3).
+- **What it is good for:** short, simple questions. It knows little, and it thinks before it answers unless you turn that off.
+
+### Dory2.0-4B: a looped model on either unit
+
+NVIDIA's Nemotron-Labs-Dory2.0-4B runs its middle layers up to four times for each token, so a file of 3 GB does more work than its size suggests. It has its own kernels ([kernels_dory.hpp](src/kernels_dory.hpp)). On the Iris Xe it runs beside a large model on the card; on the Arc it is about six times as fast. Unlike VibeThinker it can use tools.
+
+| Q5_K_M | Arc A770M, 2 loops | Arc, 4 loops | Iris Xe, 2 loops | Xe, 4 loops |
+|---|---|---|---|---|
+| Writing after a short prompt | 53-56 tok/s | 33-36 tok/s | 8.2-9.0 tok/s | 5.1 tok/s * |
+| Reading 17,900 tokens | 906 tok/s | 564 tok/s | 143 tok/s * | 90 tok/s * |
+| Writing code after them | 47.7 tok/s | 30.1 tok/s | 7.4 tok/s * | 4.8 tok/s * |
+| Hidden numbers found in them, of 20 | 20 | 20 | 20 * | 20 * |
+| VRAM, or system RAM, with 65,536 tokens of context | 4.5 GiB | 5.4 GiB | 4.5 GiB | 5.4 GiB |
+
+\* measured before the kernels were made faster on 2026-12-26.
 
 - **How many loops:** NVIDIA advises 2, where most of the gain is, and 4 for hard work with tools. The **Loops** choice on the chat page changes it in about 7 seconds, or start with `--loop-passes 1` to `4`.
 - **Accuracy:** against the same weights calculated in 32-bit floats, the same top token on 170 of 171 positions at 1 and 2 loops, and on all 171 at 4.
 - **Language:** English only. It thinks before it answers.
 
-`start-dory2.0-4b.bat` starts it on port 8486. Details: [results-dory2-xe.txt](results-dory2-xe.txt).
+`start-dory2.0-4b.bat` starts it on port 8486 on the Iris Xe, with `--device arc` on the card. Details: [results-dory2-xe.txt](results-dory2-xe.txt).
 
 ## Prompt reading
 
@@ -1353,6 +1427,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - [SeedVR2](https://github.com/ByteDance-Seed/SeedVR) by ByteDance Seed (Apache-2.0): the model code the upscaler follows. The int8 files are Comfy-Org's.
 - [Pixal3D](https://github.com/TencentARC/Pixal3D) by Tencent ARC Lab and Tsinghua University (MIT) and [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) by Microsoft (MIT): the model code the 3D models follow, with parts of [Direct3D-S2](https://github.com/DreamTechAI/Direct3D-S2) by DreamTech (MIT). The pictures are read by [DINOv3](https://github.com/facebookresearch/dinov3) by Meta, after Hugging Face transformers (Apache-2.0), and [NAF](https://github.com/valeoai/NAF) by valeo.ai (Apache-2.0). Fewer triangles are chosen by the method of Garland and Heckbert.
 - [LTX-2.5](https://github.com/Lightricks/LTX-2) by Lightricks (weights: LTX-2.x Community License): the video model. Our code follows the model code in Hugging Face [diffusers](https://github.com/huggingface/diffusers) (Apache-2.0), and that of its text encoder, Gemma 4 by Google, follows [transformers](https://github.com/huggingface/transformers) (Apache-2.0).
+- [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B) by Alibaba's Qwen team (Apache-2.0), in Unsloth's [GGUF](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF): the small model that drafts for others.
 - PrismML: the ternary formats, and the build that produced Bonsai's reference outputs.
 - [Outfit](https://github.com/Outfitio/Outfit-Fonts) (SIL Open Font License 1.1): the font of the web page.
 

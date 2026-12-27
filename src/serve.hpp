@@ -10,6 +10,7 @@
 #include "keep.hpp"
 #include "learn.hpp"
 #include "echo.hpp"
+#include "guide.hpp"
 #include "repeat.hpp"
 #include "vision_api.h"
 #include <atomic>
@@ -27,11 +28,12 @@
 #include <thread>
 
 namespace b4a {
+inline int (*prune_module)(B4aEngine*, int) = nullptr;  // a module's b4a_prune, if it has one
 inline int (*hint_module)(B4aEngine*, const int*, int) = nullptr;  // a module's b4a_hint, if it has one
 inline void (*cancel_module)(bool (*)()) = nullptr;  // a module's b4a_cancel, if it has one
 inline void (*tell_ahead)(B4aEngine*, const int*, int) = nullptr;  // a module's b4a_ahead, if it has one
 inline int (*state_module)(B4aEngine*, int, const float*, float*, char*, int) = nullptr;  // a module's b4a_state, if it has one
-struct ServeOptions { const B4aSoundModule* sounds = nullptr; int draft = 1, batch = 1024, marks = 16; double park_gib = 8, keep_gib = 0, resume = 0; std::string keep_dir, key; const B4aVisionModule* eyes = nullptr; B4aVision* vision = nullptr; int image_tokens = 0; Learned learned; bool circles = false; /* circles: let a reply repeat itself without end */ };
+struct ServeOptions { const B4aSoundModule* sounds = nullptr; int draft = 1, batch = 1024, marks = 16; double park_gib = 8, keep_gib = 0, resume = 0; std::string keep_dir, key; Guide* guide = nullptr; /* a small model that drafts */ int prune = 0, guide_bar = 60, guide_most = 3; const B4aVisionModule* eyes = nullptr; B4aVision* vision = nullptr; int image_tokens = 0; Learned learned; bool circles = false; /* circles: let a reply repeat itself without end */ };
 
 class Server {
     struct Picture { std::string key; int w = 0, h = 0; std::vector<uint8_t> rgb; /* or, with h = 0, the w samples of a recording */ };
@@ -56,6 +58,8 @@ class Server {
     static double now() { using c = std::chrono::steady_clock; return std::chrono::duration<double>(c::now().time_since_epoch()).count(); }
     static void say(const char* f, ...) { va_list a; va_start(a, f); vprintf(f, a); va_end(a); fputc('\n', stdout); fflush(stdout); }
     static std::string hex(const std::string& s) { static const char* d = "0123456789abcdef"; std::string r; for (unsigned char c : s) { r += d[c >> 4]; r += d[c & 15]; } return r; }
+    std::atomic<int> prune_to{o.prune}, guide_bar{o.guide_bar}, guide_most{o.guide_most}; int pruned = 0;  // "prune PERCENT" and "guide BAR MOST" (0: the small model rests), at once, also in the middle of a reply
+    void apply() { if (o.guide) { o.guide->bar = guide_bar / 100.0; o.guide->most = guide_most; } const int p = prune_to; if (p != pruned && prune_module) { if (prune_module(e, p) < 0) fprintf(stderr, "cannot prune this model\n"); pruned = p; } }
     std::atomic<int> pause_ms{0}; void breathe() const { if (const int n = pause_ms) std::this_thread::sleep_for(std::chrono::milliseconds(n)); }  // after every step, so that a hot card can cool ("pace <ms>")
     void must(int r) { if (r) throw std::runtime_error(err); }
     void status() { B4aStatus s{}; M->status(e, &s); say("{\"ev\":\"status\",\"pos\":%d,\"context\":%d,\"resident\":%d,\"experts\":%d,\"experts_in_ram\":%d,\"lodging\":%d,\"vram_gib\":%.3f,\"runtime_gib\":%.3f,\"dense_gib\":%.3f,\"experts_gib\":%.3f,\"free_gib\":%.3f,\"marks\":%zu,\"marks_mib\":%zu,\"parked\":%zu,\"parked_gib\":%.2f,\"expert_uses\":%.0f,\"expert_uses_ram\":%.0f,\"experts_copied\":%.0f,\"experts_cpu\":0}", s.pos, s.context, s.resident, s.experts, s.experts_in_ram, s.lodging, s.vram_gib, s.runtime_gib, s.dense_gib, s.experts_gib, s.free_gib, marks.size(), marks.size() * s.mark_mib, parked.size(), double(std::accumulate(parked.begin(), parked.end(), uint64_t(0), [](uint64_t a, auto& p) { return a + p.bytes; })) / 1073741824.0, s.expert_uses, s.expert_uses_ram, s.experts_copied); }
@@ -64,7 +68,7 @@ class Server {
         auto line = [&](std::string& s) { s.clear(); int c; while ((c = getchar()) != EOF && c != '\n') s += char(c); return c != EOF || !s.empty(); };
         for (std::string s; line(s);) {
             std::vector<std::string> w; for (size_t i = 0; i < s.size();) { size_t k = std::min(s.find(' ', i), s.size()); if (k > i) w.push_back(s.substr(i, k - i)); i = k + 1; } if (w.empty()) continue;
-            if (w[0] == "quit") break; if (w[0] == "stop" && w.size() == 2) { stopped = std::atoll(w[1].c_str()); continue; } if (w[0] == "pace" && w.size() == 2) { pause_ms = std::clamp(std::atoi(w[1].c_str()), 0, 5000); continue; }
+            if (w[0] == "quit") break; if (w[0] == "stop" && w.size() == 2) { stopped = std::atoll(w[1].c_str()); continue; } if (w[0] == "prune" && w.size() == 2) { prune_to = std::clamp(std::atoi(w[1].c_str()), 0, 100); continue; } if (w[0] == "guide" && w.size() == 3) { guide_bar = std::clamp(std::atoi(w[1].c_str()), 1, 99); guide_most = std::clamp(std::atoi(w[2].c_str()), 0, 15); continue; } if (w[0] == "pace" && w.size() == 2) { pause_ms = std::clamp(std::atoi(w[1].c_str()), 0, 5000); continue; }
             Job j; j.kind = w[0]; size_t bytes = 0;
             if (w[0] == "gen" && w.size() == 14) { j.id = std::atoll(w[1].c_str()); j.max = std::atoi(w[2].c_str()); j.temp = std::atof(w[3].c_str()); j.top_k = std::atoi(w[4].c_str()); j.top_p = std::atof(w[5].c_str()); j.min_p = std::atof(w[6].c_str()); j.presence = std::atof(w[7].c_str()); j.frequency = std::atof(w[8].c_str()); j.seed = std::strtoull(w[9].c_str(), nullptr, 10); j.cold = w[10] == "1"; bytes = std::strtoull(w[11].c_str(), nullptr, 10); j.pictures.resize(std::min(256ull, std::strtoull(w[12].c_str(), nullptr, 10))); j.raise = w[13] == "1"; }
             else if (w[0] == "speak" && w.size() == 6) { j.id = std::atoll(w[1].c_str()); j.max = std::atoi(w[2].c_str()); j.temp = std::atof(w[3].c_str()); j.seed = std::strtoull(w[4].c_str(), nullptr, 10); bytes = std::strtoull(w[5].c_str(), nullptr, 10); }
@@ -183,7 +187,7 @@ class Server {
         int n = 0; must(o.sounds->stop(o.vision, pcm.data(), &n, err, sizeof err)); send(n); M->reset(e); have.clear(); marks.clear(); end(why, made); status();
     }
 
-    void generate(const Job& j) {
+    void generate(const Job& j) { apply();
         auto gone = [&] { return stopped == j.id; }; const double t0 = now(); std::vector<int> t = tok.encode(j.text); const double t1 = now(); B4aStatus st{}; M->status(e, &st);
         // Each image marker becomes one entry per row. at: every token's three positions. base: the position the text has reached there.
         struct Shown { int from, n; const Picture* p; std::shared_ptr<std::vector<float>> rows; }; std::vector<Shown> shown; std::vector<int> at, base;
@@ -222,16 +226,16 @@ class Server {
         while (!stop && int(have.size()) < P - 1) { feed(std::min(4, P - 1 - int(have.size())), false); stop = gone(); }
         // The prompt's last token is fed by the first step below, which also yields the first new one.
         const double t2 = now(); double t3 = t2; int made = 0; const char* why = "cancel"; Sampler s(j); std::vector<float> own; long long rounds = 0, right = 0; int next = t[P - 1]; const bool greedy = s.greedy(); bool go = !stop;
-        const int hints = echoes() ? std::min(hint_module(e, nullptr, 0), 15) : 0; if (hints > 0) { const int pays = hint_module(e, nullptr, -1); echo.bar = pays > 0 ? pays / 100.0 : 1.6; echo.begin(hints, std::min(drafts(), 15)); }
+        const int hints = echoes() ? std::min(hint_module(e, nullptr, 0), 15) : 0; if (hints > 0) { const int pays = hint_module(e, nullptr, -1); echo.bar = pays > 0 ? pays / 100.0 : 1.6; echo.begin(hints, o.guide ? 1 : std::min(drafts(), 15)); }
         // A reply that goes in circles is stopped. If that happens while the model thinks, its thinking is closed first, once, so that it can still answer.
         static const int raise_after = [] { const char* s = std::getenv("B4A_RAISE_AFTER"); return s ? std::clamp(std::atoi(s), 50, int(Circles::THINKING)) : int(Circles::RAISE); }();
         Circles turns; int open = -1, close = -1, closed = 0; bool thinking = false; for (auto& [a, b] : {std::pair{"<think>", "</think>"}, {"<think:opensource>", "</think:opensource>"}, {"[THINK]", "[/THINK]"}}) if (open < 0 || close < 0) { open = tok.find(a); close = tok.find(b); }
         const int eom = tok.find("<|eom|>"), says = eom < 0 ? -1 : tok.find("<|message|>"); int before = t[P - 1];  // Muse-Glimmer: a message to itself is thinking
         if (open >= 0 && close >= 0) for (int i = P; i-- > 0;) if (t[i] == open || t[i] == close) { thinking = t[i] == open; break; }
         while (go) {
-            int got[16], n = 0, k = 0, own_n = 0; const int size = std::min(drafts(), 15);
+            apply(); int got[16], n = 0, k = 0, own_n = 0; const int size = std::min(drafts(), 15);
             if (int(have.size()) + 1 > st.context) { why = "length"; break; }
-            if (hints > 0) { int g[16], h = echo.guess(have, next, hints, g); for (int i = 0; i < h; i++) if (g[i] >= ROW) h = i;  /* what followed these words last time was a picture */ if (h > 0) echo.took(own_n = hint_module(e, g, h)); else echo.took(0); }
+            if (hints > 0) { int g[16], h = echo.guess(have, next, hints, g); for (int i = 0; i < h; i++) if (g[i] >= ROW) h = i;  /* what followed these words last time was a picture */ if (h > 0) echo.took(own_n = hint_module(e, g, h)); else echo.took(0); if (!own_n && o.guide && rounds > 0) { h = o.guide->guess(have, next, std::min<int>(hints, st.context - int(have.size()) - 2), g); for (int i = 0; i < h; i++) if (g[i] >= ROW) h = i; if (h > 0) own_n = hint_module(e, g, h); } }
             if (greedy) { if (size > 0 || own_n) { must(M->draft(e, next, size, got, &n, err, sizeof err)); } else { must(M->eval(e, &next, 1, got, nullptr, err, sizeof err)); n = 1; } have.push_back(next); for (int i = 0; i + 1 < n; i++) have.push_back(got[i]); k = n - 1; }
             else {
                 int g[16]; const float* l = nullptr; must(M->propose(e, next, size, g, &k, &l, err, sizeof err)); for (n = 0; n <= k; n++) { const int x = got[n] = s.pick(l + size_t(n) * vocab, vocab, own); s.seen[x]++; if (n == k || x != g[n + 1] || tok.is_end(x)) { n++; break; } }

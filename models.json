@@ -33,9 +33,11 @@
   {"id": "ltx-2.5", "video_model": "%LTX%", "video_encoder": "%LTX_ENCODER%", "video_vae": "%LTX_VAE%", "video_sound_vae": "%LTX_SOUND_VAE%", "video_upscaler": "%LTX_UPSCALER%"},
   {"id": "dory2.0-4b", "file": "%DORY2%", "igpu": true, "context": 65536, "kv": "int8", "batch": 512, "park_gib": 1},
   {"id": "vibethinker-3b", "file": "%VIBETHINKER%", "open_think": true, "igpu": true, "context": 32768, "kv": "int8", "batch": 512, "park_gib": 1},
+  {"id": "qwen3-0.6b", "file": "%QWEN3_SMALL%", "open_think": true, "igpu": true, "context": 32768, "kv": "int8", "batch": 512, "park_gib": 1},
   {"id": "lfm3-omni-2b", "file": "%OMNI%", "vision": "%OMNI_VISION%", "takes": ["image", "audio"], "context": 32768, "kv": "int8", "batch": 512, "park_gib": 1},
   {"id": "lfm3-audio-2b", "file": "%LFM_AUDIO%", "vision": "%LFM_AUDIO_ENCODER%", "takes": ["audio"], "no_think": true, "context": 32768, "kv": "int8", "batch": 512, "park_gib": 1},
   {"id": "lfm3-vl-2b", "file": "%LFM_VL%", "vision": "%LFM_VL_VISION%", "takes": ["image"], "context": 32768, "kv": "int8", "batch": 512, "park_gib": 1}
  ],
+ "small_drafter": "%QWEN3_SMALL%",
  "omni": {"file": "%OMNI%", "vision": "%OMNI_VISION%", "device": "auto"}
 }

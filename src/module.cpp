@@ -1,6 +1,8 @@
 // Builds one model module: compile with -DB4A_CONFIG="\"../modules/<name>/config.hpp\"" into a DLL.
 #include B4A_CONFIG
-#ifdef B4A_ENGINE  // a model family with its own engine
+#ifdef B4A_CPU  // for the processor: a module of its own, without SYCL (build_module.bat puts it into bin\modules\cpu)
+#include "engine_cpu.hpp"
+#elif defined(B4A_ENGINE)  // a model family with its own engine
 #include B4A_ENGINE
 #else
 #include "engine.hpp"
@@ -15,6 +17,16 @@ static void say(char* err, int n, const char* s) { if (err && n > 0) snprintf(er
 template <class Fn> static int guard(char* err, int n, Fn&& f) { try { f(); return 0; } catch (std::exception& x) { say(err, n, x.what()); return 1; } catch (...) { say(err, n, "unknown error"); return 1; } }
 
 static B4aInfo info() { return {B4A_API_VERSION, Config::name, Config::arch, Config::signature, Config::VOCAB}; }
+#ifdef B4A_CPU
+static B4aEngine* open(const char* gguf, const B4aOptions* o, char* err, int n, int* refused) {
+    if (refused) *refused = 0;
+    try {
+        if (o->kv && *o->kv && std::string(o->kv) != "int8") throw std::runtime_error("on the processor this model's cache is always int8, not " + std::string(o->kv)); if (o->mtp && *o->mtp) throw std::runtime_error("this model has no drafter");
+        const double trained = double(Gguf(gguf).arch_int("context_length", 262144)); auto r = std::make_unique<B4aEngine>(); r->e = std::make_unique<Engine<Config>>(gguf, o->context, o->rope_scale > 0 ? o->rope_scale : std::max(1.0, std::ceil(o->context / trained)), o->batch); return r.release();
+    } catch (BudgetError& x) { if (refused) *refused = 1; say(err, n, x.what()); } catch (std::exception& x) { say(err, n, x.what()); }
+    return nullptr;
+}
+#else
 static B4aEngine* open(const char* gguf, const B4aOptions* o, char* err, int n, int* refused) {
     if (refused) *refused = 0;
     try {
@@ -51,6 +63,7 @@ static B4aEngine* open(const char* gguf, const B4aOptions* o, char* err, int n, 
     } catch (BudgetError& x) { if (refused) *refused = 1; say(err, n, x.what()); } catch (std::exception& x) { say(err, n, x.what()); }
     return nullptr;
 }
+#endif
 static int eval(B4aEngine* e, const int* t, int n, int* next, float* logits, char* err, int en) { return guard(err, en, [&] { if (n <= 0) throw std::runtime_error("no tokens"); int x = e->e->eval(t, n, logits); if (next) *next = x; }); }
 static void reset(B4aEngine* e) { guard(nullptr, 0, [&] { e->e->reset(); }); }
 static int seek(B4aEngine* e, int c, int p, char* err, int n) { return guard(err, n, [&] { e->e->seek(c, p); }); }
@@ -83,6 +96,10 @@ extern "C" B4A_EXPORT int b4a_hint(B4aEngine* e, const int* g, int n) { int r = 
 extern "C" B4A_EXPORT void b4a_cancel(bool (*asked)()) { cancel_asked = asked; }
 // Only small models that speak have it: feeds a token, or if row is given that row in its place, and gives the state after the last norm. 0 = ok, 1 = failed, 2 = this engine cannot.
 extern "C" B4A_EXPORT int b4a_state(B4aEngine* e, int token, const float* row, float* out, char* err, int en) { int able = 0; const int r = guard(err, en, [&] { [&](auto& x) { if constexpr (requires { x.state(token, row, out); }) { able = 1; x.state(token, row, out); } }(*e->e); }); return able ? r : 2; }
+// Leaves out this many percent of the experts that are not in VRAM, the least used first; 0 brings them all back. Returns how many, or -1: this engine cannot, or it failed.
+extern "C" B4A_EXPORT int b4a_prune(B4aEngine* e, int percent) { int r = -1; guard(nullptr, 0, [&] { [&](auto& x) { if constexpr (requires { x.leave_out(percent); }) r = x.leave_out(percent); }(*e->e); }); return r; }
+// Goes back to the first n tokens of the conversation, for guide.hpp. 1 = done, 0 = this engine cannot.
+extern "C" B4A_EXPORT int b4a_back(B4aEngine* e, int n) { int r = 0; guard(nullptr, 0, [&] { [&](auto& x) { if constexpr (requires { x.back(n); }) r = x.back(n); }(*e->e); }); return r; }
 // How the experts that are not in VRAM are shared out, for tune.hpp. 0: this model has no such choice.
 extern "C" B4A_EXPORT int b4a_tune(B4aEngine* e, int split, int moves) { int r = 0; guard(nullptr, 0, [&] { [&](auto& x) { if constexpr (requires { x.tune(split, moves); }) r = x.tune(split, moves); }(*e->e); }); return r; }
 extern "C" B4A_EXPORT const B4aModule* b4a_module(void) { static const B4aModule m = {info, open, eval, reset, seek, draft, session, save, trace, stats, close, read, propose, accept, mark, bytes, rewind_to, unmark, status, pack, unpack, feed}; return &m; }

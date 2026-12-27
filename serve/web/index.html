@@ -25,6 +25,7 @@
     <button role="tab" id="tab-films" aria-controls="films" aria-selected="false" hidden>Video</button>
     <button role="tab" id="tab-monitor" aria-controls="monitor" aria-selected="false">Monitor</button>
     <button role="tab" id="tab-options" aria-controls="options" aria-selected="false">Model</button>
+    <button role="tab" id="tab-lab" aria-controls="options" aria-selected="false">Experimental</button>
     <button role="tab" id="tab-studio" aria-controls="studio" aria-selected="false" hidden>Image model</button>
     <button role="tab" id="tab-sound" aria-controls="sound" aria-selected="false" hidden>Audio model</button>
     <button role="tab" id="tab-utter" aria-controls="utter" aria-selected="false" hidden>Speech model</button>
@@ -476,7 +477,8 @@
     <div><h1 id="o-model">–</h1><p class="muted" id="o-sub"></p></div>
     <p class="error-text" id="o-error" role="alert" hidden></p>
     <div id="o-groups" class="groups"></div>
-    <section class="card"><h2>Files</h2><dl id="o-files"></dl><p class="muted small">Paths are set in models.json and local-paths.bat, at the computer.</p></section>
+    <p class="muted" id="o-none" hidden>There is nothing to try with this model: it has a drafter of its own or takes no guesses, and it has no experts that can be left out.</p>
+    <section class="card" id="o-paths"><h2>Files</h2><dl id="o-files"></dl><p class="muted small">Paths are set in models.json and local-paths.bat, at the computer.</p></section>
     <div class="actions">
       <div class="row">
         <button class="btn primary" id="o-reload" type="submit" disabled>Reload with new configuration</button>

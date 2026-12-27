@@ -1,4 +1,4 @@
-// Runs small dense models of the Qwen2 kind (VibeThinker-3B) and LFM3 on a graphics unit without XMX, such as the Iris Xe inside a processor, so that the graphics card
+// Runs small dense models of the Qwen2 kind (VibeThinker-3B), Qwen3 and LFM3 on a graphics unit without XMX, such as the Iris Xe inside a processor, so that the graphics card
 // stays free for a large model. All its memory is system RAM then. LFM3 can run on the card too, with the same kernels.
 // LFM3 has layers of two kinds, attention (every position, or a window of the last ones) and a short convolution, and a norm after each half of a layer as well as before.
 // Matrices: Q4_K, Q5_K and Q6_K. Kernels: kernels_xe.hpp.
@@ -27,7 +27,7 @@ template <class C> class Engine : XeParts {
                 l.qn = floats(b + "attn_q_norm.weight", HD); l.kn = floats(b + "attn_k_norm.weight", HD); l.heads = matrix(b + "attn_gate.weight", H, E);
                 l.q = matrix(b + "attn_q.weight", H * HD, E); l.k = matrix(b + "attn_k.weight", KH * HD, E); l.v = matrix(b + "attn_v.weight", KH * HD, E); l.o = matrix(b + "attn_output.weight", E, H * HD);
             } else { l.q = matrix(b + "attn_q.weight", H * HD, E); l.k = matrix(b + "attn_k.weight", KH * HD, E); l.v = matrix(b + "attn_v.weight", KH * HD, E); l.o = matrix(b + "attn_output.weight", E, H * HD); l.gate = matrix(b + "ffn_gate.weight", FF, E); l.up = matrix(b + "ffn_up.weight", FF, E); l.down = matrix(b + "ffn_down.weight", E, FF);
-            l.an = floats(b + "attn_norm.weight", E); l.fn = floats(b + "ffn_norm.weight", E); l.qb = floats(b + "attn_q.bias", H * HD); l.kb = floats(b + "attn_k.bias", KH * HD); l.vb = floats(b + "attn_v.bias", KH * HD); }
+            l.an = floats(b + "attn_norm.weight", E); l.fn = floats(b + "ffn_norm.weight", E); if (file.has(b + "attn_q_norm.weight")) { auto a = numbers(b + "attn_q_norm.weight", HD), k = numbers(b + "attn_k_norm.weight", HD); balance_keys(a, k); l.qn = place(a); l.kn = place(k); }  /* Qwen3 */ else { l.qb = floats(b + "attn_q.bias", H * HD); auto a = numbers(b + "attn_q.bias", H * HD), k = numbers(b + "attn_k.bias", KH * HD); std::vector<float> qt, kt; balance_biases(a, k, H, KH, HD, qt, kt); l.qn = place(qt); l.kn = place(kt); l.kb = place(k); l.vb = floats(b + "attn_v.bias", KH * HD); } }
             l.c = {take<int8_t>(n * HD, runtime_bytes), take<int8_t>(n * HD, runtime_bytes), take<float>(n * xe::PARTS, runtime_bytes), take<float>(n * xe::PARTS, runtime_bytes), rows}; }
         const std::string e = "token_embd.weight"; head = matrix(file.has("output.weight") ? "output.weight" : e, C::VOCAB, E); out_norm = floats("output_norm.weight", E); emb_store = raw(e); emb_type = file.at(e).type; emb_row = emb_store.size() / C::VOCAB;
         const size_t n = cap; host_x = take<float>(n * E, runtime_bytes, true); logits_ = take<float>(size_t(W) * C::VOCAB, runtime_bytes, true); X = take<float>(n * E, runtime_bytes); Q = take<float>(n * H * HD, runtime_bytes); K_ = take<float>(n * KH * HD, runtime_bytes); V = take<float>(n * KH * HD, runtime_bytes); AO = take<float>(n * H * HD, runtime_bytes); G = take<float>(n * FF, runtime_bytes); U = take<float>(n * FF, runtime_bytes);
@@ -50,8 +50,14 @@ template <class C> class Engine : XeParts {
                 else { times(l.k, XQ, K_, N); times(l.v, XQ, V, N); times(l.heads, XQ, HG, N); lap("k, v"); const bool w = kind(i) == 2; xe::prepare<HD>(q, Q, K_, V, w ? CW : CS, pos, N, H, KH, QI, QS, l.c, l.qn, l.kn, C::EPS); lap("rotate"); xe::attend<HD>(q, QI, QS, l.c, pos, N, H, KH, chunk, PART, AO, w ? C::WINDOW : 1 << 30); xe::gate_heads<HD>(q, AO, HG, H, N); lap("attention"); }
                 xe::quant(q, AO, nullptr, 0, nullptr, l.o.K, N, XQ, REC_); lap("norm"); times(l.o, XQ, Y, N); lap("out"); xe::add_normed(q, Y, l.pn, C::EPS, X, E, N);
                 xe::quant(q, X, l.fn, C::EPS, nullptr, E, N, XQ, REC_); lap("norm"); times(l.gate, XQ, G, N); times(l.up, XQ, U, N); lap("gate, up"); xe::quant(q, U, nullptr, 0, G, FF, N, XQ, REC_); lap("norm"); times(l.down, XQ, Y, N); lap("down"); xe::add_normed(q, Y, l.pf, C::EPS, X, E, N); lap("norm"); after(i); continue; }
+            if constexpr (!LFM && H * HD % xe::SUPER == 0) if (N <= W) {  // the same in fewer launches, which is what a token waits for
+                auto part = [](const Mat& m, float* y, const float* bias = nullptr) { return xe::Part{m.w, m.sup, y, m.R, m.R, m.f, bias}; };
+                xe::quant(q, X, l.an, C::EPS, nullptr, E, N, XQ, REC_); lap("norm"); xe::mul_all<3>(q, {part(l.q, Q, l.qb), part(l.k, K_, l.kb), part(l.v, V, l.vb)}, E, XQ, REC_, N); lap("q, k, v");
+                xe::prepare<HD>(q, Q, K_, V, CS, pos, N, H, KH, QI, QS, l.c, l.qn, l.kn, l.kb ? -1.f : C::EPS); lap("rotate"); const int chunks = xe::attend<HD>(q, QI, QS, l.c, pos, N, H, KH, chunk, PART, nullptr); lap("attention");
+                xe::join_quant<HD>(q, PART, chunks, H, N, XQ, REC_); lap("joining"); times(l.o, XQ, X, N, nullptr, true); lap("out");
+                xe::quant(q, X, l.fn, C::EPS, nullptr, E, N, XQ, REC_); lap("norm"); xe::mul_all<2>(q, {part(l.gate, G), part(l.up, U)}, E, XQ, REC_, N); lap("gate, up"); xe::quant(q, U, nullptr, 0, G, FF, N, XQ, REC_); lap("norm"); times(l.down, XQ, X, N, nullptr, true); lap("down"); continue; }
             xe::quant(q, X, l.an, C::EPS, nullptr, E, N, XQ, REC_); lap("norm"); times(l.q, XQ, Q, N, l.qb); lap("q"); times(l.k, XQ, K_, N, l.kb); times(l.v, XQ, V, N, l.vb); lap("k, v");
-            xe::prepare<HD>(q, Q, K_, V, CS, pos, N, H, KH, QI, QS, l.c); lap("rotate"); xe::attend<HD>(q, QI, QS, l.c, pos, N, H, KH, chunk, PART, AO); lap("attention"); xe::quant(q, AO, nullptr, 0, nullptr, H * HD, N, XQ, REC_); lap("norm"); times(l.o, XQ, X, N, nullptr, true); lap("out");
+            xe::prepare<HD>(q, Q, K_, V, CS, pos, N, H, KH, QI, QS, l.c, l.qn, l.kn, l.kb ? -1.f : C::EPS); lap("rotate"); xe::attend<HD>(q, QI, QS, l.c, pos, N, H, KH, chunk, PART, AO); lap("attention"); xe::quant(q, AO, nullptr, 0, nullptr, H * HD, N, XQ, REC_); lap("norm"); times(l.o, XQ, X, N, nullptr, true); lap("out");
             xe::quant(q, X, l.fn, C::EPS, nullptr, E, N, XQ, REC_); lap("norm"); times(l.gate, XQ, G, N); times(l.up, XQ, U, N); lap("gate, up"); xe::quant(q, U, nullptr, 0, G, FF, N, XQ, REC_); lap("norm"); times(l.down, XQ, X, N, nullptr, true); lap("down"); after(i); }
     }
     void body(const int* t, int n) { body(t, n, [](int) {}); }
@@ -83,11 +89,13 @@ public:
     // Guesses come only from outside: see echo.hpp.
     static constexpr int HINT_PAYS = 120;  // 8 tokens take 1.16 times as long as one: reading the weights from RAM is most of it
     int hints[W], hint_n = 0;
-    int hint(const int* g, int n) { hint_n = 0; if (!g) return W - 1; n = std::min({n, W - 1, ctx - pos - 1}); hint_n = n >= 7 ? 7 : n >= 3 ? 3 : n >= 1 ? 1 : 0; std::copy(g, g + hint_n, hints); return hint_n; }
+    int hint(const int* g, int n) { hint_n = 0; if (!g) return W - 1; n = std::min({n, W - 1, ctx - pos - 1}); hint_n = n >= 5 ? n : std::min(n, 3); std::copy(g, g + hint_n, hints); return hint_n; }
     int draft(int token, int, int* out) { int t[W]; const int size = std::exchange(hint_n, 0); t[0] = token; std::copy(hints, hints + size, t + 1); pass(t, size + 1); int n = 0; while (n < size && best[n] == t[n + 1]) n++; pos += n + 1; std::copy(best.begin(), best.begin() + n + 1, out); last_next = out[n]; return n + 1; }
     int propose(int token, int, int* t, const float** logits) { const int size = std::exchange(hint_n, 0); t[0] = token; std::copy(hints, hints + size, t + 1); pass(t, size + 1); proposed = size + 1; *logits = logits_; return size; }
     void accept(int n) { if (n < 1 || n > proposed) throw std::logic_error("nothing to accept"); pos += n; proposed = 0; }
 
+    // Goes back to the first n tokens. The next call must feed at least one.
+    int back(int n) { if (LFM || n < 1 || n > pos) return 0; q.wait_and_throw(); pos = n; proposed = hint_n = 0; return 1; }
     // ---- Checkpoints. Going back only needs the position: rows of the cache stay until others take their place. A whole checkpoint has them too.
     struct MarkTop { int pos, last; bool whole; }; struct Mark : MarkTop { std::unique_ptr<uint8_t[]> data; size_t size = 0; };
     size_t mark_bytes(bool whole) const { return mark_bytes(whole, pos); }
@@ -98,7 +106,7 @@ public:
     Mark* unpack(const void* h, size_t hn, size_t size) { auto k = std::make_unique<Mark>(); if (hn != sizeof(MarkTop)) throw std::runtime_error("a checkpoint of another version"); std::memcpy(static_cast<MarkTop*>(k.get()), h, hn); if (k->pos < 0 || k->pos >= ctx || k->last < 0 || k->last >= C::VOCAB || size != mark_bytes(k->whole, k->pos)) throw std::runtime_error("a damaged checkpoint"); k->data = std::make_unique_for_overwrite<uint8_t[]>(size); k->size = size; return k.release(); }
     void rewind(Mark& k) { if (!k.whole && k.pos > pos) throw std::logic_error("cannot go forward to a checkpoint"); q.wait_and_throw(); move(k.data.get(), false, k.pos, k.whole); pos = k.pos; last_next = k.last; proposed = 0; }
     int session(const std::string& path, bool save) {
-        std::unique_ptr<FILE, int (*)(FILE*)> f(fopen(path.c_str(), save ? "wb" : "rb"), [](FILE* p) { return p ? fclose(p) : 0; }); if (!f) throw std::runtime_error("cannot open " + path); char magic[32] = {}; snprintf(magic, sizeof magic, "B4AXE1 %s", C::signature); uint64_t size = 0; auto need = [&](bool ok) { if (!ok) throw std::runtime_error(path + (save ? ": could not write" : ": not a session of this model, or damaged")); };
+        std::unique_ptr<FILE, int (*)(FILE*)> f(fopen(path.c_str(), save ? "wb" : "rb"), [](FILE* p) { return p ? fclose(p) : 0; }); if (!f) throw std::runtime_error("cannot open " + path); char magic[32] = {}; snprintf(magic, sizeof magic, "B4AXE%d %s", L[0].kb || L[0].kn && !L[0].heads.w ? 2 : 1, C::signature);  /* 2: with key_balance.hpp */ uint64_t size = 0; auto need = [&](bool ok) { if (!ok) throw std::runtime_error(path + (save ? ": could not write" : ": not a session of this model, or damaged")); };
         if (save) { std::unique_ptr<Mark> k(mark(true)); size = k->size; need(fwrite(magic, 32, 1, f.get()) == 1 && fwrite(static_cast<MarkTop*>(k.get()), sizeof(MarkTop), 1, f.get()) == 1 && fwrite(&size, 8, 1, f.get()) == 1 && fwrite(k->data.get(), 1, size, f.get()) == size); }
         else { char m[32]; MarkTop h{}; need(fread(m, 32, 1, f.get()) == 1 && !std::memcmp(m, magic, 32) && fread(&h, sizeof h, 1, f.get()) == 1 && fread(&size, 8, 1, f.get()) == 1 && h.whole); std::unique_ptr<Mark> k(unpack(&h, sizeof h, size)); need(fread(k->data.get(), 1, size, f.get()) == size); rewind(*k); } return last_next;
     }

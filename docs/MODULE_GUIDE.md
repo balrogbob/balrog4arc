@@ -56,11 +56,15 @@ In `src/balrog.cpp` (around lines 96 to 100), the host:
 
 - `b4a_cancel(asked)` hands the module a function that says whether the request at work was cancelled. Engines whose batches can take long (experts from a slow drive) call `may_stop()` (`src/cancel.hpp`) between layers and between lots of experts. `read` then fails with the message "cancelled", and the server goes back to its last checkpoint, because the batch has left the recurrent states half changed. A new engine should call it at the top of its layer loop, but only in batches, never while the GPU waits for the CPU.
 - `b4a_hint(engine, guesses, n)` gives the engine guesses for its next `draft` or `propose`, instead of its drafter's. The server takes them from the conversation's text (`src/echo.hpp`). It returns how many will be checked. `guesses = NULL` asks for the most it can check, and with `n = -1` for how many hundredths of a single pass one with guesses costs (0: not known). An engine without `hint()` answers 0, and the server then leaves it alone.
+- `b4a_back(engine, n)` goes back to the first n tokens of the conversation, cheaply. Only models that draft for others need it (`src/guide.hpp`). Such a module is compiled with a namespace name of its own (`#define b4a b4a_guide` in its config), because two DLLs with kernels of the same names cannot be loaded in one process.
+- `b4a_prune(engine, percent)` leaves out that share of the experts outside VRAM, the least used first, and returns how many. 0 brings them back. It may be called between any two passes.
 - `src/test_hint.cpp` checks an engine's side of this: right and wrong guesses must leave the same probabilities as one token at a time.
 
 ### Modules for the graphics unit inside the processor
 
-A `jit.txt` in the module's folder (`make_module.py` writes it for the Qwen2, LFM3 and Dory2 architectures) makes `build_module.bat` leave the kernels to the graphics driver, which compiles them at the first start. Such a module uses `src/engine_xe.hpp`, or `src/engine_dory.hpp` for Dory2.0, and runs on a GPU without XMX. The register check is skipped, because there is no finished kernel to look at.
+A `jit.txt` in the module's folder (`make_module.py` writes it for the Qwen2, LFM3 and Dory2 architectures) makes `build_module.bat` leave the kernels to the graphics driver, which compiles them at the first start. Such a module uses `src/engine_xe.hpp`, or `src/engine_dory.hpp` for Dory2.0, and runs on the graphics card or on a GPU without XMX, as the server's `--device` or **Runs on** in the Model tab says (`B4A_DEVICE` for `balrog.exe` alone). A new architecture of this kind also goes into `BOTH` in `serve/options.py`, so that the page offers the choice. The register check is skipped, because there is no finished kernel to look at.
+
+A `cpu.txt` in the module's folder (written for the Qwen2 and Qwen3 architectures) makes `build_module.bat` build a second DLL from the same `config.hpp`, for the processor: `bin/modules/cpu/<name>.<signature>.dll`. It is compiled with `-DB4A_CPU` and without SYCL, and uses `src/engine_cpu.hpp`. The host takes modules from that folder when `B4A_DEVICE` is `cpu`, which is what the server's `--device cpu` sets.
 
 ### Vision encoders
 

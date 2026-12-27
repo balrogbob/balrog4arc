@@ -32,3 +32,14 @@ Drafting from the conversation's own text (src/echo.hpp), greedy, one run each, 
 
 API checks (serve/test_api.py): 29 of 32 checks passed; the three others are the model's own: two for tool calls, one for plain completion.
 Tokens: the same as llama.cpp's for 3,514 tokens of code, documents, tags, marks and emoji.
+
+On the Arc A770M, with the kernels of 2026-12-26 (matrices cut by columns too): VibeThinker-3B writes at 69-70 tok/s (39-40 before), LFM3-VL-2B (Q6_K) at 121-133. VibeThinker on the Iris Xe: 15.4-16.5.
+Score on about 2,450 tokens of documentation, before and after: VibeThinker -5.6964 and -5.6851 (difference 0.011 +- 0.012), LFM3-VL -3.2625 and -3.2636.
+
+2026-12-27: single huge numbers in the keys (Qwen3-0.6B: key norm weights up to 42 times the usual; VibeThinker: key biases up to 238 times) took the range of their 8-bit scales. Keys are now divided and queries multiplied by the same numbers while loading (src/key_balance.hpp).
+Mean KL divergence from an exact float32 calculation with the same file, before -> after, processor / Iris Xe:
+  Qwen3-0.6B (255 positions): 0.0114 -> 0.0017 / 0.0119 -> 0.0016.   VibeThinker-3B (255 positions, a text with think tags): 0.072 -> 0.031 / Xe after: 0.029. Worst position on the processor 6.17 -> 0.78.
+  VibeThinker on the processor, all 918 positions of that text: the likeliest token agrees in 90.0 -> 91.6 %, clearly wrong choices 7 -> 3, but the largest error of a single position grew from 2.98 to 7.54. Its think tokens were right before, too.
+  Twelve calculation problems with VibeThinker on the A770M, greedy: 12 right before, 12 after.
+Qwen3-0.6B as the drafter, on the A770M: Dory2.0 with 3 loops 46.9 tok/s without, 54.2 with; tokens guessed right for Qwen3-Coder-Next's replies unchanged (code 82 %, C++ 72, explanation 52, story 44).
+On the processor (i7-12700H, 10 threads): Qwen3-0.6B 73 tok/s, VibeThinker-3B 15.2.

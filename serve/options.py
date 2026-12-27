@@ -4,7 +4,13 @@ the network must not be able to choose which files are opened or which program i
 import argparse, json, os, pathlib, struct, threading
 import image_files, music_files, solid_files, video_files, speech_files
 
+LAB = "Experimental"
+PRUNES = ("qwen35moe", "qwen3next", "qwen4exp")  # those whose engine can leave experts out
+LIVE = {"prune": "prune", "draft_most": "guide", "draft_sure": "guide"}  # these reach a running engine at once
 KV = {"int8": "int8 (most exact)", "int8/int4": "int8/int4", "int4": "int4 (half the size)", "tq4": "tq4 (TurboQuant, half the size)", "tq4/tq3": "tq4/tq3", "tq3": "tq3", "tq4/tq2": "tq4/tq2", "tq3/tq2": "tq3/tq2", "tq2": "tq2 (smallest, least exact)"}
+UNITS = {"arc": "Graphics card (Arc)", "xe": "Graphics unit in the processor (Iris Xe)", "auto": "Graphics card if there is room, otherwise the processor's graphics unit", "cpu": "Processor"}
+BOTH = ("dory2", "qwen2", "qwen3", "lfm3")  # the kernels of these run on either. All others need the matrix units (XMX) of the card
+CPU = ("qwen2", "qwen3")  # and these on the processor itself
 ROWS16 = "16-bit floats (most exact)"
 # These engines keep the whole cache in VRAM. For each: the formats it has, and what the page says about them. "int8" is their usual one, whatever it is.
 FIXED = {
@@ -79,14 +85,15 @@ class Options:
         if self.about is None:
             h, d = head(self.base.model), head(self.base.mtp) if self.base.mtp else {}
             arch = str(h.get("general.architecture", ""))
-            self.about = {"arch": arch, "trained": h.get(arch + ".context_length"), "spills": not self.base.guest and not any(x in arch.lower() for x in FIXED), "fixed": next((v for x, v in FIXED.items() if x in arch.lower()), None), "loops": int(h.get(arch + ".loop_conditioning.max_loops") or 0) if arch == "dory2" else 0, "steps": arch == "qwen4exp" or "dflash" in str(d.get("general.architecture", "")) or self.base.draft == 7}
+            self.about = {"arch": arch, "units": [k for k in UNITS if k != "cpu" or arch in CPU] if arch in BOTH else ["arc"], "trained": h.get(arch + ".context_length"), "spills": not self.base.guest and not any(x in arch.lower() for x in FIXED), "fixed": next((v for x, v in FIXED.items() if x in arch.lower()), None), "loops": int(h.get(arch + ".loop_conditioning.max_loops") or 0) if arch == "dory2" else 0, "steps": arch == "qwen4exp" or "dflash" in str(d.get("general.architecture", "")) or self.base.draft == 7}
         return self.about
 
     def fields(self):
         """In the order of the page. kind: number, choice or switch. empty: what no value means."""
         b, f, out = self.base, self.facts(), []
-        def add(key, group, label, kind, help="", **more): out.append({"key": key, "group": group, "label": label, "kind": kind, "help": help, "suggested": self.suggested(key), **more})
+        def add(key, group, label, kind, help="", **more): out.append({"key": key, "live": key in LIVE, "group": group, "label": label, "kind": kind, "help": help, "suggested": self.suggested(key), **more})
         own = not b.guest
+        if own: add("device", "Hardware", "Runs on", "choice", "On the card it is faster, and the other model there has to leave. On the processor's graphics unit it uses system RAM, and a large model can stay on the card." + (" The processor does so too, and leaves both graphics units free." if "cpu" in f["units"] else "") if len(f["units"]) > 1 else "This model needs the matrix units of the graphics card.", choices=[[k, UNITS[k]] for k in f["units"]])
         add("context", "Context", "Context length, in tokens", "number", min=256, max=1048576, step=1, whole=True)
         if own and f["spills"]:
             add("kv", "Context", "Cache format", "choice", "Smaller formats fit more context into video memory and are less exact.", choices=[[k, v] for k, v in KV.items()])
@@ -110,6 +117,12 @@ class Options:
             add("reserve_vram", "Memory", "Video memory to keep free, in MiB", "number", "For this model only. Less can help a model that only just does not fit. It made none of the tested ones faster, and other programs can then slow it down.", min=512, max=8192, step="any", empty="As on the monitor page")
             add("park_gib", "Memory", "System RAM for other conversations, in GiB", "number", "They wait there while another one runs.", min=0, max=1024, step="any")
             add("checkpoints", "Memory", "Points a conversation can go back to", "number", "Each takes some system RAM.", min=0, max=256, step=1, whole=True)
+        if b.draft_model and own and not b.mtp and f["arch"] != "qwen3":
+            add("use_small", LAB, "Universal drafter", "switch", f"{os.path.basename(str(b.draft_model))} writes a few tokens ahead and this model checks them together, so the text stays its own. It takes about 1 GiB of the same memory. Best for text that is easy to guess, such as code.")
+            add("draft_most", LAB, "Most tokens it writes ahead", "number", "More pays only where nearly all guesses are right. 0 turns it off.", min=0, max=7, step=1, whole=True)
+            add("draft_device", LAB, "The universal drafter runs on", "choice", "On the processor it leaves about 1 GiB more video memory to the model, and each guess takes twice as long.", choices=[["auto", "The same as the model"], ["cpu", "Processor"]])
+            add("draft_sure", LAB, "How sure it must be, in percent", "number", "It stops guessing below this chance that all its guesses are right.", min=1, max=99, step=1, whole=True)
+        if own and f["arch"] in PRUNES: add("prune", LAB, "Prune experts in system RAM, in percent", "number", "Leaves out this share of the experts that did not fit into video memory, the least used first. 100: none of them runs. Faster, and the answers get worse: try how far your work allows it. The model file is not changed.", min=0, max=100, step=1, whole=True)
         add("load_timeout", "Memory", "Stop loading after, in minutes", "number", "0: no limit.", min=0, max=1440, step="any")
         return out
 
@@ -118,15 +131,17 @@ class Options:
     def suggested(self, key):
         if key in self.SWITCH: return bool(getattr(self.base, self.SWITCH[key]))
         if key == "think": return not self.base.no_think
+        if key == "use_small": return bool(self.base.draft_model and self.base.small_on)
+        if key == "device": return (self.base.device or "auto") if len(self.facts()["units"]) > 1 else "arc"
         v = getattr(self.base, key)
         return None if key in ("kv_in_vram", "vram_gib") and not v else v
 
-    LIMITS = {"context": (256, 1 << 20, True), "kv_in_vram": (256, 1 << 20, True), "image_tokens": (16, 4096, True), "checkpoints": (0, 256, True), "temp": (0, 5, False), "vram_gib": (1, 1024, False), "reserve_system_ram": (2, 1024, False), "reserve_vram": (512, 8192, False), "park_gib": (0, 1024, False), "load_timeout": (0, 1440, False)}
-    LISTS = {"kv": tuple(KV), "batch": tuple(range(32, 8193, 32)), "draft": (1, 2, 3, 7, 15), "loop_passes": (1, 2, 3, 4)}
+    LIMITS = {"prune": (0, 100, True), "draft_most": (0, 7, True), "draft_sure": (1, 99, True), "context": (256, 1 << 20, True), "kv_in_vram": (256, 1 << 20, True), "image_tokens": (16, 4096, True), "checkpoints": (0, 256, True), "temp": (0, 5, False), "vram_gib": (1, 1024, False), "reserve_system_ram": (2, 1024, False), "reserve_vram": (512, 8192, False), "park_gib": (0, 1024, False), "load_timeout": (0, 1440, False)}
+    LISTS = {"device": tuple(UNITS), "draft_device": ("auto", "cpu"), "kv": tuple(KV), "batch": tuple(range(32, 8193, 32)), "draft": (1, 2, 3, 7, 15), "loop_passes": (1, 2, 3, 4)}
 
     def check(self, key, v):
         """The value to keep, or a ValueError that says what is wrong with it."""
-        if key in self.SWITCH or key in ("think", "raise_loops"):
+        if key in self.SWITCH or key in ("think", "raise_loops", "use_small"):
             if not isinstance(v, bool): raise ValueError(f"{key} must be true or false")
         elif key in self.LISTS:
             if isinstance(v, bool) or v not in self.LISTS[key]: raise ValueError(f"{key} cannot be {v}")
@@ -145,6 +160,7 @@ class Options:
             now.pop(k, None)
             if v is not None and (v := self.check(k, v)) != self.suggested(k): now[k] = v
             if k == "kv" and v is not None and v not in [c[0] for c in there[k]["choices"]]: raise ValueError(f"this model's cache cannot be {v}")
+            if k == "device" and v is not None and v not in [c[0] for c in there[k]["choices"]]: raise ValueError("this model does not run on the processor" if v == "cpu" else "this model only runs on the graphics card")
             if k == "loop_passes" and v is not None and v not in [c[0] for c in there[k]["choices"]]: raise ValueError(f"this model cannot run {v} loops")
         self.store.put(self.name, now)
         self.changes = now
@@ -174,17 +190,20 @@ class Options:
         for k, v in self.changes.items():
             if k in self.SWITCH: v or setattr(a, self.SWITCH[k], None)
             elif k == "think": a.no_think = not v
+            elif k == "use_small": a.small_on = v
             else: setattr(a, k, v)
+        a.igpu = a.device == "xe"
+        if not a.small_on or a.mtp: a.draft_model = None
         return a
 
     def files(self):
         b = self.base
-        return [[n, str(p)] for n, p in (("Model", b.model), ("Drafter", b.mtp), ("Loop adapter", b.loop), ("Vision encoder", b.mmproj), ("Chat template", b.template), ("Runs in", b.guest)) if p]
+        return [[n, str(p)] for n, p in (("Model", b.model), ("Drafter", b.mtp), ("Universal drafter", None if b.mtp else b.draft_model), ("Loop adapter", b.loop), ("Vision encoder", b.mmproj), ("Chat template", b.template), ("Runs in", b.guest)) if p]
 
 
 class PictureOptions(Options):
     """An image model's: where its files are, and what it runs on. Everything else comes with each request. Its files can be missing, until someone names them on the page."""
-    DEVICES = {"arc": "Graphics card (Arc)", "xe": "Graphics unit in the processor (Iris Xe)", "cpu": "Processor"}
+    DEVICES = {"arc": UNITS["arc"], "xe": UNITS["xe"], "cpu": "Processor"}
     FILES, DEVICE, ARCH, WORKS = image_files, "image_device", "moss-image", "pictures"
 
     def __init__(self, base, store, name):

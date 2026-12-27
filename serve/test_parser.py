@@ -140,6 +140,12 @@ arg("a</think>Hi" + one, ("a", "Hi" + one, []), "", tools=[])  # no such tool
 two = one.replace("\n", "").replace("tool_call>", "tool_call:opensource>").replace("arg_key>", "arg_key:opensource>").replace("arg_value>", "arg_value:opensource>")
 arg("a</think>b</think:opensource>Hi.<tool_calls:opensource>" + two * 2 + "</tool_calls:opensource>", ("a</think>b", "Hi.", [("write", {"path": "x < y", "n": 5})] * 2), ":opensource")
 assert s.plain("<role> <\uff5chy_end:opensource\uff5c> </role> <roles>") == f"<{U}role> <{U}\uff5chy_end:opensource\uff5c> <{U}/role> <roles>"
+raw = 'Hm.\n</think>\n\nOn it.\n<tool_call>\n{"name": "write", "arguments": {"path": "a } b", "n": 5}}\n</tool_call>\n<tool_call>\n{"name": "write", "arguments": {}}\n</tool_call>'
+def by_json(raw, step):
+    p = s.JsonParser(True, TOOLS, ()); return [x for i in range(0, len(raw), step) for x in p.feed(raw[i:i + step])] + p.feed("", True)
+for step in range(1, len(raw) + 1):
+    got = by_json(raw, step); assert [(v["index"], v["function"]["name"], json.loads(v["function"]["arguments"])) for k, v in got if k == "call"] == [(0, "write", {"path": "a } b", "n": 5}), (1, "write", {})] and "".join(v for k, v in got if k == "content") == "On it.", (step, got)
+for bad in (raw[:90], '</think><tool_call>\n{"name": 5}\n</tool_call>', '</think><tool_call>\n{"name": "write", "arguments": {"path": oops}}\n</tool_call>'): assert not [1 for k, v in by_json(bad, 7) if k == "call"], bad  # cut off or damaged: never run
 t = s.compile_template("{% for m in messages %}{% generation %}{{ m.a | tojson(sort_keys=true, separators=(',', ':')) }}{% endgeneration %}{% endfor %}")
 assert t.render(messages=[{"a": {"b": 1, "a": 2}}]) == '{"a":2,"b":1}'
 # a reply that went in circles, cut back to the first copy: it must end in the same words, or stay as it is

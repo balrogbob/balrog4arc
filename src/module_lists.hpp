@@ -1,5 +1,6 @@
 // Compile-time kernel lists. A module instantiates only what its config.hpp names.
 #pragma once
+#ifndef B4A_CPU  // the engine for the processor needs none of them
 #include "kernels_wide.hpp"
 
 namespace b4a {
@@ -18,3 +19,4 @@ constexpr uint32_t ggml_type(Fmt f) { switch (f) { case Fmt::IQ2_XXS: return 16;
 // Calls f(item) for the first item that matches. Returns false if none does.
 template <class... T, class Match, class Fn> bool pick(List<T...>, Match&& match, Fn&& f) { return ((match(T{}) && (f(T{}), true)) || ...); }
 } // namespace b4a
+#endif

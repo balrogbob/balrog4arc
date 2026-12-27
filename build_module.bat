@@ -19,6 +19,12 @@ if not exist "%~dp0modules\%N%\jit.txt" python -I "%~dp0tools\check_registers.py
 del /q "%~dp0bin\modules\%N%.????????????????.dll" 2>nul
 move /y "%~dp0bin\new-%N%.dll" "%~dp0bin\modules\%N%.%SIG%.dll" >nul || exit /b 1
 del /q "%~dp0bin\new-%N%.*" 2>nul
+rem A second module for the processor, if the model has an engine for it (engine_cpu.hpp). It needs no graphics driver.
+if exist "%~dp0modules\%N%\cpu.txt" (
+  if not exist "%~dp0bin\modules\cpu" mkdir "%~dp0bin\modules\cpu"
+  icpx -O3 -std=c++20 %W% -shared -DB4A_CPU -DB4A_CONFIG="\"../modules/%N%/config.hpp\"" "%~dp0src\module.cpp" -o "%~dp0bin\modules\cpu\%N%.%SIG%.dll" >> "%~dp0bin\build-%N%.log" 2>&1 || (type "%~dp0bin\build-%N%.log" & exit /b 1)
+  del /q "%~dp0bin\modules\cpu\%N%.%SIG%.exp" "%~dp0bin\modules\cpu\%N%.%SIG%.lib" 2>nul
+)
 findstr /i "spill error" "%~dp0bin\build-%N%.log"
 icpx -O2 -std=c++20 %W% "%~dp0src\balrog.cpp" -o "%~dp0bin\balrog.exe" > "%~dp0bin\build-balrog.log" 2>&1
 if errorlevel 1 (type "%~dp0bin\build-balrog.log" & exit /b 1)

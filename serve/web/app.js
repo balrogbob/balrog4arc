@@ -10,13 +10,14 @@ function theme(t) { document.documentElement.dataset.theme = t; $("theme").textC
 theme(store.get("theme", matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
 $("theme").onclick = () => { const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; theme(t); store.set("theme", t); };
 
+let lab = false;  // the Experimental tab is open, not the Model tab
 let welcomed = false;  // without a model the page first shows the downloads
 function tab(name) {
-  for (const t of ["chat", "images", "audio", "solids", "films", "monitor", "options", "studio", "sound", "utter", "sculptor", "director", "shelf"]) { $(t).hidden = t !== name; $("tab-" + t).setAttribute("aria-selected", t === name); }
+  for (const t of ["chat", "images", "audio", "solids", "films", "monitor", "lab", "options", "studio", "sound", "utter", "sculptor", "director", "shelf"]) { if (t !== "lab") $(t).hidden = t !== (name === "lab" ? "options" : name); $("tab-" + t).setAttribute("aria-selected", t === name); }
   $("machines").hidden = true;
-  history.replaceState(null, "", { chat: "/", images: "/pictures", audio: "/audio", solids: "/3d", films: "/video", monitor: "/monitor", options: "/model", studio: "/image-model", sound: "/audio-model", utter: "/speech-model", sculptor: "/3d-model", director: "/video-model", shelf: "/downloads" }[name]);
+  history.replaceState(null, "", { chat: "/", images: "/pictures", audio: "/audio", solids: "/3d", films: "/video", monitor: "/monitor", options: "/model", lab: "/experimental", studio: "/image-model", sound: "/audio-model", utter: "/speech-model", sculptor: "/3d-model", director: "/video-model", shelf: "/downloads" }[name]);
   if (state?.relay && name !== "chat") return machines();
-  if (name === "options") options(true);
+  if (name === "options" || name === "lab") { lab = name === "lab"; optSide(); options(true); }
   if (name === "images") painting();
   if (name === "audio") Sounds.show();
   if (name === "solids") Solids.show();
@@ -32,7 +33,7 @@ function tab(name) {
 $("tab-chat").onclick = () => tab("chat");
 $("tab-images").onclick = () => tab("images");
 $("tab-monitor").onclick = () => tab("monitor");
-$("tab-options").onclick = () => tab("options");
+$("tab-options").onclick = () => tab("options"); $("tab-lab").onclick = () => tab("lab");
 $("tab-studio").onclick = () => tab("studio");
 $("tab-audio").onclick = () => tab("audio");
 $("tab-utter").onclick = () => tab("utter");
@@ -519,9 +520,9 @@ function showTunnel(t) {
 
 // Behind a relay (relay.py) there is no single engine to look at: the monitor becomes a list of computers, and there is no Model tab.
 function machines() {
-  $("tab-monitor").textContent = "Computers"; $("tab-options").hidden = true;
+  $("tab-monitor").textContent = "Computers"; $("tab-options").hidden = $("tab-lab").hidden = true;
   if ($("tab-chat").getAttribute("aria-selected") === "true") return;
-  $("monitor").hidden = $("options").hidden = true; $("machines").hidden = false; $("tab-monitor").setAttribute("aria-selected", true); $("tab-options").setAttribute("aria-selected", false);
+  $("monitor").hidden = $("options").hidden = true; $("machines").hidden = false; $("tab-monitor").setAttribute("aria-selected", true); $("tab-options").setAttribute("aria-selected", false); $("tab-lab").setAttribute("aria-selected", false);
   const all = state.machines, on = all.filter(m => m.online); $("k-sub").textContent = on.length + " of " + all.length + " connected";
   $("k-table").tBodies[0].replaceChildren(...all.map(m => { const tr = el("tr"), td = (v, c) => tr.append(el("td", c || "", v)); td(m.name); td(!m.online ? "Not connected" : m.active ? "Busy" : m.state === "ready" ? "Ready" : m.state === "loading" ? "Loading" : m.state === "failed" ? "Engine stopped" : "No model loaded"); td(m.online && m.model || "–"); td(m.online ? num(m.active) : "–", "n"); td(m.online ? num(m.done) : "–", "n"); td(m.models.join(", ") || "–"); return tr; }));
   $("k-url").textContent = location.origin + "/v1"; $("k-models").textContent = state.models.map(m => m.id).join(", ") || "–";
@@ -601,6 +602,11 @@ $("loops").onchange = async () => {
 
 // Model tab: every setting of the chosen model. The server says which there are; this only draws them. What is typed stays until it is saved, or another model is chosen.
 let opt = null, optKey = "", optAsk = 0;
+// The Experimental tab is the same form with its own settings only. What was changed on one of the two tabs is still there on the other.
+function optSide() {
+  for (const c of $("o-groups").children) c.hidden = (c.dataset.group === "Experimental") !== lab;
+  $("o-paths").hidden = lab; $("o-none").hidden = !lab || !opt || opt.fields.some(f => f.group === "Experimental"); $("options").setAttribute("aria-labelledby", lab ? "tab-lab" : "tab-options");
+}
 const optValue = f => { const b = $("o-" + f.key); return f.kind === "switch" ? b.checked : f.kind === "choice" ? f.choices.find(c => String(c[0]) === b.value)?.[0] ?? null : b.value.trim() === "" ? null : b.valueAsNumber; };
 const same = (f, a, b) => (a ?? null) === (b ?? null);
 const optEdits = () => Object.fromEntries((opt?.fields || []).filter(f => !same(f, optValue(f), opt.values[f.key])).map(f => [f.key, optValue(f)]));
@@ -613,7 +619,7 @@ async function options(fresh) {  // asks again when the tab opens, another model
 function optDraw(o, keep) {
   const focus = document.activeElement?.id; opt = o; $("o-model").textContent = o.model;
   $("o-groups").replaceChildren(...[...new Set(o.fields.map(f => f.group))].map(g => {
-    const card = el("section", "card"); card.append(el("h2", "", g));
+    const card = el("section", "card"); card.dataset.group = g; card.append(el("h2", "", g));
     for (const f of o.fields.filter(x => x.group === g)) {
       const row = el("div", "option"), label = el("label", "", f.label), v = f.key in keep ? keep[f.key] : o.values[f.key]; let b; label.htmlFor = "o-" + f.key;
       if (f.kind === "choice") { b = el("select", "btn"); for (const [k, t] of f.choices) { const c = el("option", "", t); c.value = k; b.append(c); } b.value = String(v); }
@@ -621,7 +627,7 @@ function optDraw(o, keep) {
       b.id = "o-" + f.key; b.setAttribute("aria-describedby", "n-" + f.key); b.oninput = optNotes; const n = el("p", "muted small"); n.id = "n-" + f.key; row.append(label, b, n); card.append(row);
     } return card;
   }));
-  $("o-files").replaceChildren(...o.files.flatMap(([n, p]) => { const d = el("dd"); d.append(el("code", "", p)); return [el("dt", "", n), d]; }));
+  optSide(); $("o-files").replaceChildren(...o.files.flatMap(([n, p]) => { const d = el("dd"); d.append(el("code", "", p)); return [el("dt", "", n), d]; }));
   if (focus?.startsWith("o-")) $(focus)?.focus({ preventScroll: true }); optNotes();
 }
 function optBad(f) { const b = $("o-" + f.key), v = optValue(f); if (f.kind !== "number") return ""; if (b.validity.badInput) return "This is not a number."; if (v === null) return ""; return v < f.min || v > f.max || (f.whole && v % 1) ? "Give a " + (f.whole ? "whole " : "") + "number from " + num(f.min) + " to " + num(f.max) + "." : ""; }
@@ -635,12 +641,12 @@ function optNotes() {
         if (c > f.suggested) say.push(opt.spills ? "Longer than suggested: more of the model or of the cache may go to system RAM, and it gets slower." : "This model keeps its whole cache in video memory. If the context does not fit there, the model does not load."); }
       if (f.help) say.push(f.help); if (other) say.push("Suggested: " + optShow(f) + "."); }
     n.textContent = say.join(" "); n.classList.toggle("error-text", !!wrong); $("o-" + f.key).setAttribute("aria-invalid", !!wrong); }
-  const n = Object.keys(optEdits()).length, on = ["ready", "loading"].includes(mine), busy = mine === "unloading";
+  const edits = Object.keys(optEdits()), n = edits.length, now = n && live && edits.every(k => opt.fields.find(f => f.key === k).live), on = ["ready", "loading"].includes(mine), busy = mine === "unloading";
   const st = s.status, split = live && typeof st.resident === "number" && st.resident < st.context;
-  $("o-sub").textContent = live ? "Loaded with " + num(s.context) + " tokens of context, " + (split ? num(st.resident) + " of them in video memory and " + num(st.context - st.resident) + " in system RAM, which is slower." : "all in video memory.") : { ready: "Loaded.", loading: "Loading…", unloading: "Unloading…", failed: "Stopped by an error.", stopped: "Not loaded." }[mine] || "";
+  $("o-sub").textContent = live ? "Loaded with " + num(s.context) + " tokens of context, " + (split ? num(st.resident) + " of them in video memory and " + num(st.context - st.resident) + " in system RAM, which is slower." : opt.cpu ? "in system RAM, on the processor." : opt.igpu ? "in system RAM, on the processor's graphics unit." : "all in video memory.") : { ready: "Loaded.", loading: "Loading…", unloading: "Unloading…", failed: "Stopped by an error.", stopped: "Not loaded." }[mine] || "";
   $("o-error").hidden = mine !== "failed" || !opt.error; $("o-error").textContent = opt.error;
-  $("o-reload").textContent = on || busy ? "Reload with new configuration" : "Load with this configuration"; $("o-reload").disabled = bad || busy || (on && !n && !opt.pending); $("o-save").disabled = bad || !n; $("o-reset").disabled = !off;
-  $("o-note").textContent = bad ? "Correct the marked setting first." : n ? n + (n > 1 ? " changes" : " change") + " not saved yet." + (on ? " Reloading waits for the reply at work." : "") : opt.pending ? "Saved, but the model still runs with the earlier settings. Reload it to use these." : opt.changed.length ? "These are your own settings. They are kept when the server restarts." : "These are the suggested settings.";
+  $("o-reload").textContent = on || busy ? "Reload with new configuration" : "Load with this configuration"; $("o-reload").disabled = bad || busy || (on && (!n || now) && !opt.pending); $("o-save").textContent = now ? "Apply now" : "Save for the next load"; $("o-save").disabled = bad || !n; $("o-reset").disabled = !off;
+  $("o-note").textContent = bad ? "Correct the marked setting first." : n ? n + (n > 1 ? " changes" : " change") + " not saved yet." + (now ? " No reload is needed." : on ? " Reloading waits for the reply at work." : "") : opt.pending ? "Saved, but the model still runs with the earlier settings. Reload it to use these." : opt.changed.length ? "These are your own settings. They are kept when the server restarts." : "These are the suggested settings.";
 }
 async function optSave(reload) {
   const edits = optEdits(); for (const id of ["o-reload", "o-save", "o-reset"]) $(id).disabled = true;
@@ -806,4 +812,4 @@ async function poll() {
 }
 addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 addEventListener("resize", () => { if (state && !$("monitor").hidden) CHARTS.forEach(plot); });
-{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/pictures") tab("images"); if (location.pathname === "/model") tab("options"); if (location.pathname === "/image-model") tab("studio"); if (location.pathname === "/audio") tab("audio"); Solids.begin(); Films.begin(); if (location.pathname === "/video") tab("films"); if (location.pathname === "/video-model") tab("director"); if (location.pathname === "/3d") tab("solids"); if (location.pathname === "/3d-model") tab("sculptor"); if (location.pathname === "/audio-model") tab("sound"); if (location.pathname === "/speech-model") tab("utter"); if (location.pathname === "/downloads") tab("shelf"); poll(); tools(); setTimeout(() => Art.clean(), 5000); $("s-key").addEventListener("change", tools);
+{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/pictures") tab("images"); if (location.pathname === "/model") tab("options"); if (location.pathname === "/experimental") tab("lab"); if (location.pathname === "/image-model") tab("studio"); if (location.pathname === "/audio") tab("audio"); Solids.begin(); Films.begin(); if (location.pathname === "/video") tab("films"); if (location.pathname === "/video-model") tab("director"); if (location.pathname === "/3d") tab("solids"); if (location.pathname === "/3d-model") tab("sculptor"); if (location.pathname === "/audio-model") tab("sound"); if (location.pathname === "/speech-model") tab("utter"); if (location.pathname === "/downloads") tab("shelf"); poll(); tools(); setTimeout(() => Art.clean(), 5000); $("s-key").addEventListener("change", tools);

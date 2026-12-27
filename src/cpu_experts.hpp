@@ -53,9 +53,12 @@ class Pool {
     std::vector<std::thread> t; Work work[8]; std::atomic<uint64_t> next{0}; uint32_t round = 0; std::atomic<uint32_t> up{0}; std::atomic<bool> stop{false};  // next: number of the round and of its next job
     bool help() { const uint64_t v = next.fetch_add(1, std::memory_order_acq_rel); Work& w = work[(v >> 32) & 7]; const int i = int(uint32_t(v)); if (i >= w.jobs) return false; w.call(w.what, i); w.done.fetch_add(1, std::memory_order_release); return true; }
     bool ready() const { const uint64_t v = next.load(std::memory_order_acquire); return int(uint32_t(v)) < work[(v >> 32) & 7].jobs; }
-    void live() { while (!stop) { if (ready()) { while (help()) {} } else if (up.load(std::memory_order_acquire)) for (int i = 0; i < 16; i++) _mm_pause(); else up.wait(0, std::memory_order_acquire); } }
+    void live() { while (!stop) { if (ready()) { while (help()) {} } else if (up.load(std::memory_order_acquire)) for (int i = 0; i < 16; i++) _mm_pause(); else if (!waits_on()) up.wait(0, std::memory_order_acquire); } }
+    bool waits_on() { if (!linger_ms) return false; const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(linger_ms); while (std::chrono::steady_clock::now() < end) { if (stop || ready() || up.load(std::memory_order_acquire)) return true; for (int i = 0; i < 16; i++) _mm_pause(); } return false; }
+    const int linger_ms;
 public:
-    explicit Pool(int n) { if (!fast_cores().empty()) n = std::min(n, int(fast_cores().size()));  // more would wait for each other: they spin, on those cores only
+    // linger: how long the threads stay awake after a pass, in ms. A small model that takes turns with the graphics card pays more for waking them than for its work.
+    explicit Pool(int n, int linger = 0) : linger_ms(linger) { if (!fast_cores().empty()) n = std::min(n, int(fast_cores().size()));  // more would wait for each other: they spin, on those cores only
         for (int i = 1; i < n; i++) t.emplace_back([this] { use_fast_cores(); live(); }); }
     ~Pool() { stop = true; awake(true); for (auto& x : t) x.join(); }
     int size() const { return int(t.size()) + 1; }

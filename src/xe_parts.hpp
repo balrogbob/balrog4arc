@@ -2,6 +2,7 @@
 #pragma once
 #include "kernels_xe.hpp"
 #include "arena.hpp"
+#include "key_balance.hpp"
 #include "loader.hpp"
 #include <sstream>
 
@@ -12,7 +13,7 @@ inline const KvPair& find_kv(const std::string& n) { static const KvPair k{"int8
 struct XeParts {
     struct Mat { uint8_t* w = nullptr; sycl::half* sup = nullptr; xe::Fmt f{}; int R = 0, K = 0; };
     sycl::queue q; Gguf file; std::vector<void*> owned; uint64_t dense_bytes = 0, runtime_bytes = 0; bool card = false; float* REC_ = nullptr;
-    XeParts(sycl::queue qq, const std::string& path) : q(qq), file(path), card(qq.get_device().has(sycl::aspect::ext_intel_matrix)) {}
+    XeParts(sycl::queue qq, const std::string& path) : q(qq), file(path), card(qq.get_device().has(sycl::aspect::ext_intel_matrix)) { xe::threads = 8 * int(qq.get_device().get_info<sycl::info::device::max_compute_units>()); }
     template <class T> T* take(size_t n, uint64_t& sum, bool host = false) { T* p = host ? sycl::aligned_alloc_host<T>(4096, n, q) : sycl::aligned_alloc_device<T>(4096, n, q); if (!p) throw BudgetError("the driver refused " + fmt_gib(n * sizeof(T)) + " of " + (card ? "VRAM" : "system RAM")); owned.push_back(p); sum += n * sizeof(T); return p; }
     void release() { for (void* p : owned) sycl::free(p, q); owned.clear(); }
     std::vector<uint8_t> raw(const std::string& n) const { const Tensor& t = file.at(n); std::vector<uint8_t> r(t.bytes); constexpr uint64_t S = 8 * MiB; parallel_for(int((t.bytes + S - 1) / S), [&](int i) { file.read(t.offset + i * S, r.data() + i * S, std::min(S, t.bytes - i * S)); }, 4); return r; }
