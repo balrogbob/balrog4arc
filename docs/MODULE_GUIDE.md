@@ -11,7 +11,7 @@ This guide is for people who want to add a model to balrog4arc. It is written fo
 7. The server side and the files you must touch.
 8. A checklist.
 
-Read [README.md](../README.md) and [DESIGN.md](../DESIGN.md) first. They explain the goals and the measurements.
+Read the [full README](FULL_README.md) and [DESIGN.md](../DESIGN.md) first. They explain the goals and the measurements.
 
 Paths are relative to the repository root.
 
@@ -463,7 +463,7 @@ Build a bench with `build.bat <name>`. It writes `bin\<name>.exe` and prints spi
 
 Compare the model's probabilities with llama.cpp's. The steps:
 
-1. Use a llama.cpp build that can run the same file. The repo's reference is the CPU build, b13368 or newer (README, "Hearing, speaking, video"), plus the Vulkan build for one test.
+1. Use a llama.cpp build that can run the same file. The repo's reference is the CPU build, b13368 or newer (FULL_README.md, "Hearing, speaking, video"), plus the Vulkan build for one test.
 2. Save the logits for a text: `llama-perplexity --save-all-logits <file>`.
 3. Run `balrog --kl <file>`. It is implemented in `src/balrog.cpp` (around lines 21 and 27 to 38). It prints the mean KL, the worst single position, the share of positions where the top token is the same, and both perplexities.
 
@@ -485,7 +485,7 @@ What KL is acceptable: there is no fixed threshold. DESIGN.md's Qwen4 pass condi
 
 Prompts are read in batches of up to 2048 tokens (`--batch N`). `--batch 0` reads four tokens per pass. Measure KL both ways on the same text. The two should be close. The Qwen4 numbers above are an example.
 
-Batches are not bit-identical to short passes. A near-tie can pick another word in one of them (README, "Prompt reading"). Record both numbers. If the gap grows with context length, say so in the results file.
+Batches are not bit-identical to short passes. A near-tie can pick another word in one of them (FULL_README.md, "Prompt reading"). Record both numbers. If the gap grows with context length, say so in the results file.
 
 ### 5.5 The long-context recall test
 
@@ -524,7 +524,7 @@ The server and host options are `--mtp FILE` and `--draft N` (1 to 3 for MTP, up
 `src/draft_flash.hpp` holds the DFlash2 drafter. It is a five-layer transformer with a 2048-token window. It proposes a block of 8 tokens at once, or of 16 (Muse-Glimmer). It reads the inputs of five layers of the main model, and it keeps its own cache.
 
 - The file is a GGUF or a "DF2P" pack (the Strata format). The pack shares the main model's vocabulary (`flash::`'s header reader).
-- For models with a different vocabulary, the drafter's tokens are matched to the main model's tokens by text. Bonsai Loop4 does this (README, "Bonsai Loop4 and DFlash2").
+- For models with a different vocabulary, the drafter's tokens are matched to the main model's tokens by text. Bonsai Loop4 does this (FULL_README.md, "Bonsai Loop4 and DFlash2").
 - Layer offsets: `engine.hpp` (around line 449) maps the drafter's taps to the main model's layers. For Loop4, layers 32 and up are shifted by 4 because of the loop. The code says this directly: "Loop4 has 4 more layers than the model the drafter was made for".
 - The engine keeps a running average of how many guesses were right (`learn()` in `engine.hpp`). If it falls below 0.7, drafting rests for 24 tokens.
 
@@ -585,7 +585,7 @@ Add an object to the `models` list. The keys are checked by `read_models()` in `
 | `context` | The context size. |
 | `kv` | The cache format, for example `int8`, `int8/int4`, `tq4`. |
 | `batch` | The prompt batch size. |
-| `vram_gib`, `kv_in_vram` | Memory options (see the README options table). |
+| `vram_gib`, `kv_in_vram` | Memory options (see the options table in FULL_README.md). |
 | `temp`, `no_think` | Defaults for requests that do not set them. |
 
 If a file is missing, the server prints `left out <name>` and carries on without that model. Two entries with the same `id` stop the server.
@@ -647,11 +647,11 @@ Add one `set "NAME=C:\models\..."` line for each file your entry uses. Put the s
 
 ### 7.6 Results file
 
-Write `results-<model>-a770m.txt` (section 5.6). Keep it in the repo root beside the others. The README table links to it.
+Write `results-<model>-a770m.txt` (section 5.6). Keep it in the repo root beside the others. The table in FULL_README.md links to it.
 
 ### 7.7 README
 
-Add a row to the "Models" table in `README.md`. Give the model, the drafter, the code and prose speeds, the long-context speed and the recall. Add a line to "Known limits" for anything that is not yet tested. Update the count "Nine models run today" if you add one.
+Add a short row to the model table in the main `README.md` (type, download size, speed, one remark). Add a full row to the "Models" tables in `docs/FULL_README.md`. Give the model, the drafter, the code and prose speeds, the long-context speed and the recall. Add a line to "Known limits" for anything that is not yet tested.
 
 ### 7.8 Credits and licences
 
@@ -709,7 +709,7 @@ Before you open a pull request, check each item.
 - [ ] `start-<model>.bat` added, with the tested settings.
 - [ ] `local-paths.example.bat` lists the new names. `local-paths.bat` is not committed.
 - [ ] `results-<model>-a770m.txt` added, with every number and every failure.
-- [ ] `README.md` model row and known limits updated.
+- [ ] Model row in `README.md`; model rows and known limits in `docs/FULL_README.md` updated.
 - [ ] `third_party/NOTICE.txt` updated for everything copied or referenced. Licences are compatible.
 
 **Process**

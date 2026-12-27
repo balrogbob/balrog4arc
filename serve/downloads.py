@@ -115,7 +115,7 @@ class Downloads:
             if model not in self.needs: raise DownloadError(f"there is no model named {model}")
             if model == self.now or model in self.queue: return
             wants, lost, size, have = self.look(model)
-            if lost and model not in self.optional: raise DownloadError(f"{model} needs a file that is not on Hugging Face ({', '.join(lost)}). The README says where it comes from.")
+            if lost and model not in self.optional: raise DownloadError(f"{model} needs a file that is not on Hugging Face ({', '.join(lost)}). docs/FULL_README.md says where it comes from, under Models.")
             if any(self.files[v].get("gated") for v in wants if v in self.files): raise DownloadError(f"{model} can only be downloaded in a browser: sign in at Hugging Face and accept its terms there first")
             if not size: raise DownloadError(f"all files of {model} are here already")
             if size - have > self.free() - SPARE: raise DownloadError(f"{model} needs {(size - have) / 1e9:.1f} GB more, and {self.folder} has {self.free() / 1e9:.1f} GB free, of which 5 stay free")
@@ -198,7 +198,7 @@ def main():
     if len(sys.argv) < 2:
         a = d.about()
         print(f"models folder: {a['folder']} ({a['free'] / 1e9:.0f} GB free)")
-        for r in a["models"]: print(f"  {r['id']:32}{'here' if r['state'] == 'there' else 'a file has to be made: see the README' if r['state'] == 'cannot' else 'to download in the browser, signed in: https://huggingface.co/' + r['sources'][0] if r['state'] == 'gated' else f'{(r["size"] - r["have"]) / 1e9:.1f} GB to fetch'}")
+        for r in a["models"]: print(f"  {r['id']:32}{'here' if r['state'] == 'there' else 'a file has to be made: see docs/FULL_README.md' if r['state'] == 'cannot' else 'to download in the browser, signed in: https://huggingface.co/' + r['sources'][0] if r['state'] == 'gated' else f'{(r["size"] - r["have"]) / 1e9:.1f} GB to fetch'}")
         return
     try:
         if sys.argv[1] == "--folder" and len(sys.argv) == 3:

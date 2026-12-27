@@ -1,7 +1,7 @@
 // The Downloads tab: which models are here, and getting the others from Hugging Face. The server only fetches what is on its own list (downloads.json).
 "use strict";
 const Shelf = (() => {
-  const gb = b => (b / 1e9).toFixed(b < 995e6 ? 2 : 1) + " GB", WORDS = { there: "Here", missing: "Not here", paused: "Paused", waiting: "Waits for its turn", failed: "Failed", cannot: "Has a file that is not on Hugging Face: see the README", gated: "To download in your browser" };
+  const gb = b => (b / 1e9).toFixed(b < 995e6 ? 2 : 1) + " GB", WORDS = { there: "Here", missing: "Not here", paused: "Paused", waiting: "Waits for its turn", failed: "Failed", cannot: "Has a file that is not on Hugging Face: see docs/FULL_README.md", gated: "To download in your browser" };
   let timer = null, rows = new Map(), last = null;
   const left = r => { if (!(r.rate > 1e4)) return ""; const m = (r.size - r.have) / r.rate / 60; return m < 1 ? ", less than a minute left" : m < 90 ? `, ${Math.round(m)} minutes left` : `, ${(m / 60).toFixed(1)} hours left`; };
   const send = body => api("/api/downloads", body).then(draw, e => { notice(e.message); show(); });

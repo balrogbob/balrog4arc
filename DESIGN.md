@@ -1,7 +1,7 @@
 # balrog4arc design
 
 An inference engine for Intel Arc A770M / A770 16 GB, built as one module per model quant.
-Qwen3.6-35B-A3B and Qwen4-35B-A3B run today, with seven other models (README.md, "Models"). Qwen4 was the main target.
+Qwen3.6-35B-A3B and Qwen4-35B-A3B run today, with seven other models (docs/FULL_README.md, "Models"). Qwen4 was the main target.
 Blueprint: [qwen4_fast](https://github.com/chenwainuo/qwen4_fast) (Apache-2.0, read at commit `d0e0fcf`).
 Licensed under Apache-2.0. Everything we take or learn from other projects is listed in `third_party/NOTICE.txt`.
 
@@ -116,7 +116,7 @@ run.bat balrog "path\to\model.gguf" --chat -p "Hello"
 
 ## Reading prompts (`kernels_batch.hpp`, `Engine::bulk`)
 
-Batches of up to 8,192 tokens, though more than 2,048 only helps models with many experts in system RAM; speeds are in `results-prefill-a770m.txt` and the README. The last 1 to 32 tokens go through the 4-token
+Batches of up to 8,192 tokens, though more than 2,048 only helps models with many experts in system RAM; speeds are in `results-prefill-a770m.txt` and docs/FULL_README.md. The last 1 to 32 tokens go through the 4-token
 path, which also gives the prediction. Mean KL is 0.0090 over 510 positions and 0.0083 over 1,023, against 0.0088 and 0.0084 before.
 
 What made it fast, in the order it was found:
