@@ -97,6 +97,7 @@ extern "C" B4A_EXPORT void b4a_cancel(bool (*asked)()) { cancel_asked = asked; }
 // Only small models that speak have it: feeds a token, or if row is given that row in its place, and gives the state after the last norm. 0 = ok, 1 = failed, 2 = this engine cannot.
 extern "C" B4A_EXPORT int b4a_state(B4aEngine* e, int token, const float* row, float* out, char* err, int en) { int able = 0; const int r = guard(err, en, [&] { [&](auto& x) { if constexpr (requires { x.state(token, row, out); }) { able = 1; x.state(token, row, out); } }(*e->e); }); return able ? r : 2; }
 // Leaves out this many percent of the experts that are not in VRAM, the least used first; 0 brings them all back. Returns how many, or -1: this engine cannot, or it failed.
+extern "C" B4A_EXPORT int b4a_thin(B4aEngine* e, const int* wish) { int r = -1; char why[256] = ""; guard(why, sizeof why, [&] { [&](auto& x) { if constexpr (requires { x.leave_out(wish); }) r = x.leave_out(wish); }(*e->e); }); if (*why) std::fprintf(stderr, "leaving out experts: %s\n", why); return r; }
 extern "C" B4A_EXPORT int b4a_prune(B4aEngine* e, int percent) { int r = -1; guard(nullptr, 0, [&] { [&](auto& x) { if constexpr (requires { x.leave_out(percent); }) r = x.leave_out(percent); }(*e->e); }); return r; }
 // Goes back to the first n tokens of the conversation, for guide.hpp. 1 = done, 0 = this engine cannot.
 extern "C" B4A_EXPORT int b4a_back(B4aEngine* e, int n) { int r = 0; guard(nullptr, 0, [&] { [&](auto& x) { if constexpr (requires { x.back(n); }) r = x.back(n); }(*e->e); }); return r; }

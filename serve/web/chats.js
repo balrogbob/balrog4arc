@@ -83,7 +83,7 @@ const Keep = (() => {
     jobOf(c)?.abort(); while (jobOf(c)) await wait(20);  // what it saves at its end must not bring the chat back
     while (pushing.has(c)) await wait(50);
     if (on && c.rev) try { await send("/api/chats/" + c.id + "/delete", {}); moves++; } catch (e) { notice("The chat was not deleted: " + (e instanceof TypeError ? "the server cannot be reached." : e.message)); return; }
-    chats = chats.filter(x => x !== c); outbox(on ? chats.filter(dirty) : chats, c.id); if (c === chat) fresh(); else list();
+    Waiting.clear(c); Beside.forget(c); chats = chats.filter(x => x !== c); outbox(on ? chats.filter(dirty) : chats, c.id); if (c === chat) fresh(); else list();
   }
   // A reply that goes on without a page: only one page may take it up again, or its tools would run twice.
   const talk = typeof BroadcastChannel === "function" ? new BroadcastChannel("b4a") : null, answers = new Set();

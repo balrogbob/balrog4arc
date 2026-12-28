@@ -96,5 +96,27 @@ try: server.main()
 except Read as x: check("models.json", {"pixal3d", "moss-image"} <= set(x.args[0]), x.args[0])
 except SystemExit as x: check("models.json", False, x)
 
+# Leaving experts out: pruning reaches a running engine, unless anything is merged now or was when it loaded. Merging always waits for the next load.
+def told(now, new):
+    plain = dict(prune=0, merge=0, thin_order="prune", thin_by="all", thin_spread="model", thin_keep=25, thin_layers="", draft_most=3, draft_sure=50)
+    e, out = object.__new__(server.Engine), []
+    e.state, e.args, e.send = "ready", types.SimpleNamespace(**plain | now), out.append
+    e.wanted = lambda: types.SimpleNamespace(**plain | new)
+    e.tell()
+    return out, e.args == e.wanted()
+O = server.options
+check("prune alone is live", told({}, {"prune": 40}) == ([b"thin 40 0 0 0 0 25 -\n"], True), told({}, {"prune": 40}))
+check("own amounts of layers are live", told({}, {"thin_layers": "0-9=0/0, 12-12=50/0", "thin_by": "recent"})[0] == [b"thin 0 0 0 1 0 25 0-9=0/0,12-12=50/0\n"])
+check("merge waits for a load", told({}, {"merge": 10}) == ([], False))
+check("prune waits while merging", told({"merge": 10}, {"merge": 10, "prune": 40}) == ([], False))
+check("merge back to 0 waits, and prune with it", told({"merge": 10}, {"prune": 40}) == ([], False))
+check("merging single layers counts as merging", told({"thin_layers": "3-3=0/20"}, {"thin_layers": "3-3=0/20", "prune": 5}) == ([], False))
+check("other live settings still arrive", told({"merge": 10}, {"merge": 10, "prune": 40, "draft_most": 2}) == ([b"guide 50 2\n"], False))
+def refused(k, v):
+    try: O.Options.check(O.Options, k, v)
+    except ValueError: return True
+check("wrong amounts are refused", all(refused("thin_layers", x) for x in ("9-3=1/1", "1=101", "x", "1=2/3/4", "1=5; rm", 5)) and refused("thin_keep", 24) and refused("merge", 101) and refused("prune", 1.5))
+check("layers are read", O.layers("0-9=0/0, 12=50/25,14=30") == "0-9=0/0,12-12=50/25,14-14=30/0" and O.layers("") == "")
+
 print("all right" if not bad else f"{bad} failed")
 sys.exit(bool(bad))

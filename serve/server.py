@@ -11,12 +11,12 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import chats, cutouts, downloads, image_files, images, link, mcp_client, memory, mesh_clean, music, music_files, omni, options, pictures, relay, solid_files, solids, speech, speech_files, tunnel, video_files, videos, workspace
+import chats, cutouts, downloads, image_files, images, link, mcp_client, memory, mesh_clean, mixer, music, music_files, omni, options, pictures, relay, solid_files, solids, speech, speech_files, tunnel, video_files, videos, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 JS, CSS, FONT = "text/javascript; charset=utf-8", "text/css; charset=utf-8", "font/woff2"
-WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/speech.js": ("speech.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS), "/web/videos.js": ("videos.js", JS), "/web/videos.css": ("videos.css", CSS),
+WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/mixer.js": ("mixer.js", JS), "/web/beside.js": ("beside.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/speech.js": ("speech.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS), "/web/videos.js": ("videos.js", JS), "/web/videos.css": ("videos.css", CSS),
        "/web/favicon.svg": ("favicon.svg", "image/svg+xml"), "/web/fonts/outfit-latin-wght.woff2": ("fonts/outfit-latin-wght.woff2", FONT), "/web/fonts/outfit-latin-ext-wght.woff2": ("fonts/outfit-latin-ext-wght.woff2", FONT)}
 BODY_LIMIT = 64 << 20
 QUIET = ":no-think"  # added to the model name: answer without thinking. Harnesses can use it for titles and summaries
@@ -202,7 +202,9 @@ class Engine:
         if (r := self.margin()) is not None: c += ["--reserve-gib", f"{r / 1024:g}"]
         if a.mtp: c += ["--mtp", a.mtp, "--draft", str(a.draft)]
         if a.draft_model: c += ["--draft-model", a.draft_model, "--draft-most", str(a.draft_most), "--draft-sure", str(a.draft_sure), "--draft-device", a.draft_device]
-        if a.prune: c += ["--prune", str(a.prune)]
+        if a.prune or a.merge or a.thin_layers:
+            c += ["--prune", str(a.prune), "--merge", str(a.merge), "--thin-keep", str(a.thin_keep), *(["--merge-first"] if a.thin_order == "merge" else []), *(["--thin-recent"] if a.thin_by == "recent" else []), *(["--thin-even"] if a.thin_spread == "layer" else [])]
+            if l := options.layers(a.thin_layers): c += ["--thin-layers", l]
         if a.loop: c += ["--loop", a.loop, "--loop-passes", str(a.loop_passes)]
         elif self.options.facts()["loops"]: c += ["--loop-passes", str(a.loop_passes)]
         if a.mmproj: c += ["--mmproj", a.mmproj, "--image-tokens", str(a.image_tokens)]
@@ -253,11 +255,13 @@ class Engine:
         """Settings that a running engine takes at once, even in the middle of a reply."""
         if self.state != "ready" or isinstance(self, (Guest, Maker)): return
         new, said = self.wanted(), set()
+        merged = options.merges(new) or options.merges(self.args)
         for k, word in options.LIVE.items():
             if getattr(new, k) == getattr(self.args, k): continue
+            if k in options.THIN and merged: continue  # merging is done while loading, and pruning with it
             setattr(self.args, k, getattr(new, k))
             said.add(word)
-        if "prune" in said: self.send(b"prune %d\n" % new.prune)
+        if "thin" in said: self.send(b"thin %s\n" % options.thin(new).encode())
         if "guide" in said: self.send(b"guide %d %d\n" % (new.draft_sure, new.draft_most))
 
     def start(self):
@@ -411,7 +415,7 @@ class Engine:
             if self.state != "ready": raise self.down()
             rec["state"], rec["begun"], self.live[i] = "reading", time.time(), q
             b = prompt.encode("utf8", "replace")
-            head = "gen %d %d %g %d %g %g %g %g %d %d %d %d %d\n" % (i, p["max"], p["temperature"], p["top_k"], p["top_p"], p["min_p"], p["presence"], p["frequency"], p["seed"], p["cold"], len(b), len(images), bool(p.get("raise")))
+            head = ("aside" if p.get("aside") else "gen") + " %d %d %g %d %g %g %g %g %d %d %d %d %d\n" % (i, p["max"], p["temperature"], p["top_k"], p["top_p"], p["min_p"], p["presence"], p["frequency"], p["seed"], p["cold"], len(b), len(images), bool(p.get("raise")))
             try: self.send(b"".join([head.encode(), b, *(x for k, w, h, px in images for x in (b"%s %d %d\n" % (k.encode(), w, h), px))]))
             except OSError: raise ApiError(503, "the engine stopped")
             sent, beat, seen, step, utf = True, time.time(), 0, time.time(), codecs.getincrementaldecoder("utf8")("replace")
@@ -443,6 +447,7 @@ class Engine:
                 elif ev == "end":
                     done = True
                     if m["reason"] == "too_long": raise ApiError(400, f"this prompt is {m['prompt']:,} tokens, but the context is {m['context']:,}", "context_length_exceeded")
+                    if m["reason"] == "busy": raise ApiError(409, "there is not enough free system RAM to answer beside the work", "not_beside")
                     if m["reason"] == "images": raise ApiError(400, "this model's chat template does not place images")
                     if m["reason"] == "empty": raise ApiError(400, "the prompt is empty")
                     m["text"] = utf.decode(b"", True)
@@ -1524,6 +1529,7 @@ class App:
         self.videos = videos.Shelf(keep / "videos")
         self.films = {}  # number of a video -> the wish to stop it, while it is made
         self.voices, self.speeches = speech.Voices(keep / "voices"), speech.Shelf(keep / "speech")
+        self.mixer = mixer.Mixer()
         self.downloads = downloads.Downloads(args.models) if args.models else None
         self.memory = memory.Memory(str(pathlib.Path(args.keep_dir) / "memory"), args.memory_kb) if args.memory else None
         self.omni = omni.Omni(Engine(helper_args(args)), args.omni_device, self.sensors.free_gib, plain) if args.omni else None
@@ -1860,6 +1866,20 @@ class App:
         finally:
             journal(e.name, "request ends:", " ".join(f"{k} {rec[k]}" for k in ("state", "prompt", "cached", "made") if k in rec))
             self.leave(me)
+
+    def beside(self, e, build, gone, rec):
+        """The events of a reply that does not wait for the one at work: a copy of the model answers from the same context, while the reply at work
+        stands still. Only for the chat page, and only while the model is loaded and nobody else has the turn. Keeps the model from being unloaded."""
+        me = types.SimpleNamespace(e=e, t=time.time())
+        with self.turn:
+            self.check_leaving()
+            if isinstance(e, (Guest, Maker)) or e.state != "ready" or self.waiting and self.waiting[0].e is not e: raise ApiError(409, "the model cannot answer beside its work just now", "not_beside")
+            self.waiting.insert(1 if self.waiting else 0, me)
+        try:
+            text, p, seen = build()
+            journal(e.name, "answers beside its work")
+            yield from e.generate(text, p | {"aside": True}, seen, gone, rec)
+        finally: self.leave(me)
 
     @staticmethod
     def unrepeat(said):
@@ -2217,7 +2237,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def get(self, path):
         app, e = self.app, self.app.engine
-        if path in ("/pictures", "/monitor", "/model", "/experimental", "/image-model", "/audio", "/audio-model", "/speech-model", "/3d", "/3d-model", "/video", "/video-model", "/downloads"): path = "/"
+        if path in ("/pictures", "/monitor", "/model", "/experimental", "/image-model", "/audio", "/audio-model", "/speech-model", "/3d", "/3d-model", "/video", "/video-model", "/utilities", "/downloads"): path = "/"
         if path in WEB:
             name, kind = WEB[path]
             policy = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
@@ -2261,6 +2281,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/memory": return self.reply(200, app.memory.about() if app.memory else {"conversations": 0, "bytes": 0, "kb": 0})
         if path == "/api/tools": return self.reply(200, self.about_space())
         if path == "/api/downloads": return self.reply(200, self.about_shelf())
+        if path == "/api/mixer": return self.reply(200, self.about_mixer())
         if path.startswith("/api/chats"): return self.chat_files(path)
         if path == "/api/model": return self.reply(200, self.about(app.pick(next(iter(parse_qs(urlsplit(self.path).query).get("model", [])), ""))))
         if path == "/api/state":
@@ -2279,7 +2300,7 @@ class Handler(BaseHTTPRequestHandler):
     def about(e):
         """A model's settings for the Model tab. pending: it runs, but with others than those."""
         o = e.options
-        return {"model": e.name, "state": e.state, "error": e.error, "trained_context": o.facts()["trained"], "spills": o.facts()["spills"], "loops": (l := o.loops()) and l | {"chosen": l["now"], "now": e.raised or l["now"]}, "igpu": e.args.igpu, "cpu": e.args.device == "cpu", "files": o.files(), "fields": o.fields(), "values": o.values(), "changed": sorted(o.changes),
+        return {"model": e.name, "state": e.state, "error": e.error, "trained_context": o.facts()["trained"], "spills": o.facts()["spills"], "loops": (l := o.loops()) and l | {"chosen": l["now"], "now": e.raised or l["now"]}, "igpu": e.args.igpu, "cpu": e.args.device == "cpu", "files": o.files(), "fields": [f | {"live": False} if f["key"] in options.THIN and e.state in ("loading", "ready") and options.merges(e.args) else f for f in o.fields()], "values": o.values(), "changed": sorted(o.changes),
                 "pending": e.state in ("loading", "ready") and (e.pending() if isinstance(e, Maker) else e.wanted() != e.args)}
 
     def at_home(self):
@@ -2315,6 +2336,42 @@ class Handler(BaseHTTPRequestHandler):
         except chats.ChatError as x: raise ApiError(x.status, str(x), x.code)
         except OSError as x: raise ApiError(500, f"the chat could not be saved or read: {x.strerror or x}")
         raise ApiError(404, "not found")
+
+    def mix_shelves(self):
+        """{"models" or "loras": (its folder or None, {name: path})} for the Utilities tab."""
+        if self.relayed: raise ApiError(404, "this is only there on the computer that makes the pictures")
+        p = self.app.painter(None)
+        return {k: (s.place if s.place and s.place.is_dir() else None, s.files()) for k, s in (("models", p.shelves["model"]), ("loras", p.shelves["loras"]))}
+
+    def about_mixer(self):
+        there = self.mix_shelves()
+        return {k: [{"name": n, "size": f.stat().st_size} for n, f in files.items() if f.is_file()] for k, (_, files) in there.items()} | {
+            "free": {k: shutil.disk_usage(d).free if d else 0 for k, (d, _) in there.items()}, "spare": mixer.SPARE, "most": mixer.MOST, "job": self.app.mixer.about(), "may": self.may_switch()}
+
+    def mix(self, b):
+        """Makes one file out of several, all chosen by their names in the folders that were set at the computer. The new one goes into the same folder."""
+        if not self.may_switch(): raise ApiError(403, "files can only be made at the computer itself" + ("" if self.app.args.api_key else ", as this server has no API key"), "only_at_the_computer")
+        if b.get("do") == "stop": self.app.mixer.stop(); return self.reply(200, self.about_mixer())
+        if b.get("do") != "start": raise ApiError(400, "do must be start or stop")
+        kind, there, chosen = b.get("kind"), self.mix_shelves(), b.get("files")
+        if kind not in mixer.KINDS: raise ApiError(400, "kind must be loras, models or bake")
+        if not isinstance(chosen, list) or not all(isinstance(r, dict) for r in chosen): raise ApiError(400, "files must be a list of {name, amount}")
+        pool, low, high = ("models", 0, 1000) if kind == "models" else ("loras", -mixer.REACH, mixer.REACH)
+        files = []
+        for r in chosen:
+            f, n = there[pool][1].get(r["name"]) if isinstance(r.get("name"), str) else None, r.get("amount", 1)
+            if not f: raise ApiError(400, f"there is no {'image model' if pool == 'models' else 'LoRA'} named {str(r.get('name'))[:200]}")
+            if isinstance(n, bool) or not isinstance(n, (int, float)) or not low <= n <= high: raise ApiError(400, f"amount must be a number from {low:g} to {high:g}")
+            files.append((f, float(n)))
+        model = there["models"][1].get(b["model"]) if isinstance(b.get("model"), str) else None
+        if kind == "bake" and not model: raise ApiError(400, "choose the image model that the LoRAs go into")
+        rank = b.get("rank", 0)
+        if isinstance(rank, bool) or not isinstance(rank, int) or not 0 <= rank <= 1024: raise ApiError(400, "rank must be a whole number from 0 to 1024")
+        folder = there["loras" if kind == "loras" else "models"][0]
+        if not folder: raise ApiError(400, "set a folder for these files first, under Image model: a single file was chosen there")
+        try: self.app.mixer.start(kind, files, folder, b.get("name"), model, rank)
+        except mixer.MixError as x: raise ApiError(400, str(x))
+        return self.reply(200, self.about_mixer())
 
     def about_shelf(self):
         """The models on the list of downloads, and how far each is."""
@@ -2532,6 +2589,8 @@ class Handler(BaseHTTPRequestHandler):
             tape.stopped = True
             return self.reply(200, {"stopped": True})
         if path == "/api/downloads": return self.set_shelf(b)
+        if path == "/api/mixer": return self.mix(b)
+        if path == "/api/beside": return self.complete(path, b, True, beside=True)  # the chat page only: not part of the API
         if path == "/api/memory/forget": return self.reply(200, {"forgotten": self.app.memory.forget() if self.app.memory else 0})
         if path == "/api/mcp": return self.set_program(b)
         if path == "/api/tools/call":
@@ -3029,7 +3088,7 @@ class Handler(BaseHTTPRequestHandler):
         elif kind == "json": self.reply(200, {"created": int(time.time()), "data": [where() | done]})
         else: self.reply(200, solids.plain(app.solids.get(rid, r["triangles"], r["size"])[0]), "model/gltf-binary", (("X-3D-Model", json.dumps(where() | done)),))
 
-    def complete(self, path, b, chat):
+    def complete(self, path, b, chat, beside=False):
         app, stream = self.app, bool(b.get("stream"))
         e, stops = app.pick(b.get("model")), app.stops(b)
         if isinstance(e, Maker): raise ApiError(400, f"{e.name} makes {e.MAKES} and does not chat: send it a prompt at {e.AT}")
@@ -3077,12 +3136,12 @@ class Handler(BaseHTTPRequestHandler):
             return {"prompt": text, "stop": stops} if guest and not chat else text, app.sampling(b, e), images
 
         recall, whole = None, b.get("messages")
-        if chat and app.memory and not guest and not go and not aloud and b.get("memory") is not False and not needs_helper(b.get("messages"), e): text, recall = None, lambda: app.remember(b, e, self.gone, rec)
+        if chat and not beside and app.memory and not guest and not go and not aloud and b.get("memory") is not False and not needs_helper(b.get("messages"), e): text, recall = None, lambda: app.remember(b, e, self.gone, rec)
         if stream and b.get("resumable") is True and not self.relayed:
             for k in [k for k, t in list(app.tapes.items()) if t.done and time.time() - t.left > t.KEPT]: app.tapes.pop(k, None)
             for k in [k for k, t in list(app.tapes.items()) if t.done][:-20]: app.tapes.pop(k, None)
             self.tape = app.tapes[rid] = Tape()
-        run = app.generate(e, build, self.gone, rec, go, recall)
+        run = app.beside(e, build, self.gone, rec) if beside else app.generate(e, build, self.gone, rec, go, recall)
         try:
             if self.tape:
                 self.begin_stream()
@@ -3110,7 +3169,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if end["reason"] in ("length", "circles"): finish = "length"
             if said["call"] and finish != "length": finish = "tool_calls"
-            if finish == "stop" and not parser.stopped: app.lower(e)  # not after a tool call: the turn goes on
+            if finish == "stop" and not parser.stopped and not beside: app.lower(e)  # not after a tool call: the turn goes on
             m, prompt, cached = end or {}, rec["prompt"], rec["cached"]
             made, read = m.get("made", rec.get("made", 0)), prompt - cached
             usage = {"prompt_tokens": prompt, "completion_tokens": made, "total_tokens": prompt + made, "prompt_tokens_details": {"cached_tokens": cached}}
@@ -3183,7 +3242,7 @@ def read_models(a):
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
     small = os.path.expandvars(listed.get("small_drafter", ""))
-    known = {"id": "name", "prune": "prune", "draft_most": "draft_most", "draft_sure": "draft_sure", "draft_device": "draft_device", "file": "model", "drafter": "mtp", "draft": "draft", "draft_model": "draft_model", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "device": "device", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "raise_loops": "raise_loops", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "video_model": "video_model", "video_encoder": "video_encoder", "video_vae": "video_vae", "video_sound_vae": "video_sound_vae", "video_upscaler": "video_upscaler", "solid_shape": "solid_shape", "solid_colour": "solid_colour", "solid_cutter": "solid_cutter"}
+    known = {"id": "name", "prune": "prune", "merge": "merge", "thin_order": "thin_order", "thin_by": "thin_by", "thin_spread": "thin_spread", "thin_keep": "thin_keep", "thin_layers": "thin_layers", "draft_most": "draft_most", "draft_sure": "draft_sure", "draft_device": "draft_device", "file": "model", "drafter": "mtp", "draft": "draft", "draft_model": "draft_model", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "device": "device", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "raise_loops": "raise_loops", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "video_model": "video_model", "video_encoder": "video_encoder", "video_vae": "video_vae", "video_sound_vae": "video_sound_vae", "video_upscaler": "video_upscaler", "solid_shape": "solid_shape", "solid_colour": "solid_colour", "solid_cutter": "solid_cutter"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
@@ -3233,6 +3292,12 @@ def main():
     o("--draft-device", choices=("auto", "cpu"), default="auto", help="where the universal drafter runs: auto, on the same as the model (default); cpu, on the processor, which leaves about 1 GiB more video memory")
     o("--draft-sure", type=int, default=60, choices=range(1, 100), metavar="P", help="it stops when the chance that all its guesses are right falls below this, in percent (default 60)")
     o("--prune", type=int, default=0, choices=range(0, 101), metavar="P", help="an experiment, for Qwen3.6, Qwen3-Coder-Next, Qwen4 and their kin: leave out this many percent of the experts outside video memory, the least used first. Faster, and the answers get worse. The file is not changed")
+    o("--merge", type=int, default=0, choices=range(0, 101), metavar="P", help="an experiment for the same models: of the experts that pruning left outside video memory, this many percent hand their work to the most similar expert in it")
+    o("--thin-order", default="prune", choices=("prune", "merge"), help="which of the two comes first; the second takes its share of what is left (default: prune)")
+    o("--thin-by", default="all", choices=("all", "recent"), help="go by the use in all sessions, or since the model was loaded (default: all)")
+    o("--thin-spread", default="model", choices=("model", "layer"), help="leave out experts wherever they are used least, or the same share of every layer (default: model)")
+    o("--thin-keep", type=int, default=25, choices=range(25, 101), metavar="P", help="the most used experts, in percent of all, that are never left out (at least and by default 25)")
+    o("--thin-layers", default="", metavar="L", help="own amounts for some layers, prune/merge: 0-9=0/0,12=50/25")
     o("--loop", help="Qwen4: its Loop adapter (Qwen4-35B-A3B-Loop.safetensors); the core layers run again on a second pass")
     o("--loop-passes", type=int, default=2, choices=(1, 2, 3, 4), help="how often the middle layers run: 2 or 3 with --loop, 1 to 4 for Dory2.0 (default 2)")
     o("--draft", type=int, default=1, choices=(1, 2, 3, 7, 15), help="tokens per draft (default 1: best at long context; 3 is best at short; 7 with a DFlash2 drafter, 15 if its blocks are of 16)")

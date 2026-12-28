@@ -19,7 +19,7 @@ GROUND = "Plain uniform flat {} background, even soft shadowless lighting, no fl
 
 
 def plan(b, device="arc"):
-    """Checks a request. object: what it is, in every detail; width, depth (front to back) and height: its proportions, in any unit; shape: tall, wide or square, if not from those; style; detail: normal or high; background: a colour (otherwise light grey, or medium grey for pale objects); seed; and whatever else a picture may have (loras, checkpoint, vae, fast)."""
+    """Checks a request. object: what it is, in every detail; width, depth (front to back) and height: its proportions, in any unit; shape: tall, wide or square, if not from those; style; detail: normal or high; background: a colour (otherwise light grey, or medium grey for pale objects); seed; and whatever else a picture may have (loras, checkpoint, checkpoint2, checkpoint2_share, vae, fast)."""
     what = b.get("object") or b.get("prompt")
     if not isinstance(what, str) or not what.strip() or len(what) > 8000: raise images.BadRequest("object must be a text of up to 8,000 characters that describes the object")
     measures = [images.number(b, k, None, 1e-3, 1e6) for k in ("width", "depth", "height")]
@@ -38,7 +38,7 @@ def plan(b, device="arc"):
     if size[0] * size[1] > most: size = SIZES[shape][0]
     if size[0] * size[1] > most: size = {"tall": (704, 1408), "wide": (1408, 704), "square": (1024, 1024)}[shape]
     return {"what": " ".join(what.split()).rstrip("."), "shape": shape, "size": size, "draft": next(s for s in DRAFT[shape] if s[0] * s[1] <= most), "ground": ground, "measures": tuple(measures), "style": " ".join(style.split()).rstrip(".,"),
-            "seed": images.number(b, "seed", random.randrange(1 << 32), 0, (1 << 32) - 1, True), "more": {k: b[k] for k in ("loras", "checkpoint", "vae", "fast", "negative_prompt") if b.get(k) is not None}}
+            "seed": images.number(b, "seed", random.randrange(1 << 32), 0, (1 << 32) - 1, True), "more": {k: b[k] for k in ("loras", "checkpoint", "checkpoint2", "checkpoint2_share", "vae", "fast", "negative_prompt") if b.get(k) is not None}}
 
 
 def half(p, name, w, h):

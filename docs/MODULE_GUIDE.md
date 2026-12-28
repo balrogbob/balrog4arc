@@ -57,7 +57,8 @@ In `src/balrog.cpp` (around lines 96 to 100), the host:
 - `b4a_cancel(asked)` hands the module a function that says whether the request at work was cancelled. Engines whose batches can take long (experts from a slow drive) call `may_stop()` (`src/cancel.hpp`) between layers and between lots of experts. `read` then fails with the message "cancelled", and the server goes back to its last checkpoint, because the batch has left the recurrent states half changed. A new engine should call it at the top of its layer loop, but only in batches, never while the GPU waits for the CPU.
 - `b4a_hint(engine, guesses, n)` gives the engine guesses for its next `draft` or `propose`, instead of its drafter's. The server takes them from the conversation's text (`src/echo.hpp`). It returns how many will be checked. `guesses = NULL` asks for the most it can check, and with `n = -1` for how many hundredths of a single pass one with guesses costs (0: not known). An engine without `hint()` answers 0, and the server then leaves it alone.
 - `b4a_back(engine, n)` goes back to the first n tokens of the conversation, cheaply. Only models that draft for others need it (`src/guide.hpp`). Such a module is compiled with a namespace name of its own (`#define b4a b4a_guide` in its config), because two DLLs with kernels of the same names cannot be loaded in one process.
-- `b4a_prune(engine, percent)` leaves out that share of the experts outside VRAM, the least used first, and returns how many. 0 brings them back. It may be called between any two passes.
+- `b4a_thin(engine, wish)` leaves out experts outside VRAM and returns how many, or -1. `wish` holds PRUNE and MERGE in percent, MERGE-FIRST, RECENT and EVEN (0 or 1), KEEP in percent, the number of layers that follow, and for each layer its own PRUNE and MERGE (-1: as the others). All zeros brings them back. It may be called between any two passes. See `Thin` in `src/engine.hpp`.
+- `b4a_prune(engine, percent)` is the older form with the first number only.
 - `src/test_hint.cpp` checks an engine's side of this: right and wrong guesses must leave the same probabilities as one token at a time.
 
 ### Modules for the graphics unit inside the processor
@@ -563,7 +564,7 @@ Inkling's encoder is the odd one in `vision_qwen.cpp`:
 The server has three parts:
 
 - `serve/server.py` is the Python web server. It serves the chat page, the monitor and the API. It renders chat templates, parses tool calls, and manages which model is loaded.
-- `src/serve.hpp` and `balrog.exe --serve` form the process that talks to the GPU. The two talk over pipes, with one JSON line per event.
+- `src/serve.hpp` and `balrog.exe --serve` form the process that talks to the GPU. The two talk over pipes, with one JSON line per event. Beside `gen` there is `aside`: a request that does not wait. The process copies the context to RAM with `mark`, answers, and goes back with `rewind`, so a module needs nothing new for it. `python src/test_aside.py bin/balrog.exe MODEL.gguf` checks that the reply it interrupts comes out the same.
 - The module DLL is loaded by that process.
 
 If the GPU fails, only the second process dies. The page stays up.

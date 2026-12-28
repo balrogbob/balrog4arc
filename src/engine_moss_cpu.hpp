@@ -2,6 +2,7 @@
 // and vae_flux2.hpp, with the same int8 weights, but 32-bit floats wherever those use 16.
 #pragma once
 #include <memory>
+#include "blend_moss.hpp"
 #include "cpu_moss.hpp"
 #include "lora_moss.hpp"
 #include "vae_names.hpp"
@@ -9,10 +10,10 @@
 namespace b4a::moss::cpu {
 class Base {
 protected:
-    Base(Threads& t, const std::string& path) : t_(t), f_(path) { if (b4a::cpu::isa() == b4a::cpu::Isa::None) throw std::runtime_error("this CPU has no AVX2 and FMA, which pictures on the CPU need"); }
+    Base(Threads& t, const std::string& path, const std::string& second = "", float share = 0) : t_(t), f_(path, second, share) { if (b4a::cpu::isa() == b4a::cpu::Isa::None) throw std::runtime_error("this CPU has no AVX2 and FMA, which pictures on the CPU need"); }
     std::vector<float> vec(const std::string& n, size_t size) const { auto v = f_.floats(n); if (v.size() != size) throw std::runtime_error(n + " has an unexpected size"); return v; }
     Bytes bytes(const std::string& n, size_t N, size_t K) { auto b = load_bytes(f_, n, N, K); used_ += b.size(); return b; }
-    Threads& t_; SafeTensors f_; size_t used_ = 0;
+    Threads& t_; Weights f_; size_t used_ = 0;
 public:
     size_t vram() const { return used_; }  // RAM, here
 };
@@ -23,9 +24,8 @@ class Engine : public Base {
     struct Dense { Floats w; std::vector<float> b; }; struct Two { std::vector<float> n1, n2, qw, kw; };
 public:
     using Context = Threads; struct Prompt { int n = 0, h = 0, w = 0, rh = 0, rw = 0; std::vector<float> rows, rope; };
-    Engine(Threads& t, const std::string& path, int most) : Base(t, path), most_(most) {
-        for (const char* p : {"", "model.diffusion_model.", "diffusion_model."}) { f_.prefix = p; if (f_.find("shared_block_modulation.weight")) break; }
-        if (!f_.find("shared_block_modulation.weight") || !f_.find("layers.41.proj.qkv.weight") || f_.find("layers.42.proj.qkv.weight")) throw std::runtime_error(path + " is not a MOSS-Image model with joined int8 matrices");
+    Engine(Threads& t, const std::string& path, int most, const std::string& second = "", float share = 0) : Base(t, path, second, share), most_(most) {
+        if (!moss_names(f_)) throw std::runtime_error(path + " is not a MOSS-Image model with joined int8 matrices");
         for (int i = 0; i < LAYERS; i++) { const std::string p = "layers." + std::to_string(i) + "."; Layer l; l.qkv = bytes(p + "proj.qkv", 3 * D, D); l.o = bytes(p + "proj.o", D, D); l.up = bytes(p + "proj.ffn_up_gate", 2 * FF, D); l.down = bytes(p + "proj.ffn_down", D, FF); l.n1 = vec(p + "norm1.weight", D); l.n2 = vec(p + "norm2.weight", D); norms(p, l.qw, l.kw); layers_.push_back(std::move(l)); }
         for (int i = 0; i < 2; i++) { const std::string p = "text_embedder.blocks." + std::to_string(i) + "."; Two b; b.n1 = vec(p + "norm1.weight", D); b.n2 = vec(p + "norm2.weight", D); norms(p, b.qw, b.kw); blocks_.push_back(std::move(b)); for (const char* n : {"qkv", "proj", "ffn_up", "ffn_gate", "ffn_down"}) dense(p + n); }
         for (const char* n : {"text_embedder.proj", "video_embedder", "final_linear_video", "time_embedding.0", "time_embedding.2", "shared_block_modulation", "video_head_modulation"}) dense(n); out_norm_ = vec("final_norm_video.weight", D);

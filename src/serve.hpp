@@ -1,4 +1,5 @@
 // The engine as a background process for serve/server.py. Reads commands on stdin, writes one JSON object per line to stdout.
+//   aside ...   as gen, but at once: a reply at work stands still meanwhile and then goes on as if nothing had been (for the chat page)
 //   gen ID MAX TEMP TOP_K TOP_P MIN_P PRESENCE FREQUENCY SEED COLD BYTES IMAGES\n<prompt><images>     stop ID\n     tok ID BYTES\n<text>     quit\n
 // Text goes out as hex, since a token can end in the middle of a UTF-8 character.
 // speak ID MAX TEMP SEED BYTES\n<prompt> answers with "sound" events: 16-bit samples, 24,000 a second, MAX steps of 80 ms at most. TEMP < 0: the model's own.
@@ -25,20 +26,28 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <thread>
 
 namespace b4a {
-inline int (*prune_module)(B4aEngine*, int) = nullptr;  // a module's b4a_prune, if it has one
+inline int (*thin_module)(B4aEngine*, const int*) = nullptr;  // a module's b4a_thin, if it has one
+// Experts to leave out: percent to prune, percent to merge, 1: merge first, 1: by the use since loading, 1: evenly over the layers, percent of the most used that stay.
+// Then how many layers follow, and for each its own two percentages, -1: as the others.
+struct Thin { std::vector<int> w = std::vector<int>(7); bool any() const { return w[0] || w[1] || std::any_of(w.begin() + 7, w.end(), [](int x) { return x > 0; }); }
+    // "0-9=0/0,12=50/25": layers = prune / merge
+    void layers(const std::string& s) { w.resize(7); w[6] = 0; for (size_t i = 0; i < s.size();) { size_t e = std::min(s.find(',', i), s.size()); int a = 0, b = 0, p = 0, m = 0; const std::string x = s.substr(i, e - i); i = e + 1; if (std::sscanf(x.c_str(), "%d-%d=%d/%d", &a, &b, &p, &m) != 4) { if (std::sscanf(x.c_str(), "%d=%d/%d", &a, &p, &m) != 3) throw std::runtime_error("layers are given as 0-9=0/0,12=50/25 (prune/merge)"); b = a; }
+            if (a < 0 || b < a || b > 999 || p < 0 || p > 100 || m < 0 || m > 100) throw std::runtime_error("no such layers or percentages: " + x); if (b >= w[6]) { w[6] = b + 1; w.resize(size_t(7 + 2 * w[6]), -1); } for (int l = a; l <= b; l++) w[size_t(7 + 2 * l)] = p, w[size_t(8 + 2 * l)] = m; } }
+    static Thin of(const std::string& s) { Thin t; std::istringstream in(s); for (int i = 0; i < 6; i++) if (!(in >> t.w[size_t(i)])) throw std::runtime_error("six numbers are needed: " + s); for (int i : {0, 1, 5}) t.w[size_t(i)] = std::clamp(t.w[size_t(i)], 0, 100); std::string l; if (in >> l && l != "-") t.layers(l); return t; } };
 inline int (*hint_module)(B4aEngine*, const int*, int) = nullptr;  // a module's b4a_hint, if it has one
 inline void (*cancel_module)(bool (*)()) = nullptr;  // a module's b4a_cancel, if it has one
 inline void (*tell_ahead)(B4aEngine*, const int*, int) = nullptr;  // a module's b4a_ahead, if it has one
 inline int (*state_module)(B4aEngine*, int, const float*, float*, char*, int) = nullptr;  // a module's b4a_state, if it has one
-struct ServeOptions { const B4aSoundModule* sounds = nullptr; int draft = 1, batch = 1024, marks = 16; double park_gib = 8, keep_gib = 0, resume = 0; std::string keep_dir, key; Guide* guide = nullptr; /* a small model that drafts */ int prune = 0, guide_bar = 60, guide_most = 3; const B4aVisionModule* eyes = nullptr; B4aVision* vision = nullptr; int image_tokens = 0; Learned learned; bool circles = false; /* circles: let a reply repeat itself without end */ };
+struct ServeOptions { const B4aSoundModule* sounds = nullptr; int draft = 1, batch = 1024, marks = 16; double park_gib = 8, keep_gib = 0, resume = 0; std::string keep_dir, key; Guide* guide = nullptr; /* a small model that drafts */ Thin thin; int guide_bar = 60, guide_most = 3; const B4aVisionModule* eyes = nullptr; B4aVision* vision = nullptr; int image_tokens = 0; Learned learned; bool circles = false; /* circles: let a reply repeat itself without end */ };
 
 class Server {
     struct Picture { std::string key; int w = 0, h = 0; std::vector<uint8_t> rgb; /* or, with h = 0, the w samples of a recording */ };
     static constexpr int LONGEST = 16000 * 320;  // samples in one recording
-    struct Job { std::vector<Picture> pictures; std::string kind; long long id = 0; int max = 0, top_k = 20; double temp = 0, top_p = 1, min_p = 0, presence = 0, frequency = 0; unsigned long long seed = 0; bool cold = false, raise = false; /* raise: hand a reply that goes in circles back, to go on with more loops */ std::string text; };
+    struct Job { std::vector<Picture> pictures; std::string kind; long long id = 0; int max = 0, top_k = 20; double temp = 0, top_p = 1, min_p = 0, presence = 0, frequency = 0; unsigned long long seed = 0; bool cold = false, raise = false, dead = false; /* dead: stopped before it began. raise: hand a reply that goes in circles back, to go on with more loops */ std::string text; };
     // B4A_DRAFTS names a file with a number of drafts, read before every step: for comparing them without loading the model each time.
     int drafts() const { static const char* path = std::getenv("B4A_DRAFTS"); int n = o.draft; if (path) if (FILE* f = std::fopen(path, "r")) { if (std::fscanf(f, "%d", &n) != 1) n = o.draft; std::fclose(f); } return n; }
     // Guesses from the conversation's own text (echo.hpp). B4A_ECHO=0 turns them off; the name of a file with 0 or 1 in it: read before every request, for comparing.
@@ -52,14 +61,14 @@ class Server {
     static constexpr int ROW = 1 << 30; std::deque<std::pair<std::string, std::shared_ptr<std::vector<float>>>> seen;  // images already turned into rows, newest last
     std::vector<Mark> marks;        // checkpoints along them, in order
     std::vector<Parked> parked;     // other conversations, put aside in system RAM, oldest first
-    std::mutex mu; std::condition_variable cv; std::deque<Job> jobs; bool closed = false; std::atomic<long long> stopped{-1}, current{-1};
-    static inline Server* self = nullptr; std::atomic<bool> reading{false}; static bool cancelled() { return self && self->reading && self->stopped == self->current; }  // asked by the engine within a batch of the prompt
+    std::mutex mu; std::condition_variable cv; std::deque<Job> jobs; bool closed = false; std::atomic<long long> stopped{-1}, current{-1}, aside{-1}, aside_stopped{-1}; bool guest = false;  // aside: the reply that another one stands still for, or that came while none was at work
+    static inline Server* self = nullptr; std::atomic<bool> reading{false}; static bool cancelled() { if (!self || !self->reading) return false; const long long a = self->aside; return a >= 0 ? self->aside_stopped == a : self->stopped == self->current; }  // asked by the engine within a batch of the prompt
 
     static double now() { using c = std::chrono::steady_clock; return std::chrono::duration<double>(c::now().time_since_epoch()).count(); }
     static void say(const char* f, ...) { va_list a; va_start(a, f); vprintf(f, a); va_end(a); fputc('\n', stdout); fflush(stdout); }
     static std::string hex(const std::string& s) { static const char* d = "0123456789abcdef"; std::string r; for (unsigned char c : s) { r += d[c >> 4]; r += d[c & 15]; } return r; }
-    std::atomic<int> prune_to{o.prune}, guide_bar{o.guide_bar}, guide_most{o.guide_most}; int pruned = 0;  // "prune PERCENT" and "guide BAR MOST" (0: the small model rests), at once, also in the middle of a reply
-    void apply() { if (o.guide) { o.guide->bar = guide_bar / 100.0; o.guide->most = guide_most; } const int p = prune_to; if (p != pruned && prune_module) { if (prune_module(e, p) < 0) fprintf(stderr, "cannot prune this model\n"); pruned = p; } }
+    std::mutex thin_mu; Thin thin_to = o.thin; std::atomic<int> thin_asked{o.thin.any()}; int thin_done = 0; std::atomic<int> guide_bar{o.guide_bar}, guide_most{o.guide_most}; // "thin" with the first six numbers of Thin and the layers or -, and "guide BAR MOST" (0: the small model rests), at once, also in the middle of a reply
+    void apply() { if (o.guide) { o.guide->bar = guide_bar / 100.0; o.guide->most = guide_most; } const int n = thin_asked; if (n != thin_done && thin_module) { Thin t; { std::lock_guard g(thin_mu); t = thin_to; } if (thin_module(e, t.w.data()) < 0) fprintf(stderr, "cannot leave out experts of this model\n"); thin_done = n; } }
     std::atomic<int> pause_ms{0}; void breathe() const { if (const int n = pause_ms) std::this_thread::sleep_for(std::chrono::milliseconds(n)); }  // after every step, so that a hot card can cool ("pace <ms>")
     void must(int r) { if (r) throw std::runtime_error(err); }
     void status() { B4aStatus s{}; M->status(e, &s); say("{\"ev\":\"status\",\"pos\":%d,\"context\":%d,\"resident\":%d,\"experts\":%d,\"experts_in_ram\":%d,\"lodging\":%d,\"vram_gib\":%.3f,\"runtime_gib\":%.3f,\"dense_gib\":%.3f,\"experts_gib\":%.3f,\"free_gib\":%.3f,\"marks\":%zu,\"marks_mib\":%zu,\"parked\":%zu,\"parked_gib\":%.2f,\"expert_uses\":%.0f,\"expert_uses_ram\":%.0f,\"experts_copied\":%.0f,\"experts_cpu\":0}", s.pos, s.context, s.resident, s.experts, s.experts_in_ram, s.lodging, s.vram_gib, s.runtime_gib, s.dense_gib, s.experts_gib, s.free_gib, marks.size(), marks.size() * s.mark_mib, parked.size(), double(std::accumulate(parked.begin(), parked.end(), uint64_t(0), [](uint64_t a, auto& p) { return a + p.bytes; })) / 1073741824.0, s.expert_uses, s.expert_uses_ram, s.experts_copied); }
@@ -68,9 +77,9 @@ class Server {
         auto line = [&](std::string& s) { s.clear(); int c; while ((c = getchar()) != EOF && c != '\n') s += char(c); return c != EOF || !s.empty(); };
         for (std::string s; line(s);) {
             std::vector<std::string> w; for (size_t i = 0; i < s.size();) { size_t k = std::min(s.find(' ', i), s.size()); if (k > i) w.push_back(s.substr(i, k - i)); i = k + 1; } if (w.empty()) continue;
-            if (w[0] == "quit") break; if (w[0] == "stop" && w.size() == 2) { stopped = std::atoll(w[1].c_str()); continue; } if (w[0] == "prune" && w.size() == 2) { prune_to = std::clamp(std::atoi(w[1].c_str()), 0, 100); continue; } if (w[0] == "guide" && w.size() == 3) { guide_bar = std::clamp(std::atoi(w[1].c_str()), 1, 99); guide_most = std::clamp(std::atoi(w[2].c_str()), 0, 15); continue; } if (w[0] == "pace" && w.size() == 2) { pause_ms = std::clamp(std::atoi(w[1].c_str()), 0, 5000); continue; }
+            if (w[0] == "quit") break; if (w[0] == "stop" && w.size() == 2) { const long long id = std::atoll(w[1].c_str()); std::lock_guard<std::mutex> g(mu); bool waits = false; for (auto& x : jobs) if (x.id == id && x.kind == "aside") waits = x.dead = true; if (!waits) (id == aside ? aside_stopped : stopped) = id; continue; } if (w[0] == "thin" && w.size() == 8) { std::string l; for (size_t i = 1; i < 8; i++) l += w[i] + " "; try { const Thin t = Thin::of(l); std::lock_guard g(thin_mu); thin_to = t; thin_asked++; } catch (std::exception& x) { fprintf(stderr, "thin: %s\n", x.what()); } continue; } if (w[0] == "guide" && w.size() == 3) { guide_bar = std::clamp(std::atoi(w[1].c_str()), 1, 99); guide_most = std::clamp(std::atoi(w[2].c_str()), 0, 15); continue; } if (w[0] == "pace" && w.size() == 2) { pause_ms = std::clamp(std::atoi(w[1].c_str()), 0, 5000); continue; }
             Job j; j.kind = w[0]; size_t bytes = 0;
-            if (w[0] == "gen" && w.size() == 14) { j.id = std::atoll(w[1].c_str()); j.max = std::atoi(w[2].c_str()); j.temp = std::atof(w[3].c_str()); j.top_k = std::atoi(w[4].c_str()); j.top_p = std::atof(w[5].c_str()); j.min_p = std::atof(w[6].c_str()); j.presence = std::atof(w[7].c_str()); j.frequency = std::atof(w[8].c_str()); j.seed = std::strtoull(w[9].c_str(), nullptr, 10); j.cold = w[10] == "1"; bytes = std::strtoull(w[11].c_str(), nullptr, 10); j.pictures.resize(std::min(256ull, std::strtoull(w[12].c_str(), nullptr, 10))); j.raise = w[13] == "1"; }
+            if ((w[0] == "gen" || w[0] == "aside") && w.size() == 14) { j.id = std::atoll(w[1].c_str()); j.max = std::atoi(w[2].c_str()); j.temp = std::atof(w[3].c_str()); j.top_k = std::atoi(w[4].c_str()); j.top_p = std::atof(w[5].c_str()); j.min_p = std::atof(w[6].c_str()); j.presence = std::atof(w[7].c_str()); j.frequency = std::atof(w[8].c_str()); j.seed = std::strtoull(w[9].c_str(), nullptr, 10); j.cold = w[10] == "1"; bytes = std::strtoull(w[11].c_str(), nullptr, 10); j.pictures.resize(std::min(256ull, std::strtoull(w[12].c_str(), nullptr, 10))); j.raise = w[13] == "1"; }
             else if (w[0] == "speak" && w.size() == 6) { j.id = std::atoll(w[1].c_str()); j.max = std::atoi(w[2].c_str()); j.temp = std::atof(w[3].c_str()); j.seed = std::strtoull(w[4].c_str(), nullptr, 10); bytes = std::strtoull(w[5].c_str(), nullptr, 10); }
             else if (w[0] == "tok" && w.size() == 3) { j.id = std::atoll(w[1].c_str()); bytes = std::strtoull(w[2].c_str(), nullptr, 10); } else { fprintf(stderr, "bad command\n"); break; }
             j.text.resize(bytes); if (bytes && fread(j.text.data(), 1, bytes, stdin) != bytes) break;
@@ -79,7 +88,7 @@ class Server {
             if (!ok) { fprintf(stderr, "bad image\n"); break; }
             { std::lock_guard<std::mutex> g(mu); jobs.push_back(std::move(j)); } cv.notify_one();
         }
-        if (current >= 0) stopped = current.load(); { std::lock_guard<std::mutex> g(mu); closed = true; } cv.notify_one();
+        { std::lock_guard<std::mutex> g(mu); if (current >= 0) stopped = current.load(); if (aside >= 0) aside_stopped = aside.load(); closed = true; } cv.notify_one();
     }
 
     // Picks a token from the scores after the context so far.
@@ -158,6 +167,9 @@ class Server {
     }
     // Makes the context a prefix of t, keeping as much of it as it can. At least one token of t is left to feed.
     int rewind(const std::vector<int>& t, bool cold) {
+        if (guest) {  // the conversation it came from is put aside already, and comes back from there
+            const int best = cold ? 0 : usable(have, marks, t); if (best && best == int(have.size())) return best; while (!marks.empty() && marks.back().pos > best) marks.pop_back();
+            if (!best) { M->reset(e); have.clear(); marks.clear(); return 0; } must(M->rewind(e, marks.back().m.get(), err, sizeof err)); have.resize(best); return best; }
         int best = cold ? 0 : usable(have, marks, t), from = -1; if (!cold) for (size_t i = 0; i < parked.size(); i++) if (const int u = usable(parked[i].have, parked[i].marks, t); u > best + 256) { best = u; from = int(i); }
         if (!cold) if (const int f = restore(t, best + 2048); f >= 0) { from = f; best = usable(parked[f].have, parked[f].marks, t); }
         if (from < 0 && best && best == int(have.size())) return best;
@@ -187,8 +199,23 @@ class Server {
         int n = 0; must(o.sounds->stop(o.vision, pcm.data(), &n, err, sizeof err)); send(n); M->reset(e); have.clear(); marks.clear(); end(why, made); status();
     }
 
+    // Answers the requests that must not wait, each with the context as it stands. Afterwards the context is what it was, to the byte. True: there was one.
+    bool answer_asides() {
+        for (bool any = false;; any = true) {
+            Job a; { std::lock_guard<std::mutex> g(mu); auto i = std::find_if(jobs.begin(), jobs.end(), [](const Job& x) { return x.kind == "aside"; }); if (closed || i == jobs.end()) return any; a = std::move(*i); jobs.erase(i); aside = a.id; }
+            answer_aside(a); aside = -1; }
+    }
+    void answer_aside(const Job& a) {
+        auto no = [&](const char* why) { say("{\"ev\":\"end\",\"id\":%lld,\"reason\":\"%s\"}", a.id, why); }; if (a.dead) return no("cancel");
+        std::shared_ptr<B4aMark> all; const auto own = have; const auto own_marks = marks; const double t0 = now();
+        if (!have.empty()) { const uint64_t need = M->bytes(e); MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (!GlobalMemoryStatusEx(&ms) || ms.ullAvailPhys < need + (2ull << 30) || ms.ullAvailPageFile < need + (3ull << 30)) return no("busy");
+            all.reset(M->mark(e, 1, err, sizeof err), M->unmark); if (!all) throw std::runtime_error(err); }
+        const double t1 = now(); guest = true; generate(a); guest = false; const double t2 = now(); if (!all) return;
+        must(M->rewind(e, all.get(), err, sizeof err)); have = own; marks = own_marks; fprintf(stderr, "answered beside a conversation of %zu tokens: put aside in %.0f ms, back in %.0f ms\n", own.size(), (t1 - t0) * 1e3, (now() - t2) * 1e3);
+    }
+
     void generate(const Job& j) { apply();
-        auto gone = [&] { return stopped == j.id; }; const double t0 = now(); std::vector<int> t = tok.encode(j.text); const double t1 = now(); B4aStatus st{}; M->status(e, &st);
+        auto gone = [&] { return (guest ? aside_stopped : stopped) == j.id; }; const double t0 = now(); std::vector<int> t = tok.encode(j.text); const double t1 = now(); B4aStatus st{}; M->status(e, &st);
         // Each image marker becomes one entry per row. at: every token's three positions. base: the position the text has reached there.
         struct Shown { int from, n; const Picture* p; std::shared_ptr<std::vector<float>> rows; }; std::vector<Shown> shown; std::vector<int> at, base;
         if (!j.pictures.empty()) {
@@ -220,7 +247,7 @@ class Server {
         auto feed_all = [&](int n, bool whole) { if (!shown.empty() && images(int(have.size()), n)) {} else if (whole) must(M->read(e, t.data() + have.size(), n, err, sizeof err)); else { int nx; must(M->eval(e, t.data() + have.size(), n, &nx, nullptr, err, sizeof err)); } const size_t at = have.size(); have.insert(have.end(), t.begin() + at, t.begin() + at + n); };
         auto feed = [&](int n, bool whole) { struct Reading { std::atomic<bool>& r; ~Reading() { r = false; } } now_reading{reading}; reading = true; try { feed_all(n, whole); } catch (std::exception& x) { if (!gone() || std::strcmp(x.what(), "cancelled")) throw; go_back(); } };
         const int big = o.batch; bool stop = gone();
-        double marked = now(); auto read_to = [&](int end) { while (big && !stop && end - int(have.size()) >= 32) { feed(std::min(big, (end - int(have.size())) / 32 * 32), true); if (gone()) { stop = true; break; } if (now() - marked > 15) { save_mark(); marked = now(); }  /* what a cancelled read may cost, at most */ breathe(); say("{\"ev\":\"read\",\"id\":%lld,\"pos\":%zu}", j.id, have.size()); stop = gone(); } };
+        double marked = now(); auto read_to = [&](int end) { while (big && !stop && end - int(have.size()) >= 32) { feed(std::min(big, (end - int(have.size())) / 32 * 32), true); if (gone()) { stop = true; break; } if (now() - marked > 15) { save_mark(); marked = now(); }  /* what a cancelled read may cost, at most */ breathe(); say("{\"ev\":\"read\",\"id\":%lld,\"pos\":%zu}", j.id, have.size()); if (!guest) answer_asides(); stop = gone(); } };
         if (tell_ahead && !stop && P - 1 > int(have.size())) tell_ahead(e, t.data() + have.size(), P - 1 - int(have.size()));
         for (int c : cuts) if (c > int(have.size())) { read_to(c); if (!stop) save_mark(); } read_to(P - 1);
         while (!stop && int(have.size()) < P - 1) { feed(std::min(4, P - 1 - int(have.size())), false); stop = gone(); }
@@ -233,6 +260,7 @@ class Server {
         const int eom = tok.find("<|eom|>"), says = eom < 0 ? -1 : tok.find("<|message|>"); int before = t[P - 1];  // Muse-Glimmer: a message to itself is thinking
         if (open >= 0 && close >= 0) for (int i = P; i-- > 0;) if (t[i] == open || t[i] == close) { thinking = t[i] == open; break; }
         while (go) {
+            if (!guest && answer_asides()) { if (hints > 0) echo.begin(hints, o.guide ? 1 : std::min(drafts(), 15)); if (gone()) { why = "cancel"; break; } }
             apply(); int got[16], n = 0, k = 0, own_n = 0; const int size = std::min(drafts(), 15);
             if (int(have.size()) + 1 > st.context) { why = "length"; break; }
             if (hints > 0) { int g[16], h = echo.guess(have, next, hints, g); for (int i = 0; i < h; i++) if (g[i] >= ROW) h = i;  /* what followed these words last time was a picture */ if (h > 0) echo.took(own_n = hint_module(e, g, h)); else echo.took(0); if (!own_n && o.guide && rounds > 0) { h = o.guide->guess(have, next, std::min<int>(hints, st.context - int(have.size()) - 2), g); for (int i = 0; i < h; i++) if (g[i] >= ROW) h = i; if (h > 0) own_n = hint_module(e, g, h); } }
@@ -266,8 +294,8 @@ public:
         _setmode(_fileno(stdin), _O_BINARY); auto f = [&](const char* k, double d) { auto it = g.floats.find(k); return it == g.floats.end() ? d : double(it->second); }; auto title = g.strs.find("general.name"); auto k = g.ints.find("general.sampling.top_k"); const bool mistral = tok.find("[MODEL_SETTINGS]") >= 0;  // its card asks for temperature 1 and min_p 0.005, and nothing else; the file does not say so
         const auto b = g.ints.find("tokenizer.ggml.bos_token_id"); const int bos = b == g.ints.end() ? -1 : int(b->second); say("{\"ev\":\"ready\",\"module\":\"%s\",\"name\":\"%s\",\"trained_context\":%lld,\"draft\":%d,\"batch\":%d,\"image_tokens\":%d,\"cell\":%d,\"temperature\":%g,\"top_p\":%g,\"top_k\":%d,\"min_p\":%g,\"can\":%d,\"bos\":\"%s\",\"tts\":\"%s\",\"template\":\"%s\"}", name, hex(title == g.strs.end() ? name : title->second).c_str(), (long long)g.arch_int("context_length", 0), o.draft, o.batch, o.image_tokens, cell, f("general.sampling.temp", 1.0), f("general.sampling.top_p", mistral ? 1.0 : 0.95), k == g.ints.end() ? (mistral ? 0 : 20) : int(k->second), f("general.sampling.min_p", mistral ? 0.005 : 0.0), o.sounds ? o.sounds->can(o.vision) : o.vision ? 1 : 0, hex(bos >= 0 ? tok.decode_marked(bos) : "").c_str(), hex(g.strs.count("tokenizer.chat_template.tts") ? g.strs.at("tokenizer.chat_template.tts") : "").c_str(), hex(tok.chat_template).c_str()); resume(); status();
         self = this; if (cancel_module) cancel_module(cancelled); std::thread ear([&] { listen(); });
-        for (;;) { Job j; { std::unique_lock<std::mutex> l(mu); cv.wait(l, [&] { return closed || !jobs.empty(); }); if (closed) break; j = std::move(jobs.front()); jobs.pop_front(); }
-            try { if (j.kind == "tok") say("{\"ev\":\"count\",\"id\":%lld,\"n\":%zu}", j.id, tok.encode(j.text).size()); else { current = j.id; j.kind == "speak" ? speak(j) : generate(j); current = -1; learn(false); } }
+        for (;;) { Job j; { std::unique_lock<std::mutex> l(mu); cv.wait(l, [&] { return closed || !jobs.empty(); }); if (closed) break; j = std::move(jobs.front()); jobs.pop_front(); if (j.kind == "aside") aside = j.id; }
+            try { if (j.kind == "tok") say("{\"ev\":\"count\",\"id\":%lld,\"n\":%zu}", j.id, tok.encode(j.text).size()); else if (j.kind == "aside") { answer_aside(j); aside = -1; } else { current = j.id; j.kind == "speak" ? speak(j) : generate(j); current = -1; learn(false); } }
             catch (std::exception& x) { say("{\"ev\":\"fatal\",\"id\":%lld,\"hex\":\"%s\"}", j.id, hex(x.what()).c_str()); fprintf(stderr, "ERROR: %s\n", x.what()); fflush(nullptr); std::_Exit(4); } }  // after a GPU error nothing in the engine can be trusted
         ear.join(); learn(true); try { keep_all(); } catch (std::exception& x) { fprintf(stderr, "could not save the conversations: %s\n", x.what()); } return copied ? 0 : 5;
     }

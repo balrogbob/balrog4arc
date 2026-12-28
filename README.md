@@ -41,15 +41,17 @@ The small models also run on the processor's graphics unit (tested: Iris Xe), an
 | | What you get | More |
 |---|---|---|
 | **Chat page** | Thinking shown apart, files and pictures as attachments, chats saved on your computer, a phone view | [Chat](docs/FULL_README.md#chat-page-monitor-and-api) |
+| **Talk while it works** | Queue messages, steer a task halfway, or let a copy of the model answer at once | [How](docs/FULL_README.md#talk-to-the-model-while-it-works) |
 | **API** | OpenAI-compatible: chat, completions, tool calls, streaming, pictures, sound | [API](docs/FULL_README.md#chat-page-monitor-and-api) |
 | **Many models** | Swapped on request, each with its own settings; downloads with pause and checksum | [Swapping](docs/FULL_README.md#several-models-behind-one-address) · [Downloads](docs/FULL_README.md#download-models-from-the-page) |
 | **Saved context** | Agents take turns without reading everything again: 89% of 2 million prompt tokens came from saved context, in RAM or on disk | [Agents](docs/FULL_README.md#-run-a-whole-team-of-agents-on-one-graphics-card) |
 | **Models larger than the card** | Experts and layers that do not fit wait in system RAM and trade places while it writes | [How](docs/FULL_README.md#-47-gib-of-experts-on-a-16-gb-card-at-up-to-27-toks) |
-| **Long context** | 131,072 tokens for most models, with nine cache formats down to 2 bits | [Cache formats](docs/FULL_README.md#turboquant-and-the-other-cache-formats) |
+| **Long context** | 131,072 tokens for most models, with nine cache formats down to 2 bits | [Cache formats](docs/FULL_README.md#turboquant-and-the-other-cache-formats) · [Memory per token of each model](docs/FULL_README.md#how-much-memory-a-token-takes) |
 | **Drafting** | MTP, DFlash2 and DSpark drafters guess ahead, up to 3 times as fast | [Drafting](docs/FULL_README.md#mtp-drafting) |
 | **Workspace** | The model reads, edits and runs code in a folder you choose; commands run in a sandbox and ask first | [Workspace](docs/FULL_README.md#work-in-a-folder) |
 | **MCP tools** | Tools of other programs, such as Blender | [MCP](docs/FULL_README.md#add-tools-of-other-programs-mcp) |
 | **Pictures** | Make, edit and enlarge to 4096 x 4096, on a tab or in a chat | [Pictures](docs/FULL_README.md#make-pictures) |
+| **Mix LoRAs and models** | Several into one new file, or LoRAs built into a model | [Utilities](docs/FULL_README.md#mix-loras-and-image-models-into-one-file) |
 | **3D models** | From words or pictures to a textured `.glb`, `.stl` or `.obj`, and mesh repair | [3D](docs/FULL_README.md#make-3d-models) |
 | **Videos** | With sound, from words or pictures, up to 1280 x 704 | [Videos](docs/FULL_README.md#make-videos) |
 | **Songs** | With or without singing, up to 10 minutes | [Songs](docs/FULL_README.md#make-songs) |

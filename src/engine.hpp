@@ -48,22 +48,48 @@ template <class C> class Engine {
     static constexpr bool MOE = C::EXPERTS > 0, HYPER = requires { C::GRAM_HEADS; }, TERN = requires { typename C::Ternary; }, FOLDS = [] { if constexpr (requires { typename C::GateUpIQ; }) return []<class... F>(List<F...>) { return ((F::F == Fmt::PTQ1_S) || ...); }(typename C::GateUpIQ{}); else return false; }(); using ActD = std::conditional_t<TERN, ActT, ActM>;  // ActD: inputs of a dense model's matrices
     static constexpr int MTPX = [] { if constexpr (requires { C::MTP_EXPERTS; }) return C::MTP_EXPERTS; else return C::EXPERTS; }(), MOSTX = MTPX > C::EXPERTS ? MTPX : C::EXPERTS;  // experts of the MTP layer, and of the largest layer
     template <class F> static void with_count(int l, F&& f) { if constexpr (MTPX != C::EXPERTS) if (l >= C::LAYERS) { f.template operator()<MTPX>(); return; } f.template operator()<C::EXPERTS>(); }
-    // Pruning while the model runs, an experiment: the router never takes the experts that are left out, by a score that nothing can make up for. The file stays as it is.
-    // At 0 percent the recorded passes hold no trace of it.
-    float* unwanted = nullptr; int pruned = 0; std::vector<uint8_t> left_out; std::string counts;
-    template <int X_> void unwant(int l, float* score, int n) { if (!pruned || l >= C::LAYERS) return; const float* b = unwanted + size_t(l) * C::EXPERTS; q.parallel_for(sycl::range<1>(size_t(n) * X_), [=](sycl::id<1> i) { score[i] += b[i % X_]; }); }
-    // percent: how many of the experts that are not in VRAM go, the least used first, by the usage profile and by what was used since loading. Returns how many are left out.
-    int prune(int percent) requires (C::EXPERTS > 0) {
-        percent = std::clamp(percent, 0, 100); if (percent == pruned) return int(std::count(left_out.begin(), left_out.end(), 1)); q.wait_and_throw(); const size_t N = size_t(C::LAYERS) * C::EXPERTS; left_out.assign(N, 0); size_t out = 0, ram = 0; std::vector<int> order;
-        if (percent) {
-            std::vector<uint32_t> was(N), now(N); if (std::unique_ptr<FILE, int (*)(FILE*)> f(counts.empty() ? nullptr : fopen(counts.c_str(), "rb"), [](FILE* x) { return x ? fclose(x) : 0; }); !f || fseek(f.get(), 4, SEEK_SET) || fread(was.data(), 4, N, f.get()) != N) was.assign(N, 0);
-            q.memcpy(now.data(), USES, N * 4).wait_and_throw(); std::vector<int> kept(C::LAYERS, C::EXPERTS); for (size_t i = 0; i < N; i++) if (!m.moe[i / C::EXPERTS].vram[i % C::EXPERTS]) order.push_back(int(i)); ram = order.size();
-            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return uint64_t(was[a]) + now[a] < uint64_t(was[b]) + now[b]; }); const size_t most = (ram * size_t(percent) + 99) / 100;
-            for (int i : order) { if (out == most) break; if (kept[i / C::EXPERTS] > 2 * C::EXPERTS_USED) { kept[i / C::EXPERTS]--; left_out[i] = 1; out++; } }
-            std::vector<float> b(N); for (size_t i = 0; i < N; i++) b[i] = left_out[i] ? -1e30f : 0.0f; if (!unwanted) { unwanted = sycl::malloc_device<float>(N, q); if (!unwanted) throw std::runtime_error("no memory to prune with"); } q.memcpy(unwanted, b.data(), N * 4).wait_and_throw();
+    // Pruning and merging while the model runs, an experiment. The router never takes the experts that are left out, by a score that nothing can make up for. A merged one is left out too,
+    // but the most similar expert in VRAM (by what the router looks for) answers for it: it gets the other's chances too, less by how unlike the two are. The file stays as it is. At 0 percent the recorded passes hold no trace of it.
+    static constexpr int KIN = 4;  // the most experts that one can answer for
+    float *unwanted = nullptr, *alike = nullptr; int* kin = nullptr; std::vector<uint8_t> left_out; std::string counts; std::vector<uint32_t> whole_uses, seen_uses;  // uses by the whole model since loading: what a thinned one chooses says nothing about those it lacks
+    template <int X_> void unwant(int l, float* score, int n) {
+        if (!thinned.any() || l >= C::LAYERS) return; const float* b = unwanted + size_t(l) * C::EXPERTS;
+        if (thinned.merges()) { const int* k = kin + size_t(l) * C::EXPERTS * KIN; const float* a = alike + size_t(l) * C::EXPERTS * KIN; q.parallel_for(sycl::range<1>(size_t(n) * X_), [=](sycl::id<1> i) { const size_t x = i % X_, row = i - x; float s = score[i]; const int* mine = k + x * KIN; if (mine[0] < 0) return; for (int j = 0; j < KIN && mine[j] >= 0; j++) { const float o = score[row + mine[j]] + a[x * KIN + j]; s = sycl::fmax(s, o) + sycl::log1p(sycl::exp(-sycl::fabs(s - o))); } score[i] = s; }); }
+        q.parallel_for(sycl::range<1>(size_t(n) * X_), [=](sycl::id<1> i) { score[i] += b[i % X_]; }); }
+    // For each expert of a layer the rows of the router, without what they have in common and of length 1: their products say how alike two experts are.
+    std::vector<float> tastes(int l) requires (C::EXPERTS > 0) {
+        constexpr int X = C::EXPERTS; std::vector<float> r(size_t(X) * E), mean(E, 0.0f); q.memcpy(r.data(), f32(blk_(l, "ffn_gate_inp.weight")), r.size() * 4).wait_and_throw(); for (int x = 0; x < X; x++) for (int i = 0; i < E; i++) mean[i] += r[size_t(x) * E + i] / X;
+        for (int x = 0; x < X; x++) { float* p = &r[size_t(x) * E]; float z = 0; for (int i = 0; i < E; i++) p[i] -= mean[i], z += p[i] * p[i]; z = z > 0 ? 1 / std::sqrt(z) : 0; for (int i = 0; i < E; i++) p[i] *= z; } return r;
+    }
+    // Two steps over the experts that are not in VRAM, each a percentage of those that the step before left: pruning, the least used first, then merging, where those go first whose use times their
+    // distance from the expert that will answer for them is smallest (or merging first). A layer keeps at least twice as many experts as a token takes. Returns how many are left out.
+    struct Thin { int prune = 0, merge = 0; bool merge_first = false, recent = false, even = false; int keep = 25; std::vector<std::array<int, 2>> layer; /* layer: prune and merge for single layers, -1: as the others; recent: go by what was used since loading, not by the profile too; even: the same share of every layer; keep: percent of all experts, the most used, that stay, at least 25, so that no more than 75 can go */
+        bool any() const { return prune || merges() || std::any_of(layer.begin(), layer.end(), [](auto& x) { return x[0] > 0; }); } bool merges() const { return merge || std::any_of(layer.begin(), layer.end(), [](auto& x) { return x[1] > 0; }); } bool operator==(const Thin&) const = default; } thinned;
+    int thin(Thin t) requires (C::EXPERTS > 0) {
+        t.prune = std::clamp(t.prune, 0, 100); t.merge = std::clamp(t.merge, 0, 100); t.keep = std::clamp(t.keep, 25, 100); constexpr int X = C::EXPERTS, LS = C::LAYERS; t.layer.resize(LS, {-1, -1}); if (t == thinned || (!t.any() && !thinned.any())) { thinned = t; return int(std::count(left_out.begin(), left_out.end(), 1)); }
+        q.wait_and_throw(); const size_t N = size_t(LS) * X; { std::vector<uint32_t> c(N); q.memcpy(c.data(), USES, N * 4).wait_and_throw(); whole_uses.resize(N, 0); seen_uses.resize(N, 0); if (!thinned.any()) for (size_t i = 0; i < N; i++) whole_uses[i] += c[i] - seen_uses[i]; seen_uses = std::move(c); }
+        std::vector<uint8_t> gone(N, 0); size_t out = 0, into = 0, ram = 0; std::vector<int> k(t.merges() ? N * KIN : 0, -1); std::vector<float> near_(k.size(), 0.0f); double like = 0;
+        if (t.any()) {
+            std::vector<uint32_t> was(N); const std::vector<uint32_t>& now = whole_uses; if (std::unique_ptr<FILE, int (*)(FILE*)> f(counts.empty() ? nullptr : fopen(counts.c_str(), "rb"), [](FILE* x) { return x ? fclose(x) : 0; }); !f || fseek(f.get(), 4, SEEK_SET) || fread(was.data(), 4, N, f.get()) != N) was.assign(N, 0);
+            auto uses = [&](int i) { return t.recent ? std::pair<uint64_t, uint64_t>(now[i], was[i]) : std::pair<uint64_t, uint64_t>(uint64_t(was[i]) + now[i], 0); }; auto away = [&](int i) { return !m.moe[i / X].vram[i % X]; };
+            std::vector<int> order(N), kept(LS, X), rank(N); std::iota(order.begin(), order.end(), 0); std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return uses(a) < uses(b); }); for (size_t i = 0; i < N; i++) rank[order[i]] = int(N - 1 - i), ram += away(int(i));  // rank 0: the most used
+            auto top = [&](int i, int percent) { return rank[i] < int(N * size_t(percent) / 100); };
+            // How many may go in this step: of each layer that has its own amount (or of every layer, if even), and of the others together.
+            struct Room { std::vector<size_t> n; std::vector<int> at; bool take(int l) { size_t& x = n[size_t(at[size_t(l)])]; if (!x) return false; x--; return true; } };
+            auto room = [&](int which, int percent) { Room r{std::vector<size_t>(LS + 1, 0), std::vector<int>(LS)}; std::vector<int> p(LS + 1, percent); for (int l = 0; l < LS; l++) { const int own = t.layer[l][which]; if (own >= 0) p[l] = std::min(own, 100); r.at[l] = own >= 0 || t.even ? l : LS; }
+                for (size_t i = 0; i < N; i++) if (away(int(i)) && !gone[i]) r.n[r.at[i / X]]++; for (int i = 0; i <= LS; i++) r.n[i] = (r.n[i] * size_t(p[i]) + 99) / 100; return r; };
+            auto prunes = [&] { Room r = room(0, t.prune); for (int i : order) if (away(i) && !gone[i] && !top(i, t.keep) && kept[i / X] > 2 * C::EXPERTS_USED && r.take(i / X)) { kept[i / X]--; gone[i] = 1; out++; } };
+            auto merges = [&] {
+                struct Pair { double cost; int from, to; float like; }; std::vector<std::vector<Pair>> found(LS); std::vector<std::vector<float>> rows(LS); std::atomic<int> next{0}; std::vector<std::thread> crew; for (int l = 0; l < LS; l++) rows[l] = tastes(l); const int safe = t.keep;
+                auto work = [&] { for (int l; (l = next++) < LS;) { const auto& r = rows[l]; for (int a = 0; a < X; a++) { const int i = l * X + a; if (!away(i) || gone[i] || top(i, safe)) continue; for (int b = 0; b < X; b++) if (!away(l * X + b)) { float s = 0; for (int e = 0; e < E; e++) s += r[size_t(a) * E + e] * r[size_t(b) * E + e]; if (s > 0.01f) found[l].push_back({(double(uses(i).first) + 1) * (1 - s), i, b, s}); } } } };
+                for (int i = 0; i < 8; i++) crew.emplace_back(work); for (auto& c : crew) c.join(); std::vector<Pair> all; for (auto& f : found) all.insert(all.end(), f.begin(), f.end()); std::sort(all.begin(), all.end(), [](const Pair& a, const Pair& b) { return a.cost < b.cost; }); Room r = room(1, t.merge);
+                for (auto& p : all) { const int l = p.from / X; if (gone[p.from] || kept[l] <= 2 * C::EXPERTS_USED) continue; int* mine = &k[(size_t(l) * X + p.to) * KIN]; int j = 0; while (j < KIN && mine[j] >= 0) j++; if (j == KIN || !r.take(l)) continue; mine[j] = p.from % X; near_[size_t(mine + j - k.data())] = std::log(std::min(p.like, 1.0f)); like += p.like; gone[p.from] = 1; kept[l]--; into++; } };
+            if (t.merges() && t.merge_first) merges(); prunes(); if (t.merges() && !t.merge_first) merges();
+            if (t.merges()) { if (!kin) { kin = sycl::malloc_device<int>(N * KIN, q); alike = sycl::malloc_device<float>(N * KIN, q); if (!kin || !alike) throw std::runtime_error("no memory to merge with"); } q.memcpy(kin, k.data(), k.size() * 4).wait_and_throw(); q.memcpy(alike, near_.data(), k.size() * 4).wait_and_throw(); }
+            std::vector<float> b(N); for (size_t i = 0; i < N; i++) b[i] = gone[i] ? -1e30f : 0.0f; if (!unwanted) { unwanted = sycl::malloc_device<float>(N, q); if (!unwanted) throw std::runtime_error("no memory to prune with"); } q.memcpy(unwanted, b.data(), N * 4).wait_and_throw();
         }
-        if (!percent != !pruned) { const int rows = bucket; bucket = 0; pruned = percent; prepare(rows); } pruned = percent;
-        std::fprintf(stderr, "[experiment] pruning at %d%%: %zu of the %zu experts outside VRAM are left out\n", percent, out, ram); return int(out);
+        left_out = std::move(gone); const bool other = t.any() != thinned.any() || t.merges() != thinned.merges(); thinned = t; if (other) { const int rows = bucket; bucket = 0; prepare(rows); }
+        if (!thinned.any()) std::fprintf(stderr, "[experiment] all experts are back\n"); else std::fprintf(stderr, "[experiment] of the %zu experts outside VRAM %zu are left out, and similar ones on the card answer for %zu more (%.2f alike)\n", ram, out, into, into ? like / into : 0.0); return int(out + into);
     }
     static constexpr bool BY_KEY = requires { C::HEADS_BY_KEY; };  // Qwen3-Next: the order of the value heads (key_head)
     static constexpr bool WIDE = requires { typename C::WideDown; };  // experts of 2560 x 640 (kernels_wide.hpp)
@@ -700,7 +726,7 @@ template <class C> class Engine {
         std::vector<uint8_t> lodged(N); std::vector<uint8_t*> lodge(N); for (size_t i = 0; i < m.lodging; i++) { const auto& g = m.lodgers[i]; if (g.id < N) { lodged[g.id] = 1; lodge[g.id] = g.at; } }
         if (n == 1) { moves_n++; for (int i = 0; i < N; i++) if (delta[i] && !lodged[i] && !m.moe[i / C::EXPERTS].vram[i % C::EXPERTS]) missed++; }
         static const double least = [] { const char* s = std::getenv("B4A_TRADE_WORTH"); return s ? std::clamp(std::atof(s), 0.0, 100.0) : 1.0; }(); const double worth = m.trade ? least : 0.2;  /* a trade sends two experts over the bus: it has to save more uses than that */ struct Pair { double win; int in, out; }; std::vector<Pair> pairs_; const int most = std::min(swaps_most() * n, 768); std::map<uint64_t, std::pair<std::vector<int>, std::vector<int>>> sizes;  // by size: wanted, and those with a place
-        for (int i = 0; i < N; i++) { auto& L = m.moe[i / C::EXPERTS]; auto& s = sizes[L.blob]; if (L.vram[i % C::EXPERTS]) s.second.push_back(i); else if (!lodged[i] && heat[i] > 0.25 && !(pruned && left_out[i])) s.first.push_back(i); }
+        for (int i = 0; i < N; i++) { auto& L = m.moe[i / C::EXPERTS]; auto& s = sizes[L.blob]; if (L.vram[i % C::EXPERTS]) s.second.push_back(i); else if (!lodged[i] && heat[i] > 0.25 && !(thinned.any() && left_out[i])) s.first.push_back(i); }
         for (auto& [bytes, s] : sizes) { auto& [in, out] = s; const size_t k = std::min({in.size(), out.size(), size_t(most)}); std::partial_sort(in.begin(), in.begin() + k, in.end(), [&](int a, int b) { return heat[a] > heat[b]; }); std::partial_sort(out.begin(), out.begin() + k, out.end(), [&](int a, int b) { return heat[a] < heat[b]; });
             for (size_t i = 0; i < k && heat[in[i]] > heat[out[i]] * 1.1 + worth; i++) pairs_.push_back({(heat[in[i]] - heat[out[i]]) * double(bytes), in[i], out[i]}); }
         if (pairs_.empty()) { move_s += Model::secs() - t0; return; } std::sort(pairs_.begin(), pairs_.end(), [](auto& a, auto& b) { return a.win > b.win; }); if (int(pairs_.size()) > most) pairs_.resize(most);
@@ -819,7 +845,8 @@ public:
     }
     // Guesses that come from outside, for the next draft() or propose(): see echo.hpp. Returns how many of them that will check.
     int hints[W], hint_n = 0;
-    int leave_out(int percent) requires (C::EXPERTS > 0) { return prune(percent); }  // see prune()
+    int leave_out(const int* w) requires (C::EXPERTS > 0) { Thin t{w[0], w[1], w[2] != 0, w[3] != 0, w[4] != 0, w[5], {}}; t.layer.assign(C::LAYERS, {-1, -1}); for (int l = 0; l < std::min(w[6], C::LAYERS); l++) t.layer[l] = {w[7 + 2 * l], w[8 + 2 * l]}; return thin(t); }  // w: the numbers of Thin in serve.hpp
+    int leave_out(int percent) requires (C::EXPERTS > 0) { Thin t = thinned; t.prune = percent; return thin(t); }
     int hint(const int* g, int n) { hint_n = 0; if (!g) return W - 1; n = std::min({n, W - 1, ctx - pos - 1, WIDE ? wide_pass() - 1 : W - 1}); while (n > 0 && pass_size(n + 1) != n + 1) n--; hint_n = std::max(n, 0); std::copy(g, g + hint_n, hints); return hint_n; }
     int hinted(int token, int* t) { const int n = std::exchange(hint_n, 0); if (n) { t[0] = token; std::copy(hints, hints + n, t + 1); pass(t, n + 1); launch(Head, n + 1); } return n; }
     int draft(int token, int size, int* out) {

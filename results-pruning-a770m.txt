@@ -36,3 +36,66 @@ Hy4 without the experts that fit in no memory: 12,372 of 20,992 left out (59%), 
   Speed: 4.4 to 7.8 tok/s writing instead of below 0.1. 20 of 20 hidden numbers in 13,000 tokens. 17 * 23 right.
   Broken in the same way as Ling: "Earth is the largest planet", a Fibonacci function that is no Python, the sky blue from "pigments in the clouds".
 
+
+
+
+Pruning and merging at run time (tab Experimental), 2026-12-28
+  Merging: the most similar expert of the same layer in VRAM (by the router's rows) answers for one that is left out, less by how unlike they are. Weights are not mixed.
+  Each setting against the whole model on the same text: KL (0 = the same), how often the likeliest next token is the same. The 25% most used experts always stay.
+
+  Qwen3-Coder-Next REAM, 12,955 of 18,432 experts in RAM, 1,600 characters of prose and code, one group of 6 layers at a time, all their experts in RAM (about 1,400)
+  layers     pruned: KL  same     merged: KL  same
+   0-5           0.241  79.6%       0.221  81.5%
+   6-11          0.071  89.2%       0.074  90.2%
+  12-17          0.117  89.8%       0.096  91.5%
+  18-23          0.089  89.4%       0.087  89.0%
+  24-29          0.123  91.3%       0.145  90.4%
+  30-35          0.083  92.4%       0.094  91.5%
+  36-41          0.107  92.6%       0.140  90.4%
+  42-47          0.209  88.3%       0.231  87.3%
+  The first and the last six layers matter most, two to three times as much as those between.
+
+  The same model, all layers      pruned: KL  same  tok/s     merged: KL  same  tok/s
+   37% of those in RAM            0.311  83.9%  25.9          0.377  80.0%  27.5
+   75% of those in RAM            0.523  74.9%  33.5          0.631  71.3%  37.4
+  100% of those in RAM            0.596  71.8%  43.3          0.685  68.2%  47.1
+  (whole model: 22.2 tok/s)
+
+  Qwen3.6 35B, VRAM limited to 6.5 GiB: 5,914 of 10,240 experts in RAM. 2,100 characters of prose and code
+                                  KL     same
+  pruned 25%                    0.081   93.3%
+  merged 25%                    0.105   89.4%
+  pruned 50%                    0.150   91.0%
+  merged 50%                    0.201   85.6%
+  pruned 50% of every layer     0.194   87.8%
+  pruned 75%                    0.211   85.6%
+  merged 75%                    0.244   81.4%
+  pruned 50%, then merged 50%   0.226   83.2%
+  merged 50%, then pruned 50%   0.244   83.0%
+  pruned 100%, 25% protected    0.228   84.9%   64.8 tok/s instead of 46
+  pruned 100%, none protected   0.360   81.4%   74.7 tok/s
+  merged 100%                   0.264   80.3%
+  back to 0                     0.000    100%
+
+  Do experts repeat across layers? All 384 experts of layers 4, 5, 20, 21, 22 and 40 of Qwen3-Coder-Next were given the same 48 random inputs.
+  Likeness of what they write (1 = the same, 0 = nothing in common): the best match of an expert in another layer or its own is 0.01 as a rule, the highest of all pairs 0.06.
+  So none repeats. Random inputs are not what a layer really sees, so this is a strong hint and no proof.
+
+What pruning does to answers: Qwen3-Coder-Next REAM, 11,676 of 18,432 experts in RAM, 2026-12-28
+  30 short questions on facts, 12 small Python functions (each was run), 30 sums. Greedy. Half of each kind was practised once with the whole model ("practice", 109 s).
+  Use was counted from zero, and only while nothing was left out. The 25% most used experts always stay. One run, so a question or two means nothing.
+  setting                                               left out    facts    programs   sums
+  whole model                                                  0    26/30     12/12     30/30
+  pruned 50% of those in RAM, by all use                    5,838   16/30     12/12     29/30
+  merged 50%                                                5,838   13/30     10/12     27/30
+  pruned 97%, but layers 0-5 and 42-47 whole                5,864   19/30     12/12     30/30
+  pruned 80%, but layers 42-47 whole                        6,900   18/30     12/12     29/30
+  pruned 75%, by the use since loading (the practice)       7,891   13/30     11/12     30/30
+  merged 75%                                                7,981   14/30     11/12     14/30
+  pruned 75%, by all use                                    8,757   15/30      8/12     16/30
+  pruned 75%, before the practice                           8,757   13/30      0/12     23/30
+  - Two minutes of practice brought programs from 0 to 8 of 12, and choosing by that use alone to 11.
+  - Whole first and last layers help more than anything else at the same number of experts.
+  - Facts suffer first, at every setting. Work with code and numbers suffers late.
+  - Merging was no better than pruning at the same number, except for programs at 75%.
+  The KL tables above were taken while the counts of use still held earlier tests, which flatters them a little.

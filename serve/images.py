@@ -68,6 +68,7 @@ def request(b, shelves, fast, fast4=None, device="arc", masks=None):
     fast, fast4: the LoRA files for 8 and 4 steps, or None. "fast": true or 8, 4, or false. Without that, steps, cfg and sampler, a request gets 8 steps if it can.
     image: a data URL of a picture to start from; strength: how much of it is made anew, 0.05 to 1; mask (white: may change) or areas: only there. masks: AnyPaint's LoRA or None, used with every mask unless "anypaint" is false.
     enhance: a number from 1 to 8 (true: 4): SeedVR2 then makes the finished picture that many times as large.
+    checkpoint2: the name of a second image model to blend into the first; checkpoint2_share: how much of the result it is, 0 to 1 (0.5 without it). ComfyUI's ModelMergeSimple counts the other way: its ratio is the share of the first.
     "ignored": the LoRAs that were left out because "fast" is the way to use them."""
     text, no = b.get("prompt"), b.get("negative_prompt") or ""
     if not isinstance(text, str) or not text.strip() or len(text) > 32000: raise BadRequest("prompt must be a text of up to 32,000 characters")
@@ -118,13 +119,18 @@ def request(b, shelves, fast, fast4=None, device="arc", masks=None):
         if not there[part]: raise BadRequest(f"there is no {what} in the folder that is set for them")
         if name and name not in there[part]: raise BadRequest(f"there is no {what} named {name}")
         files[part] = str(there[part][name or shelves[part].usual(there[part])])
+    second, share = b.get("checkpoint2") or None, round(number(b, "checkpoint2_share", 0.5, 0, 1), 4)
+    if second is not None and (not isinstance(second, str) or second not in there["model"]): raise BadRequest(f"there is no image model named {second}")
+    if second is None and b.get("checkpoint2_share"): raise BadRequest("checkpoint2_share needs checkpoint2, the image model to blend in")
+    second = str(there["model"][second]) if second and share else ""
+    if second == files["model"]: second = ""  # a model blended with itself is that model
     return {"prompt": text, "negative": no, "width": w, "height": h, "steps": number(b, "steps", base["steps"], 1, 100, True), "cfg": number(b, "cfg", base["cfg"], 0, 30), "sampler": sampler,
-            "seed": number(b, "seed", random.randrange(1 << 32), 0, (1 << 32) - 1, True), "edit": edit, "strength": number(b, "strength", 1.0 if edit and edit.mask else 0.7, 0.05, 1), "loras": chosen, "ignored": ignored, "enhance": enhance, **files, "n": number(b, "n", 1, 1, 8, True)}
+            "seed": number(b, "seed", random.randrange(1 << 32), 0, (1 << 32) - 1, True), "edit": edit, "strength": number(b, "strength", 1.0 if edit and edit.mask else 0.7, 0.05, 1), "loras": chosen, "ignored": ignored, "enhance": enhance, **files, "second": second, "share": share if second else 0, "n": number(b, "n", 1, 1, 8, True)}
 
 
 def line(i, r, seed):
     """The request as moss.exe reads it."""
-    a, b, m, v = (r[k].encode("utf8", "replace") for k in ("prompt", "negative", "model", "image_vae"))
-    out = b"make %d %d %d %d %g %d %d %d %d %d %d %d %g %d %d %d %d\n" % (i, r["width"], r["height"], r["steps"], r["cfg"], r["sampler"] == "er_sde", seed, len(a), len(b), len(r["loras"]), len(m), len(v), r["strength"], bool(r["edit"]), bool(r["edit"] and r["edit"].mask), *(r["edit"].small_size if r["edit"] else (0, 0))) + a + b + m + v
+    a, b, m, v, m2 = (r[k].encode("utf8", "replace") for k in ("prompt", "negative", "model", "image_vae", "second"))
+    out = b"make %d %d %d %d %g %d %d %d %d %d %d %d %g %d %d %d %d%s\n" % (i, r["width"], r["height"], r["steps"], r["cfg"], r["sampler"] == "er_sde", seed, len(a), len(b), len(r["loras"]), len(m), len(v), r["strength"], bool(r["edit"]), bool(r["edit"] and r["edit"].mask), *(r["edit"].small_size if r["edit"] else (0, 0)), b" %d %g" % (len(m2), r["share"]) if m2 else b"") + a + b + m + v + m2
     for path, strength in r["loras"]: out += b"%g %d\n" % (strength, len(path.encode("utf8"))) + path.encode("utf8")
     return out + r["edit"].source + r["edit"].mask + r["edit"].small if r["edit"] else out

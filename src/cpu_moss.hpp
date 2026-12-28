@@ -81,7 +81,7 @@ struct Bytes { std::vector<int8_t> w; std::vector<float> scale; std::vector<int3
 inline Bytes with_sums(Bytes b) {
     spread(b.N / 8, [&](size_t g) { int32_t s[8] = {}; const int8_t* w = &b.w[g * 8 * b.K]; for (size_t k = 0; k < b.K; k += 4) for (int r = 0; r < 8; r++) for (int j = 0; j < 4; j++) s[r] += w[k * 8 + r * 4 + j]; for (int r = 0; r < 8; r++) b.sum[g * 8 + r] = s[r] * 128; }); return b;
 }
-inline Bytes load_bytes(const SafeTensors& f, const std::string& name, size_t N, size_t K) {
+template <class File> Bytes load_bytes(const File& f, const std::string& name, size_t N, size_t K) {
     auto p = load_matrix(f, name, N, K); return with_sums({std::move(p.w), std::move(p.scale), std::vector<int32_t>(N), N, K});
 }
 // Floats [N][K] to int8 with a scale per row. turned: for inputs that are rotated.

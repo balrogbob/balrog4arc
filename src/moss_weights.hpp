@@ -24,11 +24,12 @@ inline Packed pack(const int8_t* w, const float* scale, size_t N, size_t K, bool
         for (size_t k = 0; k < K; k += 4) std::memcpy(&o.w[g * 8 * K + k / 32 * 256 + k % 32 / 4 * 32 + r * 4], src + k, 4); } });
     return o;
 }
-inline Packed load_matrix(const SafeTensors& f, const std::string& name, size_t N, size_t K, bool pairs = false) {
+inline Packed read_matrix(const SafeTensors& f, const std::string& name, size_t N, size_t K) {  // as it stands in the file
     auto& t = f.at(name + ".weight"); if (t.type != "I8" || t.dims != std::vector<uint64_t>{N, K}) throw std::runtime_error(name + " is not int8 of " + std::to_string(N) + " x " + std::to_string(K));
     auto w = f.bytes(name + ".weight"); auto s = f.floats(name + ".weight_scale"); if (s.size() == 1) s.assign(N, s[0]); if (s.size() != N) throw std::runtime_error(name + " has an unexpected number of scales");
-    return pack(w.data(), s.data(), N, K, pairs);
+    return {std::move(w), std::move(s)};
 }
+inline Packed load_matrix(const SafeTensors& f, const std::string& name, size_t N, size_t K, bool pairs = false) { const auto m = read_matrix(f, name, N, K); return pack(m.w.data(), m.scale.data(), N, K, pairs); }
 // fp16 matrices for dense(): [n / 8][k / 16][pair][n % 8][2]. The files hold bf16 or fp16; both fit, as no weight comes near fp16's limits (checked here).
 inline std::vector<uint16_t> pack_half(const float* w, size_t N, size_t K, bool pairs) {
     std::vector<uint16_t> o(N * K); std::atomic<bool> big{false};

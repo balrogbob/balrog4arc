@@ -271,6 +271,7 @@ serve.bat "path\to\model.gguf" --mtp "path\to\mtp.gguf"
 Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat` do all of this with the settings that tested best for each model: copy `local-paths.example.bat` to `local-paths.bat`, put your model paths in it, and double-click. The server needs Python 3.11 or newer with the packages in `requirements.txt`, and a module built as described in [Build and run](#build-and-run).
 
 - **Chat:** thinking shown apart, code blocks, text files and images as attachments. Chats are [saved as files](#saved-chats) and are there in all your browsers.
+- **While it works:** you need not wait for the reply to end. See [Talk to the model while it works](#talk-to-the-model-while-it-works).
 - **Monitor:** reading and writing speed, GPU temperature and power, CPU use (the whole system and the engine), video memory, experts in VRAM (and how many lodge in unused cache, so you can see how far it drops as the context fills), the expert cache since loading (runs from VRAM and from RAM, experts copied in), drafts accepted, prompt cache hits, and every request with its input and output.
 - **Model:** every setting of the chosen model, such as context length, cache format, drafting and memory. **Reload with new configuration** loads it again with them, after the reply at work. See [Change a model's settings](#change-a-models-settings).
 - **API:** `/v1/chat/completions` with streaming and tool calls, `/v1/completions` and `/v1/models`. Use `http://127.0.0.1:8484/v1` as the base URL. An example for opencode is in [tests/coding-task/opencode.example.json](../tests/coding-task/opencode.example.json).
@@ -281,7 +282,7 @@ Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat
 | `-c N` | Context size (default 131,072). |
 | `--mtp F`, `--draft N` | Drafting, with an MTP layer (up to 3 tokens) or a DFlash2 drafter (up to 7, or 15 if it was made for blocks of 16). Works with sampling too. |
 | `--draft-model F` | An ordinary small model writes ahead, for models without a drafter: see [A drafter for any model](#a-drafter-for-any-model-experimental). |
-| `--prune P` | Leaves out P percent of the experts in system RAM: see [Leaving experts out](#leaving-experts-out-experimental). |
+| `--prune P`, `--merge P`, `--thin-order`, `--thin-by`, `--thin-spread`, `--thin-keep`, `--thin-layers` | Leave out experts in system RAM: see [Leaving experts out](#leaving-experts-out-experimental). |
 | `--batch N` | 2,048 reads 5 to 12% faster than the default 1,024, for about 0.1 GiB of VRAM. |
 | `--checkpoints N` | Points a conversation can go back to, in system RAM (default 16). |
 | `--park-gib X` | System RAM for conversations put aside while another runs (default 8). |
@@ -292,6 +293,21 @@ Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat
 | `--relay` | Connects this computer to a relay, which shares requests out between several computers. See [Many computers behind one address](#many-computers-behind-one-address). |
 
 **Why going back needs care:** 30 of Qwen3.6's 40 layers keep a running state that cannot be rewound. The server saves that state at the start of messages, about 80 MB each time, and goes back to the nearest one. In the coding session below, 97% of all prompt tokens were already in place.
+
+### Talk to the model while it works
+
+What the page does with a message that you send while the model is still at work is your choice, under **Settings**:
+
+| Choice | What happens |
+|---|---|
+| **Queue** (at first) | It is sent when the reply is finished. Several wait in line. |
+| **Steer** | It goes along with the next thing the model gets, such as a tool's result, so you can turn it in another direction in the middle of a task. |
+| **Answer at once** | A copy of the model with the same context answers right away. At the next step the model at work is told your question and the copy's answer. |
+
+- **The line** stands above the message box. Each message there can be changed, taken out, or turned from queued into steering. It survives a reload of the page.
+- **The copy** needs no second model in memory. While a tool runs, the model is free and the copy answers at once. While the model writes, its reply stands still, the copy answers, and the reply goes on exactly where it was: tests found the same text to the last byte, with and without questions in between. Putting a conversation aside takes as long as copying its context to system RAM and back.
+- **What the copy cannot do:** use tools, or answer while another model has the graphics card, such as when a picture is made. It also needs free system RAM for the context. When it cannot answer, your message steers instead, and the page says so.
+- Other programs get none of this: over the API, requests take turns as before.
 
 ### Reach it from anywhere
 
@@ -477,15 +493,33 @@ Build the encoders once with `build_vision.bat` and give the server the model's 
 - **Memory:** 11.9 GiB of VRAM for the image model, its text encoder (Qwen3.5-9B) and the image decoder together. Nothing is swapped between steps.
 - **Files:** the tab **Image model** takes folders for the image models, VAEs and LoRAs, and the paths of the text encoder, its tokenizer, the LoRAs for 8 and 4 steps, and AnyPaint's LoRA for marked places. **Browse** opens the Windows dialog to choose one. It checks that each file is the right kind. These paths can only be changed in a browser on the computer itself.
 - **For every picture:** choose the model, the VAE and up to five LoRAs with their strengths. A new model or VAE is loaded with the first picture that uses it. The boxes **8 steps** and **4 steps** apply their LoRAs; with neither, a picture takes 25 steps.
+- **Blend two image models:** choose a second one under **Blend with** and set its share, from 0 to 100%. Around 30 to 70% mixes the styles of both. Every matrix, norm and bias becomes the weighted sum of the two, and LoRAs go on top as usual. The blend is made with the next picture, without a restart, and stays until the model, the second one or the share changes; it takes about as long as loading a model. At 0% or 100% a picture is exactly that of the one model. Both must be MOSS-Image in int8; two that do not fit are refused, with the name of the matrix. ComfyUI's ModelMergeSimple counts the other way round: its `ratio` is the share of the first model.
+- **Keep a mix as a file:** the tab [Utilities](#mix-loras-and-image-models-into-one-file) makes one file out of several LoRAs or models.
 - **Looking at them:** every picture gets a card with its prompt, size, steps, seed, model, VAE and LoRAs. A click shows it large: zoom with the buttons, the mouse wheel or two fingers, drag to move, and download it there. The page keeps the pictures only until it is closed.
 - **Download catalog** saves all of them in a folder you choose: a page named by date and time (`2026-12-25-041500-balrog.html`) with the same cards and large view, and an `images` folder beside it. It works without the server. Only Chrome and Edge can write into a folder, on the computer itself or over https; elsewhere the same files come as one zip.
 - **Start from a picture:** choose or drop one, or press **Edit** on a card. Paint over what should change and describe the whole picture as it should be; everything outside the marks keeps its pixels. Without marks, the whole picture is made anew over the old one, and the slider says how far it may move away. With the [AnyPaint LoRA](https://huggingface.co/yijunwang2/moss-anypaint) set under **Image model**, marked places look at a small copy of the rest of the picture while they are filled.
 - **In a chat** ([example](#-new-ask-for-make-pretty-beach-and-the-chat-model-paints-it-checks-it-and-changes-it))**:** with **Make pictures** ticked under the message box, the chat model can make pictures and show them in its replies. It turns a short wish into a full prompt, gets the picture to check before you see it, and can change a part of one step by step, also of a picture you attached. It uses the model, speed and LoRAs chosen on the Pictures tab. Name another image model or a LoRA in your message, and it takes that one instead, also with a strength ("with the ink LoRA at half strength"); it is told not to choose by itself. On one card the two models take turns, so each picture also costs the time for swapping. A model without vision cannot check. These pictures stay in the browser with the chat. Ask for a file, and the model saves it: into the workspace if it works in one, for example into the web page it is building, otherwise as a download in your browser, as PNG, JPEG or WebP.
 - **LoRAs:** applied beside the int8 weights, so these are not rounded again. Several can be combined, each with its strength. DoRA files are refused.
-- **API:** `/v1/images/generations`, like OpenAI's, with `prompt`, `size` and `n`. It also takes `negative_prompt`, `steps`, `cfg`, `sampler` (`euler` or `er_sde`), `seed`, `loras` (`[{"name": ..., "strength": ...}]`), `checkpoint` and `vae` (names from `GET /api/images`), and `fast`: 8, 4, or false for the 25 steps. To start from a picture: `image` (a data URL), `strength` (0.05 to 1), and either `mask` (a data URL, white may change) or `areas` (boxes `[left, top, right, bottom]` from 0 to 1000). Pictures come back as PNG in base64; the server keeps none.
+- **API:** `/v1/images/generations`, like OpenAI's, with `prompt`, `size` and `n`. It also takes `negative_prompt`, `steps`, `cfg`, `sampler` (`euler` or `er_sde`), `seed`, `loras` (`[{"name": ..., "strength": ...}]`), `checkpoint` and `vae` (names from `GET /api/images`), `checkpoint2` and `checkpoint2_share` (a second image model to blend in, and its part of the result from 0 to 1, 0.5 if left out), and `fast`: 8, 4, or false for the 25 steps. To start from a picture: `image` (a data URL), `strength` (0.05 to 1), and either `mask` (a data URL, white may change) or `areas` (boxes `[left, top, right, bottom]` from 0 to 1000). Pictures come back as PNG in base64; the server keeps none.
 - **Sizes:** both sides in multiples of 64, from 256, up to 2.03 megapixels together (1984 x 1024 or 1408 x 1408). Above 1.18 megapixels a picture takes about three times as long, and the next one waits while the prompt reader loads again. The Iris Xe makes up to 1.18 megapixels.
 
 Measurements: [results-moss-a770m.txt](../results-moss-a770m.txt).
+
+#### Mix LoRAs and image models into one file
+
+The tab **Utilities** makes one new file out of several. It runs on the processor, so no model needs to be loaded, and the files you choose stay as they are.
+
+| What to make | From | Result |
+|---|---|---|
+| One LoRA | 2 to 16 LoRAs, each with its own strength | Exact, as large as all of them together, or squeezed to rank 16 to 128. The page then says how much of the effect is kept. |
+| One image model | 2 to 8 image models with their shares | The weighted sum of all weights, in int8 like the originals |
+| An image model with LoRAs built in | 1 model and 1 to 16 LoRAs | A model that needs no LoRAs for this look, so it loads faster |
+
+- **From the Pictures tab:** one button takes over the LoRAs and strengths that you use there.
+- **Where it goes:** into your LoRA or model folder, where the Pictures tab finds it. An existing file is never replaced, and 2 GB of the drive always stay free.
+- **Time:** two LoRAs built into a 5.4 GB model took 53 s; four LoRAs joined exactly (541 MB) 11 s, and squeezed to rank 32 (182 MB) 32 s, which kept 91% of their effect.
+- **Exactness:** a new int8 file is rounded once more. In the model above that was an error of 0.7 to 0.9% per matrix. LoRAs on the Pictures tab are applied beside the weights and have no such rounding.
+- **What does not work:** DoRA files, and files made for different kinds of models.
 
 #### Make pictures larger
 
@@ -562,7 +596,7 @@ It changes how light falls on the surface, not the outline. For a smoother outli
 |---|---|
 | `POST /v1/3d/models` | Makes a model from `image` (a data URL), or from `images`: two to four, one for each side, with `sides` naming them (`front`, `left`, `right`, `back`, `side`). Also takes `title`, `triangles`, `texture` (512 to 4096), `resolution` (512, 1024, 1280 or 1536) and `seed`. With `again` and a model's id, only new triangles. Answers with the `.glb`, or with its id for `response_format` `json` |
 | `GET /v1/3d/models/ID` | The file, with `format` (`glb`, `stl`, `obj`, `color`, `normal`, `normal_dx`, `roughness`, `metallic`, `occlusion`, `height`), `triangles` and `texture` |
-| `POST /v1/images/views` | Paints a view sheet of an `object` (a description) with its `width`, `depth` and `height` in any unit. Also takes `detail` (`normal` or `high`), `style`, `background`, `shape` (`tall`, `wide` or `square`, if not from the proportions), `seed`, `loras`, `checkpoint`, `vae`, `parts` (also gives each view alone) and `stream`. Answers with the picture, `sides` (their order) and `matched` (false if the views were painted one by one) |
+| `POST /v1/images/views` | Paints a view sheet of an `object` (a description) with its `width`, `depth` and `height` in any unit. Also takes `detail` (`normal` or `high`), `style`, `background`, `shape` (`tall`, `wide` or `square`, if not from the proportions), `seed`, `loras`, `checkpoint`, `checkpoint2`, `checkpoint2_share`, `vae`, `parts` (also gives each view alone) and `stream`. Answers with the picture, `sides` (their order) and `matched` (false if the views were painted one by one) |
 | `POST /v1/3d/views` | Shows how a sheet would be cut |
 | `POST /v1/3d/models/ID/clean` | Repairs the mesh, as a new model. Takes `triangles`, `texture`, `close` (`holes`, `all` or `none`) and `specks` (`true` removes loose parts under 1% of the size); says what was found and done |
 | `POST /v1/3d/models/ID/delete` | Deletes a model |
@@ -891,6 +925,38 @@ Mistral 5, Inkling, Muse-Glimmer, Ling 3.2 Air, Hy4 Flash and DeepSeek V4 Flash 
 
 Hy4's layers with a window and its search keys stay in 16-bit. Recall and speeds: [results-tq-large-models](../results-tq-large-models-a770m.txt). `src/test_tq.cpp` compares the kernels of each format with the usual ones on made-up numbers.
 
+### How much memory a token takes
+
+The size of the cache is what decides how long a context fits, and it differs a lot between models. In KB (1,000 bytes) per token of context:
+
+| Model | Layers that keep every token | 16-bit | int8 | tq4 | 1 GiB holds |
+|---|---|---:|---:|---:|---|
+| Qwen3-0.6B, Qwen3-1.7B | all 28 layers | 114.7 | 64.5 | - | 17K tokens in int8 |
+| Bonsai 2.5 Loop4 | 17 of 68 | 69.6 | 35.9 | 18.0 | 39K tokens in int8/int4 |
+| Swift 1.5, Bonsai-2-27B-Swift, Qwen3.8-27B ASCII-Condensed | 16 of 64 layers | 65.5 | 33.8 | 16.9 | 42K tokens in int8/int4 |
+| SenseNova Loop 9B | 14 of 56 | 57.3 | 29.6 | 14.8 | 36K tokens in int8 |
+| Dory2.0-4B, 2 loops | 9 (3 more per loop) | 36.9 | 20.7 | - | 52K tokens in int8 |
+| VibeThinker-3B | all 36 | 36.9 | 20.7 | - | 52K tokens in int8 |
+| Inkling 2 Mini, 3 passes | 4 of 24, two of them three times | 32.8 | 16.6 | 8.4 | 127K tokens in tq4 |
+| SmolSwarm 9B | 8 of 32 | 32.8 | 16.9 | 8.4 | 64K tokens in int8 |
+| Qwen2.5-Coder-1.5B | all 28 | 28.7 | 16.1 | - | 67K tokens in int8 |
+| Qwen3.8 Coder, Qwen3.8 Flash Next, Swift Flash Next | 12 of 48 | 25.3 | 13.4 | 7.1 | 80K tokens in int8 |
+| Qwen3-Coder-Next | 12 of 48 | 24.6 | 12.7 | 6.3 | 85K tokens in int8 |
+| LFM3 2B (Omni, Audio, VL) | 11 of 24 | 22.5 | 12.7 | - | 85K tokens in int8 |
+| Qwen4-35B-A3B, Qwen4-Compact, Pack-of-Pups | 10 of 40 | 21.1 | 11.2 | 5.9 | 96K tokens in int8 |
+| Qwen3.6-35B-A3B, REAP50, Qwen3.8-35B Distill | 10 of 40 | 20.5 | 10.6 | 5.3 | 102K tokens in int8 |
+| Hy4 Flash | 12 of 42, compressed by design | 14.6 | - | 4.8 | 224K tokens in tq4 |
+| Muse-Glimmer 1.5 | 13 of 52 | 13.3 | 6.8 | 3.4 | 313K tokens in tq4 |
+| Mistral 5 Nano | 8 of 40 | 10.2 | 5.2 | 2.7 | 404K tokens in tq4 |
+| Ling 3.2 Air | 7 of 42, compressed by design | 8.1 | - | 2.4 | 457K tokens in tq4 |
+| DeepSeek V4 Flash | 41 of 43, thinned out 4 or 128 times | 6.9 | 3.5 | 1.8 | 609K tokens in tq4 |
+
+- **For comparison:** Qwen3-4B, a usual model of its size, takes 147.5 KB per token in 16-bit.
+- **Why the large models take so little:** in most of them only every fourth or fifth layer remembers all tokens. The others keep a running summary or a short window, which does not grow with the context.
+- **More parameters do not mean more cache.** Qwen3-0.6B takes more per token than DeepSeek V4 Flash, by a factor of 17 in 16-bit.
+- **What is counted:** keys, values, their scales and, where a model has one, its search index. A `-` means that our engine has no such format for the model. Not counted is what stays the same at any length (windows, running states, working memory: mostly 0.2 to 0.8 GiB), and the cache of a drafter.
+- **Checked:** the numbers follow from the shapes in the model files and the engine's own formats. For most models they were compared with the memory that the engine reported at two context lengths. The small models use 4 to 7 KB more per token there, for tables that grow with the context.
+
 ## MTP drafting
 
 MTP drafting uses the multi-token prediction layer in a GGUF file to propose tokens, then checks them with the main model. A draft is kept up to the first wrong token. Partly right drafts still help: if 2 of 3 drafts are right, the round produces 3 tokens.
@@ -990,7 +1056,12 @@ On the A770M, greedy, four questions (code, C++, a story, an explanation):
 Mixture-of-experts models that do not fit on the card keep some experts in system RAM, and each one used has to come over the bus. This setting leaves out a share of them, the least used first: the router then takes its next best choice. The model file is not changed.
 
 - **To set it:** tab **Experimental**, **Prune experts in system RAM**, 0 to 100 percent. It works at once, also in the middle of a reply. 0 brings all experts back.
-- **For scripts:** `POST /api/model` with `{"model": NAME, "options": {"prune": 40}}`. A script can watch the text and turn the share up or down as it goes. `draft_most` and `draft_sure` work the same way.
+- **Merging:** **Merge experts in system RAM** also leaves a share of them out, but the most similar expert of the same layer in video memory answers for each. It gets the other's chances to be chosen too, less by how unlike the two are. The weights are not mixed, as REAM does. Merging needs a reload, and so does any change to pruning while something is merged.
+- **Order:** prune first and then merge a share of what is left, or the other way round.
+- **The most used always stay:** at least the 25% most used of all the model's experts, or more if you choose so. So both together never take more than 75%.
+- **By which use:** all sessions so far, or since the model was loaded. Use is only counted while nothing is left out. To fit the choice to one kind of work, do that work with all experts for a while, then prune by the use since loading.
+- **By layer:** wherever experts are used least, the same share of every layer, or own amounts for single layers, such as `0-9=0/0, 12=50/25` (layers = prune/merge).
+- **For scripts:** `POST /api/model` with `{"model": NAME, "options": {"prune": 40}}`. A script can watch the text and turn the share up or down as it goes. `draft_most` and `draft_sure` work the same way. The other names are `merge`, `thin_order` (`prune`, `merge`), `thin_by` (`all`, `recent`), `thin_spread` (`model`, `layer`), `thin_keep` and `thin_layers`; `models.json` takes them too.
 - **Which models:** Qwen3.6, Qwen3-Coder-Next, Qwen3.8 Coder, Flash Next, Swift Flash Next, Qwen4 and Pack-of-Pups.
 
 Qwen3-Coder-Next on the A770M, with 12,277 of 18,432 experts in RAM. The questions are 20 short ones on facts and arithmetic; the programs are three small Python functions, which were run. This is a small test: a question more or less means nothing.
@@ -1007,6 +1078,24 @@ Qwen3-Coder-Next on the A770M, with 12,277 of 18,432 experts in RAM. The questio
 | 100% | 7 | 1 | about 49, and some replies end in blanks |
 
 So up to about a third cost next to nothing here, and more than half is only for text where mistakes do not matter. Other models will differ: test your own work.
+
+**Which experts go matters more than how many.** A larger test of the same model, with 30 questions on facts, 12 programs and 30 sums:
+
+| Setting | Experts left out | Facts | Programs | Sums |
+|---|---|---|---|---|
+| Whole model | 0 | 26 of 30 | 12 of 12 | 30 of 30 |
+| Prune 50% | 5,838 | 16 | 12 | 29 |
+| Merge 50% | 5,838 | 13 | 10 | 27 |
+| **Prune 97%, first and last six layers whole** | 5,864 | 19 | 12 | 30 |
+| Prune 75%, by the use since loading | 7,891 | 13 | 11 | 30 |
+| Prune 75%, by all use | 8,757 | 15 | 8 | 16 |
+| The same, before the model had done such work | 8,757 | 13 | 0 | 23 |
+
+- **Keep the first and last layers whole.** In this model that is **Own amounts for some layers** `0-5=0/0, 42-47=0/0`.
+- **Practice first.** Two minutes of the kind of work you want, with all experts, then prune by the use since loading.
+- **Facts go first**, at every setting. Code and sums hold out much longer.
+
+All numbers: [results-pruning-a770m.txt](../results-pruning-a770m.txt).
 
 ### Replies that go in circles
 

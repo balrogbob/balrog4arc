@@ -6,7 +6,7 @@
 #include <memory>
 #include "kernels_moss.hpp"
 #include "lora_moss.hpp"
-#include "moss_weights.hpp"
+#include "blend_moss.hpp"
 
 namespace b4a::moss {
 constexpr int LAYERS = 42, LATENT = 128, TEXT = 4096;
@@ -34,9 +34,9 @@ class Engine {
     struct Layer { Int8 qkv, o, up, down; Low lqkv, lo, lup, ldown; float *qw, *kw; std::vector<float> n1, n2; bool bound; };
     struct Block { Fp16 qkv, proj, up, down; float *n1, *n2, *qw, *kw; bool bound; };
 public:
-    Engine(sycl::queue q, const std::string& path, int most_tokens) : q_(std::move(q)), mem_(q_), f_(path), most_(pad(most_tokens)) {
-        for (const char* p : {"", "model.diffusion_model.", "diffusion_model."}) { f_.prefix = p; if (f_.find("shared_block_modulation.weight")) break; }
-        if (!f_.find("shared_block_modulation.weight") || !f_.find("layers.41.proj.qkv.weight") || f_.find("layers.42.proj.qkv.weight")) throw std::runtime_error(path + " is not a MOSS-Image model with joined int8 matrices");
+    // second, share: another file to blend in (blend_moss.hpp).
+    Engine(sycl::queue q, const std::string& path, int most_tokens, const std::string& second = "", float share = 0) : q_(std::move(q)), mem_(q_), f_(path, second, share), most_(pad(most_tokens)) {
+        if (!moss_names(f_)) throw std::runtime_error(path + " is not a MOSS-Image model with joined int8 matrices");
         for (int i = 0; i < LAYERS; i++) { const std::string p = "layers." + std::to_string(i) + "."; Layer l; l.qkv = int8(p + "proj.qkv", 3 * DIM, DIM); l.o = int8(p + "proj.o", DIM, DIM); l.up = int8(p + "proj.ffn_up_gate", 2 * FF, DIM, true); l.down = int8(p + "proj.ffn_down", DIM, FF);
             l.n1 = vec(p + "norm1.weight", DIM); l.n2 = vec(p + "norm2.weight", DIM); l.bound = norms(p, l.qw, l.kw); layers_.push_back(std::move(l)); }
         for (int i = 0; i < 2; i++) { const std::string p = "text_embedder.blocks." + std::to_string(i) + "."; Block b; b.qkv = fp16(p + "qkv", 3 * DIM, DIM); b.proj = fp16(p + "proj", DIM, DIM); b.down = fp16(p + "ffn_down", DIM, FF);
@@ -163,7 +163,7 @@ private:
             for (int a = 0; a < 4; a++) for (int b = 0; b < 16; b++) { r[size_t(t) * HD + a * 16 + b] = float(std::cos(c[a] * f[b])); r[size_t(t) * HD + 64 + a * 16 + b] = float(std::sin(c[a] * f[b])); } }
         return r;
     }
-    sycl::queue q_; Memory mem_; SafeTensors f_; int most_; std::vector<Layer> layers_; std::vector<Block> blocks_; Fp16 text_in_, picture_in_, picture_out_, time0_, time2_, shared_, head_; std::vector<float> out_norm_; std::vector<std::vector<float>> steps_;
+    sycl::queue q_; Memory mem_; Weights f_; int most_; std::vector<Layer> layers_; std::vector<Block> blocks_; Fp16 text_in_, picture_in_, picture_out_, time0_, time2_, shared_, head_; std::vector<float> out_norm_; std::vector<std::vector<float>> steps_;
     float *x_, *scale_, *turn_, *latent_; half *y_, *qs_, *ks_, *a_, *plain_, *lx_ = nullptr, *room_ = nullptr, *kept_ = nullptr; size_t held_ = 0; int rows_ = 0; std::map<std::string, Float> floats_; std::unique_ptr<Memory> low_; bf16* vs_; int8_t* bytes_;
 };
 } // namespace b4a::moss

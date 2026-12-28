@@ -1,12 +1,34 @@
 """The settings of a model that can be changed on the page's Model tab: what there is, which values are allowed, and the file that keeps the changes.
 The model list (models.json) or the command line holds the suggested values and is never written. Paths can only be seen: whoever may use the page over
 the network must not be able to choose which files are opened or which program is started."""
-import argparse, json, os, pathlib, struct, threading
+import argparse, json, os, pathlib, re, struct, threading
 import image_files, music_files, solid_files, video_files, speech_files
 
 LAB = "Experimental"
 PRUNES = ("qwen35moe", "qwen3next", "qwen4exp")  # those whose engine can leave experts out
-LIVE = {"prune": "prune", "draft_most": "guide", "draft_sure": "guide"}  # these reach a running engine at once
+THIN = ("prune", "thin_by", "thin_spread", "thin_keep", "thin_layers", "merge", "thin_order")  # which experts are left out
+LIVE = {**{k: "thin" for k in THIN[:5]}, "draft_most": "guide", "draft_sure": "guide"}  # these reach a running engine at once; those of THIN only while nothing is merged
+
+
+def layers(text):
+    """Own amounts for some layers, such as "0-9=0/0, 12=50/25" (prune/merge), as the engine wants them. "" if there are none."""
+    out = []
+    for x in str(text or "").replace(" ", "").split(","):
+        if not x: continue
+        m = re.fullmatch(r"(\d{1,3})(?:-(\d{1,3}))?=(\d{1,3})(?:/(\d{1,3}))?", x)
+        if not m: raise ValueError(f"cannot read {x[:40]}: write layers and percentages like 0-9=0/0, 12=50/25 (prune/merge)")
+        a, b, p, q = int(m[1]), int(m[2] or m[1]), int(m[3]), int(m[4] or 0)
+        if b < a or p > 100 or q > 100: raise ValueError(f"{x} is not a range of layers with percentages up to 100")
+        out.append(f"{a}-{b}={p}/{q}")
+    return ",".join(out)
+
+
+def merges(a): return bool(a.merge) or any(not x.endswith("/0") for x in layers(a.thin_layers).split(",") if x)
+
+
+def thin(a):
+    """What the engine is told: see Thin in src/serve.hpp."""
+    return f"{a.prune} {a.merge} {int(a.thin_order == 'merge')} {int(a.thin_by == 'recent')} {int(a.thin_spread == 'layer')} {a.thin_keep} {layers(a.thin_layers) or '-'}"
 KV = {"int8": "int8 (most exact)", "int8/int4": "int8/int4", "int4": "int4 (half the size)", "tq4": "tq4 (TurboQuant, half the size)", "tq4/tq3": "tq4/tq3", "tq3": "tq3", "tq4/tq2": "tq4/tq2", "tq3/tq2": "tq3/tq2", "tq2": "tq2 (smallest, least exact)"}
 UNITS = {"arc": "Graphics card (Arc)", "xe": "Graphics unit in the processor (Iris Xe)", "auto": "Graphics card if there is room, otherwise the processor's graphics unit", "cpu": "Processor"}
 BOTH = ("dory2", "qwen2", "qwen3", "lfm3")  # the kernels of these run on either. All others need the matrix units (XMX) of the card
@@ -91,8 +113,8 @@ class Options:
     def fields(self):
         """In the order of the page. kind: number, choice or switch. empty: what no value means."""
         b, f, out = self.base, self.facts(), []
-        def add(key, group, label, kind, help="", **more): out.append({"key": key, "live": key in LIVE, "group": group, "label": label, "kind": kind, "help": help, "suggested": self.suggested(key), **more})
-        own = not b.guest
+        def add(key, group, label, kind, help="", **more): out.append({"key": key, "live": key in LIVE and not (key in THIN and merged), "group": group, "label": label, "kind": kind, "help": help, "suggested": self.suggested(key), **more})
+        own, merged = not b.guest, merges(self.args())
         if own: add("device", "Hardware", "Runs on", "choice", "On the card it is faster, and the other model there has to leave. On the processor's graphics unit it uses system RAM, and a large model can stay on the card." + (" The processor does so too, and leaves both graphics units free." if "cpu" in f["units"] else "") if len(f["units"]) > 1 else "This model needs the matrix units of the graphics card.", choices=[[k, UNITS[k]] for k in f["units"]])
         add("context", "Context", "Context length, in tokens", "number", min=256, max=1048576, step=1, whole=True)
         if own and f["spills"]:
@@ -122,7 +144,14 @@ class Options:
             add("draft_most", LAB, "Most tokens it writes ahead", "number", "More pays only where nearly all guesses are right. 0 turns it off.", min=0, max=7, step=1, whole=True)
             add("draft_device", LAB, "The universal drafter runs on", "choice", "On the processor it leaves about 1 GiB more video memory to the model, and each guess takes twice as long.", choices=[["auto", "The same as the model"], ["cpu", "Processor"]])
             add("draft_sure", LAB, "How sure it must be, in percent", "number", "It stops guessing below this chance that all its guesses are right.", min=1, max=99, step=1, whole=True)
-        if own and f["arch"] in PRUNES: add("prune", LAB, "Prune experts in system RAM, in percent", "number", "Leaves out this share of the experts that did not fit into video memory, the least used first. 100: none of them runs. Faster, and the answers get worse: try how far your work allows it. The model file is not changed.", min=0, max=100, step=1, whole=True)
+        if own and f["arch"] in PRUNES:
+            add("prune", LAB, "Prune experts in system RAM", "slider", "Leaves out this share of the experts that did not fit into video memory, the least used first. Faster, and the answers get worse: try how far your work allows it. The model file is not changed." + (" While experts are merged, a change needs a reload." if merged else " Works at once."), min=0, max=100, step=1, whole=True)
+            add("merge", LAB, "Merge experts in system RAM", "slider", "Of the experts that pruning left there, this share hands its work to the most similar expert in video memory, as far as the two are alike. Their weights are not mixed. Needs a reload.", min=0, max=100, step=1, whole=True)
+            add("thin_order", LAB, "Which comes first", "choice", "The second step takes its share of what the first one left.", choices=[["prune", "Prune, then merge"], ["merge", "Merge, then prune"]])
+            add("thin_keep", LAB, "Most used experts that always stay", "slider", "Of all experts of the model. At least 25, so pruning and merging together never take more than 75% of them.", min=25, max=100, step=1, whole=True)
+            add("thin_by", LAB, "Go by the use", "choice", "Use is counted only while nothing is left out. For one kind of work: load the model, work with all experts for a while, then choose \"Since the model was loaded\" and prune. Merging happens while the model loads, so it can only go by earlier sessions.", choices=[["all", "In all sessions so far"], ["recent", "Since the model was loaded"]])
+            add("thin_spread", LAB, "Spread over the layers", "choice", choices=[["model", "The least used anywhere"], ["layer", "The same share of every layer"]])
+            add("thin_layers", LAB, "Own amounts for some layers", "text", "Layers = prune/merge, in percent. The first layer is 0. The others follow the settings above.", empty="0-9=0/0, 12=50/25")
         add("load_timeout", "Memory", "Stop loading after, in minutes", "number", "0: no limit.", min=0, max=1440, step="any")
         return out
 
@@ -136,13 +165,16 @@ class Options:
         v = getattr(self.base, key)
         return None if key in ("kv_in_vram", "vram_gib") and not v else v
 
-    LIMITS = {"prune": (0, 100, True), "draft_most": (0, 7, True), "draft_sure": (1, 99, True), "context": (256, 1 << 20, True), "kv_in_vram": (256, 1 << 20, True), "image_tokens": (16, 4096, True), "checkpoints": (0, 256, True), "temp": (0, 5, False), "vram_gib": (1, 1024, False), "reserve_system_ram": (2, 1024, False), "reserve_vram": (512, 8192, False), "park_gib": (0, 1024, False), "load_timeout": (0, 1440, False)}
-    LISTS = {"device": tuple(UNITS), "draft_device": ("auto", "cpu"), "kv": tuple(KV), "batch": tuple(range(32, 8193, 32)), "draft": (1, 2, 3, 7, 15), "loop_passes": (1, 2, 3, 4)}
+    LIMITS = {"prune": (0, 100, True), "merge": (0, 100, True), "thin_keep": (25, 100, True), "draft_most": (0, 7, True), "draft_sure": (1, 99, True), "context": (256, 1 << 20, True), "kv_in_vram": (256, 1 << 20, True), "image_tokens": (16, 4096, True), "checkpoints": (0, 256, True), "temp": (0, 5, False), "vram_gib": (1, 1024, False), "reserve_system_ram": (2, 1024, False), "reserve_vram": (512, 8192, False), "park_gib": (0, 1024, False), "load_timeout": (0, 1440, False)}
+    LISTS = {"thin_order": ("prune", "merge"), "thin_by": ("all", "recent"), "thin_spread": ("model", "layer"), "device": tuple(UNITS), "draft_device": ("auto", "cpu"), "kv": tuple(KV), "batch": tuple(range(32, 8193, 32)), "draft": (1, 2, 3, 7, 15), "loop_passes": (1, 2, 3, 4)}
 
     def check(self, key, v):
         """The value to keep, or a ValueError that says what is wrong with it."""
         if key in self.SWITCH or key in ("think", "raise_loops", "use_small"):
             if not isinstance(v, bool): raise ValueError(f"{key} must be true or false")
+        elif key == "thin_layers":
+            if not isinstance(v, str) or len(v) > 1000: raise ValueError("thin_layers must be a text")
+            v = layers(v).replace(",", ", ")
         elif key in self.LISTS:
             if isinstance(v, bool) or v not in self.LISTS[key]: raise ValueError(f"{key} cannot be {v}")
         elif key in self.LIMITS:

@@ -13,9 +13,9 @@ $("theme").onclick = () => { const t = document.documentElement.dataset.theme ==
 let lab = false;  // the Experimental tab is open, not the Model tab
 let welcomed = false;  // without a model the page first shows the downloads
 function tab(name) {
-  for (const t of ["chat", "images", "audio", "solids", "films", "monitor", "lab", "options", "studio", "sound", "utter", "sculptor", "director", "shelf"]) { if (t !== "lab") $(t).hidden = t !== (name === "lab" ? "options" : name); $("tab-" + t).setAttribute("aria-selected", t === name); }
+  for (const t of ["chat", "images", "audio", "solids", "films", "monitor", "lab", "options", "studio", "sound", "utter", "sculptor", "director", "mixer", "shelf"]) { if (t !== "lab") $(t).hidden = t !== (name === "lab" ? "options" : name); $("tab-" + t).setAttribute("aria-selected", t === name); }
   $("machines").hidden = true;
-  history.replaceState(null, "", { chat: "/", images: "/pictures", audio: "/audio", solids: "/3d", films: "/video", monitor: "/monitor", options: "/model", lab: "/experimental", studio: "/image-model", sound: "/audio-model", utter: "/speech-model", sculptor: "/3d-model", director: "/video-model", shelf: "/downloads" }[name]);
+  history.replaceState(null, "", { chat: "/", images: "/pictures", audio: "/audio", solids: "/3d", films: "/video", monitor: "/monitor", options: "/model", lab: "/experimental", studio: "/image-model", sound: "/audio-model", utter: "/speech-model", sculptor: "/3d-model", director: "/video-model", mixer: "/utilities", shelf: "/downloads" }[name]);
   if (state?.relay && name !== "chat") return machines();
   if (name === "options" || name === "lab") { lab = name === "lab"; optSide(); options(true); }
   if (name === "images") painting();
@@ -24,6 +24,7 @@ function tab(name) {
   if (name === "sculptor") solidStudio.show();
   if (name === "films") Films.show();
   if (name === "director") videoStudio.show();
+  if (name === "mixer") Mix.show(true);
   if (name === "shelf") Shelf.show();
   if (name === "studio") imageStudio.show();
   if (name === "sound") audioStudio.show();
@@ -50,7 +51,7 @@ async function api(path, body, signal) {
 let pageError = "";
 function notice(text) { pageError = text || ""; showNotice(); }
 let toastTimer = 0;
-function toast(text) { const t = $("toast"); t.textContent = text; t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, 7000); }
+function toast(text, red) { const t = $("toast"); t.textContent = text; t.classList.toggle("red", !!red); t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, red ? 4000 : 7000); }
 function showNotice() { const t = pageError || (state?.state === "failed" ? "The engine stopped: " + state.error : ""); $("notice").hidden = !t; $("notice").textContent = t; }
 
 // ---------------------------------------------------------------- settings
@@ -82,11 +83,33 @@ async function myTurn(j) {  // waits until the job is the one at work
   if (j.signal.aborted) throw new DOMException("", "AbortError");
   await new Promise((ok, no) => { j.go = ok; j.signal.addEventListener("abort", () => { delete j.go; no(new DOMException("", "AbortError")); }, { once: true }); moveUp(); });
 }
-function jobsMoved() { $("send").textContent = jobOf(chat) ? "Stop" : "Send"; list(); inLine(); }
+function jobsMoved() { buttons(); list(); inLine(); }
+function buttons() { const on = !!jobOf(chat); $("halt").hidden = !on; $("send").textContent = !on ? "Send" : ({ steer: "Steer", beside: "Ask now" })[settings.while] || "Queue"; showWaiting(); }
+
+// Messages written while the model works. They wait here, by chat, until they are due: one that steers goes along with the next step, the others each get a reply of their own.
+const Waiting = (() => {
+  const all = store.get("waiting", {}), of = c => all[c.id] || [], keep = c => { if (all[c.id] && !all[c.id].length) delete all[c.id]; store.set("waiting", all); if (c === chat) showWaiting(); };
+  return {
+    of, add(c, x) { (all[c.id] ||= []).push(x); keep(c); }, drop(c, x) { const l = of(c), i = l.indexOf(x); if (i >= 0) l.splice(i, 1); keep(c); }, clear(c) { delete all[c.id]; store.set("waiting", all); }, changed: keep,
+    take(c, end) {  // what is due now. end: the reply is finished, so the first one is due even if it does not steer
+      const l = of(c), due = l.filter(x => x.now); if (!due.length && end && l.length) due.push(l[0]); if (due.length) { all[c.id] = l.filter(x => !due.includes(x)); keep(c); } return due; }
+  };
+})();
+function showWaiting() {
+  const l = Waiting.of(chat), on = !!jobOf(chat), box = $("waiting"); box.hidden = !l.length;
+  box.replaceChildren(...l.map(x => {
+    const row = el("li"), t = el("span", "text", x.content.replace(/\s+/g, " ").slice(0, 300) || "Picture"), b = (text, f, title) => { const k = el("button", "btn small", text); k.type = "button"; k.onclick = f; if (title) k.title = title; return k; };
+    row.append(el("span", "muted small", !on ? "Not sent" : x.now ? "With the next step" : "Queued"), t);
+    if (!on) row.append(b("Send", () => { if (jobOf(chat) || chat.stub) return; Waiting.drop(chat, x); say(x); })); else if (!x.now) row.append(b("Steer", () => { x.now = true; Waiting.changed(chat); }, "Send it with the next step instead of after the reply"));
+    row.append(b("Edit", () => { if (!Waiting.of(chat).includes(x)) return; Waiting.drop(chat, x); input.value = [x.content, input.value].filter(Boolean).join("\n\n"); for (const i of x.images || []) files.push({ name: "picture", image: i }); showFiles(); grow(); input.focus(); }), b("Remove", () => Waiting.drop(chat, x))); return row;
+  }));
+}
+function said(c, x, steer) { Beside.tell(c); c.at = Date.now(); const m = { role: "user", content: x.content, ...(x.images?.length ? { images: x.images } : {}), ...(steer ? { steer: true } : {}) }; c.msgs.push(m); if (c === chat) { $("log").querySelector(".empty")?.remove(); $("log").append(message(m)); $("scroll").scrollTop = $("scroll").scrollHeight; } }
+function say(x) { said(chat, x); list(); save(); reply(); }  // sends a message in the chat that is open
 function inLine() {  // under the chat: what its last message waits for, or that nothing answers it
   $("log").querySelector(".in-line")?.remove(); const j = jobOf(chat), m = chat.msgs.at(-1), p = el("p", "in-line muted small");
   if (j?.go) p.textContent = working ? `In line: the reply in “${working.chat.title}” comes first.` : "In line…";
-  else if (!j && !chat.stub && m && m.role !== "assistant") { const b = el("button", "btn small", "Get a reply"); b.type = "button"; b.onclick = () => reply(); p.append("This message has no reply yet. ", b); } else return;
+  else if (!j && !chat.stub && m && m.role !== "assistant" && !m.beside) { const b = el("button", "btn small", "Get a reply"); b.type = "button"; b.onclick = () => reply(); p.append("This message has no reply yet. ", b); } else return;
   $("log").append(p);
 }
 function fresh() { open({ id: Date.now().toString(36), title: "New chat", msgs: [] }); $("input").focus(); }
@@ -109,11 +132,12 @@ function draw() {
   if (chat.stub) log.append(el("p", "empty muted", "Opening the chat…"));
   else if (!chat.msgs.length) { const e = el("div", "empty"); e.append(el("h1", "", "What can I help with?"), el("p", "muted", !state ? "" : state.relay ? "The model runs on one of the computers behind this address." : "The model runs on this computer. Nothing you type leaves it.")); log.append(e); }
   for (const m of chat.msgs) if (m.role !== "tool") log.append(message(m));
-  $("send").textContent = jobOf(chat) ? "Stop" : "Send"; inLine();
+  Beside.draw(chat); buttons(); inLine();
   $("scroll").scrollTop = $("scroll").scrollHeight; meter();
 }
 function message(m) {
   const box = el("div", "msg " + m.role); m.box = undefined; Object.defineProperty(m, "box", { value: box, enumerable: false, configurable: true, writable: true });
+  if (m.beside) return Beside.box(m, box);
   if (m.role === "user") {
     box.textContent = m.content;
     if (m.images) { const p = el("div", "pictures"); p.append(...m.images.map(u => { const i = el("img"); i.src = u; i.alt = "Attached image"; return i; })); box.prepend(p); }
@@ -263,6 +287,7 @@ const Choice = {
   tool(t) {
     const models = (paint?.models || []).map(plainName), loras = this.loras().map(plainName), more = {}, edits = t === EDIT, again = edits ? " Or if the picture to change was made with it at the user's wish." : "", names = l => l.length <= 100 ? { enum: l } : {};
     if (models.length > 1) more.model = { type: "string", ...names(models), description: "The image model. Only if the user names one or asks for another one." + again + " Otherwise leave it out: then the one the user has set is used" };
+    if (models.length > 1) { more.model2 = { type: "string", ...names(models), description: "A second image model to blend into the first, which mixes their styles. Only if the user asks for a blend and names it." + again }; more.share = { type: "number", description: "With model2: how much of the blend is the second model, in percent. Default: 50" }; }
     if (loras.length) more.loras = { type: "array", description: "LoRAs, which add a style or a subject. Only if the user names one, asks for one, or wants none: then give an empty list, []." + again + " Otherwise leave this out: then those the user has set are used. What you give replaces them", items: { type: "object", properties: { name: { type: "string", ...names(loras) }, strength: { type: "number", description: "Default: 1. Weaker: 0.5" } }, required: ["name"] } };
     return { ...t, function: { ...t.function, parameters: { ...t.function.parameters, properties: { ...t.function.parameters.properties, ...more } } } };
   },
@@ -273,7 +298,8 @@ const Choice = {
   },
   read(a) {  // what a call chooses, as a part of the request
     const out = {}; let l = a.loras; if (typeof l === "string") try { l = JSON.parse(l || "null"); } catch { l = l.split(","); }
-    if (a.model != null && a.model !== "") out.checkpoint = this.find(paint.models, a.model, "image model");
+    if (a.model != null && a.model !== "") out.checkpoint = this.find(paint.models, a.model, "image model"); if (out.checkpoint) out.checkpoint2 = out.checkpoint2_share = undefined;  // a model named alone comes without the blend set on the Pictures tab
+    if (a.model2 != null && a.model2 !== "") { const n = Number(a.share ?? 50), s = n > 0 && n < 1 ? n : n / 100; out.checkpoint2 = this.find(paint.models, a.model2, "image model"); out.checkpoint2_share = Number.isFinite(s) ? Math.min(1, Math.max(0, s)) : 0.5; }
     if (l != null) out.loras = (Array.isArray(l) ? l : [l]).slice(0, 16).map(x => { const o = x && typeof x === "object" ? x : { name: x }, k = Number(o.strength ?? 1); return { name: this.find(this.loras(), o.name, "LoRA"), strength: Number.isFinite(k) ? Math.min(4, Math.max(-4, k)) : 1 }; });
     return out;
   } };
@@ -459,29 +485,38 @@ const input = $("input");
 input.onpaste = e => { const f = [...(e.clipboardData?.files || [])].filter(x => x.type.startsWith("image/")); if (f.length) { e.preventDefault(); addFiles(f); } };
 function grow() { input.style.height = "auto"; input.style.height = input.scrollHeight + 2 + "px"; }
 input.oninput = grow;
-input.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!jobOf(chat)) $("composer").requestSubmit(); } };
+input.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("composer").requestSubmit(); } };
+$("halt").onclick = () => jobOf(chat)?.abort();
+$("s-while").value = ["steer", "beside"].includes(settings.while) ? settings.while : "queue"; $("s-while").onchange = () => { settings.while = $("s-while").value; store.set("settings", settings); buttons(); };
 $("composer").onsubmit = e => {
-  e.preventDefault(); if (jobOf(chat)) { jobOf(chat).abort(); return; }
+  e.preventDefault(); const busy = !!jobOf(chat);
   if (files.some(f => f.pending)) { notice("Wait until the attached files are read."); return; }
   const text = input.value.trim(); if (!text && !files.length || chat.stub) return;
-  if (Keep.elsewhere(chat.msgs.at(-1))) { notice("Another page is still taking in the last reply. Wait until it is finished, or press Continue here."); return; }
+  if (!busy && Keep.elsewhere(chat.msgs.at(-1))) { notice("Another page is still taking in the last reply. Wait until it is finished, or press Continue here."); return; }
   const images = files.flatMap(f => f.image ? [f.image] : f.images || []), content = [...files.filter(f => !f.image).map(f => f.media || "File: " + f.name + "\n" + fenceFor(f.text) + "\n" + f.text + "\n" + fenceFor(f.text)), text].filter(Boolean).join("\n\n");
+  const mine = { content, ...(images.length ? { images } : {}) }; if (busy) { files = []; showFiles(); input.value = ""; grow(); notice(""); if (settings.while === "beside") Beside.ask(chat, mine); else Waiting.add(chat, { ...mine, now: settings.while === "steer" }); return; }
   if (!chats.includes(chat)) { chat.title = (text || files[0].name).slice(0, 60); chats.unshift(chat); }
-  chat.at = Date.now(); files = []; showFiles(); input.value = ""; grow(); notice(""); chat.msgs.push({ role: "user", content, ...(images.length ? { images } : {}) }); draw(); list(); save(); reply();
+  chat.at = Date.now(); files = []; showFiles(); input.value = ""; grow(); notice(""); say(mine);
 };
 
 async function reply(back) {
   const c = chat; if (jobOf(c)) return; const stop = Object.assign(new AbortController(), { chat: c, model: wanted() }); jobs.push(stop); jobsMoved(); let last = "", same = 0;
   try {
     if (!back) await myTurn(stop);
-    for (let i = 0; i < 100; i++) {
-      const m = await turn(c, stop, i ? null : back); if (!m.calls) break;
+    for (let i = 0, first = true; i < 100; i++, first = false) {
+      const m = await turn(c, stop, first ? back : null);
+      if (!m.calls) {  // finished: what was written meanwhile comes next, after the other chats that wait
+        Beside.tell(c); if (m.error || stop.signal.aborted) break; const due = Waiting.take(c, true); if (!due.length) break;
+        for (const x of due) said(c, x); if (chats.includes(c)) save(); list(); i = -1; same = 0;
+        if (jobs.some(j => j.go)) { jobs.push(...jobs.splice(jobs.indexOf(stop), 1)); if (working === stop) working = null; await myTurn(stop); } continue;
+      }
       await myTurn(stop);  // a reply that is taken up again is being written already, so only its tools wait
       for (const k of m.calls) {
         const now = k.name + JSON.stringify(k.args); same = now === last ? same + 1 : 0; last = now;
         if (same >= 4) { m.error = "Stopped: the model keeps making the same call."; if (c === chat) fill(m); return; }
         await useTool(c, m, k, stop);
       }
+      const due = Waiting.take(c); for (const x of due) said(c, x, true); if (Beside.tell(c) + due.length && chats.includes(c)) save();
     }
   } catch (e) { if (e.name !== "AbortError") { notice(e.message); if (settings.ws) tools(); } }
   finally {  // every call needs an answer, or the next message would not make sense to the model
@@ -490,14 +525,19 @@ async function reply(back) {
     moveUp();
   }
 }
-// One reply of the model. It ends with text, or with calls of tools.
-async function turn(c, stop, back) {  // back: a message whose reply went on without this page
-  const views = await Art.views(c), draws = canDraw(), sings = canSing(), speaks = canSpeak() ? await Speech.tool() : null, solid = canSculpt(), films = canFilm(), m = back || { role: "assistant", content: "", think: "" }, began = performance.now(), work = settings.ws && space?.folder, system = [settings.system.trim(), work ? space.system : "", mcpTools().length ? space.mcp.system : "", work && mcpTools().length ? space.mcp.place : ""].filter(Boolean).join("\n\n"); let dirty = true, timer = 0;
-  const messages = [...(system ? [{ role: "system", content: system }] : []), ...c.msgs.filter(x => !x.error || x.content || x.calls).map(x => x.role === "tool" ? { role: "tool", tool_call_id: x.id, content: views.has(x.picture) ? [{ type: "text", text: x.content }, { type: "image_url", image_url: { url: views.get(x.picture) } }] : x.content } : ({ role: x.role, ...(x.calls ? { reasoning_content: x.think || "", tool_calls: x.calls.map(k => ({ id: k.id, type: "function", function: { name: k.name, arguments: JSON.stringify(k.args) } })) } : {}), content: x.images ? [...x.images.map(url => ({ type: "image_url", image_url: { url } })), ...(x.content ? [{ type: "text", text: x.content }] : [])] : x.content }))];
-  const body = { model: stop.model || wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think } };
+// What the model is sent: the chat so far and the tools it may use. msgs: other messages than the chat's own.
+async function request(c, model, msgs = c.msgs) {
+  const views = await Art.views(c), draws = canDraw(), sings = canSing(), speaks = canSpeak() ? await Speech.tool() : null, solid = canSculpt(), films = canFilm(), task = msgs.findLastIndex(x => x.role === "user" && !x.steer), steered = msgs.slice(task + 1).some(x => x.steer), work = settings.ws && space?.folder, system = [settings.system.trim(), work ? space.system : "", mcpTools().length ? space.mcp.system : "", work && mcpTools().length ? space.mcp.place : ""].filter(Boolean).join("\n\n");
+  const messages = [...(system ? [{ role: "system", content: system }] : []), ...msgs.filter(x => !x.error || x.content || x.calls).map(x => x.role === "tool" ? { role: "tool", tool_call_id: x.id, content: views.has(x.picture) ? [{ type: "text", text: x.content }, { type: "image_url", image_url: { url: views.get(x.picture) } }] : x.content } : ({ role: x.role, ...(x.calls ? { reasoning_content: steered && msgs.indexOf(x) < task ? "" : x.think || "", tool_calls: x.calls.map(k => ({ id: k.id, type: "function", function: { name: k.name, arguments: JSON.stringify(k.args) } })) } : {}), content: x.beside ? Beside.words(x, Beside.over(msgs, x)) : x.images ? [...x.images.map(url => ({ type: "image_url", image_url: { url } })), ...(x.content ? [{ type: "text", text: x.content }] : [])] : x.content }))];
+  const body = { model: model || wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think, ...(steered ? { preserve_thinking: true } : {}) } };  // a steering message is no new task: the thoughts so far still count
   if (settings.temp !== "") body.temperature = Number(settings.temp); if (settings.max !== "") body.max_tokens = Number(settings.max);
   if (draws && !paint) await painting();
   const mend = !state?.relay && (work || solid || Solids.made(c).length > 0); if (work || draws || sings || speaks || solid || films || mend || mcpTools().length) body.tools = [...(work ? space.tools : []), ...mcpTools(), ...(draws ? [Choice.tool(DRAW), ...(solid ? [Choice.tool(VIEWS)] : []), Choice.tool(EDIT), ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(speaks ? [speaks] : []), ...(solid ? [Solids.tool(draws)] : []), ...(films ? [Films.tool(draws)] : []), ...(mend ? [Solids.cleanup(work)] : []), ...(draws || sings || speaks || solid || films ? [SAVE(work, draws, sings || speaks, solid, films)] : [])];
+  return body;
+}
+// One reply of the model. It ends with text, or with calls of tools.
+async function turn(c, stop, back) {  // back: a message whose reply went on without this page
+  const m = back || { role: "assistant", content: "", think: "" }, began = performance.now(), body = await request(c, stop.model); let dirty = true, timer = 0;
   if (back) { m.content = m.think = ""; delete m.error; delete m.calls; } else { c.msgs.push(m); if (c === chat) $("log").append(message(m)); } stop.m = m; m.note = "Waiting…";
   const scroll = $("scroll"), show = () => { if (!dirty || c !== chat) return; dirty = false; const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m, true); if (end) scroll.scrollTop = scroll.scrollHeight; };
   timer = setInterval(show, 100); show(); if (c === chat) scroll.scrollTop = scroll.scrollHeight;
@@ -663,10 +703,10 @@ function optSide() {
   for (const c of $("o-groups").children) c.hidden = (c.dataset.group === "Experimental") !== lab;
   $("o-paths").hidden = lab; $("o-none").hidden = !lab || !opt || opt.fields.some(f => f.group === "Experimental"); $("options").setAttribute("aria-labelledby", lab ? "tab-lab" : "tab-options");
 }
-const optValue = f => { const b = $("o-" + f.key); return f.kind === "switch" ? b.checked : f.kind === "choice" ? f.choices.find(c => String(c[0]) === b.value)?.[0] ?? null : b.value.trim() === "" ? null : b.valueAsNumber; };
+const optValue = f => { const b = $("o-" + f.key); return f.kind === "switch" ? b.checked : f.kind === "choice" ? f.choices.find(c => String(c[0]) === b.value)?.[0] ?? null : f.kind === "text" ? b.value.trim() : b.value.trim() === "" ? null : b.valueAsNumber; };
 const same = (f, a, b) => (a ?? null) === (b ?? null);
 const optEdits = () => Object.fromEntries((opt?.fields || []).filter(f => !same(f, optValue(f), opt.values[f.key])).map(f => [f.key, optValue(f)]));
-const optShow = f => f.suggested === null ? f.empty || "none" : f.kind === "switch" ? (f.suggested ? "on" : "off") : f.kind === "choice" ? f.choices.find(c => c[0] === f.suggested)?.[1] ?? f.suggested : num(f.suggested) === "–" ? f.suggested : f.suggested.toLocaleString("en-US");
+const optShow = f => f.suggested === "" ? "none" : f.suggested === null ? f.empty || "none" : f.kind === "switch" ? (f.suggested ? "on" : "off") : f.kind === "choice" ? f.choices.find(c => c[0] === f.suggested)?.[1] ?? f.suggested : num(f.suggested) === "–" ? f.suggested : f.suggested.toLocaleString("en-US");
 async function options(fresh) {  // asks again when the tab opens, another model is chosen, or the model's state changes
   if (!state) return; const id = wanted(), key = id + " " + (state.models.find(m => m.id === id)?.state || ""); if (!fresh && key === optKey) return optNotes();
   const keep = opt?.model === id ? optEdits() : {}, ask = ++optAsk; optKey = key;
@@ -679,12 +719,19 @@ function optDraw(o, keep) {
     for (const f of o.fields.filter(x => x.group === g)) {
       const row = el("div", "option"), label = el("label", "", f.label), v = f.key in keep ? keep[f.key] : o.values[f.key]; let b; label.htmlFor = "o-" + f.key;
       if (f.kind === "choice") { b = el("select", "btn"); for (const [k, t] of f.choices) { const c = el("option", "", t); c.value = k; b.append(c); } b.value = String(v); }
-      else { b = el("input"); b.type = f.kind === "switch" ? "checkbox" : "number"; if (f.kind === "switch") b.checked = v; else { b.min = f.min; b.max = f.max; b.step = f.step; b.placeholder = f.empty || ""; b.value = v ?? ""; } }
-      b.id = "o-" + f.key; b.setAttribute("aria-describedby", "n-" + f.key); b.oninput = optNotes; const n = el("p", "muted small"); n.id = "n-" + f.key; row.append(label, b, n); card.append(row);
+      else { b = el("input"); b.type = { switch: "checkbox", text: "text", slider: "range" }[f.kind] || "number"; if (f.kind === "switch") b.checked = v; else if (f.kind === "text") { b.maxLength = 1000; b.placeholder = f.empty || ""; b.value = v ?? ""; } else { b.min = f.min; b.max = f.max; b.step = f.step; b.placeholder = f.empty || ""; b.value = v ?? ""; } }
+      b.id = "o-" + f.key; b.setAttribute("aria-describedby", "n-" + f.key); b.oninput = optNotes; const n = el("p", "muted small"); n.id = "n-" + f.key;
+      if (f.kind === "slider") { const now = el("output"), s = el("div", "slide"), show = () => { now.textContent = b.value + "%"; b.setAttribute("aria-valuetext", b.value + " percent"); }; b.oninput = () => { show(); optNotes(); if (f.key === "prune" || f.key === "merge") optEnough(); }; b.show = show; show(); s.append(b, now); row.append(label, s, n); } else row.append(label, b, n); card.append(row);
     } return card;
   }));
   optSide(); $("o-files").replaceChildren(...o.files.flatMap(([n, p]) => { const d = el("dd"); d.append(el("code", "", p)); return [el("dt", "", n), d]; }));
   if (focus?.startsWith("o-")) $(focus)?.focus({ preventScroll: true }); optNotes();
+}
+let enough = false;  // the two sliders together already take more than 75%
+function optEnough() {
+  const left = k => 1 - ($("o-" + k)?.valueAsNumber || 0) / 100, st = state?.model === opt.model && state.status?.experts ? state.status : null, ram = st ? st.experts_in_ram / st.experts : 1;  // not loaded: as if all were in system RAM
+  const much = ram * (1 - left("prune") * left("merge")) > 0.75 + 1e-9;
+  if (much && !enough) toast("Anything below 25% is a waste of compute and time, that's lobotomized enough", true); enough = much;
 }
 function optBad(f) { const b = $("o-" + f.key), v = optValue(f); if (f.kind !== "number") return ""; if (b.validity.badInput) return "This is not a number."; if (v === null) return ""; return v < f.min || v > f.max || (f.whole && v % 1) ? "Give a " + (f.whole ? "whole " : "") + "number from " + num(f.min) + " to " + num(f.max) + "." : ""; }
 function optNotes() {
@@ -710,7 +757,7 @@ async function optSave(reload) {
 }
 $("o-form").onsubmit = e => { e.preventDefault(); if (!$("o-reload").disabled) optSave(true); };
 $("o-save").onclick = () => optSave(false);
-$("o-reset").onclick = () => { for (const f of opt.fields) { const b = $("o-" + f.key); if (f.kind === "switch") b.checked = f.suggested; else b.value = f.suggested ?? ""; } optNotes(); };
+$("o-reset").onclick = () => { for (const f of opt.fields) { const b = $("o-" + f.key); if (f.kind === "switch") b.checked = f.suggested; else b.value = f.suggested ?? ""; b.show?.(); } optNotes(); };
 
 // ---------------------------------------------------------------- image model: where its files are. They can be changed at the computer itself only
 const pick = (v, t) => { const o = el("option", "", t); o.value = v; return o; };
@@ -773,7 +820,7 @@ const fastNow = () => $("p-fast8").checked ? 8 : $("p-fast4").checked ? 4 : 0;
 async function painting() {  // what the server offers, read when the tab is opened
   try { paint = await api("/api/images"); } catch (e) { $("p-error").hidden = false; $("p-error").textContent = e.message; return; }
   const kept = store.get("paint", {}), first = !$("p-size").options.length, fill = (id, names, want) => { $(id).replaceChildren(...names.map(n => pick(n, id === "p-size" ? n.replace("x", " × ") : plainName(n)))); if (names.includes(want)) $(id).value = want; };
-  fill("p-model", paint.models, kept.model || paint.used.model); fill("p-vae", paint.vaes, kept.vae || paint.used.vae); fill("p-size", paint.sizes, kept.device === paint.device && kept.size || paint.size);
+  fill("p-model", paint.models, kept.model || paint.used.model); fill("p-model2", ["", ...paint.models], kept.model2 || ""); $("p-model2").options[0].text = "None"; if (first) $("p-share").value = kept.share ?? 50; $("p-blend").hidden = paint.models.length < 2; shareNote(); fill("p-vae", paint.vaes, kept.vae || paint.used.vae); fill("p-size", paint.sizes, kept.device === paint.device && kept.size || paint.size);
   const slots = first ? kept.loras || [] : lorasNow(true);
   $("p-larger").hidden = $("p-enhance-box").hidden = !paint.enlarges; $("p-go").disabled = !paint.makes; $("p-go").title = paint.makes ? "" : "No image model is set up. Pictures can still be enlarged."; if (first) $("p-enhance").value = kept.enhance || "";
   $("p-lora-box").hidden = !paint.loras.length;
@@ -788,7 +835,10 @@ async function painting() {  // what the server offers, read when the tab is ope
   if (first) usual(); else wayNote();
 }
 const lorasNow = all => [...$("p-loras").children].map(r => ({ name: r.children[0].value, strength: Number(r.children[1].value) })).filter(l => all || l.name);
-function paintKeep() { store.set("paint", { model: $("p-model").value, vae: $("p-vae").value, size: $("p-size").value, device: paint?.device, fast: fastNow(), enhance: $("p-enhance").value, loras: lorasNow(true) }); }
+const blendNow = () => $("p-model2").value && $("p-model2").value !== $("p-model").value && Number($("p-share").value) ? { checkpoint2: $("p-model2").value, checkpoint2_share: Number($("p-share").value) / 100 } : {};
+function shareNote() { $("p-share-now").textContent = $("p-share").value + "%"; $("p-share-box").hidden = !$("p-model2").value; }
+$("p-share").oninput = shareNote; $("p-share").onchange = () => paintKeep(); $("p-model2").onchange = () => { shareNote(); paintKeep(); };
+function paintKeep() { store.set("paint", { model: $("p-model").value, model2: $("p-model2").value, share: Number($("p-share").value), vae: $("p-vae").value, size: $("p-size").value, device: paint?.device, fast: fastNow(), enhance: $("p-enhance").value, loras: lorasNow(true) }); }
 for (const id of ["p-model", "p-vae", "p-size", "p-enhance"]) $(id).onchange = paintKeep;
 function wayNote() { const f = fastNow(), off = [!paint.fast && "8", !paint.fast4 && "4"].filter(Boolean); $("p-way").textContent = (f === 4 ? "Quickest, and plainer." : f === 8 ? "" : `Full quality, ${paint.full.steps} steps.`) + (off.length ? ` ${off.join(" and ")} steps: set the LoRA under Image model first.` : ""); }
 function usual() { const f = fastNow(), d = f === 8 ? paint.fast : f === 4 ? paint.fast4 : paint.full; $("p-steps").value = d.steps; $("p-cfg").value = d.cfg; $("p-sampler").value = d.sampler; wayNote(); }
@@ -797,7 +847,7 @@ const shots = [];  // the newest first, like the cards
 const bytesOf = b64 => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
 function pictured(v, body, prompt) {  // what the server sent, as gallery.js wants it
   const t = v.timings, [w, h] = v.size.split("x").map(Number), blob = new Blob([bytesOf(v.b64_json)], { type: "image/png" }), up = body.scale || body.enhance, loras = (body.loras || []).map(l => `${plainName(l.name)} (${l.strength})`);
-  return { blob, src: URL.createObjectURL(blob), w, h, alone: !!body.scale, seed: v.seed, time: Date.now(), name: "picture-" + v.seed + ".png", prompt, made: [up && "SeedVR2", plainName(body.checkpoint || ""), plainName(body.vae || ""), ...loras].filter(Boolean).join(" · "),
+  return { blob, src: URL.createObjectURL(blob), w, h, alone: !!body.scale, seed: v.seed, time: Date.now(), name: "picture-" + v.seed + ".png", prompt, made: [up && "SeedVR2", plainName(body.checkpoint || "") + (body.checkpoint2 ? ` ${Math.round(100 - body.checkpoint2_share * 100)}% + ${plainName(body.checkpoint2)} ${Math.round(body.checkpoint2_share * 100)}%` : ""), plainName(body.vae || ""), ...loras].filter(Boolean).join(" · "),
     facts: [v.size.replace("x", " × "), v.sides && "4 views", body.steps && !v.sides && body.steps + (body.steps === 1 ? " step" : " steps"), up && (up === 1 ? "cleaned" : up + " × enlarged"), body.image && !body.scale && (body.mask || body.areas ? "a part changed" : Math.round(body.strength * 100) + "% changed"), "seed " + v.seed, secs(v.seconds ?? t.load_s + t.loras_s + t.prompt_s + (t.encode_s || 0) + t.steps_s + t.decode_s + (t.enhance_s || 0))].filter(Boolean).join(" · ") };
 }
 function addShot(s) {
@@ -816,7 +866,7 @@ $("p-catalog").onclick = async () => {
   b.disabled = false; b.textContent = "Download catalog";
 };
 function order(prompt) {  // a request with what is chosen on the page
-  const body = { prompt, negative_prompt: $("p-no").value.trim(), size: $("p-size").value, n: 1, fast: fastNow() || false, sampler: $("p-sampler").value, stream: true, checkpoint: $("p-model").value, vae: $("p-vae").value, loras: lorasNow() };
+  const body = { prompt, negative_prompt: $("p-no").value.trim(), size: $("p-size").value, n: 1, fast: fastNow() || false, sampler: $("p-sampler").value, stream: true, checkpoint: $("p-model").value, ...blendNow(), vae: $("p-vae").value, loras: lorasNow() };
   for (const [id, k] of [["p-steps", "steps"], ["p-cfg", "cfg"]]) if ($(id).value !== "") body[k] = Number($(id).value); return body;
 }
 async function paintNow(body, signal, step, got, what = "generations") {
@@ -859,7 +909,7 @@ async function poll() {
   try {
     const s = await api("/api/state?since=" + (last ? last.toFixed(2) : 0)); if (state && s.now < last) samples = []; const met = !state; state = s; Keep.tick(s); if (met && chat && !chat.msgs.length) draw(); samples.push(...s.samples); if (samples.length > 900) samples = samples.slice(-900); if (samples.length) last = samples[samples.length - 1].t;
     if (pageError.startsWith("Cannot reach") || pageError.startsWith("This server needs") || pageError.startsWith("The server does not accept")) pageError = "";
-    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); loops(); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints); $("draw-box").hidden = s.relay || !s.models?.some(m => m.makes ?? m.paints); $("sing-box").hidden = s.relay || !s.models?.some(m => m.composes); $("speak-box").hidden = s.relay || !s.models?.some(m => m.speaks?.length); $("sculpt-box").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-solids").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-studio").hidden = $("tab-sound").hidden = $("tab-utter").hidden = $("tab-sculptor").hidden = $("tab-director").hidden = !!s.relay; $("tab-films").hidden = $("shoot-box").hidden = s.relay || !s.models?.some(m => m.films); $("tab-shelf").hidden = s.relay || !s.downloads; if (s.empty && s.downloads && !welcomed && !$("chat").hidden) tab("shelf"); welcomed = true; $("tab-audio").hidden = s.relay || !(s.omni || s.models?.some(m => m.composes || m.speaks?.length));
+    const now = s.samples[s.samples.length - 1], r = s.requests.find(q => ["reading", "writing", "remembering"].includes(q.state)); $("pill").dataset.state = s.state === "loading" || s.state === "unloading" ? "wait" : s.state; models(); loops(); $("tab-mixer").hidden = s.relay || !s.models?.some(m => m.paints); $("tab-images").hidden = s.relay || !s.models?.some(m => m.paints); $("draw-box").hidden = s.relay || !s.models?.some(m => m.makes ?? m.paints); $("sing-box").hidden = s.relay || !s.models?.some(m => m.composes); $("speak-box").hidden = s.relay || !s.models?.some(m => m.speaks?.length); $("sculpt-box").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-solids").hidden = s.relay || !s.models?.some(m => m.models3d); $("tab-studio").hidden = $("tab-sound").hidden = $("tab-utter").hidden = $("tab-sculptor").hidden = $("tab-director").hidden = !!s.relay; $("tab-films").hidden = $("shoot-box").hidden = s.relay || !s.models?.some(m => m.films); $("tab-shelf").hidden = s.relay || !s.downloads; if (s.empty && s.downloads && !welcomed && !$("chat").hidden) tab("shelf"); welcomed = true; $("tab-audio").hidden = s.relay || !(s.omni || s.models?.some(m => m.composes || m.speaks?.length));
     $("pill-text").textContent = s.state === "loading" ? "Loading the model, " + secs(s.loading_s) : s.state === "unloading" ? "Unloading the model" : s.state === "failed" ? "Engine stopped" : s.state === "stopped" ? "Not loaded" : r && r.path.startsWith("/v1/images/") ? (r.path.endsWith("upscale") ? "Enlarging a picture" : "Making a picture") : r && r.path === "/v1/audio/speech" ? "Speaking" : r && r.path === "/v1/audio/music" ? "Making a song" : r && r.path === "/v1/3d/models" ? "Making a 3D model" : r && r.path === "/v1/videos" ? "Making a video" : r && now ? (r.state === "reading" ? "Reading, " + num(now.read) + " tok/s" : r.state === "remembering" ? "Taking notes" : "Writing, " + one(now.write) + " tok/s") : "Ready";
     $("revive").checked = s.auto_restart; $("revive").disabled = false; $("spare").disabled = false; if (document.activeElement !== $("spare")) $("spare").value = s.reserve_ram ?? ""; $("margin").disabled = false; if (document.activeElement !== $("margin")) $("margin").value = s.reserve_vram ?? ""; $("cool").checked = s.max_temp > 0; $("cool").disabled = $("coolat").disabled = false; if (s.max_temp > 0 && document.activeElement !== $("coolat")) $("coolat").value = s.max_temp; { const w = s.samples.at(-1)?.pause_ms; $("cooling").textContent = w ? ` It is cooling now: ${w} ms after every step.` : ""; } $("again").disabled = $("off").disabled = s.leaving || s.state === "loading" || s.state === "unloading";
     showNotice(); if (chat) meter(); if (s.relay) { machines(); $("pill-text").textContent = s.state === "ready" ? "Ready" : "No computer"; } else if (!$("monitor").hidden) monitor(); if (!s.relay && !$("options").hidden) options(); if (!s.relay && !$("studio").hidden) imageStudio.check(); if (!s.relay && !$("sound").hidden) audioStudio.check(); if (!s.relay && !$("utter").hidden) speechStudio.check(); if (!s.relay && !$("sculptor").hidden) solidStudio.check(); if (!s.relay && !$("director").hidden) videoStudio.check();
@@ -868,4 +918,4 @@ async function poll() {
 }
 addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 addEventListener("resize", () => { if (state && !$("monitor").hidden) CHARTS.forEach(plot); });
-{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/pictures") tab("images"); if (location.pathname === "/model") tab("options"); if (location.pathname === "/experimental") tab("lab"); if (location.pathname === "/image-model") tab("studio"); if (location.pathname === "/audio") tab("audio"); Solids.begin(); Films.begin(); if (location.pathname === "/video") tab("films"); if (location.pathname === "/video-model") tab("director"); if (location.pathname === "/3d") tab("solids"); if (location.pathname === "/3d-model") tab("sculptor"); if (location.pathname === "/audio-model") tab("sound"); if (location.pathname === "/speech-model") tab("utter"); if (location.pathname === "/downloads") tab("shelf"); poll(); tools(); setTimeout(() => Art.clean(), 5000); $("s-key").addEventListener("change", tools);
+{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/pictures") tab("images"); if (location.pathname === "/model") tab("options"); if (location.pathname === "/experimental") tab("lab"); if (location.pathname === "/image-model") tab("studio"); if (location.pathname === "/audio") tab("audio"); Solids.begin(); Films.begin(); Mix.begin(); if (location.pathname === "/utilities") tab("mixer"); if (location.pathname === "/video") tab("films"); if (location.pathname === "/video-model") tab("director"); if (location.pathname === "/3d") tab("solids"); if (location.pathname === "/3d-model") tab("sculptor"); if (location.pathname === "/audio-model") tab("sound"); if (location.pathname === "/speech-model") tab("utter"); if (location.pathname === "/downloads") tab("shelf"); poll(); tools(); setTimeout(() => Art.clean(), 5000); $("s-key").addEventListener("change", tools);
