@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import chats, downloads, image_files, images, link, mcp_client, memory, mesh_clean, music, music_files, omni, options, pictures, relay, solid_files, solids, speech, speech_files, tunnel, video_files, videos, workspace
+import chats, cutouts, downloads, image_files, images, link, mcp_client, memory, mesh_clean, music, music_files, omni, options, pictures, relay, solid_files, solids, speech, speech_files, tunnel, video_files, videos, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -153,6 +153,17 @@ journal = Journal()
 
 
 # ---------------------------------------------------------------- the engine process
+
+def aside(work):
+    """Runs work() in a thread of its own and yields until it is done, so that the one who waits can be told that it goes on."""
+    wrong = []
+    def run():
+        try: work()
+        except Exception as x: wrong.append(x)
+    t = threading.Thread(target=run, daemon=True); t.start()
+    while t.is_alive(): t.join(0.2); yield
+    if wrong: raise ApiError(400, str(wrong[0])) if isinstance(wrong[0], solids.BadRequest) else wrong[0]
+
 
 def too_slow(args): return f"the model was still loading after {args.load_timeout:g} minutes, so it was stopped. A slow drive or a large model can need more: start the server with --load-timeout MINUTES, or set load_timeout for this model in models.json (0: no limit)"
 
@@ -358,6 +369,7 @@ class Engine:
         for q in list(self.live.values()): q.put({"ev": "fatal"})
 
     def down(self):
+        if self.state == "stopped" and self.held: return ApiError(503, f"{self.name} was unloaded by hand, so it stays out until it is loaded by hand: press Load on the page, or choose another model", "engine_stopped")
         return ApiError(503, "the engine is " + {"loading": "still loading", "failed": "down: " + self.error, "ready": "restarting"}.get(self.state, "not loaded"), "engine_" + self.state)
 
     def count(self, text):
@@ -1486,6 +1498,7 @@ class App:
         self.leaving = None  # "restart" or "shutdown", once asked for
         self.cpu = Cpu()
         self.tunnel, self.link, self.guard = None, None, tunnel.Guard()
+        self.talked = None  # the model to talk to that was used last, while others make pictures or songs
         self.engine = (self.engines or self.all)[0]  # the one used last
         self.pause = 0.0
         self.samples, self.waiting, self.turn = collections.deque(maxlen=900), collections.deque(), threading.Condition()
@@ -1521,6 +1534,19 @@ class App:
         """The models that can be used. An image, music or 3D model whose files are not all there is left out, until they are set on the page."""
         return [e for e in self.all if not isinstance(e, Maker) or e.set_up or e.enlarges or e.state in ("loading", "ready", "unloading")]
 
+    @property
+    def engine(self): return self._engine
+
+    @engine.setter
+    def engine(self, e):
+        self._engine = e
+        if not isinstance(e, Maker): self.talked = e
+
+    def talker(self):
+        """The model for whoever wants to talk and names none: the one used last, also after a picture was made. None if there is none."""
+        talk = [e for e in self.engines if not isinstance(e, Maker)]
+        return self.talked if self.talked in talk else next(iter(talk), None)
+
     def studio(self, kind=Painter): return next(e for e in self.all if isinstance(e, kind))
 
     def pick(self, name):
@@ -1529,7 +1555,7 @@ class App:
         if not self.engines: raise ApiError(503, "there is no model on this computer yet: download one on the page, tab Downloads", "no_model")
         for e in self.engines:
             if name == e.name: return e
-        if not name and isinstance(self.engine, Maker): return next((e for e in self.engines if not isinstance(e, Maker)), self.engine)  # whoever names no model wants to talk
+        if not name and isinstance(self.engine, Maker): return self.talker() or self.engine  # whoever names no model wants to talk
         if not name or len(self.engines) == 1: return self.engine
         if len(talk := [e for e in self.engines if not isinstance(e, Maker)]) == 1: return talk[0]
         raise ApiError(404, f"there is no model named {name}. There is: " + ", ".join(e.name for e in self.engines), "model_not_found")
@@ -1548,6 +1574,21 @@ class App:
         return next((e for e in found if e.name == name), found[0])
 
     def speaker(self): return next((e for e in self.engines if isinstance(e, Speaker) and e.set_up), None)
+
+    def cutter(self, e):
+        """BiRefNet, if it is set up: it finds the object in pictures for the 3D engine e. It starts when it is called."""
+        model = e and e.options.args().solid_cutter
+        return cutouts.Cutter(model, e.environment()) if cutouts.ready(model) else None
+
+    def space(self, leave):
+        """Whether the card has room for the cutter. leave: idle models may be unloaded for it. Only with a turn in the line."""
+        if self.sensors.free_gib() >= cutouts.NEEDS: return True
+        if not leave: return False
+        for o in sorted((o for o in self.engines if o.seat() == "card" and o.state == "ready"), key=lambda o: o.used):
+            o.stop()
+            for _ in self.emptied(o.name, lambda: time.sleep(0.2)): pass
+            if self.sensors.free_gib() >= cutouts.NEEDS: return True
+        return False
 
     def sculptor(self, name):
         """The engine for a request for a 3D model."""
@@ -2193,7 +2234,7 @@ class Handler(BaseHTTPRequestHandler):
             quick = lambda base, f: base | {"lora": next((n for n, q in there["loras"].items() if os.path.normcase(os.path.abspath(q)) == os.path.normcase(os.path.abspath(f))), None)} if f and pathlib.Path(f).is_file() else None
             return self.reply(200, {"engine": p.name, "family": "moss-image", "state": p.state, "device": a.image_device, "models": list(there["model"]), "vaes": list(there["image_vae"]), "loras": list(there["loras"]), "slots": image_files.SLOTS,
                                     "used": {"model": p.shelves["model"].usual(there["model"]), "vae": p.shelves["image_vae"].usual(there["image_vae"])}, "fast": quick(images.FAST, a.fast_lora), "fast4": quick(images.FAST4, a.fast4_lora), "mask": quick({}, a.mask_lora), "full": images.FULL,
-                                    "sizes": [f"{w}x{h}" for w, h in images.SIZES if w * h <= images.MOST[a.image_device]], "size": images.USUAL[a.image_device], "makes": p.set_up, "enlarges": p.enlarges})
+                                    "sizes": [f"{w}x{h}" for w, h in images.SIZES if w * h <= images.MOST[a.image_device]], "size": images.USUAL[a.image_device], "most": images.MOST[a.image_device], "makes": p.set_up, "enlarges": p.enlarges})
         if path == "/api/image-model": return self.reply(200, self.about_studio())
         if path == "/api/audio-model": return self.reply(200, self.about_studio(Musician))
         if path == "/api/speech-model": return self.reply(200, self.about_studio(Speaker))
@@ -2226,7 +2267,7 @@ class Handler(BaseHTTPRequestHandler):
             m = re.search(r"(?:^|&)since=([0-9.]{1,20})(?:&|$)", urlsplit(self.path).query)
             since = float(m[1]) if m and m[1].count(".") < 2 and m[1] != "." else 0
             rows = [{k: v for k, v in r.items() if k not in ("input", "output")} for r in reversed(list(app.records))]
-            return self.reply(200, {"now": time.time(), "downloads": bool(app.downloads), "empty": not app.engines, "chats": app.chats.token if app.chats and self.may_switch() else None, "model": e.name, "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
+            return self.reply(200, {"now": time.time(), "downloads": bool(app.downloads), "empty": not app.engines, "chats": app.chats.token if app.chats and self.may_switch() else None, "model": e.name, "talk": getattr(app.talker(), "name", None), "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
                                     "kv": "–" if isinstance(e, Maker) else "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "paints": isinstance(o, Painter), "makes": isinstance(o, Painter) and o.set_up, "enlarges": isinstance(o, Painter) and o.enlarges, "sings": isinstance(o, Musician), "composes": isinstance(o, Musician) and o.set_up, "speech": isinstance(o, Speaker), "speaks": list(o.has) if isinstance(o, Speaker) and o.set_up else [], "sculpts": isinstance(o, Sculptor), "models3d": isinstance(o, Sculptor) and o.set_up, "directs": isinstance(o, Director), "films": isinstance(o, Director) and o.set_up, "qualities": o.quality if isinstance(o, Musician) else (), "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.folders.space.root) if app.folders.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
         if path.startswith("/api/replies/"): return self.replay(path)
         if path.startswith("/api/requests/"):
@@ -2535,10 +2576,11 @@ class Handler(BaseHTTPRequestHandler):
         if m := re.fullmatch(r"/v1/3d/models/(3d-[0-9a-f]{24})/delete", path):
             self.app.solids.delete(m[1])
             return self.reply(200, {"deleted": m[1]})
-        e = self.app.painter(b.get("model")) if path in ("/v1/images/generations", "/v1/images/upscale") else self.app.pick(b.get("model"))
+        e = self.app.painter(b.get("model")) if path in ("/v1/images/generations", "/v1/images/upscale", "/v1/images/views") else self.app.pick(b.get("model"))
         if path in ("/v1/chat/completions", "/chat/completions"): return self.complete(path, b, True)
         if path in ("/v1/completions", "/completions"): return self.complete(path, b, False)
         if path in ("/v1/images/generations", "/v1/images/upscale"): return self.paint(path, b)
+        if path == "/v1/images/views": return self.paint_views(path, b)
         if path == "/api/model":
             new = b.get("options", {})
             if not isinstance(new, dict): raise ApiError(400, "options must be an object")
@@ -2655,6 +2697,53 @@ class Handler(BaseHTTPRequestHandler):
             raise
         finally:
             run.close()
+            if rec["state"] not in ("completed", "failed"): rec["state"] = "cancelled"
+            rec["ended"] = time.time()
+
+    def paint_views(self, path, b):
+        """A sheet with four sides of one object, larger than one picture can be (view_sheets.py). Five or more pictures, one after the other, as one request."""
+        import view_sheets as v; from PIL import Image
+        app, stream, begun = self.app, bool(b.get("stream")), time.time()
+        e = app.painter(b.get("model")); device = e.options.args().image_device
+        try: p = v.plan(b, device); e.order(v.drafted(p))
+        except images.BadRequest as x: raise ApiError(400, str(x))
+        rid, at = "img-" + uuid.uuid4().hex[:24], 0
+        rec = {"id": rid, "t": time.time(), "path": path, "state": "queued", "model": e.name, "stream": stream, "tools": 0, "input": json.dumps(b, ensure_ascii=False, indent=1)[:400000], "output": ""}
+        app.records.append(rec)
+        def one(order, stage):
+            """One picture, or None if nobody waits any more."""
+            r, got = e.order(order), None; run = app.generate(e, lambda: (r, {"max": 1}, None), self.gone, rec)
+            try:
+                for m in run:
+                    if stream and not self.streaming: self.begin_stream()
+                    if m["ev"] == "beat" and stream: self.chunk(": working\n\n")
+                    elif m["ev"] == "step" and stream: self.event({"type": "image_generation.progress", "index": 0, "step": at * 100 + round(100 * m["at"] / max(1, m["of"])), "steps": 500, "stage": stage})
+                    elif m["ev"] == "image": got = Image.frombytes("RGB", (m["width"], m["height"]), m["rgb"])
+            finally: run.close()
+            if got: rec["output"] += f"{stage}: {got.width} x {got.height}, {time.time() - begun:.0f} s\n"
+            return got
+        try:
+            sides = None
+            for turn in range(3):  # again with another seed, if a draft has no four clear sides, and on darker ground, if the object is as pale as the light one
+                draft = one(v.drafted(p, turn), "draft")
+                if draft is None: rec["state"], self.close_connection = "cancelled", True; return
+                if not b.get("background") and p["ground"] != v.MIDDLE and v.blends(draft) > 0.2: p["ground"] = v.MIDDLE; continue
+                if sides := v.cut(draft, p): break
+            done = []
+            for i, name in enumerate(v.NAMES):
+                at = i + 1; q = one(v.side(p, name, sides and sides[i]), name)
+                if q is None: rec["state"], self.close_connection = "cancelled", True; return
+                done.append(q)
+            sheet = v.together(done, p); rec["state"] = "completed"
+            how = {"seed": p["seed"], "sides": list(v.SIDES), "matched": bool(sides), "size": f"{sheet.width}x{sheet.height}", "output_format": "png", "seconds": round(time.time() - begun, 1)}
+            item = {"b64_json": base64.b64encode(images.png(sheet.tobytes(), *sheet.size)).decode(), "seed": p["seed"]}
+            if b.get("parts"): how["parts"] = [base64.b64encode(images.png(q.tobytes(), *q.size)).decode() for q in done]
+            if stream: self.event({"type": "image_generation.completed", "index": 0} | item | how); self.finish_stream()
+            else: self.reply(200, {"created": int(time.time()), "data": [item]} | how)
+        except ApiError as x:
+            rec.update(state="failed", error=x.message)
+            raise
+        finally:
             if rec["state"] not in ("completed", "failed"): rec["state"] = "cancelled"
             rec["ended"] = time.time()
 
@@ -2827,10 +2916,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def cut_views(self, b):
         """What the engine would see of a picture: the sides, and what each seems to show."""
-        views = b.get("views") or "auto"
-        if str(views) not in ("auto", "1", "4"): raise ApiError(400, "views can be auto, 1 or 4")
-        try: p, sides = solids.cut(solids.picture(b.get("image")), 0 if views == "auto" else int(views))
-        except solids.BadRequest as x: raise ApiError(400, str(x))
+        app, plain = self.app, None
+        cutter = app.cutter(next((e for e in app.engines if isinstance(e, Sculptor)), None))
+        try: p, sides = solids.pictured(b)
+        except solids.BadRequest as x:
+            if not cutter: raise ApiError(400, str(x))
+            p, plain = None, str(x)
+        if cutter:
+            with app.line(), cutter:
+                if app.space(p is None):  # without need, no model has to leave for this
+                    try: p, sides = solids.pictured(b, cutter)
+                    except solids.BadRequest as x: raise ApiError(400, str(x))
+            if p is None: raise ApiError(400, plain)
         self.reply(200, {"sides": sides, "pictures": ["data:image/jpeg;base64," + base64.b64encode(solids.jpeg(solids.np.asarray(x.resize((256, 256))), 85)).decode() for x in p]})
 
     def video(self, number, content):
@@ -2879,8 +2976,12 @@ class Handler(BaseHTTPRequestHandler):
         app, stream, kind = self.app, bool(b.get("stream")), b.get("response_format") or "glb"
         e = app.sculptor(b.get("model"))
         if kind not in ("glb", "json"): raise ApiError(400, "response_format can be glb or json")
-        try: r = solids.request(b)
+        cutter = app.cutter(e)
+        try: r = solids.request(b, later=bool(cutter))
         except solids.BadRequest as x: raise ApiError(400, str(x))
+        def look():
+            """Cuts the pictures, when the 3D engine has its turn and before it begins."""
+            with cutter: yield from aside(lambda: r.update(solids.seen(b, cutter)))
         about, done = None, None
         if r["again"]:
             about, r["short"] = app.solids.about(r["again"]), app.solids.short(r["again"])
@@ -2893,7 +2994,7 @@ class Handler(BaseHTTPRequestHandler):
             note = {k: v for k, v in b.items() if k != "image"}
             rec = {"id": rid + "-" + uuid.uuid4().hex[:6], "t": time.time(), "path": path, "state": "queued", "model": e.name, "stream": stream, "tools": 0, "input": json.dumps(note, ensure_ascii=False, indent=1)[:400000], "output": ""}
             app.records.append(rec)
-            run = app.generate(e, lambda: (r, {"max": 1}, None), self.gone, rec)
+            run = app.generate(e, lambda: (r, {"max": 1}, None), self.gone, rec, prepare=look if cutter and not r["again"] else None)
             try:
                 for m in run:
                     if stream and not self.streaming: self.begin_stream()
@@ -3082,12 +3183,12 @@ def read_models(a):
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
     small = os.path.expandvars(listed.get("small_drafter", ""))
-    known = {"id": "name", "prune": "prune", "draft_most": "draft_most", "draft_sure": "draft_sure", "draft_device": "draft_device", "file": "model", "drafter": "mtp", "draft": "draft", "draft_model": "draft_model", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "device": "device", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "raise_loops": "raise_loops", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "video_model": "video_model", "video_encoder": "video_encoder", "video_vae": "video_vae", "video_sound_vae": "video_sound_vae", "video_upscaler": "video_upscaler", "solid_shape": "solid_shape", "solid_colour": "solid_colour"}
+    known = {"id": "name", "prune": "prune", "draft_most": "draft_most", "draft_sure": "draft_sure", "draft_device": "draft_device", "file": "model", "drafter": "mtp", "draft": "draft", "draft_model": "draft_model", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "device": "device", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "raise_loops": "raise_loops", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "video_model": "video_model", "video_encoder": "video_encoder", "video_vae": "video_vae", "video_sound_vae": "video_sound_vae", "video_upscaler": "video_upscaler", "solid_shape": "solid_shape", "solid_colour": "solid_colour", "solid_cutter": "solid_cutter"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
         m = argparse.Namespace(**vars(a))
-        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "draft_model", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "loras", "fast_lora", "fast4_lora", "mask_lora", "upscaler", "upscaler_vae", "music_full", "music_encoder", "music_vae", "music_planner", "speech_ready", "speech_design", "speech_clone", "solid_model", "solid_eyes", "solid_shape", "solid_colour", "video_model", "video_encoder", "video_vae", "video_sound_vae", "video_upscaler") else v)
+        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "draft_model", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "loras", "fast_lora", "fast4_lora", "mask_lora", "upscaler", "upscaler_vae", "music_full", "music_encoder", "music_vae", "music_planner", "speech_ready", "speech_design", "speech_clone", "solid_model", "solid_eyes", "solid_shape", "solid_colour", "solid_cutter", "video_model", "video_encoder", "video_vae", "video_sound_vae", "video_upscaler") else v)
         if "llama_server" in r:
             m.guest, m.vram_gib = m.guest or "llama-server.exe", m.vram_gib or 3  # beside another model only if there is room for it
             m.kv, m.mtp = "llama.cpp", None
@@ -3165,6 +3266,7 @@ def main():
     o("--solid-eyes", metavar="FILE", help="with --solid-model: DINOv3 ViT-L with NAF (.safetensors), which reads the pictures")
     o("--solid-shape", metavar="FILE", help="with --solid-model: TRELLIS.2's shape decoder (.safetensors)")
     o("--solid-colour", metavar="FILE", help="with --solid-model: TRELLIS.2's texture decoder (.safetensors)")
+    o("--solid-cutter", metavar="FILE", default=os.environ.get("BIREFNET") or None, help="with --solid-model: BiRefNet (.safetensors), which finds the object on any background. Without it, pictures need a plain one")
     o("--video-model", metavar="FILE", help="LTX-2.5 distilled in int8 (.safetensors), which makes videos with sound from words and pictures. Alone, without a model, the server only does that")
     o("--video-encoder", metavar="FILE", help="with --video-model: Gemma 4 12B with LTX-2.5's projection, in int8 (.safetensors)")
     o("--video-vae", metavar="FILE", help="with --video-model: LTX-2.5's video VAE (.safetensors)")
@@ -3275,6 +3377,7 @@ def main():
         app.tunnel = tunnel.Kept(note) if os.environ.get("BALROG_CHILD") else tunnel.Tunnel(cloudflared, f"{'127.0.0.1' if a.host in ('0.0.0.0', 'localhost') else a.host}:{a.port}", note, a.tunnel_host, token or None)
     if target: app.link = link.Link(target, relay_key, ("127.0.0.1" if a.host in ("0.0.0.0", "localhost") else a.host, a.port), app.report)
     if last := next((e for e in app.engines if e.name == again.get("model") and time.time() - again.get("time", 0) < 900), None): app.engine, last.resume = last, again.get("since", 0)
+    if last and (talk := next((e for e in app.engines if e.name == again.get("talk") and not isinstance(e, Maker)), None)): app.talked = talk
     if app.engines: app.load(app.engine)
     print(f"balrog4arc: http://{a.host}:{a.port}  (API: http://{a.host}:{a.port}/v1)", flush=True)
     if a.open: webbrowser.open(f"http://127.0.0.1:{a.port}/")
@@ -3288,7 +3391,7 @@ def main():
         app.close()
         if app.link: app.link.close()
         if app.leaving == "restart":
-            try: back.write_text(json.dumps({"model": app.engine.name, "since": since if app.was_ready else 0, "time": time.time()}), "utf8")
+            try: back.write_text(json.dumps({"model": app.engine.name, "talk": getattr(app.talker(), "name", None), "since": since if app.was_ready else 0, "time": time.time()}), "utf8")
             except OSError as x: print(f"the restart will not bring the conversations back: {x}", file=sys.stderr, flush=True)
         journal("server stopped")
         web.drop()

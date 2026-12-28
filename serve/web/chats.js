@@ -61,7 +61,7 @@ const Keep = (() => {
     if (syncing) return; syncing = true;
     try {
       const was = moves, v = await send("/api/chats"); if (moves !== was) return;  // saved something meanwhile: this list is old already
-      rows = v.chats; token = v.token; const there = new Map(chats.map(c => [c.id, c])), ours = c => dirty(c) || pushing.has(c) || busy && c === chat, now = [];
+      rows = v.chats; token = v.token; const there = new Map(chats.map(c => [c.id, c])), ours = c => dirty(c) || pushing.has(c) || jobOf(c), now = [];
       for (const r of rows) {
         let c = there.get(r.id) || (chat?.id === r.id ? chat : null); there.delete(r.id);
         if (!c) c = { id: r.id, title: r.title, msgs: [], rev: r.rev, at: r.at, stub: true };
@@ -70,7 +70,7 @@ const Keep = (() => {
       }
       chats = [...now, ...[...there.values()].filter(c => ours(c) || !c.rev)]; sort(); list(); for (const r of rows) give(r.missing);
       if (v.damaged) notice(v.damaged + (v.damaged === 1 ? " chat file is" : " chat files are") + " damaged and not in the list.");
-      if (first) { first = false; save(); const id = rows.find(r => r.open === me())?.id, c = id && chats.find(c => c.id === id); if (c && !busy && !chat.msgs.length && !chats.includes(chat) && !$("input").value) open(c); }
+      if (first) { first = false; save(); const id = rows.find(r => r.open === me())?.id, c = id && chats.find(c => c.id === id); if (c && !jobs.length && !chat.msgs.length && !chats.includes(chat) && !$("input").value) open(c); }
       if (chat?.stub && chats.includes(chat)) load(chat);
     } catch { /* the next look at the server tries again */ } finally { syncing = false; }
   }
@@ -80,18 +80,19 @@ const Keep = (() => {
     if (failed && Date.now() - failed > 5000) { failed = 0; save(); }
   }
   async function remove(c) {
+    jobOf(c)?.abort(); while (jobOf(c)) await wait(20);  // what it saves at its end must not bring the chat back
     while (pushing.has(c)) await wait(50);
     if (on && c.rev) try { await send("/api/chats/" + c.id + "/delete", {}); moves++; } catch (e) { notice("The chat was not deleted: " + (e instanceof TypeError ? "the server cannot be reached." : e.message)); return; }
     chats = chats.filter(x => x !== c); outbox(on ? chats.filter(dirty) : chats, c.id); if (c === chat) fresh(); else list();
   }
   // A reply that goes on without a page: only one page may take it up again, or its tools would run twice.
   const talk = typeof BroadcastChannel === "function" ? new BroadcastChannel("b4a") : null, answers = new Set();
-  if (talk) talk.onmessage = e => { const { ask, have } = e.data || {}; if (have) answers.add(have); else if (ask && busy && chat?.msgs.at(-1)?.rid === ask) talk.postMessage({ have: ask }); };
+  if (talk) talk.onmessage = e => { const { ask, have } = e.data || {}; if (have) answers.add(have); else if (ask && jobs.some(j => j.chat.msgs.at(-1)?.rid === ask)) talk.postMessage({ have: ask }); };
   const elsewhere = m => !!m?.rid && (!!m.by && m.by !== me() || held.has(m.rid));
   async function resume(c) {
-    const m = c.msgs.at(-1); if (!m?.rid || busy || elsewhere(m)) return;
+    const m = c.msgs.at(-1); if (!m?.rid || jobOf(c) || elsewhere(m)) return;
     if (talk) { answers.delete(m.rid); talk.postMessage({ ask: m.rid }); await wait(300); if (answers.has(m.rid)) { held.add(m.rid); if (c === chat && m.box) fill(m); return; } }
-    if (chat === c && !busy && c.msgs.at(-1) === m) reply(m);
+    if (chat === c && !jobOf(c) && c.msgs.at(-1) === m) reply(m);
   }
   const take = m => { held.delete(m.rid); m.by = me(); notice(""); reply(m); };
   // The numbers of the pictures and songs in use, or null while that is not known

@@ -64,6 +64,7 @@ FILES = {
     "PIXAL3D_EYES": ("Comfy-Org/Pixal3D", "clip_vision/dino_v3_L_naf_fp32.safetensors"),
     "PIXAL3D_SHAPE": ("Comfy-Org/Pixal3D", "vae/trellis_2_shape_vae_bf16.safetensors"),
     "PIXAL3D_COLOUR": ("Comfy-Org/Pixal3D", "vae/trellis_2_texture_vae_bf16.safetensors"),
+    "BIREFNET": ("Comfy-Org/BiRefNet", "background_removal/birefnet.safetensors"),
     "LTX": ("Lightricks/LTX-2.5", "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"),
     "LTX_ENCODER": ("Lightricks/LTX-2.5", "text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"),
     "LTX_VAE": ("Lightricks/LTX-2.5", "vae/ltx-2.5-video-vae-bf16.safetensors"),

@@ -42,17 +42,37 @@ def back(pictures):
     return max((2, 1, 3), key=lambda k: like(0, k) + like(*[i for i in (1, 2, 3) if i != k]) + (0.02 if k == 2 else 0))  # in doubt the usual order: front, side, back, side
 
 
-def cut(data, count=0):
+def separate(files, find=None):
+    """(pictures, sides) of two to four files, one for each side, the front first. The sides are a guess that the request can correct."""
+    try: v = sheets.apart(files, find)
+    except sheets.BadSheet as x: raise BadRequest(str(x))
+    k = back(v) if len(v) == 4 else len(v) - 1
+    return v, ["front" if i == 0 else "back" if i == k else "side" for i in range(len(v))]
+
+
+def pictured(b, find=None):
+    """(pictures, sides) of a request: a sheet or a single picture in "image", or in "images" a picture for each side. find: what finds the object in them (cutouts.py), if it is there."""
+    if b.get("images") is not None:
+        if b.get("image") is not None: raise BadRequest("give image or images, not both")
+        if not isinstance(b["images"], list) or not 1 <= len(b["images"]) <= 4: raise BadRequest("images must be a list of one to four pictures, one for each side")
+        files = [picture(v) for v in b["images"]]
+        return separate(files, find) if len(files) > 1 else cut(files[0], 1, find)
+    views = b.get("views") or "auto"
+    if views not in ("auto", 1, 4, "1", "4"): raise BadRequest("views can be auto, 1 or 4")
+    return cut(picture(b.get("image")), 0 if views == "auto" else int(views), find)
+
+
+def cut(data, count=0, find=None):
     """(pictures, sides) of a sheet or a single picture."""
-    try: v = sheets.views(data, count)
+    try: v = sheets.views(data, count, find)
     except sheets.BadSheet as x: raise BadRequest(str(x))
     if len(v) != 4: return v[:1], ["front"]
     k = back(v)
     return v, ["front" if i == 0 else "back" if i == k else "side" for i in range(4)]
 
 
-def request(b):
-    """Checks a request and cuts its picture."""
+def request(b, later=False):
+    """Checks a request and cuts its picture. later: only looks whether there are pictures; seen() then cuts them."""
     out = {"triangles": number(b, "triangles", *TRIANGLES, 100_000), "size": number(b, "texture", SIZES[0], SIZES[-1], 2048)}
     if out["size"] not in SIZES: raise BadRequest("texture can be " + ", ".join(map(str, SIZES)))
     if b.get("again") is not None:
@@ -60,16 +80,26 @@ def request(b):
         return out | {"again": b["again"]}
     if (r := number(b, "resolution", RESOLUTIONS[0], RESOLUTIONS[-1], 1024)) not in RESOLUTIONS: raise BadRequest("resolution can be " + ", ".join(map(str, RESOLUTIONS)))
     out |= {"again": None, "resolution": r, "steps": number(b, "steps", 1, 50, 12), "seed": number(b, "seed", 0, (1 << 32) - 1, random.randrange(1 << 32))}
-    views, given = b.get("views") or "auto", b.get("sides")
-    if views not in ("auto", 1, 4, "1", "4"): raise BadRequest("views can be auto, 1 or 4")
-    pictures, sides = cut(picture(b.get("image")), 0 if views == "auto" else int(views))
+    if not later: return out | seen(b)
+    for v in b["images"] if isinstance(b.get("images"), list) else [b.get("image")]:
+        try: Image.open(io.BytesIO(picture(v))).verify()
+        except BadRequest: raise
+        except Exception: raise BadRequest("this is not a picture that can be read")
+    return out
+
+
+def seen(b, find=None):
+    """The part of a request that needs its pictures cut."""
+    given = b.get("sides")
+    pictures, sides = pictured(b, find)
+    if find and isinstance(given, list) and len(given) != len(pictures): pictures, sides = pictured(b)  # the sides were named for what the other way of cutting found
     if given is not None:
         if not isinstance(given, list) or len(given) != len(pictures) or any(s is not None and s not in SIDES for s in given): raise BadRequest(f"sides must name what each of the {len(pictures)} pictures shows: front, left, right, back, side or null to leave it out")
         sides = given
     use = [(p, s) for p, s in zip(pictures, sides) if s]
     names = [s for _, s in use]
     if names.count("front") != 1 or any(names.count(s) > 1 for s in ("left", "right", "back")) or names.count("side") > 2 or ("side" in names and {"left", "right"} & set(names)): raise BadRequest("exactly one picture must show the front, and no two the same side")
-    return out | {"pictures": [p for p, _ in use], "sides": names}
+    return {"pictures": [p for p, _ in use], "sides": names}
 
 
 def line(i, r):

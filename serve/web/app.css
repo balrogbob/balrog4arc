@@ -41,6 +41,8 @@ button, input, textarea { font: inherit; color: inherit; }
 .chat-row button { background: none; border: 0; cursor: pointer; padding: 7px 10px; text-align: left; border-radius: var(--st-r-sm); }
 .chat-row .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-row .del { color: var(--st-ink-muted); opacity: 0; }
+.chat-row .at-work { align-self: center; flex: none; padding: 0 4px; font-size: var(--st-fs-sm, 12px); color: var(--st-ink-muted); }
+.chat-row .at-work.asks { color: var(--st-accent-text); font-weight: 600; }
 .chat-row:hover .del, .chat-row .del:focus-visible { opacity: 1; }
 .talk { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .scroll { flex: 1; overflow: auto; }

@@ -20,7 +20,8 @@ const Viewer = (() => {
   function start() {
     if (gl && !gl.isContextLost()) return; page = document.createElement("canvas"); gl = page.getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: true, preserveDrawingBuffer: true }); cards.clear(); if (!gl) throw new Error("this browser has no WebGL 2, so it cannot show 3D models. They can still be downloaded.");
     prog = gl.createProgram(); for (const [kind, text] of [[gl.VERTEX_SHADER, V], [gl.FRAGMENT_SHADER, F]]) { const s = gl.createShader(kind); gl.shaderSource(s, text); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); gl.attachShader(prog, s); }
-    gl.linkProgram(prog); gl.useProgram(prog); for (const n of ["look", "eye", "right", "up", "mode", "bumps", "colour", "rough", "relief"]) at[n] = gl.getUniformLocation(prog, n); gl.uniform1i(at.colour, 0); gl.uniform1i(at.rough, 1); gl.uniform1i(at.relief, 2); gl.enable(gl.DEPTH_TEST); gl.clearColor(0, 0, 0, 0);
+    gl.linkProgram(prog); gl.useProgram(prog); for (const n of ["look", "eye", "right", "up", "mode", "bumps", "colour", "rough", "relief"]) at[n] = gl.getUniformLocation(prog, n); gl.uniform1i(at.colour, 0); gl.uniform1i(at.rough, 1); gl.uniform1i(at.relief, 2); gl.enable(gl.DEPTH_TEST); gl.enable(gl.CULL_FACE);  // The meshes are closed. Where a wall is thinner than a triangle is flat, its inner side reaches through: unseen this way, as in engines and other viewers
+    gl.clearColor(0, 0, 0, 0);
   }
   async function parse(b) {
     const d = new DataView(b), n = d.getUint32(12, true), g = JSON.parse(new TextDecoder().decode(new Uint8Array(b, 20, n))), raw = i => { const v = g.bufferViews[i]; return new Uint8Array(b, 28 + n + (v.byteOffset || 0), v.byteLength); }, p = g.meshes[0].primitives[0], a = i => g.accessors[i];

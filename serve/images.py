@@ -2,8 +2,9 @@
 import math, os, random, struct, zlib
 import edits, pictures
 
-SIZES = ((1024, 1024), (1152, 896), (896, 1152), (1216, 832), (832, 1216), (1344, 768), (768, 1344), (768, 768), (512, 512))
-MOST = {"arc": 1088 * 1088, "xe": 1088 * 1088, "cpu": 1024 * 1024}  # pixels
+SIZES = ((1024, 1024), (1152, 896), (896, 1152), (1216, 832), (832, 1216), (1344, 768), (768, 1344), (768, 768), (512, 512),
+         (1984, 1024), (1024, 1984), (1408, 1408), (1664, 1216), (1216, 1664), (1856, 1088), (1088, 1856))  # two megapixels: only the graphics card, and about three times slower
+MOST = {"arc": 1984 * 1024, "xe": 1088 * 1088, "cpu": 1024 * 1024}  # pixels
 USUAL = {"arc": "1024x1024", "xe": "512x512", "cpu": "512x512"}  # what a request without a size gets: the slower ones still make a picture in a minute or two
 FAST = {"steps": 8, "cfg": 1.0, "sampler": "euler"}  # with the 8-step LoRA
 FAST4 = FAST | {"steps": 4}  # with the 4-step LoRA: coherent, but plainer

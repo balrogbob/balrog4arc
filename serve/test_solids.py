@@ -2,7 +2,7 @@
 import base64, io, json, pathlib, struct, subprocess, sys, tempfile, time
 import numpy as np
 from PIL import Image, ImageDraw
-import sheets, solids
+import cutouts, sheets, solids
 
 
 def sheet(order, ground=(30, 30, 30), rows=1):
@@ -62,7 +62,30 @@ def main():
     n = "3d-" + "0" * 24
     assert solids.line(8, solids.request({"again": n, "triangles": 3000, "texture": 1024}) | {"short": bytes(268), "resolution": 1024}) == b"again 8 1024 2 3000 1024\n" + bytes(268) and refused({"again": "../x"})
     for bad in ({}, {"image": "???"}, b | {"triangles": 3}, b | {"triangles": True}, b | {"texture": 1000}, b | {"resolution": 700}, b | {"sides": ["front"]}, b | {"sides": ["front", "front", None, None]}, b | {"sides": [None, "back", "left", "right"]}, b | {"views": 3}): assert refused(bad), bad
+    # A picture for each side, each with its own size and distance: afterwards all are equally high.
+    def alone(k, scale, ground=(30, 30, 30)):
+        im = Image.open(io.BytesIO(sheet((k,) * 4, ground))).crop((0, 0, 340, 680)); wide = Image.new("RGB", (500, 760), ground); wide.paste(im, (80, 40)); f = io.BytesIO(); wide.resize((int(500 * scale), int(760 * scale))).save(f, "PNG"); return base64.b64encode(f.getvalue()).decode()
+    four = [alone("front", 1), alone("right", 2, (240, 240, 240)), alone("back", 0.7), alone("left", 1.3)]
+    r = solids.request({"images": four}); assert r["sides"] == ["front", "side", "back", "side"] and len(r["pictures"]) == 4
+    high = [int(np.ptp(np.flatnonzero((np.asarray(p).max(2) > 12).any(1)))) for p in r["pictures"]]; assert max(high) - min(high) < 12 and abs(high[0] - 1024 / 1.1) < 12, high
+    r = solids.request({"images": [four[0], four[2]], "sides": ["front", "back"]}); assert r["sides"] == ["front", "back"] and solids.line(1, r | {"seed": 5}).startswith(b"make 1 02 ")
+    assert solids.request({"images": four[:3]})["sides"] == ["front", "side", "back"] and solids.request({"images": four[:1]})["sides"] == ["front"]
+    assert refused({"images": []}) and refused({"images": four + four[:1]}) and refused({"images": four, "image": four[0]}) and refused({"images": four[:2], "sides": ["back", "left"]}) and refused({"images": "x"}) and refused({"images": [four[0], 3]})
     noise = io.BytesIO(); Image.fromarray(np.random.default_rng(1).integers(0, 255, (300, 300, 3), np.uint8)).save(noise, "PNG"); assert refused({"image": base64.b64encode(noise.getvalue()).decode()})
+    # With a model that finds objects (here one that knows the figure's colours), any background will do.
+    rng, calls = np.random.default_rng(2), []
+    def find(pictures):
+        calls.append([im.size for im in pictures]); return [cutouts.hard((np.abs(np.asarray(im.convert("RGB")).astype(int) - 90).max(2) > 45).astype(np.uint8) * 255, im.size) for im in pictures]
+    def broken(pictures): raise sheets.Failed("out of memory")
+    plain = Image.open(io.BytesIO(sheet(("front", "right", "back", "left"), (0, 0, 0)))).convert("RGB"); a = np.asarray(plain); wild = np.where((a.max(2) > 12)[..., None], np.where(np.abs(a.astype(int) - 90).max(2, keepdims=True) > 45, a, 200), rng.integers(46, 135, a.shape)).astype(np.uint8); f = io.BytesIO(); Image.fromarray(wild).save(f, "PNG"); w = {"image": base64.b64encode(f.getvalue()).decode(), "seed": 1}
+    r = solids.seen(w, find); assert r["sides"] == ["front", "side", "back", "side"] and len(calls) == 2 and len(calls[1]) == 4, (r["sides"], calls)  # all together, then each from close up
+    parts = [(p.getpixel((2, 2)), round(float((np.asarray(p).max(2) > 12).mean()), 3)) for p in r["pictures"]]; assert all(c == (0, 0, 0) and 0.05 < n < 0.4 for c, n in parts), parts
+    assert refused(w) and solids.request(w, later=True).get("pictures") is None  # without it, this background is refused
+    assert solids.seen(b, broken)["sides"] == ["front", "side", "back", "side"] and solids.seen(b | {"sides": ["front", None, "back", None]}, lambda v: [np.ones((im.height, im.width), np.float32) for im in v])["sides"] == ["front", "back"]  # it fails, or sees another number of sides: the plain background's rule
+    try: solids.request({"image": base64.b64encode(b"no picture").decode()}, later=True); raise AssertionError("not a picture")
+    except solids.BadRequest: pass
+    m = np.zeros((1024, 1024), np.uint8); m[256:768, 256:768] = 255; h = cutouts.hard(m, (512, 512)); assert set(np.unique(h)) == {0, 1} and h.sum() == 254 ** 2 and cutouts.hard(m * 0 + 255, (64, 32)).all()  # hard, and one pixel less all around, but not at the picture's edge
+    assert not cutouts.ready(None) and not cutouts.ready("C:/nowhere/x.safetensors")
     s = cube(); d = check_glb(solids.glb(s)); assert d["accessors"][0]["max"] == [.5, .5, .5]
     t = solids.stl(s, 50); assert len(t) == 84 + 12 * 50; v = np.frombuffer(t, np.dtype([("n", "<f4", 3), ("t", "<f4", (3, 3)), ("x", "<u2")]), 12, 84)["t"]
     assert v[..., 2].min() == 0 and abs(v[..., 2].max() - 50) < 1e-3 and abs(np.einsum("ij,ij->i", v[:, 0], np.cross(v[:, 1], v[:, 2])).sum() / 6 - 125000) < 1

@@ -16,7 +16,8 @@ struct Request { std::string prompt, negative; int width = 1024, height = 1024, 
     // For masks with AnyPaint's LoRA: a small picture of the whole with the marked places filled in, [small_h][small_w][3].
     std::vector<uint8_t> small; int small_w = 0, small_h = 0;
     int up_w = 0, up_h = 0; };  // not 0: nothing is made, SeedVR2 brings source to this size (upscale_seedvr.hpp; model and vae are its files)
-constexpr int ROOM = 4096 + 512 + 576;  // tokens: a picture of 1024 x 1024 pixels, a prompt, and a reference of 384 x 384
+constexpr int ROOM = (XMX ? 7936 : 4096) + 512 + 576;  // tokens: a picture of 1984 x 1024 pixels (1024 x 1024 without XMX), a prompt, and a reference of 384 x 384
+constexpr int BESIDE = 1088 * 1088;  // pixels the card can decode with all three models in its memory
 struct Times { double load = 0, loras = 0, read = 0, encode = 0, steps = 0, decode = 0; };
 
 // What a picture needs, whatever it runs on.
@@ -56,7 +57,8 @@ public:
             // What stays is put back before each step with the noise that step expects, so that what changes is made to fit it.
             if (!r.mask.empty()) { held = now; for (size_t k = 0; k < held.size(); k++) if (!r.mask[k % P]) held[k] = noise[k] * s[i] + known[k] * (1 - s[i]); } const auto& in = r.mask.empty() ? now : held; engine_->step(in.data(), yes, i, v.data()); if (two) { engine_->step(in.data(), no, i, u.data()); for (size_t k = 0; k < v.size(); k++) v[k] = u[k] + (v[k] - u[k]) * r.cfg; } for (size_t k = 0; k < end.size(); k++) end[k] = in[k] - v[k] * s[i]; if (!r.mask.empty()) for (size_t k = 0; k < end.size(); k++) if (!r.mask[k % P]) end[k] = known[k]; if (!std::isfinite(end[0])) throw std::runtime_error("the image model left the range of numbers"); };
         const Done done = [&](size_t i) { return step(int(i) + 1, r.steps); }; const bool whole = r.er_sde ? er_sde(x, s, r.seed + 1, model, done) : euler(x, s, model, done); lap(t.steps); if (!whole) return {};
-        last = x; auto rgb = decoder_->decode(x.data(), h, w); lap(t.decode); if (times) *times = t; return rgb;
+        last = x; if (!On::MOST && r.width * r.height > BESIDE) reader_.reset();  // the decoder needs 3 GiB for two megapixels. The next picture loads the reader again
+        auto rgb = decoder_->decode(x.data(), h, w); lap(t.decode); if (times) *times = t; return rgb;
     }
 private:
     static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }

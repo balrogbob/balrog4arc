@@ -161,6 +161,9 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
   DINOv3, by Meta    https://github.com/facebookresearch/dinov3
       What Pixal3D sees with. The forward pass (eyes_pixal.hpp) follows modeling_dinov3_vit.py in Hugging Face transformers, Apache-2.0. The code is our own.
       The weights have Meta's own DINOv3 License. Read it before you use or pass on the file. They are not part of this repository.
+  BiRefNet, by Peng Zheng and others, MIT    https://github.com/ZhengPeng7/BiRefNet
+      What finds the object in a picture (engine_cutout.hpp). The forward pass follows its model code; its encoder is Microsoft's Swin Transformer, MIT, https://github.com/microsoft/Swin-Transformer. The code is our own.
+      The file is the one made for ComfyUI (Comfy-Org/BiRefNet). ComfyUI was only run, to compare results.
   The files we test with are made for ComfyUI: Pixal3D in int8, DINOv3 with NAF, and TRELLIS.2's two decoders. ComfyUI (GPL-3.0) was only run, to compare
       results. None of its code was read or copied for this.
   LTX-2.5, by Lightricks    https://github.com/Lightricks/LTX-2

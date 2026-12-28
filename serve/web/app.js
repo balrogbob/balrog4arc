@@ -69,9 +69,26 @@ $("think").checked = settings.think; $("think").onchange = () => { settings.thin
 $("settings-btn").onclick = () => { const s = $("settings"); s.hidden = !s.hidden; $("settings-btn").setAttribute("aria-expanded", !s.hidden); };
 
 // ---------------------------------------------------------------- chats
-let chats = store.get("chats", []), chat = null, busy = null, files = [];
+let chats = store.get("chats", []), chat = null, files = [];
 const save = () => Keep.save();  // finds by itself what changed (chats.js)
-function open(c) { if (busy) busy.abort(); chat = c; draw(); list(); setTimeout(() => { if (chat === c) Keep.open(c); }); }  // fetches its messages if need be; a reply that this page lost sight of goes on
+function open(c) { chat = c; draw(); list(); setTimeout(() => { if (chat === c) Keep.open(c); }); }  // fetches its messages if need be; a reply that this page lost sight of goes on
+// Replies go on while another chat is open. One is at work at a time, with all its tools, as they share the workspace and the graphics card; the others wait in line.
+// A job is the AbortController that stops the reply, with its chat, the model it was sent to, and m: the message being written.
+const jobs = []; let working = null;
+const jobOf = c => jobs.find(j => j.chat === c);
+function moveUp() { if (!working && (working = jobs.find(j => j.go) || null)) { const go = working.go; delete working.go; go(); } jobsMoved(); }
+async function myTurn(j) {  // waits until the job is the one at work
+  if (working === j) return;
+  if (j.signal.aborted) throw new DOMException("", "AbortError");
+  await new Promise((ok, no) => { j.go = ok; j.signal.addEventListener("abort", () => { delete j.go; no(new DOMException("", "AbortError")); }, { once: true }); moveUp(); });
+}
+function jobsMoved() { $("send").textContent = jobOf(chat) ? "Stop" : "Send"; list(); inLine(); }
+function inLine() {  // under the chat: what its last message waits for, or that nothing answers it
+  $("log").querySelector(".in-line")?.remove(); const j = jobOf(chat), m = chat.msgs.at(-1), p = el("p", "in-line muted small");
+  if (j?.go) p.textContent = working ? `In line: the reply in “${working.chat.title}” comes first.` : "In line…";
+  else if (!j && !chat.stub && m && m.role !== "assistant") { const b = el("button", "btn small", "Get a reply"); b.type = "button"; b.onclick = () => reply(); p.append("This message has no reply yet. ", b); } else return;
+  $("log").append(p);
+}
 function fresh() { open({ id: Date.now().toString(36), title: "New chat", msgs: [] }); $("input").focus(); }
 function list() {
   Keep.sort();
@@ -79,7 +96,7 @@ function list() {
     const row = el("div", "chat-row"), name = el("button", "name", c.title), del = el("button", "del", "Delete");
     row.setAttribute("aria-current", c === chat); name.onclick = () => c !== chat && open(c); name.title = c.title; del.setAttribute("aria-label", "Delete " + c.title);
     del.onclick = () => { if (confirm("Delete “" + c.title + "”" + (Keep.shared() ? " in all your browsers" : "") + "? This cannot be undone.")) Keep.remove(c); };
-    row.append(name, del); return row;
+    const j = jobOf(c); row.append(name, ...(j ? [el("span", "at-work" + (j.asks ? " asks" : ""), j.asks ? "asks you" : j.go ? "in line" : "writing")] : []), del); return row;
   }));
 }
 function side(on) { $("side").classList.toggle("open", on); $("side-btn").setAttribute("aria-expanded", on); }  // on a phone the list lies over the chat
@@ -92,6 +109,7 @@ function draw() {
   if (chat.stub) log.append(el("p", "empty muted", "Opening the chat…"));
   else if (!chat.msgs.length) { const e = el("div", "empty"); e.append(el("h1", "", "What can I help with?"), el("p", "muted", !state ? "" : state.relay ? "The model runs on one of the computers behind this address." : "The model runs on this computer. Nothing you type leaves it.")); log.append(e); }
   for (const m of chat.msgs) if (m.role !== "tool") log.append(message(m));
+  $("send").textContent = jobOf(chat) ? "Stop" : "Send"; inLine();
   $("scroll").scrollTop = $("scroll").scrollHeight; meter();
 }
 function message(m) {
@@ -101,7 +119,7 @@ function message(m) {
     if (m.images) { const p = el("div", "pictures"); p.append(...m.images.map(u => { const i = el("img"); i.src = u; i.alt = "Attached image"; return i; })); box.prepend(p); }
     return box;
   }
-  fill(m); return box;
+  fill(m, jobOf(chat)?.m === m); return box;
 }
 function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a second
   const box = m.box, old = box.querySelector("details"); box.replaceChildren();
@@ -115,8 +133,8 @@ function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a
     if (m.stats) foot.append(el("span", "", m.stats));
     if (m.content && state?.omni) { const s = el("button", "", "Read aloud"); s.type = "button"; s.onclick = () => aloud(s, m.content); foot.append(s); }
     if (m.content) { const c = el("button", "", "Copy"); c.type = "button"; c.onclick = () => copy(c, m.content); foot.append(c); }
-    if (Keep.elsewhere(m)) { const t = el("button", "", "Continue here"); t.type = "button"; t.onclick = () => { if (!busy) Keep.take(m); }; foot.append(el("span", "", "Another page is taking in this reply. It appears here when it is finished."), t); }
-    else if (chat && m === chat.msgs[chat.msgs.length - 1]) { const r = el("button", "", "Try again"); r.type = "button"; r.onclick = () => { if (busy) return; while (chat.msgs.length && chat.msgs[chat.msgs.length - 1].role !== "user") chat.msgs.pop(); draw(); reply(); }; foot.append(r); }
+    if (Keep.elsewhere(m)) { const t = el("button", "", "Continue here"); t.type = "button"; t.onclick = () => { if (!jobOf(chat)) Keep.take(m); }; foot.append(el("span", "", "Another page is taking in this reply. It appears here when it is finished."), t); }
+    else if (chat && m === chat.msgs[chat.msgs.length - 1]) { const r = el("button", "", "Try again"); r.type = "button"; r.onclick = () => { if (jobOf(chat)) return; while (chat.msgs.length && chat.msgs[chat.msgs.length - 1].role !== "user") chat.msgs.pop(); draw(); reply(); }; foot.append(r); }
   }
   box.append(foot);
 }
@@ -165,12 +183,12 @@ $("mcp-edit").onclick = () => program({ do: "edit" });
 function openSpace(on) { $("space").hidden = !on; $("space-btn").setAttribute("aria-expanded", on); }
 async function changeSpace(what) {
   const note = $("space-note"), all = on => document.querySelectorAll("#space button").forEach(b => { b.disabled = !on; }), was = space?.folder;
-  if (busy) { note.textContent = "Wait until the reply is finished, or stop it."; return; }
+  if (jobs.length) { note.textContent = "Wait until the reply is finished, or stop it."; return; }
   all(false); note.textContent = what.do === "choose" ? "Choose in the window that has opened. It may be behind the browser." : ""; let said = "";
   try { const v = await api("/api/workspace", what); if (v.folder && v.folder !== was) { settings.ws = $("ws").checked = true; store.set("settings", settings); said = "The model can now work in " + folderName(v.folder) + "."; } space = v; } catch (e) { said = e.message[0].toUpperCase() + e.message.slice(1) + "."; }
   all(true); showSpace(space); note.textContent = said;
 }
-$("space-btn").onclick = () => { openSpace($("space").hidden); $("space-note").textContent = ""; if (!$("space").hidden && !busy) tools(); };
+$("space-btn").onclick = () => { openSpace($("space").hidden); $("space-note").textContent = ""; if (!$("space").hidden && !jobs.length) tools(); };
 $("space-choose").onclick = () => changeSpace({ do: "choose" }); $("space-close").onclick = () => changeSpace({ do: "close" });
 $("ws").checked = !!settings.ws; $("ws").onchange = () => { settings.ws = $("ws").checked; store.set("settings", settings); };
 // "Run without asking" is deliberately not remembered: it holds until the page is closed.
@@ -184,17 +202,17 @@ async function useTool(c, m, k, stop) {
   const folder = space?.folder, call = approved => api("/api/tools/call", { name: k.name, arguments: k.args, approved, folder }, stop.signal), redraw = () => { if (c === chat) fill(m); };
   let r = await call(k.name.includes("__") ? trusted.has(k.name) : $("free").checked && k.name !== "list_windows" && (k.name !== "screenshot" || !!k.args?.command));  // the user's own windows are never shown without asking
   if (r.ask) {
-    const yes = await new Promise((ok, no) => { k.asks = r.ask; k.mcp = r.mcp; k.decide = ok; redraw(); $("scroll").scrollTop = $("scroll").scrollHeight; stop.signal.addEventListener("abort", () => no(new DOMException("", "AbortError")), { once: true }); }).finally(() => { delete k.decide; delete k.asks; delete k.mcp; });
+    const yes = await new Promise((ok, no) => { k.asks = r.ask; k.mcp = r.mcp; k.decide = ok; stop.asks = true; list(); redraw(); if (c === chat) $("scroll").scrollTop = $("scroll").scrollHeight; else toast(`“${c.title}” asks for your permission.`); stop.signal.addEventListener("abort", () => no(new DOMException("", "AbortError")), { once: true }); }).finally(() => { delete k.decide; delete k.asks; delete k.mcp; delete stop.asks; list(); });
     redraw(); r = yes ? await call(true) : { ok: false, refused: true, output: "The user did not allow this. Do not try it again in another way; ask them or go on without it." };
   }
-  let seen = null; if (r.ok && r.image) { const v = await opened(c, r); k.picture = v.picture; r.output = v.said; seen = v.picture.id; }
+  let seen = null; if (r.ok && r.image) { const v = await opened(c, r, stop.model); k.picture = v.picture; r.output = v.said; seen = v.picture.id; }
   k.output = r.output; k.state = r.refused ? "refused" : r.ok ? "done" : "failed"; c.msgs.push({ role: "tool", id: k.id, content: r.output, ...(seen ? { picture: seen } : {}) }); redraw(); if (chats.includes(c)) save();
 }
 // A picture file from the workspace becomes a picture of the chat, with a number: the model sees it, and the tools for pictures and 3D models can take it.
-async function opened(c, r) {
+async function opened(c, r, model) {
   const png = unpacked(r.image), b = await createImageBitmap(png), { width: w, height: h } = b; b.close();
   const n = Math.max(0, ...inChat(c).map(p => p.n)) + 1, id = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8); await Art.put(id, { png, seen: await picture(png) });
-  return { picture: { n, id, w, h, prompt: r.name, facts: w + " x " + h, name: r.name.split("/").pop().replace(/\.\w+$/, "") + ".png" }, said: r.output + (sees() ? " It is attached." : " This model cannot see pictures.") + ` It is picture ${n} of this chat` + (canDraw() || canSculpt() ? ", also for the tools that take a picture" : "") + `. To show it to the user, write ![short description](picture:${n}).` };
+  return { picture: { n, id, w, h, prompt: r.name, facts: w + " x " + h, name: r.name.split("/").pop().replace(/\.\w+$/, "") + ".png" }, said: r.output + (sees(model) ? " It is attached." : " This model cannot see pictures.") + ` It is picture ${n} of this chat` + (canDraw() || canSculpt() ? ", also for the tools that take a picture" : "") + `. To show it to the user, write ![short description](picture:${n}).` };
 }
 async function copy(b, text) { try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; } catch { b.textContent = "Could not copy"; } setTimeout(() => { b.textContent = "Copy"; }, 1500); }
 $("log").onclick = e => { const b = e.target.closest("[data-copy]"); if (b) copy(b, b.closest(".code").querySelector("pre").textContent); };
@@ -221,6 +239,7 @@ You get the picture back to look at, and the user does not see it yet. If it is 
   parameters: { type: "object", properties: {
     prompt: { type: "string", description: "The complete description of the picture" },
     shape: { type: "string", enum: Object.keys(SHAPES), description: "Default: square. sheet: very wide, for four views of one thing in a row" },
+    detail: { type: "string", enum: ["normal", "high"], description: "Default: normal, about one megapixel. high: two megapixels, about three times slower. Use high for sheets with people, or when the user wants a large or very detailed picture" },
     seed: { type: "integer", description: "A number. The same seed with a slightly changed prompt gives a similar picture. Default: random" },
     elements: { type: "array", description: "Only when places matter, as in posters or several texts: the parts of the picture and where they go. The prompt still describes the whole.", items: { type: "object", properties: {
       caption: { type: "string", description: "What this part looks like" }, text: { type: "string", description: "The exact words, if this part is text" },
@@ -258,7 +277,17 @@ const Choice = {
     if (l != null) out.loras = (Array.isArray(l) ? l : [l]).slice(0, 16).map(x => { const o = x && typeof x === "object" ? x : { name: x }, k = Number(o.strength ?? 1); return { name: this.find(this.loras(), o.name, "LoRA"), strength: Number.isFinite(k) ? Math.min(4, Math.max(-4, k)) : 1 }; });
     return out;
   } };
-const PAINTS = ["make_picture", "edit_picture", "enhance_picture"], isBox = b => Array.isArray(b) && b.length === 4 && b.every(n => Number.isFinite(Number(n)));
+const VIEWS = { type: "function", function: { name: "make_view_sheet", description: `Paints the reference sheet for a 3D model: the same object from the front, from the side facing right, from behind and from the side facing left. The computer lays the sheet out, paints every side as a large picture of its own and puts them together in the right order, so describe only the object. Takes one to two minutes. Use it before make_3d_model, and whenever the user wants several matching views of one thing.
+You get the sheet back to look at. Check that the four views match, are complete, and that the two side views face opposite ways. Then give its number to make_3d_model as picture. If something is wrong, call this again with another seed or a clearer description.`,
+  parameters: { type: "object", properties: {
+    object: { type: "string", description: "The object alone, in English and in full detail, since only what is visible becomes part of the model: form, parts, materials, colours, and what its sides and back look like. For people also age, build, face, hair and clothes. No words about views, layout, background or light. Call windows and other glass dark and opaque: clear glass becomes a hole. Avoid thin wires, loose hair and smoke" },
+    width: { type: "number", description: "How wide the object is, seen from the front, with everything that sticks out. Any unit, the same for all three numbers. The views get exactly these proportions, so estimate well. A standing person with the arms down: width 60, depth 35, height 170; with a backpack, depth 50. A car: width 170, depth 400, height 145" },
+    depth: { type: "number", description: "How deep it is, from its front to its back: how wide the side views are" },
+    height: { type: "number", description: "How high it is" },
+    style: { type: "string", description: 'Default: "clean studio 3D render". For example "studio photograph" for a real-looking person' },
+    detail: { type: "string", enum: ["normal", "high"], description: "Default: normal, already as sharp as the 3D engine can see. high: larger still, two to three times slower, for a sheet the user wants to keep as a picture" },
+    seed: { type: "integer", description: "A number. Default: random" } }, required: ["object", "width", "depth", "height"] } } };
+const PAINTS = ["make_view_sheet", "make_picture", "edit_picture", "enhance_picture"], isBox = b => Array.isArray(b) && b.length === 4 && b.every(n => Number.isFinite(Number(n)));
 async function original(c, which) {  // the picture an edit starts from, as a data URL
   const s = String(which ?? ""), n = Number(s.match(/\d+/)?.[0]); if (/user|attach/i.test(s)) return c.msgs.flatMap(m => m.role === "user" && m.images || [])[(n || 1) - 1];
   const p = inChat(c).find(x => x.n === n), v = p && await Art.get(p.id); return v && "data:image/png;base64," + await base64(v.png);
@@ -276,8 +305,9 @@ $("sing").checked = settings.sing !== false; $("sing").onchange = () => { settin
 const inChat = c => c.msgs.flatMap(m => m.calls || []).map(k => k.picture).filter(Boolean), REF = /!?\[[^\]]*\]\(<?picture[:/_ -]?(\d+)[^)]*\)/g;
 const homeOf = m => chat?.msgs.includes(m) ? chat : chats.find(c => c.msgs.includes(m)) || chat;
 const asShot = (p, src) => ({ ...p, src });
-function sizeFor(shape) {  // as many pixels as the size chosen on the Pictures tab
-  const [a, b] = ($("p-size").value || paint.size).split("x").map(Number), k = SHAPES[shape] || 1, round = x => Math.max(256, Math.round(x / 64) * 64); let w = round(Math.sqrt(a * b * k)), h = round(Math.sqrt(a * b / k)); while (w * h > a * b * 1.03) { if (w >= h) w -= 64; else h -= 64; } return [w, h];
+function sizeFor(shape, high) {  // as many pixels as the size chosen on the Pictures tab, or as many as the image model can make. A sheet of those is less wide: its views become higher
+  const [a, b] = ($("p-size").value || paint.size).split("x").map(Number); if (high && paint.most > a * b) { const k = shape === "sheet" ? 1.94 : SHAPES[shape] || 1, s = v => Math.min(2048, Math.max(256, Math.round(v / 64) * 64)); let w = s(Math.sqrt(paint.most * k)), h = s(Math.sqrt(paint.most / k)); while (w * h > paint.most) { if (w >= h) w -= 64; else h -= 64; } return [w, h]; }
+  const k = SHAPES[shape] || 1, round = x => Math.max(256, Math.round(x / 64) * 64); let w = round(Math.sqrt(a * b * k)), h = round(Math.sqrt(a * b / k)); while (w * h > a * b * 1.03) { if (w >= h) w -= 64; else h -= 64; } return [w, h];
 }
 function laidOut(prompt, elements, w, h) {  // MOSS-Image's own form for pictures with places: boxes from the middle of the picture, top and left first
   const at = (v, side) => Math.round(Math.min(1000, Math.max(0, Number(v) || 0)) / 1000 * side - side / 2);
@@ -287,9 +317,10 @@ async function draw1(c, m, k, stop) {
   const a = k.args || {}, redraw = () => { if (c === chat) fill(m, true); }, end = (state, text, picture) => { delete k.note; k.state = state; k.output = text; c.msgs.push({ role: "tool", id: k.id, content: text, ...(picture ? { picture } : {}) }); if (c === chat) fill(m); if (chats.includes(c)) save(); };
   const now = c.msgs.findLastIndex(x => x.role === "user"), tries = c.msgs.slice(now + 1).filter(x => x.picture).length; let list = a.elements;
   try { if (typeof list === "string") list = JSON.parse(list || "[]"); } catch { list = null; }
+  const sheet = k.name === "make_view_sheet"; if (sheet) { a.prompt = a.object ?? a.prompt; list = null; }
   const larger = k.name === "enhance_picture", source = larger && await original(c, a.picture), old = larger && !/user|attach/i.test(a.picture) && inChat(c).find(p => p.n === Number(String(a.picture).match(/\d+/)?.[0]));
   if (larger && !source) return end("failed", `Error: there is no picture "${a.picture}". Pictures made in this chat: ${inChat(c).map(p => p.n).join(", ") || "none"}.`);
-  if (!larger && (typeof a.prompt !== "string" || !a.prompt.trim())) return end("failed", "Error: the prompt is missing. Describe the picture.");
+  if (!larger && (typeof a.prompt !== "string" || !a.prompt.trim())) return end("failed", sheet ? "Error: object is missing. Describe the object." : "Error: the prompt is missing. Describe the picture.");
   const edits = k.name === "edit_picture"; let areas = a.areas, amount = Number(a.amount) || 0, base = null;
   if (edits) {
     try { if (typeof areas === "string") areas = JSON.parse(areas || "null"); } catch { areas = 0; } if (isBox(areas)) areas = [areas]; if (Array.isArray(areas) && !areas.length) areas = null;
@@ -298,15 +329,15 @@ async function draw1(c, m, k, stop) {
     if (amount > 1) amount /= 100; base = await original(c, a.picture); if (!base) return end("failed", `Error: there is no picture "${a.picture}". Pictures made in this chat: ${inChat(c).map(p => p.n).join(", ") || "none"}. Pictures from the user: ${c.msgs.flatMap(m => m.role === "user" && m.images || []).map((_, i) => "user " + (i + 1)).join(", ") || "none"}.`);
   }
   if (list && !(Array.isArray(list) && list.length <= 40 && list.every(x => x && (x.caption || x.text) && Array.isArray(x.box) && x.box.length === 4 && x.box.every(n => Number.isFinite(Number(n)))))) return end("failed", "Error: each element needs a caption and a box of four numbers, [left, top, right, bottom] from 0 to 1000.");
-  if (tries >= 6) return end("failed", "Error: six pictures were made for this message already. Show the best one, or ask the user how to go on.");
+  if (tries >= 8) return end("failed", "Error: eight pictures were made for this message already. Show the best one, or ask the user how to go on.");
   const began = performance.now(); let words = "waiting for its turn", timer = 0;
   try {
     if (!paint) await painting(); if (!paint) throw new Error("The image model is not available.");
-    const [w, h] = sizeFor(a.shape), prompt = larger ? (old?.prompt || "An attached picture") : a.prompt.trim(), body = larger ? { image: source, scale: [1, 2, 4].includes(Number(a.scale)) ? Number(a.scale) : 4, stream: true } : edits ? { ...order(prompt), size: undefined, image: base, ...(areas ? { areas } : {}), strength: Math.min(1, Math.max(0.05, amount || (areas ? 1 : 0.7))) } : { ...order(list?.length ? laidOut(prompt, list, w, h) : prompt), size: w + "x" + h }; if (!larger) Object.assign(body, Choice.read(a)); if (Number.isInteger(a.seed) && a.seed >= 0) body.seed = a.seed % 4294967296;
+    const [w, h] = sizeFor(a.shape, a.detail === "high"), prompt = larger ? (old?.prompt || "An attached picture") : a.prompt.trim(), body = larger ? { image: source, scale: [1, 2, 4].includes(Number(a.scale)) ? Number(a.scale) : 4, stream: true } : edits ? { ...order(prompt), size: undefined, image: base, ...(areas ? { areas } : {}), strength: Math.min(1, Math.max(0.05, amount || (areas ? 1 : 0.7))) } : { ...order(list?.length ? laidOut(prompt, list, w, h) : prompt), size: w + "x" + h }; if (sheet) Object.assign(body, { object: prompt, ...(["width", "depth", "height"].every(x => Number(a[x]) > 0) ? { width: Number(a.width), depth: Number(a.depth), height: Number(a.height) } : {}), ...(typeof a.style === "string" && a.style.trim() ? { style: a.style.slice(0, 200) } : {}), detail: a.detail === "high" ? "high" : "normal" }); if (!larger) Object.assign(body, Choice.read(a)); if (Number.isInteger(a.seed) && a.seed >= 0) body.seed = a.seed % 4294967296;
     const tick = () => { k.note = (state?.state === "loading" ? "loading the model" : words) + ", " + secs((performance.now() - began) / 1000); redraw(); }; timer = setInterval(tick, 500); tick();
-    let got = null; await paintNow(body, stop.signal, v => { words = larger ? `${v.step}%` : `step ${v.step} of ${v.steps}`; }, v => { got = pictured(v, body, prompt); }, larger ? "upscale" : "generations"); if (!got) throw new Error("No picture came back.");
+    let got = null; await paintNow(body, stop.signal, v => { words = sheet ? (v.stage === "draft" ? "laying out the sheet" : `painting the ${{ front: "front", right: "right side", back: "back", left: "left side" }[v.stage]}`) + `, ${Math.round(v.step / v.steps * 100)}%` : larger ? `${v.step}%` : `step ${v.step} of ${v.steps}`; }, v => { got = pictured(v, body, prompt); if (sheet) got.sides = v.sides, got.matched = v.matched; }, sheet ? "views" : larger ? "upscale" : "generations"); if (!got) throw new Error("No picture came back.");
     const n = Math.max(0, ...inChat(c).map(p => p.n)) + 1, id = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8), { blob, src, ...rest } = got; URL.revokeObjectURL(src); await Art.put(id, { png: blob, seen: await picture(blob) }); k.picture = { ...rest, n, id };
-    end("done", `Picture ${n} is ready: ${got.w} x ${got.h}, seed ${got.seed}${edits || larger ? ", made from picture " + a.picture : ""}. The user has not seen it. ` + (sees() ? "It is attached: compare it with what was asked for (subject, numbers of things, words, hands and faces). If it is right, " : "You cannot see pictures, so trust it, and ") + `show it by writing ![short description](picture:${n}) on a line of its own in your reply.` + (sees() ? " If something that matters is wrong, put it right with edit_picture, or make a new one with a better prompt." : ""), id);
+    end("done", `Picture ${n} is ready: ${got.w} x ${got.h}, seed ${got.seed}${edits || larger ? ", made from picture " + a.picture : ""}. The user has not seen it. ` + (sheet ? "Its views in order: front, side, back, other side. " + (got.matched ? "" : "The views were painted one by one, so clothes or pose may differ between them: check that. ") : "") + (sees(stop.model) ? "It is attached: compare it with what was asked for (subject, numbers of things, words, hands and faces). If it is right, " : "You cannot see pictures, so trust it, and ") + `show it by writing ![short description](picture:${n}) on a line of its own in your reply.` + (sees(stop.model) ? (sheet ? " If something that matters is wrong, make the sheet again with another seed or a clearer description. For a 3D model, go on with make_3d_model." : " If something that matters is wrong, put it right with edit_picture, or make a new one with a better prompt.") : ""), id);
   } catch (e) { if (e.name === "AbortError") throw e; end("failed", "Error: no picture was made. " + (e instanceof TypeError ? "The server cannot be reached." : e.message)); }
   finally { clearInterval(timer); delete k.note; }
 }
@@ -354,8 +385,8 @@ function hang(m, place) {  // ![..](picture:1) in a reply becomes the picture
   const c = homeOf(m), p = c && inChat(c).find(x => x.n === Number(place.dataset.picture)); if (!p) return; const says = place.textContent; place.replaceChildren(pictureNode(m, "text" + p.n, p, () => posted(c))); if (says) place.append(el("span", "muted small", says)); place.firstChild.style.maxWidth = `min(100%, ${Math.round(520 * Math.sqrt(p.w / p.h))}px)`;
 }
 function drawBox(k, m) {
-  const box = el("div", "tool"), d = el("details"), a = k.args || {}, p = k.picture, c = homeOf(m), off = p && !busy && c && !posted(c).includes(p); d.open = !!k.open; d.ontoggle = () => { if (d.isConnected) k.open = d.open; };
-  d.append(el("summary", "", p ? (k.name !== "make_picture" ? `Made picture ${p.n} from picture ${a.picture}` : `Made picture ${p.n}`) + (off ? ", not shown in the reply" : "") : k.state === "failed" ? "No picture was made" : (k.name === "edit_picture" ? "Changing a picture" : k.name === "enhance_picture" ? "Enhancing a picture" : "Making a picture") + (k.note ? ": " + k.note : "…")), el("pre", "", String(a.prompt || p?.prompt || ""))); if (p) { const i = pictureNode(m, "draft", p, () => [p]); i.classList.add("draft"); d.append(i, el("p", "muted small", [p.facts, p.made].filter(Boolean).join(" · "))); } else if (k.output !== undefined) d.append(el("pre", "", k.output)); box.append(d); return box;
+  const box = el("div", "tool"), d = el("details"), a = k.args || {}, p = k.picture, c = homeOf(m), off = p && c && !jobOf(c) && !posted(c).includes(p); d.open = !!k.open; d.ontoggle = () => { if (d.isConnected) k.open = d.open; };
+  d.append(el("summary", "", p ? (["edit_picture", "enhance_picture"].includes(k.name) ? `Made picture ${p.n} from picture ${a.picture}` : `Made picture ${p.n}`) + (off ? ", not shown in the reply" : "") : k.state === "failed" ? "No picture was made" : (k.name === "edit_picture" ? "Changing a picture" : k.name === "enhance_picture" ? "Enhancing a picture" : k.name === "make_view_sheet" ? "Making a view sheet" : "Making a picture") + (k.note ? ": " + k.note : "…")), el("pre", "", String(a.prompt || p?.prompt || ""))); if (p) { const i = pictureNode(m, "draft", p, () => [p]); i.classList.add("draft"); d.append(i, el("p", "muted small", [p.facts, p.made].filter(Boolean).join(" · "))); } else if (k.output !== undefined) d.append(el("pre", "", k.output)); box.append(d); return box;
 }
 
 // ---------------------------------------------------------------- sending
@@ -406,7 +437,7 @@ $("mic").onclick = async () => {
   };
   m.start(); $("mic").textContent = "Stop recording";
 };
-const sees = () => state?.models?.find(m => m.id === (wanted() || state.model))?.vision;
+const sees = id => state?.models?.find(m => m.id === (id || wanted() || state.model))?.vision;
 async function addFiles(all) {
   for (const f of all) {
     if (/^image\/(png|jpeg|webp|gif|bmp)$/.test(f.type)) {
@@ -428,22 +459,24 @@ const input = $("input");
 input.onpaste = e => { const f = [...(e.clipboardData?.files || [])].filter(x => x.type.startsWith("image/")); if (f.length) { e.preventDefault(); addFiles(f); } };
 function grow() { input.style.height = "auto"; input.style.height = input.scrollHeight + 2 + "px"; }
 input.oninput = grow;
-input.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!busy) $("composer").requestSubmit(); } };
+input.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!jobOf(chat)) $("composer").requestSubmit(); } };
 $("composer").onsubmit = e => {
-  e.preventDefault(); if (busy) { busy.abort(); return; }
+  e.preventDefault(); if (jobOf(chat)) { jobOf(chat).abort(); return; }
   if (files.some(f => f.pending)) { notice("Wait until the attached files are read."); return; }
   const text = input.value.trim(); if (!text && !files.length || chat.stub) return;
   if (Keep.elsewhere(chat.msgs.at(-1))) { notice("Another page is still taking in the last reply. Wait until it is finished, or press Continue here."); return; }
   const images = files.flatMap(f => f.image ? [f.image] : f.images || []), content = [...files.filter(f => !f.image).map(f => f.media || "File: " + f.name + "\n" + fenceFor(f.text) + "\n" + f.text + "\n" + fenceFor(f.text)), text].filter(Boolean).join("\n\n");
   if (!chats.includes(chat)) { chat.title = (text || files[0].name).slice(0, 60); chats.unshift(chat); }
-  chat.at = Date.now(); files = []; showFiles(); input.value = ""; grow(); notice(""); chat.msgs.push({ role: "user", content, ...(images.length ? { images } : {}) }); draw(); list(); reply();
+  chat.at = Date.now(); files = []; showFiles(); input.value = ""; grow(); notice(""); chat.msgs.push({ role: "user", content, ...(images.length ? { images } : {}) }); draw(); list(); save(); reply();
 };
 
 async function reply(back) {
-  const c = chat, stop = busy = new AbortController(); $("send").textContent = "Stop"; let last = "", same = 0;
+  const c = chat; if (jobOf(c)) return; const stop = Object.assign(new AbortController(), { chat: c, model: wanted() }); jobs.push(stop); jobsMoved(); let last = "", same = 0;
   try {
+    if (!back) await myTurn(stop);
     for (let i = 0; i < 100; i++) {
       const m = await turn(c, stop, i ? null : back); if (!m.calls) break;
+      await myTurn(stop);  // a reply that is taken up again is being written already, so only its tools wait
       for (const k of m.calls) {
         const now = k.name + JSON.stringify(k.args); same = now === last ? same + 1 : 0; last = now;
         if (same >= 4) { m.error = "Stopped: the model keeps making the same call."; if (c === chat) fill(m); return; }
@@ -453,20 +486,21 @@ async function reply(back) {
   } catch (e) { if (e.name !== "AbortError") { notice(e.message); if (settings.ws) tools(); } }
   finally {  // every call needs an answer, or the next message would not make sense to the model
     for (const m of c.msgs) for (const k of m.calls || []) if (k.output === undefined) { k.output = "Stopped by the user."; k.state = "failed"; c.msgs.splice(c.msgs.indexOf(m) + 1 + m.calls.indexOf(k), 0, { role: "tool", id: k.id, content: k.output }); if (c === chat && m.box) fill(m); }
-    busy = null; $("send").textContent = "Send"; if (chats.includes(c)) save(); if (c === chat) for (const m of c.msgs) if (m.box && m.calls?.some(k => k.picture)) fill(m);
+    jobs.splice(jobs.indexOf(stop), 1); if (working === stop) working = null; if (chats.includes(c)) save(); if (c === chat) for (const m of c.msgs) if (m.box && m.calls?.some(k => k.picture)) fill(m);
+    moveUp();
   }
 }
 // One reply of the model. It ends with text, or with calls of tools.
 async function turn(c, stop, back) {  // back: a message whose reply went on without this page
   const views = await Art.views(c), draws = canDraw(), sings = canSing(), speaks = canSpeak() ? await Speech.tool() : null, solid = canSculpt(), films = canFilm(), m = back || { role: "assistant", content: "", think: "" }, began = performance.now(), work = settings.ws && space?.folder, system = [settings.system.trim(), work ? space.system : "", mcpTools().length ? space.mcp.system : "", work && mcpTools().length ? space.mcp.place : ""].filter(Boolean).join("\n\n"); let dirty = true, timer = 0;
   const messages = [...(system ? [{ role: "system", content: system }] : []), ...c.msgs.filter(x => !x.error || x.content || x.calls).map(x => x.role === "tool" ? { role: "tool", tool_call_id: x.id, content: views.has(x.picture) ? [{ type: "text", text: x.content }, { type: "image_url", image_url: { url: views.get(x.picture) } }] : x.content } : ({ role: x.role, ...(x.calls ? { reasoning_content: x.think || "", tool_calls: x.calls.map(k => ({ id: k.id, type: "function", function: { name: k.name, arguments: JSON.stringify(k.args) } })) } : {}), content: x.images ? [...x.images.map(url => ({ type: "image_url", image_url: { url } })), ...(x.content ? [{ type: "text", text: x.content }] : [])] : x.content }))];
-  const body = { model: wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think } };
+  const body = { model: stop.model || wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think } };
   if (settings.temp !== "") body.temperature = Number(settings.temp); if (settings.max !== "") body.max_tokens = Number(settings.max);
   if (draws && !paint) await painting();
-  const mend = !state?.relay && (work || solid || Solids.made(c).length > 0); if (work || draws || sings || speaks || solid || films || mend || mcpTools().length) body.tools = [...(work ? space.tools : []), ...mcpTools(), ...(draws ? [Choice.tool(DRAW), Choice.tool(EDIT), ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(speaks ? [speaks] : []), ...(solid ? [Solids.tool(draws)] : []), ...(films ? [Films.tool(draws)] : []), ...(mend ? [Solids.cleanup(work)] : []), ...(draws || sings || speaks || solid || films ? [SAVE(work, draws, sings || speaks, solid, films)] : [])];
-  if (back) { m.content = m.think = ""; delete m.error; delete m.calls; } else { c.msgs.push(m); if (c === chat) $("log").append(message(m)); } m.note = "Waiting…";
-  const scroll = $("scroll"), show = () => { if (!dirty) return; dirty = false; const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m, true); if (end) scroll.scrollTop = scroll.scrollHeight; };
-  timer = setInterval(show, 100); show(); scroll.scrollTop = scroll.scrollHeight;
+  const mend = !state?.relay && (work || solid || Solids.made(c).length > 0); if (work || draws || sings || speaks || solid || films || mend || mcpTools().length) body.tools = [...(work ? space.tools : []), ...mcpTools(), ...(draws ? [Choice.tool(DRAW), ...(solid ? [Choice.tool(VIEWS)] : []), Choice.tool(EDIT), ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(speaks ? [speaks] : []), ...(solid ? [Solids.tool(draws)] : []), ...(films ? [Films.tool(draws)] : []), ...(mend ? [Solids.cleanup(work)] : []), ...(draws || sings || speaks || solid || films ? [SAVE(work, draws, sings || speaks, solid, films)] : [])];
+  if (back) { m.content = m.think = ""; delete m.error; delete m.calls; } else { c.msgs.push(m); if (c === chat) $("log").append(message(m)); } stop.m = m; m.note = "Waiting…";
+  const scroll = $("scroll"), show = () => { if (!dirty || c !== chat) return; dirty = false; const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m, true); if (end) scroll.scrollTop = scroll.scrollHeight; };
+  timer = setInterval(show, 100); show(); if (c === chat) scroll.scrollTop = scroll.scrollHeight;
   try {
     let done = false, at = -1, lost = 0;
     while (!done) {
@@ -506,7 +540,7 @@ async function turn(c, stop, back) {  // back: a message whose reply went on wit
     if (e.name === "AbortError" && m.rid) api("/api/replies/" + m.rid + "/stop", {}).catch(() => {});
     if (e.name === "AbortError") m.stats = "Stopped after " + secs((performance.now() - began) / 1000); else m.error = e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message;
   }
-  clearInterval(timer); delete m.note; delete m.rid; delete m.by; if (!m.think) delete m.think;
+  clearInterval(timer); delete stop.m; delete m.note; delete m.rid; delete m.by; if (!m.think) delete m.think;
   if (chats.includes(c)) { save(); } if (c === chat) { const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m); if (end) scroll.scrollTop = scroll.scrollHeight; meter(); }
   return m;
 }
@@ -599,9 +633,10 @@ $("spare").onchange = () => { const v = $("spare").value.trim(); $("spare").disa
 $("margin").onchange = () => { const v = $("margin").value.trim(); $("margin").disabled = true; api("/api/settings", { reserve_vram: v === "" ? null : Math.min(8192, Math.max(512, Number(v) || 1024)) }).then(poll, e => { notice(e.message); poll(); }); };
 $("revive").onchange = () => { const on = $("revive").checked; $("revive").disabled = true; api("/api/settings", { auto_restart: on }).then(poll, e => { notice(e.message); poll(); }); };
 
-// With several models, the chosen one answers. The server loads it when a message needs it.
+// With several models, the chosen one answers. The server loads it when a message needs it. With none chosen in this browser it is the loaded one, or while
+// a model for pictures, songs or videos has the card, the one that talked last: a reply that had a picture made goes on with the same model.
 const talks = m => !m.paints && !m.sings && !m.sculpts && !m.directs && !m.speech;
-const wanted = () => state?.models.some(m => m.id === store.get("model", "") && (talks(m) || !state.models.some(talks))) ? store.get("model", "") : (state?.models.find(m => m.id === state.model && talks(m)) || state?.models.find(talks))?.id || state?.model;
+const wanted = () => state?.models.some(m => m.id === store.get("model", "") && (talks(m) || !state.models.some(talks))) ? store.get("model", "") : (state?.models.find(m => m.id === state.model && talks(m)) || state?.models.find(m => m.id === state.talk && talks(m)) || state?.models.find(talks))?.id || state?.model;
 function models() {
   $("mic").hidden = !state.omni || !navigator.mediaDevices?.getUserMedia || !window.MediaRecorder;
   const box = $("model"), talk = state.models.filter(talks), all = talk.length ? talk : state.models; box.hidden = all.length < 2; if (document.activeElement === box) return;
@@ -617,7 +652,7 @@ async function loops() {
 }
 $("loops").onchange = async () => {
   const id = wanted(), n = Number($("loops").value), on = state.models.find(x => x.id === id)?.state === "ready"; $("loops").disabled = true;
-  try { await api("/api/model", { model: id, loops: n, reload: on }); if (on) notice(`Loading ${id} again with ${n} ${n === 1 ? "loop" : "loops"}` + (busy ? ", after this reply." : ".")); } catch (e) { notice(e.message); }
+  try { await api("/api/model", { model: id, loops: n, reload: on }); if (on) notice(`Loading ${id} again with ${n} ${n === 1 ? "loop" : "loops"}` + (jobs.length ? ", after this reply." : ".")); } catch (e) { notice(e.message); }
   $("loops").disabled = false; loopsOf = ""; poll();
 };
 
@@ -763,7 +798,7 @@ const bytesOf = b64 => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
 function pictured(v, body, prompt) {  // what the server sent, as gallery.js wants it
   const t = v.timings, [w, h] = v.size.split("x").map(Number), blob = new Blob([bytesOf(v.b64_json)], { type: "image/png" }), up = body.scale || body.enhance, loras = (body.loras || []).map(l => `${plainName(l.name)} (${l.strength})`);
   return { blob, src: URL.createObjectURL(blob), w, h, alone: !!body.scale, seed: v.seed, time: Date.now(), name: "picture-" + v.seed + ".png", prompt, made: [up && "SeedVR2", plainName(body.checkpoint || ""), plainName(body.vae || ""), ...loras].filter(Boolean).join(" · "),
-    facts: [v.size.replace("x", " × "), body.steps && body.steps + (body.steps === 1 ? " step" : " steps"), up && (up === 1 ? "cleaned" : up + " × enlarged"), body.image && !body.scale && (body.mask || body.areas ? "a part changed" : Math.round(body.strength * 100) + "% changed"), "seed " + v.seed, secs(t.load_s + t.loras_s + t.prompt_s + (t.encode_s || 0) + t.steps_s + t.decode_s + (t.enhance_s || 0))].filter(Boolean).join(" · ") };
+    facts: [v.size.replace("x", " × "), v.sides && "4 views", body.steps && !v.sides && body.steps + (body.steps === 1 ? " step" : " steps"), up && (up === 1 ? "cleaned" : up + " × enlarged"), body.image && !body.scale && (body.mask || body.areas ? "a part changed" : Math.round(body.strength * 100) + "% changed"), "seed " + v.seed, secs(v.seconds ?? t.load_s + t.loras_s + t.prompt_s + (t.encode_s || 0) + t.steps_s + t.decode_s + (t.enhance_s || 0))].filter(Boolean).join(" · ") };
 }
 function addShot(s) {
   const again = el("button", "btn small", "Use this seed"); again.type = "button"; again.onclick = () => { $("p-seed").value = s.seed; };

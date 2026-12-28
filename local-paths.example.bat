@@ -81,6 +81,8 @@ set "PIXAL3D=C:\models\pixal3d_multiview_int8_convrot.safetensors"
 set "PIXAL3D_EYES=C:\models\dino_v3_L_naf_fp32.safetensors"
 set "PIXAL3D_SHAPE=C:\models\trellis_2_shape_vae_bf16.safetensors"
 set "PIXAL3D_COLOUR=C:\models\trellis_2_texture_vae_bf16.safetensors"
+rem Optional: BiRefNet finds the object in the pictures for Pixal3D on any background. Without it, they need a plain one.
+set "BIREFNET=C:\models\birefnet.safetensors"
 rem LTX-2.5 makes videos with sound. The files are the ones for ComfyUI from Lightricks/LTX-2.5: the distilled model and the text encoder in int8, the two VAEs and the spatial upscaler. They can be set on the page, too: tab Video model.
 set "LTX=C:\models\ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"
 set "LTX_ENCODER=C:\models\gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"

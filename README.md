@@ -130,6 +130,7 @@ Put your model paths into `local-paths.bat`, then build what you want to use:
 | Vision, and the LFM3 helper's sight and hearing | `build_vision.bat` |
 | Pictures and enlarging | `build.bat moss` |
 | 3D models, videos, songs, speech | `build.bat pixal`, `video`, `music`, `speech` |
+| Any background behind objects for 3D | `build.bat cutout` |
 
 Then start `start-all-models.bat`, or the start file of one model. Models with an MTP drafter take its file as a third argument. Videos need ffmpeg in the PATH. Details: [Build and run](docs/FULL_README.md#build-and-run).
 
