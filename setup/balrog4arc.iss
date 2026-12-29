@@ -43,17 +43,18 @@ Source: "{#Stage}\local-paths.example.bat"; DestDir: "{app}"; DestName: "local-p
 [InstallDelete]
 ; Engines of an older version, whose names can differ.
 Type: files; Name: "{app}\bin\modules\*.dll"
+Type: files; Name: "{app}\bin\modules\cpu\*.dll"
 
 [Icons]
-Name: "{group}\balrog4arc"; Filename: "{app}\start-all-models.bat"; WorkingDir: "{app}"
+Name: "{group}\balrog4arc"; Filename: "{app}\balrog4arc.exe"; WorkingDir: "{app}"
 Name: "{group}\Model paths"; Filename: "{sys}\notepad.exe"; Parameters: """{app}\local-paths.bat"""
 Name: "{group}\Read me"; Filename: "https://github.com/balrogbob/balrog4arc#readme"
-Name: "{userdesktop}\balrog4arc"; Filename: "{app}\start-all-models.bat"; WorkingDir: "{app}"; Tasks: desktop
+Name: "{userdesktop}\balrog4arc"; Filename: "{app}\balrog4arc.exe"; WorkingDir: "{app}"; Tasks: desktop
 
 [Run]
 ; The bundled Python writes the folder into local-paths.bat, so that letters outside ASCII are written as cmd reads them.
 Filename: "{app}\python\python.exe"; Parameters: "-X utf8 ""{app}\serve\downloads.py"" --folder ""{code:ModelsFolder}\."""; Flags: runhidden; StatusMsg: "Setting the models folder..."; Check: OwnFolder
-Filename: "{app}\start-all-models.bat"; WorkingDir: "{app}"; Description: "Start balrog4arc: its page can download models"; Flags: postinstall nowait skipifsilent shellexec
+Filename: "{app}\balrog4arc.exe"; WorkingDir: "{app}"; Description: "Start balrog4arc: its page can download models"; Flags: postinstall nowait skipifsilent
 
 [Code]
 var

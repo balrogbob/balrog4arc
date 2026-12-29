@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v7
       - id: list
         shell: bash
-        run: echo "targets=$(ls modules | python -c "import json,sys; print(json.dumps(['module ' + x.strip() for x in sys.stdin] + ['build moss', 'build pixal', 'build cutout', 'build video', 'build music', 'build speech', 'xe moss', 'xe music', 'xe speech', 'vision']))")" >> "$GITHUB_OUTPUT"
+        run: echo "targets=$(ls modules | python -c "import json,sys; print(json.dumps(['module ' + x.strip() for x in sys.stdin] + ['build moss', 'build pixal', 'build cutout', 'build video', 'build music', 'build speech', 'xe moss', 'xe music', 'xe speech', 'vision', 'app']))")" >> "$GITHUB_OUTPUT"
       - id: kept
         uses: actions/cache@v6
         with:
@@ -75,6 +75,7 @@ jobs:
           if "%KIND%"=="build" call build.bat %NAME% || exit /b 1
           if "%KIND%"=="xe" call build_xe.bat %NAME% || exit /b 1
           if "%KIND%"=="vision" call build_vision.bat || exit /b 1
+          if "%KIND%"=="app" call build_app.bat || exit /b 1
           if "%KIND%"=="vision" call tools\collect_runtime.bat || exit /b 1
           if "%KIND%"=="vision" call build_host.bat || exit /b 1
           rem Every engine's build makes balrog.exe, too: only one of them is kept.

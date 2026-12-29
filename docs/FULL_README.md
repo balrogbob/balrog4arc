@@ -517,7 +517,8 @@ The tab **Utilities** makes one new file out of several. It runs on the processo
 
 - **From the Pictures tab:** one button takes over the LoRAs and strengths that you use there.
 - **Where it goes:** into your LoRA or model folder, where the Pictures tab finds it. An existing file is never replaced, and 2 GB of the drive always stay free.
-- **Time:** two LoRAs built into a 5.4 GB model took 53 s; four LoRAs joined exactly (541 MB) 11 s, and squeezed to rank 32 (182 MB) 32 s, which kept 91% of their effect.
+- **Time:** two LoRAs built into a 5.4 GB model took 53 s; four LoRAs joined exactly (541 MB) 11 s, and four squeezed to rank 32 (149 MB) 15 s, which kept 92% of their effect.
+- **Processors with fast and slow cores:** Windows can put a program without a visible window on the efficiency cores only. The server tells it not to (`serve/cores.py`), for itself and for the engines it starts.
 - **Exactness:** a new int8 file is rounded once more. In the model above that was an error of 0.7 to 0.9% per matrix. LoRAs on the Pictures tab are applied beside the weights and have no such rounding.
 - **What does not work:** DoRA files, and files made for different kinds of models.
 
@@ -1438,6 +1439,19 @@ How the batch size matters, on a 3,407-token prompt:
 ## Build and run
 
 **You do not have to build anything:** the [releases](https://github.com/balrogbob/balrog4arc/releases) have an installer and a zip with all engines, Python and the parts of Intel's runtime they need. Start balrog4arc, open the tab **Downloads** on its page, and [get a model](#download-models-from-the-page). Model files you have already go into `local-paths.bat`. GitHub builds every engine again on each push that changes code (`.github/workflows/windows.yml`), and a tag such as `v0.1.0` makes the release.
+
+### The app: balrog4arc.exe
+
+`balrog4arc.exe` shows the page in a window of its own and runs the server without a console. The window uses Microsoft Edge WebView2, which is part of Windows 11 and on nearly all computers with Windows 10. Where it is missing, the program offers Microsoft's download page, and the page opens in the browser meanwhile.
+
+- **One file:** `balrog4arc-VERSION.exe` from the releases carries all engines, Python and Intel's runtime. At the first start it asks for a folder and writes them there once; later starts go straight to the program. A newer file offers to update that folder. Models, chats and settings stay.
+- **Closing the window** asks what to do: quit, which saves the conversations and frees the video memory, or keep running beside the clock. "Always do this" remembers it, and the icon's menu changes it.
+- **A server that runs already** on the port is shown as it is, and stays on when you quit.
+- **Options** of `serve/server.py` can follow, for example `balrog4arc.exe --port 9000`.
+- **Settings of the page** are kept apart from those in your browser, in `cache/webview`. What the server printed is in `cache/app.log`.
+- **Windows may warn** at the first start, because the program is not signed.
+
+`build_app.bat` builds it as `bin/balrog4arc.exe` (source: `app/`). It fetches Microsoft's WebView2 kit once, 10 MB, and checks it. `python app/test_app.py` tests it.
 
 To build it yourself you need Intel oneAPI 2025.3 (in `C:\Program Files (x86)\Intel\oneAPI`), Visual Studio 2022 (any edition, or its build tools), `pip install -r requirements.txt` for the server, and Python (`build_module.bat` runs `tools\make_module.py`; 3.14 or newer for `.strata` files). The build targets `dg2-g10`.
 

@@ -219,6 +219,11 @@ BUILD AND RELEASES
       python          CPython (PSF License) as built by python-build-standalone, https://github.com/astral-sh/python-build-standalone, with Jinja2, MarkupSafe,
                       NumPy, Pillow, huggingface_hub and what they need. Their licenses lie beside each package.
 
+IN THE APP (balrog4arc.exe)
+
+  Microsoft Edge WebView2 SDK  https://www.nuget.org/packages/Microsoft.Web.WebView2 (BSD 3-clause: LICENSE-webview2.txt)
+                               its header and loader library are built into the program. The browser engine itself is part of Windows
+
 LOOKED AT, NOTHING USED YET
 
   Oceanus (llama.cpp fork)     https://github.com/RaymondHuang210129/llama.cpp-adaptive-kv-streaming

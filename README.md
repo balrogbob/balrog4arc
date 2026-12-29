@@ -23,8 +23,8 @@ The small models also run on the processor's graphics unit (tested: Iris Xe), an
 
 ## Quick start
 
-1. **Install.** Get the installer or the zip from [Releases](https://github.com/balrogbob/balrog4arc/releases). Python and Intel's runtime are included. The installer is not signed, so Windows may ask before it starts.
-2. **Start balrog4arc** from the start menu, or run `start-all-models.bat` in the zip's folder. The page opens at http://127.0.0.1:8484.
+1. **Install.** Get the installer or the zip from [Releases](https://github.com/balrogbob/balrog4arc/releases). Releases after 0.1.1 also have one `balrog4arc-VERSION.exe` that you only start: it sets itself up and has a window of its own. Python and Intel's runtime are included. The installer is not signed, so Windows may ask before it starts.
+2. **Start balrog4arc** from the start menu, or run `balrog4arc.exe` (in 0.1.1 `start-all-models.bat`) in the zip's folder. The page opens at http://127.0.0.1:8484.
 3. **Get a model.** Open the tab **Downloads** and pick one. Muse-Glimmer 1.5 30B is the default; Qwen3.6-35B-A3B is a quick all-rounder. Then press **Restart the server to use the new models**.
 4. **Chat.** Switch models at the top of the page. The server swaps them by itself.
 
