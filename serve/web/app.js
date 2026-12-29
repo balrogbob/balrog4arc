@@ -166,7 +166,7 @@ function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a
 const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", view_image: "Looked at", screenshot: "Took a picture of", list_windows: "Listed the open windows", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", save_file: "Saved", cleanup_model: "Repaired", run: "Ran", git: "Ran git", skill: "Read the skill" };
 function callBox(k, m) {
   if (PAINTS.includes(k.name)) return drawBox(k, m);
-  if (k.name === "make_song" || k.name === "speak") return Sounds.songBox(k, m);
+  if (["make_song", "speak", "edit_song", "rework_song"].includes(k.name)) return Sounds.songBox(k, m);
   if (k.name === "make_3d_model" || k.name === "cleanup_model" && (k.solid || !k.args?.file)) return Solids.box(k, m);
   if (k.name === "make_video") return Films.box(k);
   const box = el("div", "tool"), d = el("details"), a = k.args || {}, [program, tool] = k.name.includes("__") ? k.name.split(/__(.*)/s) : [], what = program ? tool : a.command || a.arguments || a.path || a.file || a.pattern || a.name || a.what || a.window || (k.name === "screenshot" ? "the screen" : "");
@@ -219,6 +219,8 @@ $("ws").checked = !!settings.ws; $("ws").onchange = () => { settings.ws = $("ws"
 async function useTool(c, m, k, stop) {
   if (PAINTS.includes(k.name)) return draw1(c, m, k, stop);
   if (k.name === "make_song" || k.name === "speak") return Sounds.sing(c, m, k, stop);
+  if (k.name === "edit_song") return Sounds.change(c, m, k);
+  if (k.name === "rework_song") return Sounds.remake(c, m, k, stop);
   if (k.name === "make_3d_model") return Solids.sculpt(c, m, k, stop);
   if (k.name === "make_video") return Films.direct(c, m, k, stop);
   if (k.name === "cleanup_model") return Solids.tidy(c, m, k, stop);
@@ -532,7 +534,7 @@ async function request(c, model, msgs = c.msgs) {
   const body = { model: model || wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think, ...(steered ? { preserve_thinking: true } : {}) } };  // a steering message is no new task: the thoughts so far still count
   if (settings.temp !== "") body.temperature = Number(settings.temp); if (settings.max !== "") body.max_tokens = Number(settings.max);
   if (draws && !paint) await painting();
-  const mend = !state?.relay && (work || solid || Solids.made(c).length > 0); if (work || draws || sings || speaks || solid || films || mend || mcpTools().length) body.tools = [...(work ? space.tools : []), ...mcpTools(), ...(draws ? [Choice.tool(DRAW), ...(solid ? [Choice.tool(VIEWS)] : []), Choice.tool(EDIT), ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(speaks ? [speaks] : []), ...(solid ? [Solids.tool(draws)] : []), ...(films ? [Films.tool(draws)] : []), ...(mend ? [Solids.cleanup(work)] : []), ...(draws || sings || speaks || solid || films ? [SAVE(work, draws, sings || speaks, solid, films)] : [])];
+  const mend = !state?.relay && (work || solid || Solids.made(c).length > 0), heard = Sounds.editor(c, sings || speaks); if (work || draws || sings || speaks || solid || films || mend || heard || mcpTools().length) body.tools = [...(work ? space.tools : []), ...mcpTools(), ...(draws ? [Choice.tool(DRAW), ...(solid ? [Choice.tool(VIEWS)] : []), Choice.tool(EDIT), ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(speaks ? [speaks] : []), ...(heard ? [heard] : []), ...(Sounds.remaker(c, sings) ? [Sounds.remaker(c, sings)] : []), ...(solid ? [Solids.tool(draws)] : []), ...(films ? [Films.tool(draws)] : []), ...(mend ? [Solids.cleanup(work)] : []), ...(draws || sings || speaks || solid || films ? [SAVE(work, draws, sings || speaks, solid, films)] : [])];
   return body;
 }
 // One reply of the model. It ends with text, or with calls of tools.

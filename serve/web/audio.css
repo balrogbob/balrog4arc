@@ -23,3 +23,18 @@
 .sung .row span:empty { display: none; }
 .sung .track p { margin: 0; }
 @media (min-width: 960px) { #audio { overflow: hidden; } }
+.wave { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--st-line-soft); }
+.wave canvas { width: 100%; height: 132px; border-radius: var(--st-r-sm); background: var(--st-surface-2); cursor: crosshair; touch-action: pan-y; }
+.wave audio { display: none; }
+.wave .row { flex-wrap: wrap; align-items: end; gap: 8px; }
+.wave label { display: flex; flex-direction: row; align-items: center; gap: 6px; font-size: var(--st-fs-sm); }
+.wave input { width: 92px; }
+.wave p { margin: 0; }
+.tuning { display: flex; flex-direction: column; gap: var(--st-s-2); }
+.tuning:empty { display: none; }
+.tuning label { display: flex; flex-direction: column; gap: 4px; }
+#audio .tuning label[hidden] { display: none; }
+.tuning b { font-weight: 600; }
+.tuning input[type="range"] { width: 100%; }
+#m-tune-usual { align-self: flex-start; }
+#m-tune-usual[hidden] { display: none; }

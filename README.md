@@ -54,7 +54,7 @@ The small models also run on the processor's graphics unit (tested: Iris Xe), an
 | **Mix LoRAs and models** | Several into one new file, or LoRAs built into a model | [Utilities](docs/FULL_README.md#mix-loras-and-image-models-into-one-file) |
 | **3D models** | From words or pictures to a textured `.glb`, `.stl` or `.obj`, and mesh repair | [3D](docs/FULL_README.md#make-3d-models) |
 | **Videos** | With sound, from words or pictures, up to 1280 x 704 | [Videos](docs/FULL_README.md#make-videos) |
-| **Songs** | With or without singing, up to 10 minutes | [Songs](docs/FULL_README.md#make-songs) |
+| **Songs** | With or without singing, up to 10 minutes; covers, new parts, longer versions, single instruments | [Songs](docs/FULL_README.md#make-songs) |
 | **Speech** | Ready-made, described and cloned voices in ten languages; recordings to text | [Speech](docs/FULL_README.md#speak-with-ready-made-described-and-cloned-voices) |
 | **Seeing and hearing for all** | A small helper model describes pictures, recordings and videos to models that cannot take them | [Helper](docs/FULL_README.md#hearing-speaking-video-and-images-for-models-without-vision) |
 | **Monitor** | Speed, temperature, memory and every request, live | [Monitor](docs/FULL_README.md#chat-page-monitor-and-api) |

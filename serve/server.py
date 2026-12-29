@@ -16,7 +16,7 @@ import chats, cores, cutouts, downloads, image_files, images, link, mcp_client, 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 JS, CSS, FONT = "text/javascript; charset=utf-8", "text/css; charset=utf-8", "font/woff2"
-WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/mixer.js": ("mixer.js", JS), "/web/beside.js": ("beside.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/speech.js": ("speech.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS), "/web/videos.js": ("videos.js", JS), "/web/videos.css": ("videos.css", CSS),
+WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/mixer.js": ("mixer.js", JS), "/web/beside.js": ("beside.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/mend.js": ("mend.js", JS), "/web/wave.js": ("wave.js", JS), "/web/speech.js": ("speech.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS), "/web/videos.js": ("videos.js", JS), "/web/videos.css": ("videos.css", CSS),
        "/web/favicon.svg": ("favicon.svg", "image/svg+xml"), "/web/fonts/outfit-latin-wght.woff2": ("fonts/outfit-latin-wght.woff2", FONT), "/web/fonts/outfit-latin-ext-wght.woff2": ("fonts/outfit-latin-ext-wght.woff2", FONT)}
 BODY_LIMIT = 64 << 20
 QUIET = ":no-think"  # added to the model name: answer without thinking. Harnesses can use it for titles and summaries
@@ -767,7 +767,7 @@ class Musician(Maker):
         first = "fast" if music_files.turbo(a.model) else "full"
         return (first, "full") if first == "fast" and a.music_full and not music_files.wrong("music_full", str(a.music_full)) else (first,)
 
-    def order(self, b): return music.request(b, self.plans(), self.quality)
+    def order(self, b, songs=None): return music.request(b, self.plans(), self.quality, songs)
 
     def command(self):
         a = self.args
@@ -786,6 +786,7 @@ class Musician(Maker):
                 m["pcm"] = p.stdout.read(m["bytes"])
                 for k in ("key", "language", "caption"): m[k] = bytes.fromhex(m[k]).decode("utf8", "replace")
                 self.status = self.status | {"vram_gib": m["vram_gib"], "dense_gib": m["vram_gib"]}
+            if ev == "heard": m |= {k: bytes.fromhex(m[k]).decode("utf8", "replace") for k in ("key", "language", "caption", "lyrics")}
             if ev == "ready": self.begun("ACE-Step 1.5", m["vram_gib"])
             elif ev == "fatal": why = bytes.fromhex(m["hex"]).decode("utf8", "replace"); continue
             if q := self.live.get(m.get("id")): q.put(m)
@@ -793,7 +794,7 @@ class Musician(Maker):
 
     def generate(self, r, p, more, gone, rec):
         """Yields {"ev": "step", "part", "at", "of"} and at last {"ev": "song", "pcm"}. r: from music.request()."""
-        yield from self.ask(lambda i: music.line(i, r), "song", gone, rec)
+        yield from self.ask(lambda i: music.line(i, r), "heard" if "hear" in r else "song", gone, rec)
 
 
 class Speaker(Maker):
@@ -2271,8 +2272,11 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/v1/3d/models/"): return self.solid(path.rsplit("/", 1)[1])
         if path == "/api/audio":  # what the Audio tab can offer
             m = next((x for x in app.engines if isinstance(x, Musician) and x.set_up), None)
-            return self.reply(200, {"music": {"engine": m.name, "state": m.state, "planner": m.plans(), "qualities": m.quality, "seconds": music.SECONDS, "bpm": music.BPM, "beats": music.BEATS, "keys": music.KEYS, "languages": music.LANGUAGES} if m else None,
+            return self.reply(200, {"music": {"engine": m.name, "state": m.state, "planner": m.plans(), "qualities": m.quality, "seconds": music.SECONDS, "bpm": music.BPM, "beats": music.BEATS, "keys": music.KEYS, "languages": music.LANGUAGES, "settings": [{k: v for k, v in s.items() if k != "option"} for s in music.SETTINGS], "tasks": [{"name": k, "label": t["label"], "help": t["help"], "full": t["full"]} for k, t in music.TASKS.items()], "tracks": music.TRACKS} if m else None,
                                     "voice": {"voices": ["female", "male"]} if app.omni else None, "speech": self.about_speech(), "formats": list(music.FORMATS) if shutil.which("ffmpeg") else ["wav"]})
+        if m := re.fullmatch(r"/v1/audio/music/(song-[0-9a-f]{24})/about", path):  # is it still here?
+            if not (song := app.songs.get(m[1])): raise ApiError(404, "this song is no longer here")
+            return self.reply(200, {"id": m[1]} | song["info"])
         if path.startswith("/v1/audio/music/"):
             if not (song := app.songs.get(path.rsplit("/", 1)[1])): raise ApiError(404, "this song is no longer here: only the newest ones are kept, until the server closes")
             return self.song(song, next(iter(parse_qs(urlsplit(self.path).query).get("format", [])), "wav"))
@@ -2622,7 +2626,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/voices": return self.add_voice(b)
         if m := re.fullmatch(r"/api/(?:voices|speech)/([\w-]{1,60})/delete", path): return self.drop_sound(m[1])
         if path == "/api/audio-model/browse": return self.browse(b, Musician)
-        if path == "/v1/audio/music": return self.sing(path, b)
+        if path in ("/v1/audio/music", "/v1/audio/music/describe"): return self.sing(path, b)
         if path == "/api/3d-model": return self.set_studio(b, Sculptor)
         if path == "/api/3d-model/browse": return self.browse(b, Sculptor)
         if path == "/v1/3d/models": return self.sculpt(path, b)
@@ -2912,8 +2916,17 @@ class Handler(BaseHTTPRequestHandler):
         app, stream, kind = self.app, bool(b.get("stream")), b.get("response_format") or "wav"
         e = app.musician(b.get("model"))
         if kind != "b64_json" and kind not in music.FORMATS: raise ApiError(400, "response_format can be b64_json, " + ", ".join(music.FORMATS))
-        try: r = e.order(b)
+        hear = path.endswith("/describe")
+        songs = lambda number: (app.songs.get(number) or {}).get("wav")
+        def convert(data):
+            """Any sound file as WAV, if ffmpeg can read it."""
+            try: return omni.convert(data, ["-vn", "-t", "601", "-ac", "2", "-ar", str(music.RATE), "-c:a", "pcm_s16le", "-f", "wav"])
+            except (omni.OmniError, subprocess.SubprocessError, OSError): return None
+        songs.convert = convert
+        try: r = music.describe(b, e.plans(), songs) if hear else e.order(b, songs)
         except music.BadRequest as x: raise ApiError(400, str(x))
+        if hear: b = b | {"stream": False}; stream = False
+        b = {k: f"({len(v):,} characters of sound)" if k in ("source", "sound_like") and isinstance(v, str) and len(v) > 100 else v for k, v in b.items()}
         rid, song = "song-" + uuid.uuid4().hex[:24], None
         rec = {"id": rid, "t": time.time(), "path": path, "state": "queued", "model": e.name, "stream": stream, "tools": 0, "input": json.dumps(b, ensure_ascii=False, indent=1)[:400000], "output": ""}
         app.records.append(rec)
@@ -2923,9 +2936,12 @@ class Handler(BaseHTTPRequestHandler):
                 if stream and not self.streaming: self.begin_stream()
                 if m["ev"] == "beat" and stream: self.chunk(": working\n\n")
                 elif m["ev"] == "step" and stream: self.event({"type": "music.progress", "part": m["part"], "at": m["at"], "of": m["of"]})
+                elif m["ev"] == "heard":
+                    song = {k: m[k] or None for k in ("caption", "lyrics", "bpm", "key")} | {"language": m["language"] if m["language"] not in ("", "unknown") else None, "time_signature": m["beats"] or None, "duration": m["seconds"], "seed": r["seed"]}
+                    rec["output"] = json.dumps(song, ensure_ascii=False, indent=1)
                 elif m["ev"] == "song":
-                    t = {k: m[k] for k in ("load_s", "plan_s", "prompt_s", "steps_s", "decode_s")}
-                    info = {"seed": r["seed"], "quality": "full" if m["full"] else "fast", "duration": m["seconds"], "bpm": m["bpm"] or None, "key": m["key"] or None, "time_signature": m["beats"] or None, "language": m["language"] if m["language"] != "unknown" else None, "caption": m["caption"], "timings": t}
+                    t = {k: m[k] for k in ("load_s", "listen_s", "plan_s", "prompt_s", "steps_s", "decode_s")}
+                    info = {"seed": m.get("seed", r["seed"]), "quality": "full" if m["full"] else "fast", "duration": m["seconds"], "bpm": m["bpm"] or None, "key": m["key"] or None, "time_signature": m["beats"] or None, "language": m["language"] if m["language"] not in ("", "unknown") else None, "caption": m["caption"], "clicks_removed": m.get("clicks", 0), "description_cut": m.get("cut", 0), "settings": r["tune"], "timings": t} | ({"task": b["task"]} if b.get("task") not in (None, "write") else {}) | ({"tries": m["tries"]} if m.get("tries", 1) > 1 else {}) | ({"doubt": m["doubt"].replace(" ", "_")} if m.get("doubt") else {})
                     song = {"id": rid, "info": info, "wav": music.wav(m["pcm"], m["rate"])}
                     app.keep_song(song)
                     rec["output"] = json.dumps(info, ensure_ascii=False, indent=1)
@@ -2933,7 +2949,8 @@ class Handler(BaseHTTPRequestHandler):
                 rec["state"], self.close_connection = "cancelled", True
                 return
             rec["state"] = "completed"
-            if stream:
+            if hear: self.reply(200, song)
+            elif stream:
                 self.event({"type": "music.completed", "id": rid, "url": "/v1/audio/music/" + rid} | info)
                 self.finish_stream()
             elif kind == "b64_json": self.reply(200, {"created": int(time.time()), "data": [{"id": rid, "b64_json": base64.b64encode(song["wav"]).decode()} | info], "output_format": "wav"})

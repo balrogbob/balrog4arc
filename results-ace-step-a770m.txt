@@ -72,3 +72,15 @@ ON THE PROCESSOR ALONE: i7-12700H, 20 threads, AVX2 (music --device cpu), 2026-1
   Against the same references every part is exact to the digits shown: 0.00 %, cosine 1.000000, 12 of 12 best codes.
   The planner's speed is that of the memory (3.4 GB per code), the music model's that of the processor's power limit: 290 G multiplications/s for the first
     seconds, 130 G/s after that. Splitting the matrices to fit the caches gave 10 % at most and was left out.
+
+WORK FROM A RECORDING, 2026-12-29 (cover, a part made anew, longer, reworded, one instrument, an added one, the band; a 30 s pop song made here, full model with 50 steps)
+  On the Arc: hearing the recording 1.1 s, 50 steps 7.0 s, decoding 0.4 s; rewording needs twice as many passes: 14 s.
+  On the Iris Xe with the fast model, 10 s: cover 6.7 s, a part made anew 5.6 s, 5 s longer 8.7 s, sound of another recording 9.0 s.
+  Sound encoder against the authors' own on the processor: cosine 1.000000, on the Iris Xe 0.999933; the codes of a cover are the same in 37 of 37.
+  Outside of a part made anew the song differs by 1 of 32768 at most.
+  One instrument out of a song depends on luck. 16 tries on 10 s (voice and drums, seeds 1 to 8, 20 steps): one seed gave only a copy of the song for both, and 3 of 8 voices were
+    mostly made up. The authors' own code separated voice and drums with the one seed tried. So each result is compared with the recording in 32 bands of pitch: a copy explains
+    0.97 of it (real ones 0.2 to 0.6), and of a made-up one less than 0.83 is in the recording. Up to four seeds are tried. For added instruments and bands
+    only a copy counts as failed. Asked for strings, one try gave what the listening model took for a synthesizer, so that task is the least certain one.
+  While another program drew 3D on the same card, some steps came back as not-numbers (about 1 in 100 passes, also with the older program) and were repeated;
+    now up to six times, with a short wait. 50 steps then took 7.8 s instead of 5.1 s.

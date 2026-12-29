@@ -12,7 +12,7 @@ template <int N> MOSS_FN void store_half(half* p, es::simd<float, N> v) { es::si
 // Between a feed-forward's two matrices the numbers are kept at a sixteenth: the planner reaches 102,206, more than fp16 can hold. matrix<K, Tail::Swish> does the same.
 constexpr float SMALL = moss::SWISH_SCALE, BACK = 1.0f / SMALL;
 // Which keys a query sees: all n, those up to itself, those at most 128 away, or those in its own group of 5.
-enum class See { All, Past, Near, Five };
+enum class See { All, Past, Near, Five, Six };
 
 MOSS_FN es::simd<uint32_t, 64> head_row(const half* p, const float* w, const float* turn) {  // normalized, scaled and turned by its position
     es::simd<float, 128> v = es::convert<float>(loadh<128>(p)); es::simd<float, 1> m = es::reduce<float>(es::simd<float, 128>(v * v), std::plus<>()) * (1.0f / HD) + 1e-6f; m = es::rsqrt(m); const float r = m[0]; v *= r;
@@ -38,7 +38,8 @@ inline sycl::event keys(sycl::queue& q, const half* in, int stride, const float*
 }
 // MOSS-Image's attention, with a head of keys for every two of queries, and for each query only the keys it may see. A work-group takes 64 queries of a head, 128 keys
 // at a time: its 32 threads first score 32 queries against 8 keys each, then sum 8 channels each. The largest score so far is kept. T: queries, n of keys, room: as above.
-inline sycl::event attention(sycl::queue& q, const half* qs, int T, const half* ks, const bf16* vs, int n, int room, See see, half* out) {
+// GROUP: 5 or 6 for See::Five and See::Six, 0 for the others.
+template <int GROUP> inline sycl::event attention_of(sycl::queue& q, const half* qs, int T, const half* ks, const bf16* vs, int n, int room, See see, half* out) {
     const int B = T / 64;
     return launch<32, kAttSlm>(q, size_t(QH) * B, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         es::slm_init<kAttSlm>(); const int g = int(it.get_group_linear_id()), me = int(it.get_local_linear_id()), h = g / B, q0 = g % B * 64, part = me >> 4, mine = me & 15;
@@ -46,14 +47,14 @@ inline sycl::event attention(sycl::queue& q, const half* qs, int T, const half* 
         { es::simd<uint32_t, 64> a = es::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(Q + me * 256)), b = es::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(Q + me * 256 + 128)); es::slm_block_store<uint32_t, 64>(me * 512, a); es::slm_block_store<uint32_t, 64>(me * 512 + 256, b); }
         es::barrier();
         es::simd<int, 32> row(q0 + part * 32, 1), lo = 0, hi = n; int first = 0, last = n;  // the keys from lo to before hi; first and last: over the whole group
-        if (see == See::Past) { hi = es::min(hi, es::simd<int, 32>(row + 1)); last = q0 + 64 < n ? q0 + 64 : n; }
-        else if (see == See::Near) { lo = es::max(lo, es::simd<int, 32>(row - 128)); hi = es::min(hi, es::simd<int, 32>(row + 129)); first = q0 > 128 ? q0 - 128 : 0; last = q0 + 192 < n ? q0 + 192 : n; }
-        else if (see == See::Five) {
+        if constexpr (GROUP > 0) {
 #pragma unroll
-            for (int r = 0; r < 32; r++) { const int a = (q0 + part * 32 + r) / 5 * 5; lo[r] = a; hi[r] = a + 5 < n ? a + 5 : n; }
-            first = q0 > 4 ? q0 - 4 : 0; last = q0 + 68 < n ? q0 + 68 : n; }
+            for (int r = 0; r < 32; r++) { const int a = (q0 + part * 32 + r) / GROUP * GROUP; lo[r] = a; hi[r] = a + GROUP < n ? a + GROUP : n; }
+            first = q0 >= GROUP ? q0 - GROUP + 1 : 0; last = q0 + 63 + GROUP < n ? q0 + 63 + GROUP : n; }
+        else if (see == See::Past) { hi = es::min(hi, es::simd<int, 32>(row + 1)); last = q0 + 64 < n ? q0 + 64 : n; }
+        else if (see == See::Near) { lo = es::max(lo, es::simd<int, 32>(row - 128)); hi = es::min(hi, es::simd<int, 32>(row + 129)); first = q0 > 128 ? q0 - 128 : 0; last = q0 + 192 < n ? q0 + 192 : n; }
         const int least = es::hmax<int>(lo), most = es::hmin<int>(hi);
-        es::simd<float, 256> acc = 0.0f; es::simd<float, 32> S = 0.0f, best = -1e30f; es::simd<uint32_t, 32> i(0u, 1u), put = (i >> 2) * 32u + (i & 3u) * 4u;
+        es::simd<float, 256> acc = 0.0f; es::simd<float, 32> S = 0.0f, best = -1e30f;
         for (int st = first / 128; st < (last + 127) / 128; st++) {
             { es::simd<float, 256> s = 0.0f;  // [8 queries][query][key]
 #pragma unroll
@@ -77,7 +78,8 @@ inline sycl::event attention(sycl::queue& q, const half* qs, int T, const half* 
             for (int b = 0; b < 4; b++) { es::simd<float, 64> e = s.template select<64, 1>(b * 64); es::simd_mask<64> low = e < -86.0f; e = es::exp(es::max(e, es::simd<float, 64>(-86.0f))); e.merge(0.0f, low);
 #pragma unroll
                 for (int r = 0; r < 8; r++) S[b * 8 + r] += es::reduce<float>(es::simd<float, 8>(e.template select<8, 1>(r * 8)), std::plus<>());
-                es::simd<bf16, 64> z = es::convert<bf16>(e); es::slm_scatter<uint32_t, 32>(es::simd<uint32_t, 32>(put + uint32_t(16384 + ((part * 4 + b) * 8 + (mine >> 1)) * 256 + (mine & 1) * 16)), es::simd<uint32_t, 32>(z.template bit_cast_view<uint32_t>())); } }
+                es::simd<bf16, 64> z = es::convert<bf16>(e); const es::simd<uint32_t, 32> i(0u, 1u), put = (i >> 2) * 32u + (i & 3u) * 4u;  // made here: kept over the loop, it was one register too many
+                es::slm_scatter<uint32_t, 32>(es::simd<uint32_t, 32>(put + uint32_t(16384 + ((part * 4 + b) * 8 + (mine >> 1)) * 256 + (mine & 1) * 16)), es::simd<uint32_t, 32>(z.template bit_cast_view<uint32_t>())); } }
             es::barrier();
 #pragma unroll
             for (int k = 0; k < 8; k++) { es::simd<uint32_t, 64> raw = es::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(V + (size_t(st) * 8 + k) * 16 * HD)); es::simd<bf16, 128> vv = raw.template bit_cast_view<bf16>();
@@ -92,6 +94,9 @@ inline sycl::event attention(sycl::queue& q, const half* qs, int T, const half* 
 #pragma unroll
         for (int r = 0; r < 32; r++) { const float f = one[r]; es::simd<float, 8> v = acc.template select<8, 1>(r * 8) * f; es::simd<half, 8> o = es::convert<half>(v); es::block_store<uint32_t, 4>(reinterpret_cast<uint32_t*>(to + size_t(r) * QW), es::simd<uint32_t, 4>(o.template bit_cast_view<uint32_t>()), es::properties{es::alignment<STORE>}); }
     });
+}
+inline sycl::event attention(sycl::queue& q, const half* qs, int T, const half* ks, const bf16* vs, int n, int room, See see, half* out) {
+    return see == See::Five ? attention_of<5>(q, qs, T, ks, vs, n, room, see, out) : see == See::Six ? attention_of<6>(q, qs, T, ks, vs, n, room, see, out) : attention_of<0>(q, qs, T, ks, vs, n, room, see, out);
 }
 
 // ---- The matrices in fp16. Inputs: y = x / rms(x) * mul + add with NORM, laid out [token / 8][k / 16][token % 8][16], as the instruction wants them.

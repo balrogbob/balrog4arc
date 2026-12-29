@@ -4,6 +4,8 @@
 //
 // Music is 25 rows of 64 numbers per second; the large model takes two rows as one token. T, the number of tokens a kernel sees, is a multiple of 128.
 #pragma once
+#include <chrono>
+#include <thread>
 #include <algorithm>
 #include <iostream>
 #include <memory>
@@ -126,7 +128,7 @@ public:
         for (int tries = 0;; tries++) {
             pass(R, context, x, s, which, out); size_t bad = 0, first = out.size(), last = 0; for (size_t i = 0; i < out.size(); i++) if (!std::isfinite(out[i])) { bad++; first = std::min(first, i); last = i; } if (!bad) return;
             std::cerr << "step " << which + 1 << ", " << rows_ << " rows, try " << tries + 1 << ": " << bad << " of " << out.size() << " values are not numbers, from row " << first / CH << " to " << last / CH << std::endl; inspect(s);
-            if (tries == 2) throw std::runtime_error("the music model met a value that is not a number");  // everything it starts from is still there, so another try is cheap
+            if (tries == 6) throw std::runtime_error("the music model met a value that is not a number"); std::this_thread::sleep_for(std::chrono::milliseconds(20 << tries));  // seen above all while another program draws 3D on the same card  // everything it starts from is still there, so another try is cheap
         }
     }
 private:
@@ -146,5 +148,20 @@ private:
     }
     using Wide = Stack<WIDE, DEEP>;
     sycl::queue& q_; Memory mem_; mutable Carrier way_; SafeTensors f_; Clock clock_; Codebook codebook_; std::vector<Layer> layers_; Fp16 in_, out_, cond_, text_, lyric_, timbre_, code_in_, code_out_; std::vector<float> fives_; std::unique_ptr<Wide> lyrics_, timbres_, codes_; std::unique_ptr<Memory> turns_, place_; float *turn_ = nullptr, *rope_ = nullptr; size_t steps_ = 0; int rows_ = 0;
+};
+
+// Hears a recording as the planner's codes, one for every five rows of music: what a cover starts from.
+class Listener {
+public:
+    Listener(sycl::queue& q, const std::string& path) : q_(q), mem_(q), f_(path), rounder_(f_), in_(half_matrix(mem_, f_, "tokenizer.audio_acoustic_proj", WIDE, CH)), words_(half_matrix(mem_, f_, "tokenizer.attention_pooler.embed_tokens", WIDE, WIDE)), stack_(mem_, f_, "tokenizer.attention_pooler.", 2, true), sum_(checked(f_, "tokenizer.attention_pooler.special_token", WIDE)) {}
+    std::vector<int> run(Room& R, const std::vector<float>& rows) const {  // rows: [5 n][64]
+        std::vector<int> out; const int most = R.most / 384 * 64, all = int(rows.size() / CH / 5); if (most < 1) throw std::runtime_error("there is too little room to hear a recording");
+        for (int at = 0; at < all; at += most) { const int n = std::min(most, all - at), T = pad(6 * n), F = pad(5 * n); R.rows(&rows[size_t(at) * 5 * CH], 5 * n, F, CH, R.a); dense<Out::Half>(q_, in_.w, in_.b, R.a, CH, WIDE, F, R.y); dense<Out::Float>(q_, words_.w, words_.b, R.y, WIDE, WIDE, F, R.x);
+            std::vector<float> y(size_t(n) * 5 * WIDE), z(size_t(T) * WIDE, 0.0f); R.way.down(R.x, y.data(), y.size() * 4); for (int i = 0; i < n; i++) { std::copy(sum_.begin(), sum_.end(), &z[size_t(i) * 6 * WIDE]); std::copy_n(&y[size_t(i) * 5 * WIDE], 5 * WIDE, &z[(size_t(i) * 6 + 1) * WIDE]); } R.way.up(z.data(), R.x, z.size() * 4);
+            Memory m(q_); stack_.run(R, 6 * n, R.way.put<float>(m, rope(T, 6)), See::Six, See::Six); stack_.finish(R, T, R.a); const auto o = R.read(R.a, size_t(n) * 6 * WIDE); for (int i = 0; i < n; i++) out.push_back(rounder_.code(&o[size_t(i) * 6 * WIDE])); }
+        return out;
+    }
+private:
+    sycl::queue& q_; Memory mem_; SafeTensors f_; Rounder rounder_; Fp16 in_, words_; Stack<WIDE, DEEP> stack_; std::vector<float> sum_;
 };
 } // namespace b4a::ace

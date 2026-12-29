@@ -43,8 +43,8 @@ inline void each(Threads& th, size_t S, const std::function<void(size_t)>& f) { 
 struct Past { size_t P = 0; Block<float> k, v; Past() = default; explicit Past(size_t room) : P((room + 15) / 16 * 16), k(FEW * P * HD), v(FEW * P * HD) { std::memset(k.p, 0, k.n * 4); std::memset(v.p, 0, v.n * 4); }
     void put(size_t t, const float* key, const float* value) { for (size_t h = 0; h < FEW; h++) { float *a = k.p + h * P * HD + t / 16 * 16 * HD + t % 16, *b = v.p + h * P * HD + t * 16; for (size_t i = 0; i < HD; i++) { a[i * 16] = key[h * HD + i]; b[i / 16 * P * 16 + i % 16] = value[h * HD + i]; } } } };
 struct Span { size_t from, to; };  // which keys a query sees
-enum class See { All, Past, Near, Five };
-inline Span seen(See s, size_t t, size_t n) { switch (s) { case See::Past: return {0, t + 1}; case See::Near: return {t > 128 ? t - 128 : 0, std::min(n, t + 129)}; case See::Five: return {t / 5 * 5, std::min(n, t / 5 * 5 + 5)}; default: return {0, n}; } }
+enum class See { All, Past, Near, Five, Six };
+inline Span seen(See s, size_t t, size_t n) { switch (s) { case See::Past: return {0, t + 1}; case See::Near: return {t > 128 ? t - 128 : 0, std::min(n, t + 129)}; case See::Five: return {t / 5 * 5, std::min(n, t / 5 * 5 + 5)}; case See::Six: return {t / 6 * 6, std::min(n, t / 6 * 6 + 6)}; default: return {0, n}; } }
 // q, out: [S][16 heads][128]; the scale 1 / sqrt(128) is in q already. at: the first query's place.
 inline void attention(Threads& th, const float* q, size_t S, const Past& p, size_t n, See see, float* out, size_t at = 0) {
     const size_t M = 24, parts = (S + M - 1) / M;
@@ -138,6 +138,21 @@ private:
     Threads& q_; SafeTensors f_; Clock clock_; Codebook codebook_; std::vector<float> ones_; Stack<WIDE, DEEP> lyrics_, timbres_, codes_; std::vector<Layer> layers_; Dense in_, out_, cond_, text_, lyric_, timbre_, code_in_, code_out_; std::vector<float> fives_, turns_, rope_; size_t bytes_ = 0, steps_ = 0; int rows_ = 0;
 };
 
+// Hears a recording as the planner's codes, one for every five rows of music: what a cover starts from.
+class Listener {
+public:
+    Listener(Threads& q, const std::string& path) : q_(q), f_(path), rounder_(f_), stack_(f_, "tokenizer.attention_pooler.", 2), in_(wide_matrix(f_, {{"tokenizer.audio_acoustic_proj", WIDE}}, CH)), words_(wide_matrix(f_, {{"tokenizer.attention_pooler.embed_tokens", WIDE}}, WIDE)), in_b_(checked(f_, "tokenizer.audio_acoustic_proj.bias", WIDE)), words_b_(checked(f_, "tokenizer.attention_pooler.embed_tokens.bias", WIDE)), sum_(checked(f_, "tokenizer.attention_pooler.special_token", WIDE)) {}
+    std::vector<int> run(Room&, const std::vector<float>& rows) const {  // rows: [5 n][64]
+        std::vector<int> out; constexpr size_t MOST = 340; const size_t all = rows.size() / CH / 5;
+        for (size_t at = 0; at < all; at += MOST) { const size_t n = std::min(MOST, all - at); std::vector<float> x(n * 5 * WIDE), y(n * 5 * WIDE), z(n * 6 * WIDE); auto dense = [&](const Wide& w, const std::vector<float>& b, const float* from, float* to) { product(q_, w, from, n * 5, to, WIDE); for (size_t t = 0; t < n * 5; t++) for (int k = 0; k < WIDE; k++) to[t * WIDE + k] += b[k]; };
+            dense(in_, in_b_, &rows[at * 5 * CH], x.data()); dense(words_, words_b_, x.data(), y.data()); for (size_t i = 0; i < n; i++) { std::copy(sum_.begin(), sum_.end(), &z[i * 6 * WIDE]); std::copy_n(&y[i * 5 * WIDE], 5 * WIDE, &z[(i * 6 + 1) * WIDE]); }
+            stack_.run(q_, z.data(), n * 6, rope(int(n * 6), 6).data(), See::Six, See::Six); stack_.finish(z.data(), n * 6); for (size_t i = 0; i < n; i++) out.push_back(rounder_.code(&z[i * 6 * WIDE])); }
+        return out;
+    }
+private:
+    Threads& q_; SafeTensors f_; Rounder rounder_; Stack<WIDE, DEEP> stack_; Wide in_, words_; std::vector<float> in_b_, words_b_, sum_;
+};
+
 // The song planner. Both songs' tokens go through the matrices together.
 class Planner {
 public:
@@ -166,28 +181,14 @@ private:
 };
 
 // The sound decoder. A sound is [EDGE + n + EDGE][channels], silent at both ends. A convolution is one matrix for every place it looks at.
-class SoundDecoder {
+class SoundParts {
+public:
+    size_t vram() const { return bytes_; }
+protected:
     struct Conv { std::vector<Floats> w; std::vector<float> b; int in = 0, out = 0; }; struct Curve { std::vector<float> turns, share; }; struct Unit { Curve s1, s2; Conv c1, c2; }; struct Stage { Curve s; Conv up; Unit u[3]; };
     struct Sound { Block<float> p; size_t c = 0, n = 0; Sound(size_t channels, size_t length) : p((length + 2 * EDGE) * channels), c(channels), n(length) { quiet(); } float* at(ptrdiff_t t) { return p.p + (t + ptrdiff_t(EDGE)) * ptrdiff_t(c); } void quiet() { std::memset(p.p, 0, EDGE * c * 4); std::memset(at(ptrdiff_t(n)), 0, EDGE * c * 4); } };
     static constexpr size_t EDGE = 27; static constexpr int GROW[5] = {10, 6, 4, 4, 2}, WIDTH[6] = {2048, 1024, 512, 256, 128, 128}, HOP = 1920, OVER = 16;
-public:
-    SoundDecoder(Threads& q, const std::string& path, int piece = 256) : q_(q), f_(path), piece_(piece) {
-        if (!f_.find("decoder.block.4.res_unit3.conv2.weight_g") || f_.at("decoder.conv1.weight_v").dims != std::vector<uint64_t>{2048, 64, 7}) throw std::runtime_error(path + " is not ACE-Step's sound decoder"); in_ = conv("decoder.conv1", 64, 2048, 7);
-        for (int i = 0; i < 5; i++) { const std::string p = "decoder.block." + std::to_string(i) + "."; stage_[i].s = curve(p + "snake1", WIDTH[i]); stage_[i].up = longer(p + "conv_t1", WIDTH[i], WIDTH[i + 1], GROW[i]); for (int k = 0; k < 3; k++) { const std::string u = p + "res_unit" + std::to_string(k + 1) + "."; auto& r = stage_[i].u[k]; const int C = WIDTH[i + 1]; r.s1 = curve(u + "snake1", C); r.c1 = conv(u + "conv1", C, C, 7); r.s2 = curve(u + "snake2", C); r.c2 = conv(u + "conv2", C, C, 1); } }
-        end_ = curve("decoder.snake1", 128); out_ = conv("decoder.conv2", 128, 2, 7);
-    }
-    size_t vram() const { return bytes_; }
-    std::vector<float> decode(const std::vector<float>& rows, const std::function<bool(float)>& done = {}) const {
-        const int n = int(rows.size() / CH), most = std::min(n, piece_), step = piece_ - 2 * OVER; if (n < 1) throw std::runtime_error("no music to decode"); std::vector<float> all(size_t(n) * HOP * 2);
-        for (int at = 0; at < n; at += step) { const int from = std::max(0, std::min(at - OVER, n - most)), last = std::min(n, at + step); Sound s = run(&rows[size_t(from) * CH], size_t(most)); for (size_t t = size_t(at) * HOP; t < size_t(last) * HOP; t++) for (int c = 0; c < 2; c++) all[t * 2 + c] = s.at(ptrdiff_t(t) - ptrdiff_t(from) * HOP)[c]; if (done && !done(float(last) / n)) return {}; }
-        return all;
-    }
-private:
-    Sound run(const float* rows, size_t n) const {
-        Sound a(CH, n); std::copy_n(rows, n * CH, a.at(0)); Sound s(2048, n); convolve(in_, a, s, 1, false);
-        for (int i = 0; i < 5; i++) { auto& g = stage_[i]; bend(g.s, s, s); Sound b(size_t(WIDTH[i + 1]), n * GROW[i]); lengthen(g.up, s, b, GROW[i]); n *= GROW[i]; Sound u(b.c, n), v(b.c, n); int apart = 1; for (auto& r : g.u) { bend(r.s1, b, u); convolve(r.c1, u, v, apart, false); bend(r.s2, v, u); convolve(r.c2, u, b, 1, true); apart *= 3; } s = std::move(b); }
-        bend(end_, s, s); Sound o(16, n); convolve(out_, s, o, 1, false); return o;
-    }
+    SoundParts(Threads& q, const std::string& path, int piece) : q_(q), f_(path), piece_(piece) {}
     void bend(const Curve& c, Sound& a, Sound& b) const { q_.run((a.n + 511) / 512, [&](size_t j) { for (size_t t = j * 512; t < std::min(a.n, j * 512 + 512); t++) snake(a.at(ptrdiff_t(t)), c.turns.data(), c.share.data(), b.at(ptrdiff_t(t)), a.c); }); }
     using Fn = void (*)(size_t, const float*, size_t, const float*, float*, size_t, bool); static Fn kernel(size_t m) { static const Fn f[6] = {floats<1>, floats<2>, floats<3>, floats<4>, floats<5>, floats<6>}; return f[std::min<size_t>(6, m) - 1]; }
     void convolve(const Conv& w, Sound& a, Sound& b, int apart, bool add) const {
@@ -201,10 +202,58 @@ private:
             for (size_t k = 0; k < m; k++) std::copy_n(&w.b[r * 16], 16, o + k * S * b.c); for (int p = 0; p < 2; p++) kernel(m)(a.c, a.at(ptrdiff_t(t) - p), a.c, &w.w[size_t(p) * S + q].w[r * a.c * 16], o, size_t(S) * b.c, true); } });
         b.quiet();
     }
+    void shorten(const Conv& w, Sound& a, Sound& b, int S) const {  // 2 S places of a, starting S / 2 early, make one moment of b
+        constexpr size_t TOKENS = 48, PANELS = 8; const size_t rows = b.c / 16, x = (b.n + TOKENS - 1) / TOKENS, y = (rows + PANELS - 1) / PANELS;
+        q_.run(x * y, [&](size_t j) { const size_t t0 = j / y * TOKENS, t1 = std::min(b.n, t0 + TOKENS); for (size_t r = j % y * PANELS; r < std::min(rows, (j % y + 1) * PANELS); r++) { for (size_t t = t0; t < t1; t++) std::copy_n(&w.b[r * 16], 16, b.at(ptrdiff_t(t)) + r * 16);
+            for (int p = 0; p < 2 * S; p++) for (size_t t = t0; t < t1; t += 6) kernel(t1 - t)(a.c, a.at(ptrdiff_t(t) * S + p - S / 2), size_t(S) * a.c, &w.w[p].w[r * a.c * 16], b.at(ptrdiff_t(t)) + r * 16, b.c, true); } });
+    }
     std::vector<float> weights(const std::string& n, size_t first, size_t rest) const { auto g = checked(f_, n + ".weight_g", first), v = checked(f_, n + ".weight_v", first * rest); for (size_t i = 0; i < first; i++) { double s = 0; for (size_t k = 0; k < rest; k++) s += double(v[i * rest + k]) * v[i * rest + k]; const float m = float(g[i] / std::sqrt(s)); for (size_t k = 0; k < rest; k++) v[i * rest + k] *= m; } return v; }
     Conv conv(const std::string& n, int in, int out, int places) { const auto w = weights(n, size_t(out), size_t(in) * places); Conv c; c.in = in; c.out = (out + 15) / 16 * 16; for (int s = 0; s < places; s++) { std::vector<float> m(size_t(c.out) * in, 0.0f); for (int o = 0; o < out; o++) for (int k = 0; k < in; k++) m[size_t(o) * in + k] = w[(size_t(o) * in + k) * places + s]; c.w.push_back(pack_floats(m.data(), size_t(c.out), size_t(in))); bytes_ += m.size() * 4; } if (f_.find(n + ".bias")) c.b = f_.floats(n + ".bias"); c.b.resize(size_t(c.out), 0.0f); return c; }
     Conv longer(const std::string& n, int in, int out, int S) { const auto w = weights(n, size_t(in), size_t(out) * 2 * S); Conv c; c.in = in; c.out = out; for (int s = 0; s < 2 * S; s++) { std::vector<float> m(size_t(out) * in); for (int k = 0; k < in; k++) for (int o = 0; o < out; o++) m[size_t(o) * in + k] = w[(size_t(k) * out + o) * 2 * S + s]; c.w.push_back(pack_floats(m.data(), size_t(out), size_t(in))); bytes_ += m.size() * 4; } c.b = checked(f_, n + ".bias", size_t(out)); return c; }
     Curve curve(const std::string& n, int c) { auto a = checked(f_, n + ".alpha", size_t(c)), b = checked(f_, n + ".beta", size_t(c)); for (auto& v : a) v = float(std::exp(double(v)) / 3.14159265358979323846); for (auto& v : b) v = float(1 / (std::exp(double(v)) + 1e-9)); return {a, b}; }
-    Threads& q_; SafeTensors f_; int piece_; size_t bytes_ = 0; Conv in_, out_; Curve end_; Stage stage_[5];
+    Threads& q_; SafeTensors f_; int piece_; size_t bytes_ = 0;
+};
+class SoundDecoder : public SoundParts {
+public:
+    SoundDecoder(Threads& q, const std::string& path, int piece = 256) : SoundParts(q, path, piece) {
+        if (!f_.find("decoder.block.4.res_unit3.conv2.weight_g") || f_.at("decoder.conv1.weight_v").dims != std::vector<uint64_t>{2048, 64, 7}) throw std::runtime_error(path + " is not ACE-Step's sound decoder"); in_ = conv("decoder.conv1", 64, 2048, 7);
+        for (int i = 0; i < 5; i++) { const std::string p = "decoder.block." + std::to_string(i) + "."; stage_[i].s = curve(p + "snake1", WIDTH[i]); stage_[i].up = longer(p + "conv_t1", WIDTH[i], WIDTH[i + 1], GROW[i]); for (int k = 0; k < 3; k++) { const std::string u = p + "res_unit" + std::to_string(k + 1) + "."; auto& r = stage_[i].u[k]; const int C = WIDTH[i + 1]; r.s1 = curve(u + "snake1", C); r.c1 = conv(u + "conv1", C, C, 7); r.s2 = curve(u + "snake2", C); r.c2 = conv(u + "conv2", C, C, 1); } }
+        end_ = curve("decoder.snake1", 128); out_ = conv("decoder.conv2", 128, 2, 7);
+    }
+    std::vector<float> decode(const std::vector<float>& rows, const std::function<bool(float)>& done = {}) const {
+        const int n = int(rows.size() / CH), most = std::min(n, piece_), step = piece_ - 2 * OVER; if (n < 1) throw std::runtime_error("no music to decode"); std::vector<float> all(size_t(n) * HOP * 2);
+        for (int at = 0; at < n; at += step) { const int from = std::max(0, std::min(at - OVER, n - most)), last = std::min(n, at + step); Sound s = run(&rows[size_t(from) * CH], size_t(most)); for (size_t t = size_t(at) * HOP; t < size_t(last) * HOP; t++) for (int c = 0; c < 2; c++) all[t * 2 + c] = s.at(ptrdiff_t(t) - ptrdiff_t(from) * HOP)[c]; if (done && !done(float(last) / n)) return {}; }
+        return all;
+    }
+private:
+    Sound run(const float* rows, size_t n) const {
+        Sound a(CH, n); std::copy_n(rows, n * CH, a.at(0)); Sound s(2048, n); convolve(in_, a, s, 1, false);
+        for (int i = 0; i < 5; i++) { auto& g = stage_[i]; bend(g.s, s, s); Sound b(size_t(WIDTH[i + 1]), n * GROW[i]); lengthen(g.up, s, b, GROW[i]); n *= GROW[i]; Sound u(b.c, n), v(b.c, n); int apart = 1; for (auto& r : g.u) { bend(r.s1, b, u); convolve(r.c1, u, v, apart, false); bend(r.s2, v, u); convolve(r.c2, u, b, 1, true); apart *= 3; } s = std::move(b); }
+        bend(end_, s, s); Sound o(16, n); convolve(out_, s, o, 1, false); return o;
+    }
+    Conv in_, out_; Curve end_; Stage stage_[5];
+};
+// The other way round: sound to rows of music, 1,920 values of each channel to one row of 64. The most likely row is taken, where ACE-Step draws one close to it.
+class SoundEncoder : public SoundParts {
+    struct Part { Unit u[3]; Curve s; Conv down; };
+public:
+    SoundEncoder(Threads& q, const std::string& path, int piece = 256) : SoundParts(q, path, piece) {
+        in_ = conv("encoder.conv1", 2, 128, 7); for (int i = 0; i < 5; i++) { const std::string p = "encoder.block." + std::to_string(i) + "."; const int C = WIDTH[5 - i]; auto& g = part_[i]; for (int k = 0; k < 3; k++) { const std::string u = p + "res_unit" + std::to_string(k + 1) + "."; auto& r = g.u[k]; r.s1 = curve(u + "snake1", C); r.c1 = conv(u + "conv1", C, C, 7); r.s2 = curve(u + "snake2", C); r.c2 = conv(u + "conv2", C, C, 1); }
+            g.s = curve(p + "snake1", C); g.down = conv(p + "conv1", C, WIDTH[4 - i], 2 * GROW[4 - i]); }
+        end_ = curve("encoder.snake1", 2048); out_ = conv("encoder.conv2", 2048, 128, 3);
+    }
+    std::vector<float> encode(const std::vector<float>& sound, const std::function<bool(float)>& done = {}) const {
+        const size_t have = sound.size() / 2; const int n = int((have + HOP - 1) / HOP), most = std::min(n, piece_), step = piece_ - 2 * OVER; if (n < 1) throw std::runtime_error("no sound to read"); std::vector<float> all(size_t(n) * CH);
+        for (int at = 0; at < n; at += step) { const int from = std::max(0, std::min(at - OVER, n - most)), last = std::min(n, at + step); const size_t first = size_t(from) * HOP, count = size_t(most) * HOP; Sound a(2, count); std::memset(a.at(0), 0, count * 8); if (first < have) std::copy_n(&sound[first * 2], std::min(count, have - first) * 2, a.at(0));
+            Sound s = run(a); for (int t = at; t < last; t++) std::copy_n(s.at(t - from), CH, &all[size_t(t) * CH]); if (done && !done(float(last) / n)) return {}; }
+        return all;
+    }
+private:
+    Sound run(Sound& a) const {
+        size_t n = a.n; Sound b(128, n); convolve(in_, a, b, 1, false);
+        for (int i = 0; i < 5; i++) { auto& g = part_[i]; { Sound u(b.c, n), v(b.c, n); int apart = 1; for (auto& r : g.u) { bend(r.s1, b, u); convolve(r.c1, u, v, apart, false); bend(r.s2, v, u); convolve(r.c2, u, b, 1, true); apart *= 3; } } bend(g.s, b, b); const int S = GROW[4 - i]; n /= S; Sound c(size_t(WIDTH[4 - i]), n); shorten(g.down, b, c, S); b = std::move(c); }
+        bend(end_, b, b); Sound o(128, n); convolve(out_, b, o, 1, false); return o;
+    }
+    Conv in_, out_; Curve end_; Part part_[5];
 };
 } // namespace b4a::ace::cpu

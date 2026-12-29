@@ -11,7 +11,7 @@
 <script src="/web/markdown.js" defer></script>
 <script src="/web/gallery.js" defer></script>
 <script src="/web/catalog.js" defer></script><script src="/web/edit.js" defer></script>
-<script src="/web/viewer.js" defer></script><script src="/web/solids.js" defer></script><script src="/web/videos.js" defer></script><script src="/web/audio.js" defer></script><script src="/web/speech.js" defer></script><script src="/web/chats.js" defer></script>
+<script src="/web/viewer.js" defer></script><script src="/web/solids.js" defer></script><script src="/web/videos.js" defer></script><script src="/web/mend.js" defer></script><script src="/web/wave.js" defer></script><script src="/web/audio.js" defer></script><script src="/web/speech.js" defer></script><script src="/web/chats.js" defer></script>
 <script src="/web/downloads.js" defer></script><script src="/web/mixer.js" defer></script><script src="/web/beside.js" defer></script><script src="/web/app.js" defer></script>
 </head>
 <body>
@@ -165,7 +165,24 @@
         <label class="check"><input type="radio" name="a-kind" id="a-voice"> Speech</label>
       </fieldset>
       <form class="ask-picture" id="m-form">
-        <label>What the music sounds like<textarea id="m-prompt" rows="3" maxlength="4000" placeholder="Upbeat indie pop with bright guitars, driving drums and a warm female voice"></textarea></label>
+        <label>What to make<select class="btn" id="m-task"></select></label>
+        <div class="tuning" id="m-work" hidden>
+          <p class="muted small" id="m-work-note"></p>
+          <label>Recording<input id="m-source" type="file" accept="audio/*,video/*"></label>
+          <p class="small" id="m-source-name" hidden></p>
+          <audio id="m-source-play" controls preload="metadata" aria-label="The recording" hidden></audio>
+          <div class="row"><button class="btn small" id="m-hear" type="button" title="The song planner listens to it and fills in the description, the lyrics, the tempo and the key">Describe it for me</button><span class="muted small" id="m-hear-note" role="status"></span></div>
+          <label id="m-track-box">Which<select class="btn" id="m-track"></select></label>
+          <fieldset id="m-band-box"><legend>What to add (none: whatever fits)</legend><div class="row" id="m-band"></div></fieldset>
+          <div class="fields" id="m-part-box"><label>Start, seconds<input id="m-from" type="number" min="-600" max="600" step="0.1" value="0"></label><label>End<input id="m-to" type="number" min="0" max="1200" step="0.1" placeholder="The end"></label></div>
+          <label id="m-fresh-box" title="Lower keeps more of the old at the seams. Higher is freer.">How new: <b id="m-fresh-now"></b><input id="m-fresh" type="range" min="0" max="1" step="0.05" value="0.5"></label>
+          <label id="m-close-box" title="How much of the recording itself the cover starts with. 0: only its melody and course.">How close to the recording: <b id="m-close-now"></b><input id="m-close" type="range" min="0" max="1" step="0.05" value="0"></label>
+          <label class="check" id="m-raw-box" title="Follows the recording's sound itself instead of a sketch of it: hardly leaves it."><input type="checkbox" id="m-raw"> Keep to every detail</label>
+          <label class="check" id="m-mix-box"><input type="checkbox" id="m-mix" checked> Together with the recording</label>
+          <div class="tuning" id="m-old-box"><label>What the recording is now<textarea id="m-old" rows="2" maxlength="4000"></textarea></label><label>Its lyrics now<textarea id="m-old-lyrics" rows="4" maxlength="8000"></textarea></label>
+            <div class="fields"><label title="Share of the steps. Later: the recording is kept better.">Change from step share<input id="m-edit-from" type="number" min="0" max="1" step="0.05" value="0"></label><label title="Earlier: the last steps follow the new words alone.">to<input id="m-edit-to" type="number" min="0" max="1" step="0.05" value="1"></label></div></div>
+        </div>
+        <label><span id="m-prompt-label">What the music sounds like</span><textarea id="m-prompt" rows="3" maxlength="4000" placeholder="Upbeat indie pop with bright guitars, driving drums and a warm female voice"></textarea></label>
         <label class="check"><input type="checkbox" id="m-quiet"> Instrumental, without a voice</label>
         <label id="m-lyrics-box">Lyrics<textarea id="m-lyrics" rows="7" maxlength="8000" placeholder="[Verse]&#10;First line&#10;Second line&#10;&#10;[Chorus]&#10;…"></textarea></label>
         <div class="fields">
@@ -180,10 +197,17 @@
         <label id="m-quality-box" hidden>Quality<select class="btn" id="m-quality"><option value="fast">Fast</option><option value="full">Full quality, slower</option></select></label>
         <label class="check" id="m-plan-box"><input type="checkbox" id="m-plan" checked> Plan the song first</label>
         <p class="muted small" id="m-plan-note"></p>
+        <div class="tuning" id="m-tune"></div>
         <details><summary>More settings</summary>
           <label>Seed<input id="m-seed" type="number" min="0" max="4294967295" step="1" placeholder="Random"></label>
+          <label title="Each take has its own seed, all else is the same.">Takes, one after another<input id="m-takes" type="number" min="1" max="10" step="1" value="1"></label>
+          <label title="A song whose sound, voice and mood are taken up. The melody is not.">Sound like this recording<input id="m-like" type="file" accept="audio/*,video/*"></label>
+          <div class="tuning" id="m-tune-more"></div>
           <label class="check"><input type="checkbox" id="m-enhance" checked> The planner may add to my description</label>
+          <label class="check" title="The music model sometimes leaves a short click in a quiet song. Only those few samples are drawn again. Ticks that belong to the rhythm stay."><input type="checkbox" id="m-clean" checked> Remove clicks</label>
         </details>
+        <details id="m-expert"><summary>Expert settings</summary><div class="tuning" id="m-tune-expert"></div></details>
+        <button class="btn small" type="button" id="m-tune-usual" hidden>Usual settings again</button>
         <div class="row"><button class="btn primary" id="m-go" type="submit">Make song</button><span class="muted small" id="m-note" role="status"></span></div>
         <div class="bar" id="m-bar" hidden><i></i></div>
         <p class="error-text" id="m-error" role="alert" hidden></p>

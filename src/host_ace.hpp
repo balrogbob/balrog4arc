@@ -35,6 +35,11 @@ struct Codebook {
     std::vector<float> w, b; explicit Codebook(const SafeTensors& f) : w(checked(f, "tokenizer.quantizer.project_out.weight", size_t(WIDE) * 6)), b(checked(f, "tokenizer.quantizer.project_out.bias", WIDE)) {}
     void spell(int code, float* to) const { if (code < 0 || code >= CODES) throw std::runtime_error("a code beyond 64000"); constexpr int L[6] = {8, 8, 8, 5, 5, 5}; float v[6]; for (int i = 0; i < 6; i++) { v[i] = float(code % L[i]) * 2 / float(L[i] - 1) - 1; code /= L[i]; } for (int k = 0; k < WIDE; k++) { float s = b[k]; for (int i = 0; i < 6; i++) s += w[size_t(k) * 6 + i] * v[i]; to[k] = s; } }
 };
+// The other way round: six numbers from a row of 2048, each rounded to one of its levels, and those as one code. The rule is lucidrains' ResidualFSQ (MIT) as ACE-Step sets it up.
+struct Rounder {
+    std::vector<float> w, b; explicit Rounder(const SafeTensors& f) : w(checked(f, "tokenizer.quantizer.project_in.weight", size_t(WIDE) * 6)), b(checked(f, "tokenizer.quantizer.project_in.bias", 6)) {}
+    int code(const float* row) const { constexpr int L[6] = {8, 8, 8, 5, 5, 5}; int c = 0, base = 1; for (int i = 0; i < 6; i++) { double s = b[i]; for (int k = 0; k < WIDE; k++) s += double(w[size_t(i) * WIDE + k]) * row[k]; const double edge = 1 + 1.0 / (L[i] - 1); s = std::clamp(std::tanh(s / edge) * edge, -1.0, 1.0); c += int(std::floor((L[i] - 1) * (s + 1) / 2 + 0.5)) * base; base *= L[i]; } return c; }
+};
 // The way in is a matrix over two rows at once, [2048][384]; the way out one that makes two, [128][2048].
 inline std::vector<float> way_in(const SafeTensors& f) { auto w = checked(f, "decoder.proj_in.1.weight", size_t(WIDE) * 384); std::vector<float> m(w.size()); for (size_t n = 0; n < WIDE; n++) for (size_t c = 0; c < 192; c++) for (size_t j = 0; j < 2; j++) m[n * 384 + j * 192 + c] = w[(n * 192 + c) * 2 + j]; return m; }
 inline std::vector<float> way_out(const SafeTensors& f, std::vector<float>& bias) { auto w = checked(f, "decoder.proj_out.1.weight", size_t(WIDE) * 128); bias = checked(f, "decoder.proj_out.1.bias", CH); std::vector<float> m(w.size()); for (size_t k = 0; k < WIDE; k++) for (size_t c = 0; c < CH; c++) for (size_t j = 0; j < 2; j++) m[(j * CH + c) * WIDE + k] = w[(k * CH + c) * 2 + j]; bias.insert(bias.end(), bias.begin(), bias.begin() + CH); return m; }

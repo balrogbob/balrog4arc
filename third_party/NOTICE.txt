@@ -127,9 +127,16 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       The forward pass (host_ace.hpp, engine_ace.hpp, engine_ace_cpu.hpp, kernels_ace.hpp, planner_ace.hpp) follows modeling_acestep_v15_turbo.py, the full model's
       steps and guidance (host_ace.hpp, pipeline_ace.hpp) modeling_acestep_v15_base.py and apg_guidance.py; the prompts,
       the planner's rules and the sampler's times (pipeline_ace.hpp) follow llm_inference.py, constrained_logits_processor.py and handler.py. Written anew.
+      The correction after each step of the fast model (DCW, pipeline_ace.hpp) is by Meng Yu, Lei Sun, Jianhao Zeng, Xiangxiang Chu and Kun Zhan, arXiv 2604.16044; the
+      strengths and their use for music follow dcw_correction.py and dcw_primitives.py. Written anew. The way to draw a click again (declick_ace.hpp) is by Janssen,
+      Veldhuis and Vries, 1986.
+      The other ways of the steps, ADG, and the tasks that start from a recording (sampler_ace.hpp, pipeline_ace.hpp) follow modeling_acestep_v15_base.py,
+      apg_guidance.py, service_generate_flow_edit.py and the program around them. Written anew.
+      The rounding of a recording into the planner's codes (host_ace.hpp) follows ResidualFSQ in vector-quantize-pytorch by Phil Wang (lucidrains), MIT,
+      https://github.com/lucidrains/vector-quantize-pytorch. Written anew.
       What the chat model is told about writing for it (serve/web/audio.js) follows ACE-Step's guide for making music, in our own words.
       Its planner and its text reader (Qwen3-Embedding-0.6B) are Qwen3 language models by Alibaba's Qwen team.
-      Its sound decoder has the Oobleck design by Stability AI, after autoencoder_oobleck.py in Hugging Face diffusers, Apache-2.0 (vae_oobleck.hpp).
+      Its sound encoder and decoder have the Oobleck design by Stability AI, after autoencoder_oobleck.py in Hugging Face diffusers, Apache-2.0 (vae_oobleck.hpp).
       tests/ace_reference.py runs ACE-Step's own model code to compare results; that code is not part of this repository.
       License: LICENSE-ace-step.txt.
   Qwen3-TTS, Apache-2.0 (code and models)    https://github.com/QwenLM/Qwen3-TTS
