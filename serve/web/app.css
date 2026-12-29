@@ -7,6 +7,7 @@ h1 { font-size: var(--st-fs-xl); line-height: 1.2; margin: 0; overflow-wrap: any
 h2 { font-size: var(--st-fs-sm); font-weight: 500; color: var(--st-ink-muted); margin: 0; }
 p { margin: 0; }
 button, input, textarea { font: inherit; color: inherit; }
+button.link { background: none; border: 0; padding: 0; color: var(--accent, inherit); text-decoration: underline; cursor: pointer; }
 :focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; }
 .grow { flex: 1; }
 .muted { color: var(--st-ink-muted); }

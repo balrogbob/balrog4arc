@@ -268,7 +268,7 @@ template <int T> B4A_ESIMD void fp4_product(const uint8_t* w, const int8_t* x, c
 struct Run { const int *list, *expert; uint8_t* const* table; int jobs; };
 template <int N, int K, int T, int Q, int G> void expert_mat(sycl::queue& q, Run r, size_t off, const int8_t* x, const float* d, bool shared, bool in_place, float* y, bool out_place) {
     static_assert(Q == 1 || G == 1); constexpr int R = N / 16 / G, U = K / 128, C = U / Q; static_assert(U % Q == 0 && N / 16 % G == 0); launch_esimd<Q, Q * 64 * T>(q, size_t(r.jobs) * R, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { if constexpr (Q > 1) es::slm_init<Q * 64 * T>(); es::properties a4{es::alignment<4>};
-        const int me = int(it.get_local_linear_id()), id = int(it.get_group_linear_id()), at = id / R; int j = at; if (r.list) { es::simd<int, 1> l = es::block_load<int, 1>(r.list + at, a4); j = l[0]; } es::simd<int, 1> ex = es::block_load<int, 1>(r.expert + j, a4); const int e = ex[0]; if (e < 0) return; es::simd<uint64_t, 1> tp = es::block_load<uint64_t, 1>(reinterpret_cast<const uint64_t*>(r.table + e), es::properties{es::alignment<8>});
+        const int me = int(it.get_local_linear_id()), id = int(it.get_group_linear_id()), at = id / R; int j = at; if (r.list) { es::simd<int, 1> l = es::block_load<int, 1>(r.list + at, a4); j = l[0]; } es::simd<int, 1> ex = es::block_load<int, 1>(r.expert + j, a4); const int e = ex[0]; if (e < 0) return; es::simd<uint64_t, 1> tp = es::block_load<uint64_t, 1>(reinterpret_cast<const uint64_t*>(r.table + e), es::properties{es::alignment<8>}); if (uint64_t(tp[0]) == 0) return;  // the CPU computes this one
         const uint8_t* w = reinterpret_cast<const uint8_t*>(uint64_t(tp[0])) + off; const size_t in = shared ? 0 : in_place ? at : j, to = out_place ? at : j;
         for (int g = id % R * G; g < (id % R + 1) * G; g++) { es::simd<float, 16 * T> acc = 0.0f; fp4_product<T>(w + size_t(g) * U * FP4_UNIT, x + in * K * 8, d + in * (K / 16), me * C, (me + 1) * C, acc);
             if constexpr (Q > 1) { es::slm_block_store<float, 16 * T>(me * 64 * T, acc); es::barrier(); if (me) return; for (int o = 1; o < Q; o++) acc += es::slm_block_load<float, 16 * T>(o * 64 * T); }
@@ -277,13 +277,15 @@ template <int N, int K, int T, int Q, int G> void expert_mat(sycl::queue& q, Run
 }
 // The activation between the two matrices, as int8 in groups of 8 tokens, one job each. By place in the list.
 inline void expert_act(sycl::queue& q, Run r, int T, const int* token, const float* y, ActM o) {
-    constexpr int B = FF / 128; q.parallel_for(sycl::nd_range<1>(size_t(r.jobs) * T * B * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] { auto sg = it.get_sub_group(); const size_t id = it.get_group_linear_id(), row = id / B, at = row / T; const int b = int(id % B), t = int(row % T), j = r.list ? r.list[at] : int(at); if (r.expert[j] < 0 || (T > 1 && token[j * 8 + t] < 0)) return;
+    constexpr int B = FF / 128; q.parallel_for(sycl::nd_range<1>(size_t(r.jobs) * T * B * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] { auto sg = it.get_sub_group(); const size_t id = it.get_group_linear_id(), row = id / B, at = row / T; const int b = int(id % B), t = int(row % T), j = r.list ? r.list[at] : int(at); if (r.expert[j] < 0 || !r.table[r.expert[j]] || (T > 1 && token[j * 8 + t] < 0)) return;
         float v[8]; _Pragma("unroll") for (int k = 0; k < 8; k++) v[k] = act(blk1(sg, y + id * 128 + k * 16)); m_quant<FF, false>(sg, sg.get_local_linear_id(), v, at * 8 + t, b, o); });
 }
 // Every token's 10 results, weighted, added and normalized. where = null: a single token, whose results are the rows in order. T: rows per job.
-inline void collect(sycl::queue& q, int n, int T, const float* y, const int* where, const float* share, const float* norm, ActM o) {
+// table: if given, experts without a place in VRAM have no row here; what they add, already weighted, is in cpu.
+inline void collect(sycl::queue& q, int n, int T, const float* y, const int* where, const float* share, const float* norm, ActM o, uint8_t* const* table = nullptr, const int* ids = nullptr, const float* cpu = nullptr) {
     per_token<LAT>(q, n, 1, [=](const sycl::nd_item<1>& it, const Sums<LAT>& sums) { auto sg = it.get_sub_group(); const int b = sg.get_group_linear_id(); const size_t t = it.get_group_linear_id(); float v[8] = {}, s = 0;
-        for (int k = 0; k < USED; k++) { const float a = share[t * USED + k]; int row = k; if (where) { row = where[t * USED + k]; row = row / 8 * T + row % 8; } const float* p = y + size_t(row) * LAT + b * 128; _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] += a * blk1(sg, p + r * 16); }
+        if (cpu) { _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] = blk1(sg, cpu + t * LAT + b * 128 + r * 16); }
+        for (int k = 0; k < USED; k++) { if (table && !table[ids[t * USED + k]]) continue; const float a = share[t * USED + k]; int row = k; if (where) { row = where[t * USED + k]; row = row / 8 * T + row % 8; } const float* p = y + size_t(row) * LAT + b * 128; _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] += a * blk1(sg, p + r * 16); }
         _Pragma("unroll") for (int r = 0; r < 8; r++) s += v[r] * v[r]; sums.give(it, 0, s); sycl::group_barrier(it.get_group()); const float f = sycl::rsqrt(sums.take(0) / LAT + EPS); _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] *= f * blk1(sg, norm + b * 128 + r * 16); m_quant<LAT>(sg, sg.get_local_linear_id(), v, t, b, o); });
 }
 } // namespace b4a::nemo

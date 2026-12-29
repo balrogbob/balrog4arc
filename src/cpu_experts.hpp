@@ -84,4 +84,17 @@ public:
         return ok;
     }
 };
+// The same for experts without a gate, K -> FF -> K, with Mistral 5 Nano's activation, rounded as on the card (a scale for 128 columns). Expert: up and down; gate is not used.
+template <int K, int FF> class PlainExperts {
+    std::vector<float> u, h, d, s, part; std::vector<int8_t> q;
+public:
+    bool run(Pool& pool, const std::vector<Expert>& ex, const std::vector<Use>& uses, const Act* x, int T, float* y) {
+        const int N = int(uses.size()), M = int(ex.size()); if (!N) return true; constexpr int PART = 512, P = FF / PART, ROWS = 128, D = K / ROWS; u.resize(size_t(N) * FF); h.resize(u.size()); q.resize(u.size()); d.resize(u.size() / 32); s.resize(d.size()); part.resize(size_t(N) * K); std::atomic<bool> ok{true};
+        std::vector<int> first(M + 1, N); for (int i = N - 1; i >= 0; i--) first[uses[i].expert] = i; for (int e = M - 1; e >= 0; e--) if (first[e] == N) first[e] = first[e + 1];
+        pool.run(M * P, [&](int j) { const int e = j / P, a = j % P * PART, n = first[e + 1] - first[e]; if (n <= 0) return; Act in[8]; float* to[8]; for (int i = 0; i < n; i++) { in[i] = x[uses[first[e] + i].token]; to[i] = &u[size_t(first[e] + i) * FF]; } if (!gate_rows(ex[e].gu, ex[e].up, ex[e].card_gu, K, a, a + PART, in, n, to)) ok = false;
+            for (int i = 0; i < n; i++) { const size_t o = size_t(first[e] + i) * FF + a; capped_square(&u[o], &h[o], PART); to_int8(&h[o], PART, 128, &q[o], &d[o / 32], &s[o / 32]); } });
+        pool.run(N * D, [&](int j) { const int i = j / D, a = j % D * ROWS; const size_t o = size_t(i) * FF; const Expert& e = ex[uses[i].expert]; if (!down_rows(e.dn, e.down, e.card_dn, FF, a, a + ROWS, Act{&q[o], &d[o / 32], &s[o / 32]}, &part[size_t(i) * K])) ok = false; });
+        for (int i = 0; i < N; i++) add_scaled(&part[size_t(i) * K], uses[i].share, y + size_t(uses[i].token) * K, K); (void)T; return ok;
+    }
+};
 } // namespace b4a::cpu

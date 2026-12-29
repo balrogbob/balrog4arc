@@ -381,6 +381,8 @@ Windows silently moves large VRAM allocations to system RAM. In one test, a 3.75
 
 **Even 256 MiB can be too large.** After a day of use, what is free in VRAM lies in pieces. On 2026-12-25, of 12.86 GiB asked for with 13.86 GiB free, Windows moved 1.75 GiB to system RAM with blocks of 256 MiB, 0.69 GiB with 64 MiB and nothing with 32 MiB (`src/diag_frag.cpp`). `zeContextMakeMemoryResident` did not help. So `VramArenas` now reserves a range of addresses for each arena and fills it with blocks of 32 MiB (SYCL's virtual memory, `src/diag_vmem.cpp`): kernels still see one piece, at the same speed. `B4A_PIECE_MIB=N` sets the size, 0 goes back to one allocation per arena.
 
+**A range of addresses needs a length that is a multiple of 2 MiB.** The driver gives other lengths a place in another part of the address space, and Windows then moves some of the memory out, although all of it would fit. On 2026-12-29, of 13.75 GiB in experts of 3.19 MiB 1.2 GiB were out, and reading all of it took 184 ms instead of 36, in six of six runs each way. `arena.hpp` now lays all blocks in one range and rounds its length. `src/diag_over.cpp` fills VRAM step by step and times reading it.
+
 **Give such memory back block by block.** One `unmap` over the whole range returns no error, but the driver then keeps stale blocks and stops the process later, with a null pointer inside `ze_intel_gpu64.dll`. `src/diag_stress.cpp` shows it within seconds. It also belongs in the check of any change to `arena.hpp`.
 
 ### 4.9a Dense models with layers in system RAM

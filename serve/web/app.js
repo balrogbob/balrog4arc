@@ -148,7 +148,7 @@ function message(m) {
 function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a second
   const box = m.box, old = box.querySelector("details"); box.replaceChildren();
   if (m.think) { const d = el("details", "thought"), t = el("div", "", m.think); d.open = live && !m.content ? (old ? old.open : true) : old && m.touched ? old.open : false; d.append(el("summary", "", live && !m.content ? "Thinking…" : "Thoughts"), t); d.querySelector("summary").onclick = () => { m.touched = true; }; box.append(d); if (live) t.scrollTop = t.scrollHeight; }
-  if (m.content) { const text = markdown(m.content); for (const p of text.querySelectorAll(".drawn")) hang(m, p); box.append(text); }
+  if (m.content) { const text = markdown(m.content); for (const p of text.querySelectorAll(".drawn")) hang(m, p); for (const b of text.querySelectorAll("[data-file]")) b.onclick = () => fromSpace(b); box.append(text); }
   for (const k of m.calls || []) box.append(callBox(k, m));
   if (m.error) box.append(el("p", "error", m.error));
   const foot = el("div", "foot");
@@ -376,6 +376,11 @@ const SAVE = (work, draws, sings, solid, films) => ({ type: "function", function
     path: { type: "string", description: (work ? "Path inside the workspace, for example images/beach.png" : "File name, for example beach.png") + "." + (draws ? " Pictures: .png (exact), .jpg or .webp (smaller)." : "") + (sings ? " Songs and speech: leave the ending out, the right one is added." : "") + (solid ? " 3D models: .glb (whole, with all maps inside; best), .stl (only the shape, for printing) or .zip (OBJ with its maps); maps: .png." : "") + (films ? " Videos: .mp4." : "") }, ...(solid ? Solids.FIELDS : {}) }, required: ["what", "path"] } } });
 const unpacked = url => new Blob([Uint8Array.from(atob(url.slice(url.indexOf(",") + 1)), x => x.charCodeAt(0))], { type: /^data:([^;,]+)/.exec(url)?.[1] });  // fetch() may not read data URLs here
 function download(blob, path) { const name = path.split("/").pop().replace(/[<>:"|?*\x00-\x1f]/g, "_"), l = el("a"), url = URL.createObjectURL(blob); l.href = url; l.download = name; document.body.append(l); l.click(); l.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000); return name; }
+async function fromSpace(b) {  // [..](file:src/game.html) in a reply downloads that file of the workspace
+  let path = b.dataset.file; try { path = decodeURIComponent(path); } catch { /* a percent sign of its own */ } b.disabled = true;
+  try { const r = await fetch("/api/tools/file", { method: "POST", headers: headers(), body: JSON.stringify({ path }) }); if (!r.ok) throw new Error((await r.json()).error?.message || "HTTP " + r.status); download(await r.blob(), path); }
+  catch (e) { notice(path + " could not be downloaded: " + e.message); } finally { b.disabled = false; }
+}
 async function saveFile(c, m, k, stop) {
   const a = k.args || {}, end = (state, text) => { k.state = state; k.output = text; c.msgs.push({ role: "tool", id: k.id, content: text }); if (c === chat) fill(m); if (chats.includes(c)) save(); };
   const calls = c.msgs.flatMap(x => x.calls || []), pictures = inChat(c), songs = calls.map(x => x.song).filter(Boolean), what = String(a.what ?? ""), n = Number(what.match(/\d+/)?.[0]), given = /user|attach/i.test(what), sung = !given && (/song|music|speech|voice/i.test(what) || !pictures.length), it = given ? await original(c, what) : (sung ? songs : pictures).find(x => x.n === n);
@@ -647,7 +652,7 @@ function monitor() {
   $("t-cache-note").textContent = on && asked ? "of prompt tokens already read, last " + done.length + (done.length > 1 ? " requests" : " request") + (last_q ? "; latest " + num(last_q.cached || 0) + " of " + num(last_q.prompt) : "") + (st.marks ? ". " + st.marks + (st.marks > 1 ? " checkpoints" : " checkpoint") : "") + (st.parked ? ", " + st.parked + (st.parked > 1 ? " chats" : " chat") + " kept in RAM" : "") : "";
   // Expert cache, since the model loaded: runs whose weights were in VRAM, experts copied in from RAM, runs on the CPU (none yet: the GPU reads RAM experts over PCIe)
   const xu = st.expert_uses; $("t-xc").textContent = !on ? "–" : !st.experts ? "No experts" : typeof xu !== "number" ? "–" : xu ? (100 * (1 - st.expert_uses_ram / xu)).toFixed(1) + "% in VRAM" : "No requests yet"; bar("t-xc-bar", xu ? 1 - st.expert_uses_ram / xu : 0);
-  $("t-xc-note").textContent = on && st.experts && typeof xu === "number" ? num(xu) + " expert runs since loading: " + num(xu - st.expert_uses_ram) + " from VRAM, " + num(st.expert_uses_ram) + " from system RAM. " + num(st.experts_copied) + " experts copied in for prompts, " + num(st.experts_cpu || 0) + " run on the CPU" : on && st.experts ? "Restart the server to see it" : "";
+  $("t-xc-note").textContent = on && st.experts && typeof xu === "number" ? num(xu) + " expert runs since loading: " + num(xu - st.expert_uses_ram) + " from VRAM, " + num(st.expert_uses_ram) + " from system RAM. " + num(st.experts_copied) + " experts copied in" + (st.experts_cpu >= 0 ? ", " + num(st.experts_cpu) + " run on the CPU" : "") : on && st.experts ? "Restart the server to see it" : "";
   $("t-cpu").textContent = typeof cur.cpu_pct === "number" ? num(cur.cpu_pct) + "%" : "–"; bar("t-cpu-bar", (cur.cpu_pct || 0) / 100);
   $("t-cpu-note").textContent = typeof cur.engine_cpu_pct === "number" ? "Engine " + one(cur.engine_cpu_pct) + "% of all cores (" + one(cur.engine_cpu_pct * (navigator.hardwareConcurrency || 1) / 100) + " cores busy)" : typeof cur.cpu_pct === "number" ? "Whole system" : "Restart the server to see it";
   for (const c of CHARTS) if (c.hover === null) plot(c);

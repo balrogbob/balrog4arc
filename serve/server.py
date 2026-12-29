@@ -2599,6 +2599,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/beside": return self.complete(path, b, True, beside=True)  # the chat page only: not part of the API
         if path == "/api/memory/forget": return self.reply(200, {"forgotten": self.app.memory.forget() if self.app.memory else 0})
         if path == "/api/mcp": return self.set_program(b)
+        if path == "/api/tools/file":
+            if not (space := self.app.folders.space): raise ApiError(404, "no workspace folder is open")
+            try: f = space.file(b.get("path"))
+            except workspace.ToolError as x: raise ApiError(404, str(x))
+            return self.reply(200, f.read_bytes(), "application/octet-stream", (("Content-Disposition", "attachment"),))
         if path == "/api/tools/call":
             if found := self.app.programs.find(b.get("name"), self.at_home()): return self.use_program(b, *found)
             if "__" in str(b.get("name")): return self.reply(200, {"ok": False, "output": "Error: there is no such tool now. The program it belongs to is off or has ended; the user can switch it on under Workspace"})

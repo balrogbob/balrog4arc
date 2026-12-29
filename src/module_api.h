@@ -25,7 +25,8 @@ typedef struct {
 typedef struct B4aEngine B4aEngine;
 typedef struct B4aMark B4aMark; /* a checkpoint */
 typedef struct { int pos, context, resident, experts, experts_in_ram, lodging, mark_mib; double vram_gib, runtime_gib, dense_gib, experts_gib, free_gib;
-    double expert_uses, expert_uses_ram, experts_copied; /* expert runs since loading, those from system RAM, experts copied from RAM */ } B4aStatus;
+    double expert_uses, expert_uses_ram, experts_copied; /* expert runs since loading, those from system RAM, experts copied from RAM */
+    double experts_cpu; /* of those from system RAM, runs that the CPU computed; a module that does not say leaves it as it was */ } B4aStatus;
 
 typedef struct {
     B4aInfo (*info)(void);

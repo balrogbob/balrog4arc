@@ -218,15 +218,32 @@ template <bool CARD> B4A_CPU_FN void down8_q2k(Rows m, int K, const Act& x, cons
         acc = _mm256_fnmadd_ps(_mm256_cvtph_ps(scale8<CARD>(m, 32, 82)), neg, _mm256_fmadd_ps(_mm256_cvtph_ps(scale8<CARD>(m, 0, 80)), pos, acc)); }
     _mm256_storeu_ps(y, acc);
 }
+// Rows r .. r + 7 of an expert's matrix in MXFP4 (39): 32 columns share a power of two, a weight is one of 0, 1, 2, 3, 4, 6, 8, 12 with a sign. In the file a
+// block is the exponent and 16 bytes, byte i with columns i and 16 + i. CARD: nemo::fp4_pack's units of 16 rows x 128 columns.
+template <bool CARD, int T> B4A_CPU_FN void fp4x8(Rows m, int K, const Act* x, float* const* y) {
+    const __m256i val = twice(_mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)), size = twice(_mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12)), m4 = _mm256_set1_epi8(15);
+    if constexpr (CARD) { __m256 acc[T]; for (int t = 0; t < T; t++) acc[t] = _mm256_setzero_ps();
+        for (int b = 0; b < K / 32; b++) { const uint8_t *u = m.w + size_t(b / 4) * 1088, *w = u + 64 + b % 4 * 256 + m.r * 4; const __m256 f = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(u + b % 4 * 16 + m.r))), _mm256_set1_epi32(1)), 23));
+            if (b % 4 == 0) for (int l = 0; l < 17; l += 2) _mm_prefetch(reinterpret_cast<const char*>(u + 1088 + l * 64), _MM_HINT_T0);
+            __m256i sum[T]; for (int t = 0; t < T; t++) sum[t] = _mm256_setzero_si256();
+            for (int k = 0; k < 4; k++) { const __m256i p = load32(w + k * 64), lo = _mm256_and_si256(p, m4), hi = _mm256_and_si256(_mm256_srli_epi16(p, 4), m4), vl = _mm256_shuffle_epi8(val, lo), vh = _mm256_shuffle_epi8(val, hi), al = _mm256_shuffle_epi8(size, lo), ah = _mm256_shuffle_epi8(size, hi);
+                for (int t = 0; t < T; t++) { sum[t] = dot4(sum[t], al, _mm256_sign_epi8(four(x[t], b * 32 + k * 4), vl)); sum[t] = dot4(sum[t], ah, _mm256_sign_epi8(four(x[t], b * 32 + 16 + k * 4), vh)); } }
+            for (int t = 0; t < T; t++) acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(f, _mm256_set1_ps(x[t].d[b])), _mm256_cvtepi32_ps(sum[t]), acc[t]); }
+        for (int t = 0; t < T; t++) _mm256_storeu_ps(y[t], acc[t]);
+    } else for (int r = 0; r < 8; r++) { const uint8_t* w = m.w + size_t(m.r + r) * m.rb; __m256 acc[T]; for (int t = 0; t < T; t++) acc[t] = _mm256_setzero_ps();
+        for (int b = 0; b < K / 32; b++, w += 17) { const __m128i p = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + 1)); const __m256i c = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(p, 4), p), m4), v = _mm256_shuffle_epi8(val, c), a = _mm256_shuffle_epi8(size, c); const __m256 f = _mm256_castsi256_ps(_mm256_set1_epi32((w[0] ? w[0] - 1 : 0) << 23));
+            for (int t = 0; t < T; t++) acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(f, _mm256_set1_ps(x[t].d[b])), _mm256_cvtepi32_ps(dot4(_mm256_setzero_si256(), a, _mm256_sign_epi8(load32(reinterpret_cast<const uint8_t*>(x[t].q + b * 32)), v))), acc[t]); }
+        for (int t = 0; t < T; t++) { __m128 h = _mm_add_ps(_mm256_castps256_ps128(acc[t]), _mm256_extractf128_ps(acc[t], 1)); h = _mm_add_ps(h, _mm_movehl_ps(h, h)); y[t][r] = _mm_cvtss_f32(_mm_add_ss(h, _mm_shuffle_ps(h, h, 1))); } }
+}
 // N rows (a multiple of 16) from r0 of a gate or up matrix by T inputs. w: the matrix; card: bytes of 16 rows, or 0 for the file's layout with rows of rb bytes.
 template <int T> B4A_CPU_FN bool gate_rows(uint32_t type, const uint8_t* w, size_t card, size_t rb, int K, int r0, int r1, const Act* x, float* const* y) {
-    float* at[T]; const int G = type == 23 ? 8 : 4; for (int r = r0; r < r1; r += G) { for (int t = 0; t < T; t++) at[t] = y[t] + r; const Rows m = card ? Rows{w + size_t(r / 16) * card, 0, r % 16} : Rows{w, rb, r};
-        switch (type * 2 + (card != 0)) { case 32: grid4<16, false, T>(m, K, x, at); break; case 33: grid4<16, true, T>(m, K, x, at); break; case 36: grid4<18, false, T>(m, K, x, at); break; case 37: grid4<18, true, T>(m, K, x, at); break; case 42: grid4<21, false, T>(m, K, x, at); break; case 43: grid4<21, true, T>(m, K, x, at); break; case 44: grid4<22, false, T>(m, K, x, at); break; case 45: grid4<22, true, T>(m, K, x, at); break; case 46: xs8<false, T>(m, K, x, at); break; case 47: xs8<true, T>(m, K, x, at); break; default: return false; } } return true;
+    float* at[T]; const int G = type == 23 || type == 39 ? 8 : 4; for (int r = r0; r < r1; r += G) { for (int t = 0; t < T; t++) at[t] = y[t] + r; const Rows m = card ? Rows{w + size_t(r / 16) * card, 0, r % 16} : Rows{w, rb, r};
+        switch (type * 2 + (card != 0)) { case 32: grid4<16, false, T>(m, K, x, at); break; case 33: grid4<16, true, T>(m, K, x, at); break; case 36: grid4<18, false, T>(m, K, x, at); break; case 37: grid4<18, true, T>(m, K, x, at); break; case 42: grid4<21, false, T>(m, K, x, at); break; case 43: grid4<21, true, T>(m, K, x, at); break; case 44: grid4<22, false, T>(m, K, x, at); break; case 45: grid4<22, true, T>(m, K, x, at); break; case 46: xs8<false, T>(m, K, x, at); break; case 47: xs8<true, T>(m, K, x, at); break; case 78: fp4x8<false, T>(m, K, x, at); break; case 79: fp4x8<true, T>(m, K, x, at); break; default: return false; } } return true;
 }
 B4A_CPU_FN bool gate_rows_n(uint32_t type, const uint8_t* w, size_t card, size_t rb, int K, int r0, int r1, const Act* x, int T, float* const* y) { bool ok = true; while (T > 0 && ok) { const int n = T >= 4 ? 4 : T >= 2 ? 2 : 1; ok = n == 4 ? gate_rows<4>(type, w, card, rb, K, r0, r1, x, y) : n == 2 ? gate_rows<2>(type, w, card, rb, K, r0, r1, x, y) : gate_rows<1>(type, w, card, rb, K, r0, r1, x, y); x += n; y += n; T -= n; } return ok; }
 B4A_CPU_FN bool down_rows(uint32_t type, const uint8_t* w, size_t card, size_t rb, int K, int r0, int r1, const Act& x, float* y) {
     alignas(32) int16_t s16[256]; if (type == 10) { if (K > 4096) return false; for (int g = 0; g < K / 16; g++) { int s = 0; for (int i = 0; i < 16; i++) s += x.q[g * 16 + i]; s16[g] = int16_t(s); } }
-    for (int r = r0; r < r1; r += 8) { const Rows m = card ? Rows{w + size_t(r / 16) * card, 0, r % 16} : Rows{w, rb, r}; switch (type * 2 + (card != 0)) { case 20: down8_q2k<false>(m, K, x, s16, y + r); break; case 21: down8_q2k<true>(m, K, x, s16, y + r); break; case 40: down8<20, false>(m, K, x, y + r); break; case 41: down8<20, true>(m, K, x, y + r); break; case 84: down8<42, false>(m, K, x, y + r); break; case 85: down8<42, true>(m, K, x, y + r); break; default: return false; } } return true;
+    for (int r = r0; r < r1; r += 8) { const Rows m = card ? Rows{w + size_t(r / 16) * card, 0, r % 16} : Rows{w, rb, r}; switch (type * 2 + (card != 0)) { case 20: down8_q2k<false>(m, K, x, s16, y + r); break; case 21: down8_q2k<true>(m, K, x, s16, y + r); break; case 40: down8<20, false>(m, K, x, y + r); break; case 41: down8<20, true>(m, K, x, y + r); break; case 84: down8<42, false>(m, K, x, y + r); break; case 85: down8<42, true>(m, K, x, y + r); break; case 78: { float* o = y + r; fp4x8<false, 1>(m, K, &x, &o); break; } case 79: { float* o = y + r; fp4x8<true, 1>(m, K, &x, &o); break; } default: return false; } } return true;
 }
 
 // x as int8, `span` columns (32 or 256) to a scale. s: scale times the sum, for each 32 columns.
@@ -243,6 +260,13 @@ B4A_CPU_FN void silu_mul(const float* g, const float* u, float* o, int n) {
     for (int i = 0; i < n; i += 8) { const __m256 a = _mm256_loadu_ps(g + i), z = _mm256_min_ps(hi, _mm256_max_ps(lo, _mm256_sub_ps(_mm256_setzero_ps(), a))), k = _mm256_round_ps(_mm256_mul_ps(z, rln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), r = _mm256_fnmadd_ps(k, ln2, z);
         __m256 e = _mm256_fmadd_ps(r, _mm256_set1_ps(1.0f / 720), _mm256_set1_ps(1.0f / 120)); e = _mm256_fmadd_ps(e, r, _mm256_set1_ps(1.0f / 24)); e = _mm256_fmadd_ps(e, r, _mm256_set1_ps(1.0f / 6)); e = _mm256_fmadd_ps(e, r, _mm256_set1_ps(0.5f)); e = _mm256_fmadd_ps(e, r, one); e = _mm256_fmadd_ps(e, r, one);
         e = _mm256_mul_ps(e, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(k), _mm256_set1_epi32(127)), 23))); _mm256_storeu_ps(o + i, _mm256_div_ps(_mm256_mul_ps(a, _mm256_loadu_ps(u + i)), _mm256_add_ps(one, e))); }
+}
+// o = max(16 tanh(u / 16), 0) squared, n values: Mistral 5 Nano's activation. 16 tanh(u / 16) = 16 (e - 1) / (e + 1), where e = exp(u / 8).
+B4A_CPU_FN void capped_square(const float* u, float* o, int n) {
+    const __m256 ln2 = _mm256_set1_ps(0.693147181f), rln2 = _mm256_set1_ps(1.44269504f), one = _mm256_set1_ps(1.0f);
+    for (int i = 0; i < n; i += 8) { const __m256 z = _mm256_min_ps(_mm256_set1_ps(80.0f), _mm256_mul_ps(_mm256_set1_ps(0.125f), _mm256_max_ps(_mm256_setzero_ps(), _mm256_loadu_ps(u + i)))), k = _mm256_round_ps(_mm256_mul_ps(z, rln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), r = _mm256_fnmadd_ps(k, ln2, z);
+        __m256 e = _mm256_fmadd_ps(r, _mm256_set1_ps(1.0f / 720), _mm256_set1_ps(1.0f / 120)); for (float c : {1.0f / 24, 1.0f / 6, 0.5f, 1.0f, 1.0f}) e = _mm256_fmadd_ps(e, r, _mm256_set1_ps(c));
+        e = _mm256_mul_ps(e, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(k), _mm256_set1_epi32(127)), 23))); const __m256 a = _mm256_mul_ps(_mm256_set1_ps(16.0f), _mm256_div_ps(_mm256_sub_ps(e, one), _mm256_add_ps(e, one))); _mm256_storeu_ps(o + i, _mm256_mul_ps(a, a)); }
 }
 B4A_CPU_FN void add_scaled(const float* x, float a, float* y, int n) { const __m256 v = _mm256_set1_ps(a); for (int i = 0; i < n; i += 8) _mm256_storeu_ps(y + i, _mm256_fmadd_ps(v, _mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i))); }
 

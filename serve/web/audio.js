@@ -10,8 +10,9 @@ const Sounds = (() => {
     at("m-form").hidden = voice; at("t-form").hidden = !voice || own; at("s-form").hidden = at("s-made").hidden = !own; at("a-made").hidden = own;
   }
   // The finer settings, as the server lists them (SETTINGS in music.py). They are kept in this browser and count for songs in chats, too; those left at the usual value are not sent.
-  if (store.get("song-settings", null) === null) { const old = { planner_guidance: store.get("song-follows", 2), planner_temperature: store.get("song-freedom", .85) }; if (old.planner_guidance === 2) delete old.planner_guidance; if (old.planner_temperature === .85) delete old.planner_temperature; store.set("song-settings", old); }  // from the first two sliders
-  const chosen = () => store.get("song-settings", {}), values = s => chosen()[s.name] ?? s.usual;
+  // app.js, which has `store`, is loaded after this file: nothing here may use it before the page is up.
+  function carried() { const old = { planner_guidance: store.get("song-follows", 2), planner_temperature: store.get("song-freedom", .85) }; if (old.planner_guidance === 2) delete old.planner_guidance; if (old.planner_temperature === .85) delete old.planner_temperature; store.set("song-settings", old); return old; }  // from the first two sliders
+  const chosen = () => store.get("song-settings", null) ?? carried(), values = s => chosen()[s.name] ?? s.usual;
   const meant = (s, plan, quality, job = "write") => s.needs === "planner" ? (job === "write" ? plan : s.name === "sketch_strength" && job === "cover") : s.needs === "full" ? quality === "full" : true;
   function tune(plan, quality, job) {
     const out = {}; for (const s of can?.music?.settings || []) { const v = values(s); if (v !== s.usual && meant(s, plan, quality, job)) out[s.name] = s.name === "steps" && quality !== "full" ? Math.min(v, 20) : v; }

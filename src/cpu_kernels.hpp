@@ -15,7 +15,7 @@ namespace b4a::cpu {
 struct Act { const int8_t* q; const float *d, *s; };
 inline int rows_together(uint32_t type) { return type == 18 || type == 21 || type == 22 || type == 20 ? 4 : 8; }
 inline int scale_span(uint32_t type) { return type == 20 || type == 42 || type == 2 || type == 8 || (type >= 12 && type <= 14) ? 32 : 256; }
-inline size_t row_size(uint32_t type, int K) { switch (type) { case 10: return size_t(K) / 256 * 84; case 16: return size_t(K) / 256 * 66; case 18: return size_t(K) / 256 * 98; case 20: return size_t(K) / 32 * 18; case 21: return size_t(K) / 256 * 110; case 22: return size_t(K) / 256 * 82; case 23: return size_t(K) / 256 * 136; case 42: return size_t(K) / 64 * 18; case 2: return size_t(K) / 32 * 18; case 8: return size_t(K) / 32 * 34; case 12: return size_t(K) / 256 * 144; case 13: return size_t(K) / 256 * 176; case 14: return size_t(K) / 256 * 210; } return 0; }
+inline size_t row_size(uint32_t type, int K) { switch (type) { case 10: return size_t(K) / 256 * 84; case 16: return size_t(K) / 256 * 66; case 18: return size_t(K) / 256 * 98; case 20: return size_t(K) / 32 * 18; case 21: return size_t(K) / 256 * 110; case 22: return size_t(K) / 256 * 82; case 23: return size_t(K) / 256 * 136; case 42: return size_t(K) / 64 * 18; case 39: return size_t(K) / 32 * 17; case 2: return size_t(K) / 32 * 18; case 8: return size_t(K) / 32 * 34; case 12: return size_t(K) / 256 * 144; case 13: return size_t(K) / 256 * 176; case 14: return size_t(K) / 256 * 210; } return 0; }
 // Bytes of a packed row. As in the file, but for Q4_K and Q5_K, whose scales are kept unpacked (3% more).
 inline size_t packed_row(uint32_t type, int K) { return type == 12 ? size_t(K) / 256 * 148 : type == 13 ? size_t(K) / 256 * 180 : row_size(type, K); }
 
@@ -91,5 +91,6 @@ inline bool gate_rows(uint32_t type, const uint8_t* w, size_t card, int K, int r
 inline bool down_rows(uint32_t type, const uint8_t* w, size_t card, int K, int r0, int r1, const Act& x, float* y, Isa on = isa()) { const size_t rb = row_size(type, K); return on == Isa::Vnni ? vnni::down_rows(type, w, card, rb, K, r0, r1, x, y) : on == Isa::Avx2 && avx2::down_rows(type, w, card, rb, K, r0, r1, x, y); }
 inline void to_int8(const float* x, int K, int span, int8_t* q, float* d, float* s) { avx2::to_int8(x, K, span, q, d, s); }
 inline void silu_mul(const float* g, const float* u, float* o, int n) { avx2::silu_mul(g, u, o, n); }
+inline void capped_square(const float* u, float* o, int n) { avx2::capped_square(u, o, n); }
 inline void add_scaled(const float* x, float a, float* y, int n) { avx2::add_scaled(x, a, y, n); }
 } // namespace b4a::cpu

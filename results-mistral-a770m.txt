@@ -43,3 +43,14 @@ nothing left out   30 facts, 30 sums, 12 programs right
 11% left out       28        30       12     (4.4 GB)
 25% left out       16        30       12     (9.9 GB): do not. It still counts and programs, but takes Sydney for the capital of Australia.
 So for the last few hundred megabytes, leave out 1 or 2%. With more missing, let the experts be read from the drive.
+
+2026-12-29, later: the processor computes experts, too. Until now every expert that was not in VRAM was copied there first, and with two thirds of them held as pages of the
+file, each of those had to be packed for its copy (0.59 ms, then 0.2 ms to copy). Now 12 threads of the fast cores compute them where they lie (0.10 to 0.13 ms each, 200 at a time; one
+thread 0.28 to 0.40 ms; src/test_cpu_fp4.cpp), and between passes up to 8 of them move into VRAM, where they take the places of the guests used least. 50 W CPU limit, 128K context in tq4,
+3 drafts, 19.5 GiB of experts pinned, 1 GiB in ordinary RAM, 21.6 GiB as pages of the file, all of them in RAM:
+  the questions of this morning, asked again    planets 27.8 tok/s (before 8.7), code 36.5 (before 12.9)
+  new questions, 92 to 250 tokens               code 35.5; a story 18.4, an explanation 20.5, a German letter 15.9
+  after 8,100 tokens                            10.3 and 12.1; the 8,100 were read at 390 tok/s
+  30 facts, 30 sums, 12 programs that are run   all 72 right
+  After the new questions, the CPU had computed 237 thousand of 539 thousand choices since the start.
+B4A_CPU_EXPERTS=0 brings the copying back, B4A_CPU_THREADS sets the threads, B4A_SWAPS (0 to 16, normally 8) how many move in after a pass.

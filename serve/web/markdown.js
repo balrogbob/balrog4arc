@@ -5,12 +5,13 @@ function markdown(text) {
   let i = 0;
 
   function inline(to, s) {
-    const rule = /!?\[([^\]]*)\]\(<?picture[:/_ -]?(\d+)[^)]*\)|(`+)([^]*?[^`])\3(?!`)|\*\*([^]+?)\*\*|__([^]+?)__|\*([^\s*][^*]*?)\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>"')\]]+)/;
+    const rule = /!?\[([^\]]*)\]\(<?picture[:/_ -]?(\d+)[^)]*\)|(`+)([^]*?[^`])\3(?!`)|\*\*([^]+?)\*\*|__([^]+?)__|\*([^\s*][^*]*?)\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>"')\]]+)|\[([^\]]+)\]\(<?file:([^)>]+)>?\)/;
     for (let m; (m = rule.exec(s)); s = s.slice(m.index + m[0].length)) {
       to.append(s.slice(0, m.index));
       if (m[2]) { const p = el("span", "drawn", m[1]); p.dataset.picture = m[2]; to.append(p); }  // a picture made in this chat: app.js puts it there
       else if (m[4] !== undefined) to.append(el("code", "", m[4].trim()));
       else if (m[8] || m[10]) { const a = el("a", "", m[8] || m[10]); a.href = m[9] || m[10]; a.target = "_blank"; a.rel = "noopener noreferrer"; to.append(a); }
+      else if (m[12]) { const b = el("button", "link", m[11]); b.type = "button"; b.dataset.file = m[12].trim(); to.append(b); }  // a file in the workspace: app.js gives it out
       else { const b = el(m[7] ? "em" : "strong"); inline(b, m[5] || m[6] || m[7]); to.append(b); }
     }
     to.append(s);

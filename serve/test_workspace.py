@@ -64,10 +64,15 @@ with tempfile.TemporaryDirectory(prefix="b4a-test-", ignore_cleanup_errors=True)
     check("a png is shown as it is", base64.b64decode(w.view({"path": "shot.png"})[1].split(",")[1]) == (root / "shot.png").read_bytes() and w.asks("view_image", {"path": "shot.png"}) is None)
     for p in ("fake.png", "cut.png", "src/a.py", "none.png", "../x.png", "C:/Windows/Web/Screen/img100.jpg", "src"): check(f"not shown: {p}", fails(lambda: w.view({"path": p})) is None)
     check("no path", fails(lambda: w.view({})) is None)
+    check("a file to download", w.file("src/a.py") == root / "src" / "a.py"); [check(f"not given out: {p}", fails(lambda: w.file(p)) is None) for p in ("../secret.txt", "hole/secret.txt", "src", "none.txt", None)]
     half = Image.open(io.BytesIO(base64.b64decode(w.view({"path": "photo.jpg", "area": [0, 0, 500, 1000]})[1].split(",")[1]))); check("a part", half.size == (1500, 1000), half.size)
     for area in ([1, 2, 3], [500, 0, 100, 1000], "x", [0, 0, 2000, 5]): check(f"wrong area {area}", fails(lambda: w.view({"path": "photo.jpg", "area": area})) is None)
     check("pictures of the user's windows ask", "whole screen" in w.asks("screenshot", {}) and "Mail" in w.asks("screenshot", {"window": "Mail"}) and w.asks("list_windows", {}) and w.asks("screenshot", {"command": "x y"}) == "x y")
     if w.sandbox:
+        (root / "ü.txt").write_text("ünï ✓", "utf8"); check("python in a command reads UTF-8", "ünï ✓" in w.call("run", {"command": f"& '{sys.executable}' -c \"print(open('ü.txt').read())\""})); check("the folder is open to commands", w.sandbox.is_open(root) and w.sandbox.is_open(root / "src" / "a.py")); check("a link does not lead the sandbox out", (root / "hole").exists() and not w.sandbox.is_open(root.parent))
+        was, w.sandbox.is_open, w.ready = w.sandbox.is_open, (lambda f: False), False
+        try: check("a folder that cannot be opened is said to be so", "can read but not write" in w.call("run", {"command": "exit 3"}) and "can read" not in w.call("run", {"command": "echo hi"}))
+        finally: w.sandbox.is_open = was
         during, ids = (lambda p: (ids.update(p), len(p) > 1)[1]), set()
         w.sandbox.run([*w.shell, f'& "{sys.executable}" -c "import time; time.sleep(30)"'], root, w.tmp(), 15, during=during); time.sleep(0.5)
         left = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout

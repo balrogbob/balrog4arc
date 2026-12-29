@@ -27,7 +27,7 @@ inline constexpr uint64_t KiB = 1ull << 10, MiB = 1ull << 20, GiB = 1ull << 30;
 inline double gib(uint64_t b) { return double(b) / double(GiB); }
 struct BudgetError : std::runtime_error { using std::runtime_error::runtime_error; };
 struct FitError : BudgetError { using BudgetError::BudgetError; };  // the plan itself is too big
-struct SpillError : BudgetError { uint64_t budget; SpillError(const std::string& s, uint64_t b) : BudgetError(s), budget(b) {} };  // Windows moved some of it to system RAM
+struct SpillError : BudgetError { uint64_t budget, out; SpillError(const std::string& s, uint64_t b, uint64_t o) : BudgetError(s), budget(b), out(o) {} };  // Windows moved some of it to system RAM
 inline std::string fmt_gib(uint64_t b) { char s[32]; snprintf(s, sizeof s, "%.2f GiB", gib(b)); return s; }
 
 inline uint64_t free_vram(const sycl::queue& q) {
@@ -49,14 +49,17 @@ inline WindowsView windows_view() {
 struct Slot { int arena; uint64_t offset; };
 
 class VramArenas {
-    struct Arena { uint64_t cap, used; uint8_t* base; uint64_t mapped = 0; size_t first = 0; };  // mapped: bytes, if it is made of small blocks, from pieces_[first] on
+    struct Arena { uint64_t cap, used; uint8_t* base; };
 public:
     // Windows moves whole allocations to system RAM without an error, and the larger they are, the earlier it does. Of 14.6 GiB free it kept
     // 13.6 GiB resident in blocks of 256 MiB, but moved 1.0 GiB of it in blocks of 512 MiB and 1.6 GiB in blocks of 1 GiB (src/diag_vram.cpp).
     // Anything larger than a block gets its own.
     static constexpr uint64_t kArena = 256 * MiB, kMaxArena = 1024 * MiB;
     // What is free can be in pieces, after other programs have used it for a while. Then even blocks of 256 MiB were moved out: 1.75 of 12.86 GiB, but nothing in blocks
-    // of 32 MiB (src/diag_frag.cpp). So each block here is a range of addresses made of small pieces (src/diag_vmem.cpp). B4A_PIECE_MIB=N: their size, 0: one allocation each.
+    // of 32 MiB (src/diag_frag.cpp). So all blocks together are one range of addresses made of small pieces (src/diag_vmem.cpp). The length of a range
+    // has to be a multiple of 2 MiB. Otherwise the driver takes it from another part of the address space, and Windows moves some of it out (2026-12-29): of 13.75 GiB for experts of 3.19 MiB
+    // 1.2 GiB were out, and reading all took 184 ms instead of 36. Six of six runs each way. Blocks had been ranges of their own, of 255 MiB, so this kept 1 GiB of every such model off the card.
+    // B4A_PIECE_MIB=N: their size, 0: one allocation each.
     static uint64_t piece() { static const uint64_t n = [] { const char* s = std::getenv("B4A_PIECE_MIB"); return uint64_t(s && *s ? std::clamp(std::atoi(s), 0, 1024) : 32) * MiB; }(); return n; }
 
     // limit = 0 means "everything that is free, minus the reserve".
@@ -92,9 +95,8 @@ public:
         std::vector<Arena*> order; for (auto& a : arenas_) if (a.used) order.push_back(&a); std::stable_sort(order.begin(), order.end(), [](const Arena* a, const Arena* b) { return a->used > b->used; });  // the large ones while there is the most room
         for (int tries = 0;; tries++) {
             before_ = windows_view().used; const uint64_t free_before = free_vram(q_);
-            for (Arena* p : order) {
-                Arena& a = *p;
-                if (!map(a)) a.base = static_cast<uint8_t*>(sycl::aligned_alloc_device(4096, a.used, q_));
+            if (!map(order)) for (Arena* p : order) {
+                Arena& a = *p; a.base = static_cast<uint8_t*>(sycl::aligned_alloc_device(4096, a.used, q_));
                 if (!a.base) { release(); throw BudgetError("the driver refused a " + fmt_gib(a.used) + " allocation"); }
             }
             committed_ = true;
@@ -107,7 +109,8 @@ public:
             const uint64_t f = free_vram(q_), expect = free_before > planned() ? free_before - planned() : 0, out = std::max(missing(), f > expect ? f - expect : 0);
             if (f < reserve_ / 2) { release(); throw BudgetError("free VRAM fell to " + fmt_gib(f) + " after allocating; released everything"); }
             if (out <= 96 * MiB) return;
-            release(); if (tries == 2) throw SpillError("about " + fmt_gib(out) + " of the VRAM we allocated is really in system RAM; released everything", budget_);  // the same plan often fits the second time
+            if (tries < 2) { release(); continue; }  // the same plan often fits the second time
+            SpillError bad("about " + fmt_gib(out) + " of the VRAM we allocated is really in system RAM (Windows misses " + fmt_gib(missing()) + " and allows us " + fmt_gib(windows_view().budget) + ", the card has " + fmt_gib(f) + " free of " + fmt_gib(free_before) + "); released everything", budget_, out); release(); throw bad;
         }
     }
     // How much of it Windows has moved to system RAM, as far as it tells.
@@ -117,18 +120,21 @@ public:
     uint64_t planned() const { uint64_t n = 0; for (auto& a : arenas_) n += a.used; return n; }
     uint64_t budget() const { return budget_; }
     uint64_t free_at_start() const { return free_at_start_; }
-    void release() { if (committed_) { try { q_.wait(); } catch (...) {} } for (auto& a : arenas_) { if (a.mapped) unmap(a); else if (a.base) sycl::free(a.base, q_); a.base = nullptr; } pieces_.clear(); committed_ = false; }
+    void release() { if (committed_) { try { q_.wait(); } catch (...) {} } if (range_) unmap(); else for (auto& a : arenas_) if (a.base) sycl::free(a.base, q_); for (auto& a : arenas_) a.base = nullptr; committed_ = false; }
 
 private:
-    std::vector<vm::physical_mem> pieces_;
-    void unmap(Arena& a) { const auto c = q_.get_context(); try { for (uint64_t o = 0; o < a.mapped; o += piece()) vm::unmap(a.base + o, std::min(piece(), a.mapped - o), c); vm::free_virtual_mem(reinterpret_cast<uintptr_t>(a.base), a.mapped, c); } catch (...) {} a.base = nullptr; a.mapped = 0; }
-    // False: not possible here, nothing is left behind.
-    bool map(Arena& a) {
-        const auto d = q_.get_device(); const auto c = q_.get_context(); if (!piece() || !d.has(sycl::aspect::ext_oneapi_virtual_mem)) return false; const size_t had = pieces_.size(); uintptr_t at = 0; uint64_t all = 0, done = 0;
-        a.first = had; try { const uint64_t grain = std::max<uint64_t>(vm::get_mem_granularity(d, c), 64 * KiB); all = (a.used + grain - 1) / grain * grain; at = vm::reserve_virtual_mem(all, c);
-            while (done < all) { const uint64_t n = std::min(piece(), all - done); pieces_.emplace_back(d, c, n); pieces_.back().map(at + done, n, vm::address_access_mode::read_write); done += n; }
-            a.base = reinterpret_cast<uint8_t*>(at); a.mapped = all; return true;
-        } catch (...) { try { for (uint64_t o = 0; o < done; o += piece()) vm::unmap(reinterpret_cast<void*>(at + o), std::min(piece(), done - o), c); if (at) vm::free_virtual_mem(at, all, c); } catch (...) {} while (pieces_.size() > had) pieces_.pop_back(); return false; }
+    std::vector<vm::physical_mem> pieces_; uintptr_t range_ = 0; uint64_t size_ = 0;
+    void unmap() {
+        const auto c = q_.get_context(); try { for (size_t i = 0; i < pieces_.size(); i++) vm::unmap(reinterpret_cast<void*>(range_ + i * piece()), pieces_[i].size(), c); vm::free_virtual_mem(range_, size_, c); } catch (...) {}
+        pieces_.clear(); range_ = 0; size_ = 0;
+    }
+    // One range for all blocks. False: not possible here, nothing is left behind.
+    bool map(const std::vector<Arena*>& order) {
+        const auto d = q_.get_device(); const auto c = q_.get_context(); if (!piece() || !d.has(sycl::aspect::ext_oneapi_virtual_mem)) return false;
+        try { const uint64_t grain = std::max<uint64_t>(vm::get_mem_granularity(d, c), 2 * MiB); uint64_t all = 0; for (Arena* a : order) all += (a->used + 4095) / 4096 * 4096; all = (all + grain - 1) / grain * grain; range_ = vm::reserve_virtual_mem(all, c); size_ = all;
+            for (uint64_t done = 0; done < all;) { const uint64_t n = std::min(piece(), all - done); vm::physical_mem m(d, c, n); m.map(range_ + done, n, vm::address_access_mode::read_write); pieces_.push_back(std::move(m)); done += n; }
+            uint64_t at = 0; for (Arena* a : order) { a->base = reinterpret_cast<uint8_t*>(range_ + at); at += (a->used + 4095) / 4096 * 4096; } return true;
+        } catch (...) { if (range_) unmap(); return false; }
     }
     sycl::queue q_; uint64_t reserve_, max_, budget_ = 0, free_at_start_ = 0, before_ = 0; std::vector<Arena> arenas_; bool committed_ = false;
 };

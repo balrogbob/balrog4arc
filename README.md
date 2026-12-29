@@ -82,7 +82,7 @@ Speeds are for writing code on [our test PC](docs/FULL_README.md#test-setup) wit
 | Qwen3-Coder-Next REAM | experts | 35 GB | 25 tok/s | About 27 GB of free RAM |
 | Qwen3.8 Coder | experts | 58 GB | 16-20 tok/s | About 30 GB of free RAM |
 | Qwen3.8 Flash Next, Swift Flash Next | experts | 84 GB | 20-25 tok/s | About 50 GB of free RAM. Swift, and the drafter for both, [are not on the Downloads tab](docs/FULL_README.md#models) |
-| Mistral 5 Nano Concise | experts | 53 GB | 16-17 tok/s | About 48 GB of free RAM |
+| Mistral 5 Nano Concise | experts | 53 GB | 16-20 tok/s, code 35 | About 48 GB of free RAM |
 | DeepSeek V4 Flash REAM144 | experts | 52 GB | 8 tok/s | Close other large programs |
 | Hy4 Flash V, Ling 3.2 Air V | experts | 158 and 88 GB | not usable with 64 GB | Meant for 128 GB of RAM, not tested there |
 | Ternary-Bonsai 2.5 27B Loop4 V | ternary, looped | 8 GB | 44 tok/s | |
