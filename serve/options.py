@@ -6,6 +6,7 @@ import image_files, music_files, solid_files, video_files, speech_files
 
 LAB = "Experimental"
 PRUNES = ("qwen35moe", "qwen3next", "qwen4exp")  # those whose engine can leave experts out
+SOLO = ("nemochonk",)  # those that can only leave out the least used of the whole model
 THIN = ("prune", "thin_by", "thin_spread", "thin_keep", "thin_layers", "merge", "thin_order")  # which experts are left out
 LIVE = {**{k: "thin" for k in THIN[:5]}, "draft_most": "guide", "draft_sure": "guide"}  # these reach a running engine at once; those of THIN only while nothing is merged
 
@@ -41,7 +42,7 @@ FIXED = {
     "muse-glimmer": ({"int8": KV["int8"], "tq4": KV["tq4"], "tq3": KV["tq3"], "tq2": KV["tq2"]}, "Smaller formats fit more context into the same video memory (tq4 almost twice as much as int8, tq2 almost four times) and are less exact. Layers that only see the last 2,048 tokens stay int8."),
     "hy_v4": ({"int8": ROWS16, "tq4": "tq4 (about a third of the size)", "tq3": "tq3", "tq2": "tq2 (smallest, least exact)"}, "Smaller formats fit more context into video memory and are less exact. Layers that only see the last 512 tokens stay as they are."),
     "bailing": ({"int8": ROWS16, "tq4": "tq4 (less than a third of the size)"}, "tq4 fits about three times the context into the same video memory and is less exact."),
-    "dory2": ({"int8": KV["int8"]}, "This model has only one format."),
+    "dory2": ({"int8": KV["int8"], "tq4": KV["tq4"], "tq3": KV["tq3"], "tq2": KV["tq2"]}, "Smaller formats take less memory (tq4 less than half of int8, tq2 a quarter) and are less exact. With more loops the model keeps more, so they save more there."),
     "deepseek4": ({"int8": KV["int8"], "tq4": KV["tq4"]}, "For the compressed rows of older text; the latest 2,048 tokens are always int8. tq4 leaves more video memory to the experts, most of all with a long context."),
 }
 
@@ -144,6 +145,8 @@ class Options:
             add("draft_most", LAB, "Most tokens it writes ahead", "number", "More pays only where nearly all guesses are right. 0 turns it off.", min=0, max=7, step=1, whole=True)
             add("draft_device", LAB, "The universal drafter runs on", "choice", "On the processor it leaves about 1 GiB more video memory to the model, and each guess takes twice as long.", choices=[["auto", "The same as the model"], ["cpu", "Processor"]])
             add("draft_sure", LAB, "How sure it must be, in percent", "number", "It stops guessing below this chance that all its guesses are right.", min=1, max=99, step=1, whole=True)
+        if own and f["arch"] in SOLO:
+            add("prune", LAB, "Prune experts in system RAM", "slider", "Leaves out this share of the experts that did not fit into video memory, the least used first. With too little free RAM some experts stay on the drive: the log says how many percent leave those out, so that nothing waits for the drive. Works at once, and 0 brings all back.", min=0, max=100, step=1, whole=True)
         if own and f["arch"] in PRUNES:
             add("prune", LAB, "Prune experts in system RAM", "slider", "Leaves out this share of the experts that did not fit into video memory, the least used first. Faster, and the answers get worse: try how far your work allows it. The model file is not changed." + (" While experts are merged, a change needs a reload." if merged else " Works at once."), min=0, max=100, step=1, whole=True)
             add("merge", LAB, "Merge experts in system RAM", "slider", "Of the experts that pruning left there, this share hands its work to the most similar expert in video memory, as far as the two are alike. Their weights are not mixed. Needs a reload.", min=0, max=100, step=1, whole=True)

@@ -69,7 +69,8 @@ Experts in Q3_K, Q4_K and Q5_K are covered too, so all 40 Qwen3.6 layers now hav
   Qwen3.6's experts add 2.2 ms when all are in VRAM. Logs: `results-dense-a770m.txt`, `results-load-a770m.txt`.
 - **Record once, replay every token.** A SYCL command graph cuts a launch from about 4 us to 2.7 us with almost no CPU
   work, and small kernels also run faster (Q8_0 2048 x 512: 7.5 to 3.9 us). Log: `results-launch-a770m.txt`.
-  New expert ids go in through device memory, so the recording never changes.
+  New expert ids go in through device memory, so the recording never changes. But the same recording takes longer to launch
+  each time it runs, so each is made anew after 128 launches (`B4A_RENEW`; results-distill-a770m.txt).
 - **Unexplained:** one run launched kernel by kernel took 12.0 ms for Qwen4; later ones took 8.0-8.5 ms. Recorded runs
   took 7.2-7.3 ms.
 - **IQ4_XS is the slowest format** (185-199 GB/s) because of its table lookup. Fixing it would save about 0.3 ms per token.

@@ -69,8 +69,8 @@ template <class C> class Engine : XeParts {
     void bulk(const int* t, int n) { const double a = secs(); body(t, n); q.wait_and_throw(); pos += n; bulk_n += n; bulk_s += secs() - a; }
 
 public:
-    Engine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int, double scale, const KvPair&, bool, int batch) : XeParts(qq, path), ctx((context + 15) / 16 * 16), rows((ctx + 32 + 15) / 16 * 16), cap(std::clamp(batch / 32 * 32, 32, MOST)), reserve(o.reserve) {
-        if (file.signature() != C::signature) throw std::runtime_error(path + ": this module was built for a different file"); if (scale > 1) throw BudgetError("this model reads at most " + std::to_string(file.arch_int("context_length", 0)) + " tokens"); if (!o.mtp.empty()) throw std::runtime_error("this model has no drafter");
+    Engine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int, double scale, const KvPair& kv, bool, int batch) : XeParts(qq, path), ctx((context + 15) / 16 * 16), rows((ctx + 32 + 15) / 16 * 16), cap(std::clamp(batch / 32 * 32, 32, MOST)), reserve(o.reserve) {
+        if (std::string(kv.name) != "int8") throw std::runtime_error(std::string("this model's cache is always int8, not ") + kv.name); if (file.signature() != C::signature) throw std::runtime_error(path + ": this module was built for a different file"); if (scale > 1) throw BudgetError("this model reads at most " + std::to_string(file.arch_int("context_length", 0)) + " tokens"); if (!o.mtp.empty()) throw std::runtime_error("this model has no drafter");
         try { load(); } catch (...) { release(); throw; }
     }
     ~Engine() { try { q.wait(); } catch (...) {} release(); }

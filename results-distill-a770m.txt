@@ -17,3 +17,23 @@ After VRAM was taken in blocks of 256 MiB (13.65 GiB in use, no expert left with
 code:  no drafts 82.8 tok/s, 2 drafts 118.4        prose: no drafts 82.6, 2 drafts 100.7        same tokens as without drafting
 Qwen3.6-35B-A3B-APEX-I-Mini with the same change:
 code:  no drafts 80.9 tok/s, 1 draft 102.8         prose: no drafts 79.5, 1 draft 97.6          same tokens as without drafting
+
+Qwen3.8-35B-A3B-Distill-APEX-I-Quality (22.8 GB; experts in Q6_K, Q5_K and IQ4_XS, 19.3 GiB of them), 2026-12-29. 131,072-token window, int8 cache, all in VRAM. CPU power limit 50 W.
+About 4,700 to 4,900 of its 10,496 experts wait in system RAM. They and those in VRAM trade places as the text goes. It loads in 16 to 29 s.
+Engine alone, greedy, 300 tokens, the two prompts of the expert profile; the same text with and without 2 drafts:
+code:  no drafts 52.7 tok/s, 1 draft 61.4, 2 drafts 60.8, 3 drafts 58.0        prose: no drafts 52.8, 2 drafts 57.2
+A planning task that the profile has not seen, 500 tokens: 2 drafts 60.5, 1 draft 58.7; 47.1 when experts do not trade places.
+Through the server, five new topics after each other, 400 to 2,200 tokens each, 2 drafts: 47 to 57 tok/s. The first reply after a change of topic is the slowest.
+30 questions on facts: 29 right. 30 sums: 30 right. 12 small programs, which were run: 12 work. serve/test_api.py: all checks pass.
+Planning test (serve/test_planning.py, one seed): 8 replies, 14,820 tokens, 10 tool calls, none in circles, none at the limit.
+Through the server, 104,373 tokens deep: read in 205 s (509 tok/s), 20 of 20 hidden numbers, code 36.9 tok/s, prose 36.8 (300 tokens, 2 drafts).
+
+The engine grew slower with use, and stayed so in new conversations until it was loaded again. Found and fixed on 2026-12-29; the numbers of the Quality file above are from before.
+A pass is a recording (a SYCL command graph) that is launched again and again, and each launch of the same recording takes a little longer. Now each is made anew after 128
+launches, which takes about 1.2 ms (B4A_RENEW=N: after how many, 0: never). The same question, 300 tokens each, nine times in a row on a fresh engine, tok/s:
+never made anew   47.5  56.6  55.2  53.8  52.5  51.6  50.2  47.6  45.7
+after 1,024       46.7  56.5  54.7  53.7  52.9  54.3  52.7  51.5  50.6
+after 256         47.6  56.6  56.2  56.2  56.1  56.3  56.0  56.6  54.8
+after 64          47.7  56.8  56.6  56.7  56.8  56.2  56.3  56.9  56.9
+Planning test, one seed, the same 14,531 tokens, reading included: 417 s before, 323 s now. A new conversation right after it: 28 to 30 tok/s before, 59 now.
+Not the cause: trading experts (it went on as before), 20,000 trades (memory stayed as fast), heat, and Windows moving video memory out.

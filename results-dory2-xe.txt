@@ -61,3 +61,11 @@ What made the difference: a matrix is cut by columns too, so that a single token
 Score on the 172 tokens above: Arc -1.5427 (2 loops), -1.5358 (4 loops); Xe -1.5446, -1.5329. On 2,475 tokens of documentation (Arc, 2 loops): -2.5065 before, -2.5050 after, same top token 98.5%.
 Products against exact arithmetic (Q4_K, Q5_K, Q6_K; 1, 2, 4 and 8 tokens; whole and cut): relative error at most 4e-7.
 Taking back wrong guesses on the Arc: worst KL 0.0019, 53 of 53 top tokens the same, 0 of 52 drafted tokens differ.
+
+Smaller cache formats (TurboQuant, 2026-12-29), --kv tq4, tq3, tq2. Kernels: src/kernels_xe_tq.hpp. Test: src/test_xe_tq.cpp.
+A row of 128 values is mixed (Walsh-Hadamard, random signs), then stored in 4, 3 or 2 bits a value with one scale. Bytes for a key and a value: int8 288, tq4 136, tq3 104, tq2 72.
+Attention against 32-bit floats on made-up rows, relative error of the answers, the same on the Arc and the Iris Xe: int8 0.012, tq4 0.110, tq3 0.208, tq2 0.384.
+4 loops, 65,536 tokens of context, Arc: 5.36 GiB of VRAM with int8, 4.24 with tq4, 4.01 with tq3.
+260 greedy tokens after a short prompt, Arc, 4 loops (code / prose): int8 31.3 / 30.2 tok/s, tq4 30.6 / 30.7, tq3 31.0 / not measured.
+20 numbers hidden in 18,819 tokens, Arc, 4 loops, one reply that names them all: int8 20 of 20, tq4 20, tq3 20, tq2 20.
+Writing speed after that long text is not settled: another program used the card during most of these runs, and they came out between 21 and 29 tok/s in every format.

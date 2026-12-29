@@ -5,16 +5,18 @@
 // Kernels: kernels_xe.hpp and kernels_dory.hpp.
 #pragma once
 #include "kernels_dory.hpp"
+#include "kernels_xe_tq.hpp"
 #include "xe_parts.hpp"
 
 namespace b4a {
 template <class C> class Engine : XeParts {
-    static constexpr int E = C::EMBD, FF = C::FF, H = C::HEADS, KH = C::KV_HEADS, HD = C::HEAD_DIM, R = C::RANK, W = 8, FEW = 16, MOST = 512, LAYERS = C::FIRST + C::MIDDLE + C::LAST, PER = H / KH, ROW = 2 * HD + 2 * 4 * xe::PARTS;  // W: most tokens in a pass that predicts after each of them
+    static constexpr int E = C::EMBD, FF = C::FF, H = C::HEADS, KH = C::KV_HEADS, HD = C::HEAD_DIM, R = C::RANK, W = 8, FEW = 16, MOST = 512, LAYERS = C::FIRST + C::MIDDLE + C::LAST, PER = H / KH;  // W: most tokens in a pass that predicts after each of them
     static_assert(E == xe::gdp::VH * xe::gdp::SV && H * HD == E && PER == 3);
     static constexpr size_t STATE = xe::gdp::STATE, RAW = xe::gdp::ROW, APART = RAW * (xe::gdp::TAIL + FEW), TAILS = RAW * xe::gdp::TAIL;
     struct Layer { Mat q, k, v, o, gate, alpha, beta, up, down, into, from; float *an = nullptr, *taps = nullptr, *decay = nullptr, *shift = nullptr, *norm = nullptr; };
     struct Given { float *scale = nullptr, *shift = nullptr, *gate = nullptr, *adapter = nullptr; };  // what the loop's number does to a layer: the same for all tokens
     struct Pass { Given l[LAYERS]; float *scale = nullptr, *shift = nullptr, *mix = nullptr, *gate = nullptr; };
+    const int bits; const size_t ROW = 2 * xe::cache_row(bits);  // of the attention cache: 0 for int8, or 4, 3, 2 (TurboQuant); bytes for a token and head
     int ctx, rows, cap, K, V, atts = 0, gdps = 0; std::vector<Layer> L; std::vector<Pass> P; std::vector<int> slot; std::vector<xe::Cache<HD>> cache; Mat head, update; float *out_norm = nullptr, *update_bias = nullptr; std::vector<uint8_t> emb_store; uint32_t emb_type = 0; size_t emb_row = 0;
     bool prof = std::getenv("B4A_PROF") != nullptr; uint64_t reserve = 0; float *host_x, *logits_, *X, *Y, *Z, *T_, *A, *Q, *K_, *V_, *AO, *U, *QS, *PART, *raw_, *CV, *hold, *states[2], *S_, *H_, *LI, *UR; int8_t *QI, *XQ, *UQ; const float **taps, **decays, **shifts;
     int pos = 0, last_next = 0, proposed = 0, open_ = 0, now_ = 0; const float* given = nullptr; std::vector<int> best;
@@ -47,7 +49,7 @@ template <class C> class Engine : XeParts {
             using namespace xe::gdp; l.q = m("attn_q", QUERIES, E); l.k = m("attn_k", KEYS, E); l.v = m("attn_v", VALUES, E); l.gate = m("attn_gate", E, E); l.alpha = m("ssm_alpha", VH, E); l.beta = m("ssm_beta", UP * VH, E); l.o = m("ssm_out", E, E); l.norm = floats(b + "ssm_norm.weight", E); l.shift = floats(b + "ssm_dt.bias", VH); l.decay = floats(b + "ssm_a", VH);
             const auto f = numbers(b + "ssm_conv1d.weight", size_t(4) * CONV); std::vector<float> t(f.size()); for (int e = 0; e < CONV; e++) for (int j = 0; j < 4; j++) t[size_t(j) * CONV + e] = f[size_t(e) * 4 + j]; l.taps = place(t); }
         const std::string e = "token_embd.weight"; head = matrix(file.has("output.weight") ? "output.weight" : e, C::VOCAB, E); out_norm = floats("output_norm.weight", E); emb_store = raw(e); emb_type = file.at(e).type; emb_row = emb_store.size() / C::VOCAB;
-        for (int a = 0; a < atts; a++) { const size_t n = size_t(KH) * rows; cache.push_back({take<int8_t>(n * HD, runtime_bytes), take<int8_t>(n * HD, runtime_bytes), take<float>(n * xe::PARTS, runtime_bytes), take<float>(n * xe::PARTS, runtime_bytes), rows}); }
+        for (int a = 0; a < atts; a++) { const size_t n = size_t(KH) * rows, b = ROW / 2 - 4 * scales(); cache.push_back({take<int8_t>(n * b, runtime_bytes), take<int8_t>(n * b, runtime_bytes), take<float>(n * scales(), runtime_bytes), take<float>(n * scales(), runtime_bytes), rows}); }
         const size_t n = cap; auto f = [&](size_t k) { return take<float>(k, runtime_bytes); }; host_x = take<float>(n * E, runtime_bytes, true); logits_ = take<float>(size_t(W) * C::VOCAB, runtime_bytes, true); X = f(n * E); Y = f(n * E); Z = f(n * E); T_ = f(n * E); S_ = f(n * E); H_ = f(n * E); LI = f(n * E); A = f(n * R); Q = f(n * E); K_ = f(n * KH * HD); V_ = f(n * KH * HD); AO = f(n * E); U = f(n * FF);
         QS = f(n * H * xe::PARTS); QI = take<int8_t>(n * E, runtime_bytes); XQ = take<int8_t>(n * FF, runtime_bytes); UQ = take<int8_t>(size_t(W) * FF, runtime_bytes); UR = f(size_t(W) * FF / 256 * xe::REC); REC_ = f(n * FF / 256 * xe::REC); PART = f(std::max(n * H * (size_t(rows) / 1024 + 1), size_t(FEW) * H * (size_t(rows) / 128 + 1)) * 132);
         raw_ = f(n * RAW); CV = f(std::max<size_t>(n, size_t(gdps) * W) * xe::gdp::CONV); hold = f(gdps * APART); for (auto& s : states) s = f(gdps * STATE); taps = take<const float*>(gdps, runtime_bytes, true); decays = take<const float*>(gdps, runtime_bytes, true); shifts = take<const float*>(gdps, runtime_bytes, true);
@@ -60,6 +62,10 @@ template <class C> class Engine : XeParts {
     // One kernel. For measuring it runs 20 times, because waiting for it takes longer than the kernel itself.
     template <class Fn> void step(const char* name, Fn&& go) { if (!timing) return go(); lap("rest"); for (int i = 0; i < 20; i++) go(); q.wait_and_throw(); const double t = secs(); laps[name] += (t - lap_t) / 20; counts[name]++; lap_t = t; }
     std::map<std::string, int> counts;
+    size_t scales() const { return bits ? 1 : xe::PARTS; }  // for a row
+    template <class Fn> auto with_bits(Fn&& f) const { if (bits == 4) return f(std::integral_constant<int, 4>{}); if (bits == 3) return f(std::integral_constant<int, 3>{}); return f(std::integral_constant<int, 2>{}); }
+    void remember(int s, int N) { if (!bits) return xe::prepare<HD>(q, Q, K_, V_, nullptr, pos, N, H, KH, QI, QS, cache[s]); with_bits([&](auto b) { xe::prepare_tq<b()>(q, Q, K_, V_, pos, N, H, KH, QI, QS, cache[s]); }); }
+    int look(int s, int N, int chunk) { if (!bits) return xe::attend<HD, PER>(q, QI, QS, cache[s], pos, N, H, KH, chunk, PART, nullptr); return with_bits([&](auto b) { return xe::attend_tq<b(), PER>(q, QI, QS, cache[s], pos, N, H, KH, chunk, PART); }); }
     // The same as layer() for up to 8 tokens, in about half as many launches.
     void few(int v, const Layer& l, const Given* c, int n, int N, int chunk) {
         const int kd = kind(layer_of(v)), s = slot[v]; const float* gate = c ? c->gate : nullptr; const Mat* o = &l.o; const int8_t* x = XQ;
@@ -67,8 +73,8 @@ template <class C> class Engine : XeParts {
         else { static_assert(R == xe::SUPER); step("adapter down", [&] { with(l.into.f, [&]<xe::Fmt F> { xe::adapt_down<F>(q, l.into.w, l.into.sup, R, E, X, c->scale, c->shift, C::EPS, A, N); }); });
             step("adapter up", [&] { with(l.from.f, [&]<xe::Fmt F> { xe::adapt_up<F>(q, l.from.w, l.from.sup, E, X, c->scale, c->shift, C::EPS, A, c->adapter, N, XQ, REC_); }); }); }
         if (kd == 2) { step("up", [&] { with(l.up.f, [&]<xe::Fmt F> { auto go = [&]<int T>(std::integral_constant<int, T>) { xe::mul_square<F, T>(q, l.up.w, l.up.sup, FF, E, XQ, REC_, UQ, UR, N); }; if (N % 4 == 0) go(std::integral_constant<int, 4>{}); else if (N == 2) go(std::integral_constant<int, 2>{}); else go(std::integral_constant<int, 1>{}); }); }); o = &l.down; x = UQ; }
-        else if (kd == 1) { int chunks = 0; step("q, k, v", [&] { xe::mul_all<3>(q, {part(l.q, Q), part(l.k, K_), part(l.v, V_)}, E, XQ, REC_, N); }); step("into the cache", [&] { xe::prepare<HD>(q, Q, K_, V_, nullptr, pos, N, H, KH, QI, QS, cache[s]); });
-            step("attention", [&] { chunks = xe::attend<HD, PER>(q, QI, QS, cache[s], pos, N, H, KH, chunk, PART, nullptr); }); step("joining", [&] { xe::join_quant<HD>(q, PART, chunks, H, N, XQ, REC_); }); }
+        else if (kd == 1) { int chunks = 0; step("q, k, v", [&] { xe::mul_all<3>(q, {part(l.q, Q), part(l.k, K_), part(l.v, V_)}, E, XQ, REC_, N); }); step("into the cache", [&] { remember(s, N); });
+            step("attention", [&] { chunks = look(s, N, chunk); }); step("joining", [&] { if (bits) xe::join_quant_tq(q, PART, chunks, H, N, XQ, REC_); else xe::join_quant<HD>(q, PART, chunks, H, N, XQ, REC_); }); }
         else { using namespace xe::gdp; float *tail = hold + s * APART, *r = tail + TAILS; const int S = int(RAW); step("six", [&] { xe::mul_all<6>(q, {part(l.v, r, S), part(l.k, r + VALUES, S), part(l.q, r + VALUES + KEYS, S), part(l.alpha, r + ALPHA, S), part(l.beta, r + BETA, S), part(l.gate, Z)}, E, XQ, REC_, N); });
             step("updates", [&] { mix_run(q, states[now_] + s * STATE, states[now_ ^ 1] + s * STATE, r, tail, l.taps, n, l.decay, l.shift, AO); }); step("closing", [&] { close_quant(q, AO, Z, l.norm, C::EPS, N, XQ, REC_); }); }
         step(kd == 2 ? "down" : "out", [&] { with(o->f, [&]<xe::Fmt F> { xe::mul<F>(q, o->w, o->sup, o->R, o->K, x, kd == 2 ? UR : REC_, X, N, nullptr, true, 0, gate); }); });
@@ -81,7 +87,7 @@ template <class C> class Engine : XeParts {
         else { xe::shifted_quant(q, X, c->scale, c->shift, C::EPS, T_, E, N, XQ, REC_); times(l.into, XQ, A, N); xe::quant(q, A, nullptr, 0, nullptr, R, N, XQ, REC_, c->adapter); times(l.from, XQ, T_, N, nullptr, true); small(T_, E); } lap("norm and adapter");
         float* to = c ? Y : X;
         if (kind(p) == 2) { times(l.up, XQ, U, N); lap("up"); xe::quant(q, U, nullptr, 0, nullptr, FF, N, XQ, REC_, nullptr, true); lap("small"); times(l.down, XQ, to, N, nullptr, !c); lap("down"); }
-        else if (kind(p) == 1) { xe::mul_all<3>(q, {part(l.q, Q), part(l.k, K_), part(l.v, V_)}, E, XQ, REC_, N); lap("q, k, v"); xe::prepare<HD>(q, Q, K_, V_, nullptr, pos, N, H, KH, QI, QS, cache[s]); xe::attend<HD, PER>(q, QI, QS, cache[s], pos, N, H, KH, chunk, PART, AO); lap("attention"); small(AO, E); times(l.o, XQ, to, N, nullptr, !c); lap("out"); }
+        else if (kind(p) == 1) { xe::mul_all<3>(q, {part(l.q, Q), part(l.k, K_), part(l.v, V_)}, E, XQ, REC_, N); lap("q, k, v"); remember(s, N); const int chunks = look(s, N, chunk); if (bits) xe::join_quant_tq(q, PART, chunks, H, N, XQ, REC_); else xe::join_quant<HD>(q, PART, chunks, H, N, XQ, REC_); lap("attention"); times(l.o, XQ, to, N, nullptr, !c); lap("out"); }
         else { using namespace xe::gdp; float *tail = hold + s * APART, *r = n <= FEW ? tail + TAILS : raw_; const int S = int(RAW);
             if (N > FEW) { times(l.v, XQ, r, N, nullptr, false, S); times(l.k, XQ, r + VALUES, N, nullptr, false, S); times(l.q, XQ, r + VALUES + KEYS, N, nullptr, false, S); times(l.alpha, XQ, r + ALPHA, N, nullptr, false, S); times(l.beta, XQ, r + BETA, N, nullptr, false, S); times(l.gate, XQ, Z, N); }  // 16 rows at once
             else xe::mul_all<6>(q, {part(l.v, r, S), part(l.k, r + VALUES, S), part(l.q, r + VALUES + KEYS, S), part(l.alpha, r + ALPHA, S), part(l.beta, r + BETA, S), part(l.gate, Z)}, E, XQ, REC_, N); lap("six");
@@ -114,7 +120,7 @@ template <class C> class Engine : XeParts {
     static int passes_wanted() { const char* s = std::getenv("B4A_LOOP_PASSES"); const int k = s && *s ? std::atoi(s) : 2; if (k < 1 || k > C::MAX_LOOPS) throw std::runtime_error("this model runs its loop 1 to " + std::to_string(C::MAX_LOOPS) + " times, not " + s); return k; }
 
 public:
-    Engine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int, double scale, const KvPair&, bool, int batch) : XeParts(qq, path), ctx((context + 15) / 16 * 16), rows((ctx + 32 + 15) / 16 * 16), cap(std::clamp(batch / 32 * 32, 32, MOST)), K(passes_wanted()), reserve(o.reserve) {
+    Engine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int, double scale, const KvPair& kv, bool, int batch) : XeParts(qq, path), bits(std::string(kv.name) == "int8" ? 0 : kv.name[2] - '0'), ctx((context + 15) / 16 * 16), rows((ctx + 32 + 15) / 16 * 16), cap(std::clamp(batch / 32 * 32, 32, MOST)), K(passes_wanted()), reserve(o.reserve) {
         if (file.signature() != C::signature) throw std::runtime_error(path + ": this module was built for a different file"); if (scale > 1) throw BudgetError("this model reads at most " + std::to_string(file.arch_int("context_length", 0)) + " tokens"); if (!o.mtp.empty()) throw std::runtime_error("this model has no drafter");
         try { load(); } catch (...) { release(); throw; }
     }
@@ -148,7 +154,7 @@ public:
         m.data = std::move(d); m.size = size; m.loops = K; }
     void move(uint8_t* at, bool out, int p, bool whole) { const size_t n = whole ? (p + 15) / 16 * 16 : 0; auto copy = [&](void* g, size_t b) { if (out) q.memcpy(at, g, b); else q.memcpy(g, at, b); at += b; };
         for (int v = 0; v < V; v++) if (const int k = kind(layer_of(v)), s = slot[v]; k == 0) { copy(states[now_] + s * STATE, STATE * 4); copy(hold + s * APART, TAILS * 4); }
-            else if (k == 1 && n) for (int h = 0; h < KH; h++) { const auto& c = cache[s]; const size_t a = size_t(h) * rows; copy(c.k + a * HD, n * HD); copy(c.v + a * HD, n * HD); copy(c.ks + a * xe::PARTS, n * xe::PARTS * 4); copy(c.vs + a * xe::PARTS, n * xe::PARTS * 4); } q.wait_and_throw(); }
+            else if (k == 1 && n) for (int h = 0; h < KH; h++) { const auto& c = cache[s]; const size_t a = size_t(h) * rows; const size_t b = ROW / 2 - 4 * scales(), f = scales(); copy(c.k + a * b, n * b); copy(c.v + a * b, n * b); copy(c.ks + a * f, n * f * 4); copy(c.vs + a * f, n * f * 4); } q.wait_and_throw(); }
     Mark* mark(bool whole) { q.wait_and_throw(); auto k = std::make_unique<Mark>(Mark{{pos, last_next, K, whole}, std::make_unique_for_overwrite<uint8_t[]>(mark_bytes(whole)), mark_bytes(whole)}); move(k->data.get(), true, pos, whole); return k.release(); }
     Mark* unpack(const void* h, size_t hn, size_t size) { auto k = std::make_unique<Mark>(); if (hn != sizeof(MarkTop)) throw std::runtime_error("a checkpoint of another version"); std::memcpy(static_cast<MarkTop*>(k.get()), h, hn); if (k->pos < 0 || k->loops < 1 || k->loops > C::MAX_LOOPS || k->pos >= ctx || k->last < 0 || k->last >= C::VOCAB || size != bytes_to(V + (k->loops - K) * C::MIDDLE, k->loops, k->whole, k->pos)) throw std::runtime_error("a damaged checkpoint"); k->data = std::make_unique_for_overwrite<uint8_t[]>(size); k->size = size; return k.release(); }
     void rewind(Mark& k) { if (k.loops != K) carry(k); if (!k.whole && k.pos > pos) throw std::logic_error("cannot go forward to a checkpoint"); q.wait_and_throw(); move(k.data.get(), false, k.pos, k.whole); pos = k.pos; last_next = k.last; proposed = open_ = 0; }
@@ -157,13 +163,13 @@ public:
         if (save) { std::unique_ptr<Mark> k(mark(true)); size = k->size; need(fwrite(magic, 32, 1, f.get()) == 1 && fwrite(static_cast<MarkTop*>(k.get()), sizeof(MarkTop), 1, f.get()) == 1 && fwrite(&size, 8, 1, f.get()) == 1 && fwrite(k->data.get(), 1, size, f.get()) == size); }
         else { char m[32]; MarkTop h{}; need(fread(m, 32, 1, f.get()) == 1 && !std::memcmp(m, magic, 32) && fread(&h, sizeof h, 1, f.get()) == 1 && fread(&size, 8, 1, f.get()) == 1 && h.whole); std::unique_ptr<Mark> k(unpack(&h, sizeof h, size)); need(fread(k->data.get(), 1, size, f.get()) == size); rewind(*k); } return last_next;
     }
-    void seek(int cached, int position) { if (cached < pos || cached >= ctx || position != cached) throw std::runtime_error("cannot move there"); q.wait_and_throw(); for (auto& c : cache) { q.memset(c.ks, 0, size_t(KH) * rows * xe::PARTS * 4); q.memset(c.vs, 0, size_t(KH) * rows * xe::PARTS * 4); } q.wait_and_throw(); pos = cached; }  // for speed tests: the skipped positions are empty
+    void seek(int cached, int position) { if (cached < pos || cached >= ctx || position != cached) throw std::runtime_error("cannot move there"); q.wait_and_throw(); for (auto& c : cache) { q.memset(c.ks, 0, size_t(KH) * rows * scales() * 4); q.memset(c.vs, 0, size_t(KH) * rows * scales() * 4); } q.wait_and_throw(); pos = cached; }  // for speed tests: the skipped positions are empty
     void trace(int token) { std::vector<float> a(E); body(&token, 1, [&](int i) { q.memcpy(a.data(), X, size_t(E) * 4).wait_and_throw(); double s = 0; for (float x : a) s += double(x) * x; printf("layer %d (%d%c): %.4f %.4f %.4f ... %.4f rms %.5f\n", i, layer_of(i), C::PATTERN[layer_of(i)], a[0], a[1], a[2], a[E - 1], std::sqrt(s / E)); }); finish(0, 1); printf("next %d\n", best[0]); fflush(stdout); settle(1); }
     void save_profile(const std::string&) { throw std::runtime_error("this model has no experts"); }
     struct Status { int pos, ctx, resident, experts, experts_ram, lodging; double planned, runtime, dense, hot, free, uses = 0, uses_ram = 0, copied = 0; };
     Status status() { return {pos, ctx, ctx, 0, 0, 0, gib(dense_bytes + runtime_bytes), gib(runtime_bytes), gib(dense_bytes), 0, gib(card ? free_vram(q) : free_ram())}; }
     std::string stats() {
-        std::ostringstream s; s.precision(2); s << std::fixed << "on " << q.get_device().template get_info<sycl::info::device::name>() << " | " << K << (K == 1 ? " loop" : " loops") << " | context " << ctx << " (KV int8) | " << (card ? "VRAM " : "system RAM ") << gib(dense_bytes + runtime_bytes) << " GiB (runtime " << gib(runtime_bytes) << ", weights " << gib(dense_bytes) << "), free " << gib(card ? free_vram(q) : free_ram()) << " GiB";
+        std::ostringstream s; s.precision(2); s << std::fixed << "on " << q.get_device().template get_info<sycl::info::device::name>() << " | " << K << (K == 1 ? " loop" : " loops") << " | context " << ctx << " (KV " << (bits ? "tq" + std::to_string(bits) : std::string("int8")) << ") | " << (card ? "VRAM " : "system RAM ") << gib(dense_bytes + runtime_bytes) << " GiB (runtime " << gib(runtime_bytes) << ", weights " << gib(dense_bytes) << "), free " << gib(card ? free_vram(q) : free_ram()) << " GiB";
         if (bulk_n) s << " | " << bulk_n << " prompt tokens in batches of up to " << cap << " at " << bulk_n / bulk_s << " tok/s";
         if (prof && passes && pos + 512 < ctx) for (int n : {1, 4, 8, cap}) { std::vector<int> t(n, 100); auto go = [&] { if (n <= W) pass(t.data(), n); else { body(t.data(), n); q.wait_and_throw(); } }; laps.clear(); timing = true; for (int i = 0; i < 3; i++) { if (i == 1) { laps.clear(); counts.clear(); } go(); } timing = false; double all = 0; s << "\n  pass of " << n << ":"; for (auto& [k, x] : laps) { s << " " << k << " " << x * 500; if (counts[k]) s << " (" << counts[k] / 2 << " x " << x * 1e6 / counts[k] << " us)"; s << ","; all += x * 500; }
             sent = 0; const double a = secs(); for (int i = 0; i < 3; i++) go(); s << " together " << all << " ms, without waiting " << (secs() - a) / 3 * 1000 << " ms, of them " << sent / 3 * 1000 << " to send the kernels"; }

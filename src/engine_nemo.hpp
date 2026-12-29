@@ -8,6 +8,7 @@
 #include "kernels_nemo.hpp"
 #include "loader.hpp"
 #include "module_lists.hpp"
+#include "prune.hpp"
 #include <functional>
 #include <sstream>
 #include <sycl/ext/oneapi/experimental/graph.hpp>
@@ -136,8 +137,8 @@ template <class C> class Engine {
         std::unique_lock l(gate); for (int e : miss) { news.wait(l, [&] { return at(e) == HERE || !trouble.empty(); }); if (at(e) != HERE) throw std::runtime_error(trouble); }
     }
     void start_loading() {  // in the order of the file, in pieces: such a file is often on a slow disk, where many small reads at once would take several times as long
-        loader = std::thread([this] { const double a = secs(); try { for (int il = 0; il < BLOCKS; il++) if (L[il].moe) for (int e = 0; e < nemo::EXPERTS && !stop; e += 16) { while (!stop && secs() - needed < 0.3) std::this_thread::sleep_for(std::chrono::milliseconds(30)); load_some(il, e, 16); for (int k = e; k < std::min(e + 16, int(nemo::EXPERTS)) && !stop; k++) if (L[il].hot[k] == 3) hold(il, k); }
-            } catch (...) {} load_s = secs() - a; if (!stop) fprintf(stderr, "%s\n", trouble.empty() ? ("[loading] all experts are in RAM, after " + std::to_string(int(load_s)) + " s; " + std::to_string(held_n) + " of them as pages of the file" + (unlocked ? ", which Windows may take back" : "")).c_str() : ("[loading] stopped: " + trouble).c_str()); });
+        loader = std::thread([this] { const double a = secs(); try { for (int il = 0; il < BLOCKS; il++) if (L[il].moe) for (int e = 0; e < nemo::EXPERTS && !stop; e += 16) { while (!stop && secs() - needed < 0.3) std::this_thread::sleep_for(std::chrono::milliseconds(30)); load_some(il, e, 16); for (int k = e; k < std::min(e + 16, int(nemo::EXPERTS)) && !stop; k++) if (L[il].hot[k] == 3 && !on_drive[size_t(il) * nemo::EXPERTS + k]) hold(il, k); }
+            } catch (...) {} load_s = secs() - a; if (!stop) fprintf(stderr, "%s\n", trouble.empty() ? ("[loading] " + (drive_n ? "all but " + std::to_string(drive_n) + " of the" : std::string("all")) + " experts are in RAM, after " + std::to_string(int(load_s)) + " s; " + std::to_string(held_n) + " of them as pages of the file" + (unlocked ? ", which Windows may take back" : "")).c_str() : ("[loading] stopped: " + trouble).c_str()); });
     }
     // The experts in ids are about to run: brings those that are not in VRAM. No kernel that uses experts may still be running.
     bool direct = [] { const char* s = std::getenv("B4A_DIRECT"); return !s || *s != '0'; }(); bool staged_in(const Layer& l, int e) const { return l.hot[e] == 3 || (l.hot[e] == 2 && !direct); }  // see loader.hpp: ordinary RAM needs no pinned copy
@@ -152,13 +153,28 @@ template <class C> class Engine {
     }
     uint8_t* in_vram(int il, int e) const { const int g = guest_of[size_t(il) * nemo::EXPERTS + e]; return L[il].ptr[e] ? L[il].ptr[e] : g >= 0 ? guests[g].at : nullptr; }
     std::vector<std::pair<int, Slot>> hot_slots; std::vector<Slot> guest_slots;
-    int in_file = 0;
+    int in_file = 0, drive_n = 0; std::vector<uint8_t> on_drive = std::vector<uint8_t>(size_t(BLOCKS) * nemo::EXPERTS); std::vector<int> seldom;  // seldom: those outside VRAM, the least used first
+    // Leaves out this many percent of the experts outside VRAM, the least used first, by a bias that no score makes up for: the router takes the next best. 0 brings them back.
+    std::vector<std::vector<float>> true_bias;
+public:  // the module looks for it
+    int leave_out(const int* w) { return leave_out(w[0]); }
+    int leave_out(int percent) {
+        using namespace nemo; q.wait_and_throw(); if (true_bias.empty()) { true_bias.resize(BLOCKS); for (int il = 0; il < BLOCKS; il++) if (L[il].moe) { true_bias[il].resize(EXPERTS); q.memcpy(true_bias[il].data(), L[il].bias, EXPERTS * 4).wait_and_throw(); } }
+        const size_t most = seldom.size() * size_t(std::clamp(percent, 0, 100)) / 100; const auto out = drop_in_order(seldom, most, size_t(BLOCKS) * EXPERTS, EXPERTS, EXPERTS / 4); int n = 0, still = 0;
+        for (int il = 0; il < BLOCKS; il++) if (L[il].moe) { auto b = true_bias[il]; for (int e = 0; e < EXPERTS; e++) { const size_t id = size_t(il) * EXPERTS + e; if (out[id]) b[e] = -1e9f, n++; else still += on_drive[id]; } q.memcpy(const_cast<float*>(L[il].bias), b.data(), EXPERTS * 4).wait_and_throw(); }
+        fprintf(stderr, "[experiment] %d of the %d experts outside VRAM are left out; %d are still read from the drive\n", n, cold, still); return n;
+    }
+private:
     void place(const LoadOptions& o) {  // hot: 1 in VRAM for good, 0 in pinned RAM, 2 in ordinary RAM, 3 only in the file
         using namespace nemo; std::vector<int> order; for (int e = 0; e < EXPERTS; e++) for (int l = 0; l < BLOCKS; l++) if (L[l].moe) order.push_back(l * EXPERTS + e);
         if (!o.profile.empty()) { std::unique_ptr<FILE, int (*)(FILE*)> f(fopen(o.profile.c_str(), "rb"), [](FILE* p) { return p ? fclose(p) : 0; }); uint32_t magic = 0; std::vector<uint32_t> c(size_t(BLOCKS) * EXPERTS); if (!f || fread(&magic, 4, 1, f.get()) != 1 || magic != 0x50453451u || fread(c.data(), 4, c.size(), f.get()) != c.size()) throw std::runtime_error(o.profile + ": not an expert profile for this model"); std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return c[a] > c[b]; }); }
-        std::vector<Slot> slots; while (slots.size() < order.size()) { auto s = vram.try_plan(BLOB); if (!s) break; slots.push_back(*s); } const size_t all = order.size(), most = most_pinned() / BLOB, extra = stage_size + 2 * HALF * BLOB + 1 * GiB, fr = free_ram(); if (slots.size() < 128) throw BudgetError("too little VRAM is free for the experts");
-        size_t places = slots.size() == all ? 0 : slots.size() * 11 / 20; auto need = [&] { return (all - slots.size() + places) * BLOB + extra + o.ram_reserve; }; while (places > 64 && need() > fr) places--; if (need() > fr) throw BudgetError("needs " + fmt_gib(need() - o.ram_reserve) + " of system RAM, but only " + fmt_gib(fr) + " is free and " + fmt_gib(o.ram_reserve) + " is reserved");
-        const uint64_t taken = vram.planned() + most * BLOB + extra + o.ram_reserve + 4 * GiB, ask = free_commit(); const size_t own = ask > taken ? size_t((ask - taken) / BLOB) : 0; hot = int(slots.size() - places); cold = int(all) - hot; for (size_t i = 0; i < all; i++) { const int id = order[i]; if (i < size_t(hot)) { hot_slots.push_back({id, slots[i]}); L[id / EXPERTS].hot[id % EXPERTS] = 1; } else if (i >= hot + most) { { L[id / EXPERTS].hot[id % EXPERTS] = i < hot + most + own ? 2 : 3; away++; if (i >= hot + most + own) in_file++; } } } guest_slots.assign(slots.begin() + hot, slots.end());
+        std::vector<Slot> slots; while (slots.size() < order.size()) { auto s = vram.try_plan(BLOB); if (!s) break; slots.push_back(*s); } const size_t all = order.size(), most_ = most_pinned() / BLOB, extra = stage_size + 2 * HALF * BLOB + 1 * GiB, fr = free_ram(); if (slots.size() < 128) throw BudgetError("too little VRAM is free for the experts");
+        // With too little RAM for all, guests give up half of their places. What then does not fit, the least used, stays on the drive and is read each time.
+        size_t places = slots.size() == all ? 0 : slots.size() * 11 / 20; const size_t room = fr > extra + o.ram_reserve ? (fr - extra - o.ram_reserve) / BLOB : 0, least = std::max<size_t>(64, places / 2); while (places > least && all - slots.size() + places > room) places--; if (room < 1024) throw BudgetError("needs at least " + fmt_gib(1024 * BLOB + extra) + " of system RAM, but only " + fmt_gib(fr) + " is free and " + fmt_gib(o.ram_reserve) + " is reserved");
+        // Video memory and pinned RAM both count against what Windows can promise. Beyond that it enlarges the page file, which filled a drive (2026-12-29). Pages of the file do not count, so they hold the rest.
+        const uint64_t ask = free_commit(), others = vram.planned() + extra + 9 * GiB;  /* it enlarges it when less than a tenth is left */ const size_t most = std::min({most_, room, std::max<size_t>(256, ask > others ? size_t((ask - others) / BLOB) : 0)});
+        const uint64_t taken = vram.planned() + most * BLOB + extra + o.ram_reserve + 4 * GiB; const size_t own = std::min(ask > taken ? size_t((ask - taken) / BLOB) : 0, room - most); hot = int(slots.size() - places); cold = int(all) - hot; for (size_t i = 0; i < all; i++) { const int id = order[i]; if (i < size_t(hot)) { hot_slots.push_back({id, slots[i]}); L[id / EXPERTS].hot[id % EXPERTS] = 1; } else if (i >= hot + most) { { L[id / EXPERTS].hot[id % EXPERTS] = i < hot + most + own ? 2 : 3; away++; if (i >= hot + most + own) in_file++; if (i >= hot + room) { on_drive[id] = 1; drive_n++; } } } }
+        for (size_t i = all; i-- > size_t(hot);) seldom.push_back(order[i]); if (drive_n) fprintf(stderr, "[loading] %d of the %d experts outside video memory stay on the drive, the least used: %s of system RAM is free for all of them, %s would be needed. Leaving out %d percent would make up for it\n", drive_n, cold, fmt_gib(fr - extra - o.ram_reserve).c_str(), fmt_gib(uint64_t(cold) * BLOB).c_str(), (drive_n * 100 + cold - 1) / cold); fprintf(stderr, "[loading] %s of the experts go into pinned RAM, %s into ordinary RAM, the rest are pages of the file; Windows can still promise %s\n", fmt_gib(uint64_t(most) * BLOB).c_str(), fmt_gib(uint64_t(own) * BLOB).c_str(), fmt_gib(ask).c_str()); guest_slots.assign(slots.begin() + hot, slots.end());
     }
     void fill() {
         using namespace nemo; vram.commit(); for (auto& w : wants) w.set(vram.ptr(w.slot)); for (auto& [id, s] : hot_slots) L[id / EXPERTS].ptr[id % EXPERTS] = vram.ptr(s); for (auto& s : guest_slots) guests.push_back({-1, 0, vram.ptr(s)}); guest_of.assign(size_t(BLOCKS) * EXPERTS, -1);

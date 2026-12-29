@@ -4,8 +4,8 @@
 const Beside = (() => {
   const live = [];  // {c, q, images, m: the message it becomes, stop, done}
   const of = c => live.filter(a => a.c === c);
-  // What the working model gets to read, once.
-  const words = (m, over) => `(A note, not a new question. While you were working, the user asked: “${m.content}” A copy of you, with the same context, has already answered: “${m.beside.text.trim() || "(it was stopped before it said anything)"}” The user has read that, so do not answer it again and do not repeat it.${over ? "" : " If it changes what the user wants, change your work accordingly. Now go on with your task where you were, and finish it as the user asked at first."})`;
+  // What the working model gets to read. It must not forbid the subject: told not to repeat the answer, a model went in circles when the user came back to it.
+  const words = (m, over) => `(For your information. While you were working, the user asked: “${m.content}” You have already answered this, in a reply beside your work, and the user has read it: “${m.beside.text.trim() || "(it was stopped before it said anything)"}” So nothing is open here. Should the user come back to it, talk about it as freely as about anything else you said.${over ? "" : " If it changes what the user wants, change your work accordingly. Now go on with your task where you were, and finish it as the user asked at first."})`;
 
   // Whether the work had ended already when this answer came: then there is no task to go on with.
   const over = (msgs, m) => { const x = msgs.slice(0, msgs.indexOf(m)).findLast(y => !y.beside); return x?.role === "assistant" && !x.calls; };

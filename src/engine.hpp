@@ -669,17 +669,21 @@ template <class C> class Engine {
     // experts, whose passes read gigabytes from RAM, so that no single submission runs long).
     int piece_lo = 0, piece_hi = C::LAYERS; static constexpr int MAX_PIECES = 8; std::unique_ptr<Graph> pieces[W + 1][MAX_PIECES];
     static int piece_count() { static const int n = [] { const char* s = std::getenv("B4A_PIECES"); const int v = s ? std::atoi(s) : WIDE ? 4 : 1; return v < 1 ? 1 : v > MAX_PIECES ? MAX_PIECES : v; }(); return n; }
+    // A recording takes longer to launch each time it runs, and nothing but a new one cures it: after 2,500 passes Qwen3.8 Distill wrote 28 tokens a second instead of 57, in a new
+    // conversation too. So each is made anew after some launches. B4A_RENEW=N: after how many (0: never).
+    static int renew() { static const int n = [] { const char* s = std::getenv("B4A_RENEW"); return s ? std::clamp(std::atoi(s), 0, 1 << 30) : 128; }(); return n; }
+    int age[KINDS][W + 1] = {}, piece_age[W + 1] = {}; uint64_t renewed = 0;
     void launch(Kind k, int T) {
         if constexpr (WIDE) if (k == Body && m.fetching) { play_cuts(T); return; }
         if constexpr (HYPER) if (k == Body && piece_count() > 1 && !loop) {
-            const int n = piece_count(); const double s = Model::secs();
+            const int n = piece_count(); if (renew() && ++piece_age[T] > renew()) { q.wait_and_throw(); for (auto& g : pieces[T]) g.reset(); piece_age[T] = 1; renewed++; } const double s = Model::secs();
             for (int i = 0; i < n; i++) { auto& g = pieces[T][i]; if (!g) { const double t0 = Model::secs(); q.wait_and_throw(); int parts, runs; shape(bucket, parts, runs); piece_lo = C::LAYERS * i / n; piece_hi = C::LAYERS * (i + 1) / n;
                     try { g = record([&] { kernels(k, T, parts, runs); }); } catch (...) { piece_lo = 0; piece_hi = C::LAYERS; throw; } piece_lo = 0; piece_hi = C::LAYERS; record_s += Model::secs() - t0; }
                 ex::execute_graph(q, *g); }
             if (prof) { launch_s[k] += Model::secs() - s; launches[k]++; } return; }
         if constexpr (SPILLS) if (k == Body && !spill.v.empty()) { run_split(T); return; }
         if constexpr (!HYPER && C::HEAD_DIM == 256) if (k == Body && on_far()) { run_far(T); return; }
-        auto& g = graphs[k][T]; if (!g) { const double t = Model::secs(); q.wait_and_throw(); int parts, runs; shape(bucket, parts, runs); g = record([&] { kernels(k, T, parts, runs); }); record_s += Model::secs() - t; }
+        auto& g = graphs[k][T]; if (g && renew() && age[k][T] >= renew()) { q.wait_and_throw(); g.reset(); renewed++; } if (!g) age[k][T] = 0; age[k][T]++; if (!g) { const double t = Model::secs(); q.wait_and_throw(); int parts, runs; shape(bucket, parts, runs); g = record([&] { kernels(k, T, parts, runs); }); record_s += Model::secs() - t; }
         if (!prof) { ex::execute_graph(q, *g); return; } const double s = Model::secs(); ex::execute_graph(q, *g); launch_s[k] += Model::secs() - s; launches[k]++;
     }
     double launch_s[KINDS] = {}; int launches[KINDS] = {};
@@ -891,7 +895,12 @@ public:
     void expert_use(double& all, double& cold) {
         all = cold = 0; if constexpr (MOE) { std::vector<uint32_t> c(size_t(C::LAYERS) * C::EXPERTS); q.memcpy(c.data(), USES, c.size() * 4).wait_and_throw(); std::vector<uint8_t> in(c.size()); for (size_t i = 0; i < m.lodging; i++) if (m.lodgers[i].id < int(in.size())) in[m.lodgers[i].id] = 1; for (int l = 0; l < C::LAYERS; l++) for (int e = 0; e < C::EXPERTS; e++) { double n = c[size_t(l) * C::EXPERTS + e]; all += n; if (!m.moe[l].vram[e] && !in[size_t(l) * C::EXPERTS + e]) cold += n; } }
     }
-    Status status() { Status s = status0(); expert_use(s.uses, s.uses_ram); s.copied = double(copied_n); return s; }
+    uint64_t told[4] = {}; double told_heat() const { double s = 0; for (double h : heat) s += h; return s; }
+    void tell_moves() {  // B4A_STATS: how the trading of experts went since the last time
+        static const bool on = std::getenv("B4A_STATS") != nullptr; if (!on || moved_n == told[0]) return; const uint64_t n = moved_n - told[0], one = moves_n - told[1]; int out = 0, twice = 0; for (size_t i = 0; i < m.lodging; i++) { const int id = m.lodgers[i].id; if (m.moe[m.layer_of(id)].vram[m.in_layer(id)]) twice++; } for (auto& L : m.moe) out += int(std::count(L.vram.begin(), L.vram.end(), 0));
+        std::fprintf(stderr, "[experts] %d tokens: %.1f from RAM in a pass of one, %.2f moved in per token; %d outside VRAM, %d lodge, %d of them twice; heat %.1f; recordings: %d renewed, %.0f ms making them\n", int(n), one ? double(missed - told[2]) / one : 0.0, double(moved - told[3]) / n, out, int(m.lodging), twice, told_heat(), int(renewed), record_s * 1e3); told[0] = moved_n; told[1] = moves_n; told[2] = missed; told[3] = moved;
+    }
+    Status status() { tell_moves(); Status s = status0(); expert_use(s.uses, s.uses_ram); s.copied = double(copied_n); return s; }
     Status status0() { return {pos, ctx, resident, int(m.hot + m.cold), int(m.cold) - int(m.lodging), int(m.lodging), gib(m.vram.planned()), gib(m.runtime_bytes), gib(m.dense_bytes), gib(m.hot_bytes), gib(free_vram(q))}; }
     // Saves or restores the whole conversation. The file does not depend on how the cache is split between VRAM and RAM.
     int session(const std::string& path, bool save) {

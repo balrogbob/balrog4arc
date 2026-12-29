@@ -14,6 +14,7 @@ FILES = {
     "QWEN36_VISION": ("mudler/Qwen3.6-35B-A3B-APEX-GGUF", "mmproj.gguf"),
     "QWEN36_MTP": ("MrFuzzihead/Qwen3.8-35B-A3B-Distill-APEX-GGUF", "MTP/mtp-Qwen3.8-35B-A3B-Distill-Q4_K_M.gguf"),
     "DISTILL38": ("MrFuzzihead/Qwen3.8-35B-A3B-Distill-APEX-GGUF", "Qwen3.8-35B-A3B-Distill-APEX-Mini.gguf"),
+    "DISTILL38_QUALITY": ("MrFuzzihead/Qwen3.8-35B-A3B-Distill-APEX-GGUF", "Qwen3.8-35B-A3B-Distill-APEX-I-Quality.gguf"),
     "DISTILL38_VISION": ("MrFuzzihead/Qwen3.8-35B-A3B-Distill-APEX-GGUF", "mmproj/mmproj-BF16.gguf"),
     "QWEN4": ("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", ("strata-engine/Qwen4-35B-A3B-Strata", "Qwen4-35B-A3B-PLE-Q8_0.gguf")),
     "QWEN4_VISION": ("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "mmproj-Qwen4-35B-A3B-BF16.gguf"),

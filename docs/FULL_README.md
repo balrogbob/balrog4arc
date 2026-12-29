@@ -887,6 +887,10 @@ Which experts a model needs depends on what it is writing. So while Qwen3.6 or o
 
 Averages of two runs, except the first 8 GiB number (one run). The 8 GiB runs were made on the A770M with a limit, not on an 8 GB card. It is on by default; `B4A_SWAPS=0` turns it off. Details: [results-trading-a770m.txt](../results-trading-a770m.txt).
 
+### Steady speed over a long session
+
+The engine replays recorded passes, and the driver takes a little longer to launch the same recording each time. In the Qwen engine this added up: Qwen3.8 Distill's larger file fell from 57 to 28 tokens a second after some 14,500 tokens, in new conversations too, until the model was loaded again. Since 2026-12-29 each recording is made anew after 128 launches, which takes about 1.2 ms, and the speed stays where it was. `B4A_RENEW=N` sets another number, 0 turns it off. Details: [results-distill-a770m.txt](../results-distill-a770m.txt).
+
 ### A smaller VRAM margin
 
 A model leaves 1,024 MiB of video memory free for the desktop. If the computer is used from other devices, that can be less: `--reserve-vram 512` for the server, or the field on the monitor page. It takes effect when a model is loaded next. The least is 512 MiB.
@@ -945,6 +949,7 @@ Mistral 5, Inkling, Muse-Glimmer, Ling 3.2 Air, Hy4 Flash and DeepSeek V4 Flash 
 | Mistral 5 Nano | int8, tq4 | tq4 holds twice the context of int8 in the same space |
 | Inkling 2 Mini | int8, tq4 (the layers without a window) | 88K: about 1.6 GiB in int8, 0.8 in tq4 |
 | Muse-Glimmer 1.5 | int8, tq4, tq3, tq2 (the layers without a window) | 128K: 0.42 GiB in tq4. 256K: 0.84 in tq4, 0.63 in tq3, 0.43 in tq2. 1M: 3.35 in tq4, 1.73 in tq2. With the drafter, 128K in int8 does not fit |
+| Dory2.0-4B (also on the Iris Xe) | int8, tq4, tq3, tq2 | 64K at 4 loops: 2.1 GiB in int8, 1.0 in tq4, 0.76 in tq3, 0.53 in tq2 |
 | DeepSeek V4 Flash | int8, tq4 | nothing below 4 bits: its cache is already compressed 4 to 128 times |
 
 Hy4's layers with a window and its search keys stay in 16-bit. Recall and speeds: [results-tq-large-models](../results-tq-large-models-a770m.txt). `src/test_tq.cpp` compares the kernels of each format with the usual ones on made-up numbers.
@@ -959,7 +964,7 @@ The size of the cache is what decides how long a context fits, and it differs a 
 | Bonsai 2.5 Loop4 | 17 of 68 | 69.6 | 35.9 | 18.0 | 39K tokens in int8/int4 |
 | Swift 1.5, Bonsai-2-27B-Swift, Qwen3.8-27B ASCII-Condensed | 16 of 64 layers | 65.5 | 33.8 | 16.9 | 42K tokens in int8/int4 |
 | SenseNova Loop 9B | 14 of 56 | 57.3 | 29.6 | 14.8 | 36K tokens in int8 |
-| Dory2.0-4B, 2 loops | 9 (3 more per loop) | 36.9 | 20.7 | - | 52K tokens in int8 |
+| Dory2.0-4B, 2 loops | 9 (3 more per loop) | 36.9 | 20.7 | 9.8 | 52K tokens in int8, 110K in tq4 |
 | VibeThinker-3B | all 36 | 36.9 | 20.7 | - | 52K tokens in int8 |
 | Inkling 2 Mini, 3 passes | 4 of 24, two of them three times | 32.8 | 16.6 | 8.4 | 127K tokens in tq4 |
 | SmolSwarm 9B | 8 of 32 | 32.8 | 16.9 | 8.4 | 64K tokens in int8 |
@@ -1086,7 +1091,7 @@ Mixture-of-experts models that do not fit on the card keep some experts in syste
 - **By which use:** all sessions so far, or since the model was loaded. Use is only counted while nothing is left out. To fit the choice to one kind of work, do that work with all experts for a while, then prune by the use since loading.
 - **By layer:** wherever experts are used least, the same share of every layer, or own amounts for single layers, such as `0-9=0/0, 12=50/25` (layers = prune/merge).
 - **For scripts:** `POST /api/model` with `{"model": NAME, "options": {"prune": 40}}`. A script can watch the text and turn the share up or down as it goes. `draft_most` and `draft_sure` work the same way. The other names are `merge`, `thin_order` (`prune`, `merge`), `thin_by` (`all`, `recent`), `thin_spread` (`model`, `layer`), `thin_keep` and `thin_layers`; `models.json` takes them too.
-- **Which models:** Qwen3.6, Qwen3-Coder-Next, Qwen3.8 Coder, Flash Next, Swift Flash Next, Qwen4 and Pack-of-Pups.
+- **Which models:** Qwen3.6, Qwen3-Coder-Next, Qwen3.8 Coder, Flash Next, Swift Flash Next, Qwen4, Pack-of-Pups and Mistral 5 Nano (pruning only, no merging).
 
 Qwen3-Coder-Next on the A770M, with 12,277 of 18,432 experts in RAM. The questions are 20 short ones on facts and arithmetic; the programs are three small Python functions, which were run. This is a small test: a question more or less means nothing.
 
@@ -1167,6 +1172,7 @@ Each model has its own module, built for that file's quant, and its own start fi
 |  | `QWEN36_VISION` | mudler / Qwen3.6-35B-A3B-APEX-GGUF | `mmproj.gguf` |
 |  | `QWEN36_MTP` (MTP layer, also used by the Distill) | MrFuzzihead / Qwen3.8-35B-A3B-Distill-APEX-GGUF | `mtp-Qwen3.8-35B-A3B-Distill-Q4_K_M.gguf` |
 | Qwen3.8-35B-A3B Distill | `DISTILL38` | MrFuzzihead / Qwen3.8-35B-A3B-Distill-APEX-GGUF | `Qwen3.8-35B-A3B-Distill-APEX-Mini.gguf` |
+|  | `DISTILL38_QUALITY` (the larger file, a model of its own in the list) | MrFuzzihead / Qwen3.8-35B-A3B-Distill-APEX-GGUF | `Qwen3.8-35B-A3B-Distill-APEX-I-Quality.gguf` |
 |  | `DISTILL38_VISION` | MrFuzzihead / Qwen3.8-35B-A3B-Distill-APEX-GGUF | `mmproj-BF16.gguf` |
 | Qwen4-35B-A3B | `QWEN4` | ISTA-DASLab / Qwen4-35B-A3B-GSQ-RCO-GGUF | `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (and -00002-of-00002 beside it) |
 |  | `QWEN4_DFLASH` | Strata's version, downloaded by Strata | `qwen4-35b-a3b-dflash2.q4_0-selq4.pack` |
@@ -1223,6 +1229,7 @@ Writing speed after a short prompt, greedy, alone and with the drafter. Long con
 | Qwen3-Coder-Next REAM (Q4_K_S) | none | 25.3 tok/s (11.7 without expert trading) | 30.8 | 123K at 327 tok/s | 20 of 20 ([results-qwen3-coder-next](../results-qwen3-coder-next-a770m.txt)) |
 | Qwen3.6-35B-A3B (APEX-I-Mini) | MTP layer, 1 draft | 80.9 → 102.8 tok/s | 79.5 → 97.6 | 126K at 576 tok/s | 24 of 24 (another test, [results-recall](../results-recall-a770m.txt)) |
 | Qwen3.8-35B-A3B Distill (Mini) | the MTP layer of Qwen3.6, 2 drafts | 82.8 → 118.4 | 82.6 → 100.7 | 7.5K at 1,530 tok/s (longer not tested) | not tested |
+| Qwen3.8-35B-A3B Distill (I-Quality, 22.8 GB) | the MTP layer of Qwen3.6, 2 drafts | 52.7 → 60.8 | 52.8 → 57.2 | 104K at 509 tok/s | 20 of 20 (writes 37 tok/s there; [results-distill](../results-distill-a770m.txt)) |
 | Qwen4-35B-A3B (GSQ-RCO IQ3_XXS) | its own MTP layer, 3 drafts | 43.5 → 76.3-78.6 | 45.5 → 70.6-71.4 | 114K at 566 tok/s | 20 of 20 |
 | Pack-of-Pups (PTQ1_S) | the MTP layer of Qwen4, 3 drafts | 39.2 → 75.8 | 39.9 → 61.1 (story) | 114K at 592 tok/s | 20 of 20 |
 | Qwen4-35B-A3B Compact (Strata) | the MTP layer of Qwen4, 3 drafts | 40.5 → 63.7 | 41.8 → 35.9 (story) | 113K at 652 tok/s | 20 of 20 |
@@ -1245,7 +1252,7 @@ Writing speed after a short prompt, greedy, alone and with the drafter. Long con
 
 For each model, the start file sets the context so that the whole cache stays in VRAM.
 
-**Mistral 5 Nano** (53 GB) needs about 48 GB of free system RAM, so close other large programs first. The most used experts stay in VRAM, about 1,800 places there take turns, and the rest waits in RAM: in memory the card can read, in ordinary memory, and as pages of the model file that Windows must keep. Nothing is read from the drive while it writes ([results-mistral](../results-mistral-a770m.txt)). The server is ready before all experts are loaded. On a slow drive that matters: at 66 MB/s it was ready after 2.3 minutes, but the rest took another 12.5, and a question asked in that time waits for the experts it needs.
+**Mistral 5 Nano** (53 GB) needs about 48 GB of free system RAM to run well, so close other large programs first. With less it still runs: the experts used least then stay on the drive and are read each time they are needed. The console says how many, and what share to leave out with [pruning](#leaving-experts-out-experimental) to read nothing from the drive. Measured 4 GB short, with the model on a slow USB drive: code 10 to 13 tok/s with 1,342 experts on the drive, 13.3 with 11% left out. Leaving out 2% (about 0.8 GB) cost nothing in 72 questions, 11% cost two facts, and 25% nearly half of the facts. The most used experts stay in VRAM, about 1,800 places there take turns, and the rest waits in RAM: in memory the card can read, in ordinary memory, and as pages of the model file that Windows must keep. Nothing is read from the drive while it writes ([results-mistral](../results-mistral-a770m.txt)). The server is ready before all experts are loaded. On a slow drive that matters: at 66 MB/s it was ready after 2.3 minutes, but the rest took another 12.5, and a question asked in that time waits for the experts it needs.
 
 **Qwen3.8 Coder** has 23 GiB of experts, of which about 9 fit on the card. They change places as the text goes: those used most of late move into VRAM after each token, which took a story from 7.8 to 19 tok/s ([results-coder](../results-coder-a770m.txt)). It needs about 30 GB of free system RAM. From a slow drive it loads for several minutes; the server gives a model 10 minutes, and `--load-timeout MINUTES` or `load_timeout` in `models.json` changes that.
 
@@ -1423,6 +1430,7 @@ NVIDIA's Nemotron-Labs-Dory2.0-4B runs its middle layers up to four times for ea
 
 - **How many loops:** NVIDIA advises 2, where most of the gain is, and 4 for hard work with tools. The **Loops** choice on the chat page changes it in about 7 seconds, or start with `--loop-passes 1` to `4`.
 - **Accuracy:** against the same weights calculated in 32-bit floats, the same top token on 170 of 171 positions at 1 and 2 loops, and on all 171 at 4.
+- **Cache formats:** `--kv tq4`, `tq3` or `tq2` (**Cache format** on the Model page) make the cache smaller, on both units. At 4 loops, all four formats gave back 20 of 20 numbers hidden in 18,800 tokens. A short text was written as fast in tq4 as in int8 (31 tok/s on the Arc). Saved conversations belong to their format.
 - **Language:** English only. It thinks before it answers.
 
 `start-dory2.0-4b.bat` starts it on port 8486 on the Iris Xe, with `--device arc` on the card. Details: [results-dory2-xe.txt](../results-dory2-xe.txt).

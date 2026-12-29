@@ -263,7 +263,7 @@ Steps:
 1. Write the kernel in the file that matches its family. If it is used by one model only, put it in a new `kernels_<model>.hpp`.
 2. Add a `using` line to the model's `Config` (via `make_module.py`), so `pick()` can find it.
 3. Add a call in the right layer function in `engine.hpp`. Keep the same shape as the others: take inputs and outputs as pointers, launch on `q`.
-4. Make the launch graph-safe. Each pass is recorded once and replayed (`record()` and `launch()` in `engine.hpp`). A kernel must not depend on host values that change between replays. Token ids and expert ids go through device memory (DESIGN.md, "Record once").
+4. Make the launch graph-safe. Each pass is recorded once and replayed (`record()` and `launch()` in `engine.hpp`). A kernel must not depend on host values that change between replays. Token ids and expert ids go through device memory (DESIGN.md, "Record once"). An engine of its own that replays recordings has to make them anew now and then, as `launch()` does: each launch of the same recording takes a little longer than the last.
 5. Do not allocate memory during a pass. DESIGN.md decision 4 says there is no allocation after startup. Put any buffer you need in the scratch layout (`Bulk::layout()` and `take<T>()`). `take()` throws "scratch is too small" if the scratch block is full. `SCRATCH` is 80, 64 or 192 MiB depending on the path.
 6. Add a check in a bench (section 5).
 

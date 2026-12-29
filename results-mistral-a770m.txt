@@ -28,3 +28,18 @@ serve/test_api.py: all 30 checks pass, tool calls included. 10 conversations wer
 dropped them, and answers came at less than 1 tok/s while the drive was read over and over. Now 0.00 GB are read from the drive during an answer:
 code 14.5 tok/s, prose 12.8 (300 tokens, 3 drafts, 25 W). 17,246 tokens read at 398 tok/s, 20 of 20 recall. All experts in RAM 12.5 minutes after
 the server is ready, 13.5 before, at 66 MB/s.
+
+2026-12-29: too little RAM is no longer refused, and experts can be left out (--prune, or the slider on the page). 50 W, 3 drafts, 131,072-token window, tq4 cache.
+RAM was made short on purpose with --reserve-system-ram 11, with 45 to 47 GB free. The experts used least then stay on the drive (here a slow USB drive) and are read when needed.
+2,117 of 12,873 experts on the drive:   ready after 29 s (the file was still in Windows' cache), the rest in RAM after 11 minutes. Before that, a question got no answer within 110 s.
+                                        code 9.0 tok/s, 10.0 once warm; 18 tokens of planets 3.3, 6.6 once warm.
+1,342 of 12,764 on the drive:           code 10.1 at first, 12.9 the second time; planets 4.8 and 8.7
+  the same with 11% left out, live:     code 13.3 both times; planets 9.9 and 9.8. Nothing is read from the drive.
+Page file: pinned RAM and video memory count against what Windows can promise. The version before went past that, and Windows enlarged the page file until its drive was full. Now pinned
+RAM stops 9 GiB short of the limit, and pages of the model file, which do not count, hold the rest (12.3 GiB pinned, 1.0 ordinary, the rest pages): the page file did not grow.
+What leaving out costs, 30 facts, 30 sums and 12 small programs that are run (greedy, without thinking; 1,342 to 2,117 experts on the drive when nothing is left out):
+nothing left out   30 facts, 30 sums, 12 programs right
+ 2% left out       30        30       12     (makes up for about 0.8 GB of missing RAM)
+11% left out       28        30       12     (4.4 GB)
+25% left out       16        30       12     (9.9 GB): do not. It still counts and programs, but takes Sydney for the capital of Australia.
+So for the last few hundred megabytes, leave out 1 or 2%. With more missing, let the experts be read from the drive.

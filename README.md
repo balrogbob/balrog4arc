@@ -73,7 +73,8 @@ Speeds are for writing code on [our test PC](docs/FULL_README.md#test-setup) wit
 | **Muse-Glimmer 1.5 30B** V | dense | 16 GB | 46 tok/s | The default. Wrote a [playable shooter](examples/doom/README.md) from one line |
 | **Qwen3.6-35B-A3B** V | experts | 17 GB | 103 tok/s | Quick all-rounder |
 | Qwen3.6 coding REAP50 V | experts | 14 GB | 121 tok/s | For programming only |
-| Qwen3.8-35B-A3B Distill V | experts | 16 GB | 118 tok/s | |
+| Qwen3.8-35B-A3B Distill (Mini) V | experts | 16 GB | 118 tok/s | |
+| Qwen3.8-35B-A3B Distill (I-Quality) V | experts | 25 GB | 47-61 tok/s | The larger file; 45% of its experts wait in system RAM |
 | Qwen4-35B-A3B V | experts | 38 GB | 76-79 tok/s | Optional [Loop adapter](docs/FULL_README.md#models) |
 | Qwen4 Compact V | experts | 72 GB with Qwen4 | 64 tok/s | Can repeat itself while thinking |
 | Pack-of-Pups V | ternary experts | 55 GB with Qwen4 | 76 tok/s | |
