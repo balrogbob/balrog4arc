@@ -1,7 +1,7 @@
 """python serve/test_mixer.py: mixes small made-up files and compares the results with sums done another way. Needs no model and no graphics card."""
-import json, pathlib, struct, tempfile, time
+import ctypes, json, os, pathlib, struct, tempfile, time
 import numpy as np
-import mixer as m
+import cores, mixer as m
 
 R = np.random.default_rng(3)
 DIR = pathlib.Path(tempfile.mkdtemp(prefix="mixer-"))
@@ -79,6 +79,22 @@ want = {n.replace(".", "_"): sum(s * w[n] for (_, w), s in zip(four, force) if n
 got = m.loras([(p, s) for (p, _), s in zip(four, force)], DIR / "four.safetensors"); have = product(DIR / "four.safetensors")
 assert got["kept"] == 1 and have.keys() == want.keys() and all(near(have[k], want[k], 0.01) for k in want)
 f = m.File(DIR / "four.safetensors"); assert f.shape("diffusion_model.layers.0.proj.o.lora_A.weight") == (16, 256) and "a.safetensors" in f.meta["merge_recipe"] and str(DIR) not in f.meta["merge_recipe"]; f.close()
+
+# more matrices than are worked on ahead: each still gets its own numbers, and a stopped run ends cleanly
+many = [(f"layers_{i}_x", 24 + 8 * (i % 3), 40 + 8 * (i % 5)) for i in range(3 * m.AHEAD + 1)]; (f1, w1), (f2, w2) = lora("m1.safetensors", many), lora("m2.safetensors", many)
+m.loras([(f1, 0.5), (f2, -1.5)], DIR / "many.safetensors", 8); got = product(DIR / "many.safetensors")
+assert all(np.abs(got[n] - (0.5 * w1[n] - 1.5 * w2[n])).max() < 2e-3 for n, *_ in many)
+m.loras([(f1, 0.5), (f2, -1.5)], DIR / "few.safetensors", 5); got = product(DIR / "few.safetensors")
+for n, *_ in many: u, s, v = np.linalg.svd(0.5 * w1[n] - 1.5 * w2[n]); assert np.abs(got[n] - (u[:, :5] * s[:5]) @ v[:5]).max() < 3e-3, n
+calls = []
+try: m.loras([(f1, 1), (f2, 1)], DIR / "cut.safetensors", 5, lambda: calls.append(1) or len(calls) > 9); assert False
+except m.Stopped: assert not list(DIR.glob("cut*"))
+
+# Windows may not put the server's work on the slow cores
+if os.name == "nt":
+    k = ctypes.WinDLL("kernel32"); k.GetCurrentProcess.restype = ctypes.c_void_p; k.SetProcessInformation.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+    held = cores.State(1, 1, 1)
+    if k.SetProcessInformation(k.GetCurrentProcess(), 4, ctypes.byref(held), 12): assert cores.full_speed()
 
 # brought down to rank 6: as good as the best there is
 got = m.loras([(p, s) for (p, _), s in zip(four, force)], DIR / "six.safetensors", 6); have = product(DIR / "six.safetensors"); left = of = 0

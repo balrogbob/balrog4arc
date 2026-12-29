@@ -2,7 +2,7 @@
 A video takes minutes, so it is a piece of work of its own: it goes on when the page is closed, and a stopped one can go on from where it was."""
 import hashlib, io, json, math, os, pathlib, random, re, shutil, struct, subprocess, threading, time, uuid
 from PIL import Image
-import edits, pictures
+import cores, edits, pictures
 
 SIZES = ((1280, 704), (704, 1280), (960, 960), (1024, 576), (576, 1024), (768, 768), (768, 448), (448, 768))
 USUAL = "1280x704"
@@ -132,7 +132,7 @@ class Film:
             self.cell = round(w * k), round(h * k)
             self.sheet = Image.new("RGB", (self.cell[0] * 3 + 16, self.cell[1] * 2 + 8))
             self.p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", f"{self.r['fps']:g}", "-i", "-", "-i", str(self.sound), "-c:v", "libx264", "-crf", "17", "-preset", "medium", "-threads", "8", "-pix_fmt", "yuv420p",
-                                       "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-metadata", "comment=" + MARK, str(self.folder / "part.mp4")], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=HIDDEN)
+                                       "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-metadata", "comment=" + MARK, str(self.folder / "part.mp4")], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=HIDDEN); cores.full_speed(self.p)
         if i in self.six or i == self.r["frames"] - 1:
             im = Image.frombytes("RGB", (w, h), rgb)
             if i == 0: im.save(self.folder / "poster.jpg", quality=88)

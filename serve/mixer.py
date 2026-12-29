@@ -162,7 +162,7 @@ def recipe(kind, files, extra=None):
 
 def loras(files, out, rank=0, gone=lambda: False, note=lambda x: None):
     """files: [(path, strength)]. rank 0: all of them side by side, which is exact but for rounding to bf16; else each matrix is brought down to this rank."""
-    opened = []
+    opened, ahead, line = [], {}, []
     try:
         for p, s in files: opened.append((Lora(p), s))
         names, kept, whole = {}, [0.0], [0.0]
@@ -174,18 +174,24 @@ def loras(files, out, rank=0, gone=lambda: False, note=lambda x: None):
             if len(sizes) > 1: raise MixError(f"these LoRAs belong to different models: {name or k} has another size in one of them")
             n, m = next(iter(sizes)); full = sum(l.file.shape(l.parts[k]["down"])[0] for l, _ in have); r = min(rank, full) if rank else full; box = {}
 
-            def pair(k=k, have=have, r=r, full=full, box=box):
+            def work(k=k, have=have, r=r, full=full):
+                both = [l.pair(k, s) for l, s in have]; up, down = np.concatenate([a for a, _ in both], 1), np.concatenate([b for _, b in both], 0)
+                return smaller(up, down, r) if r < full else (up, down, 0.0, 0.0)
+
+            def pair(at=len(line), box=box):
                 if not box:
-                    both = [l.pair(k, s) for l, s in have]; up, down = np.concatenate([a for a, _ in both], 1), np.concatenate([b for _, b in both], 0)
-                    if r < full: up, down, got, of = smaller(up, down, r); kept[0] += got; whole[0] += of
-                    box["up"], box["down"] = up, down
+                    for i in range(at, min(at + AHEAD, len(line))):  # the next ones are worked on meanwhile
+                        if i not in ahead: ahead[i] = POOL.submit(line[i])
+                    box["up"], box["down"], got, of = ahead[at].result(); ahead[at] = None; kept[0] += got; whole[0] += of
                 return box
+            line.append(work)
             base = f"diffusion_model.{name}" if name else "lora_unet_" + k; a, b = ("lora_A", "lora_B") if name else ("lora_down", "lora_up")
             plan += [(f"{base}.{a}.weight", "BF16", (r, m), lambda pair=pair: packed(pair()["down"], "BF16")), (f"{base}.{b}.weight", "BF16", (n, r), lambda pair=pair, box=box: (packed(pair()["up"], "BF16"), box.clear())[0]),
                      (f"{base}.alpha", "F32", (), lambda r=r: packed(np.float32(r), "F32"))]
-        size = write(out, plan, recipe("loras", files, {"rank": rank} if rank else None), gone, note)
+        with one_each(): size = write(out, plan, recipe("loras", files, {"rank": rank} if rank else None), gone, note)
         return {"size": size, "kept": kept[0] / whole[0] if whole[0] else 1.0, "matrices": len(names)}
     finally:
+        left = [f for f in ahead.values() if f and not f.cancel()]; concurrent.futures.wait(left)  # they still read the files
         for l, _ in opened: l.file.close()
 
 
@@ -221,6 +227,7 @@ def one_each():
 
 
 POOL = concurrent.futures.ThreadPoolExecutor(min(8, os.cpu_count() or 1), "mixer")
+AHEAD = 12  # matrices of LoRAs that are worked on or wait to be written: more would only take memory
 BLOCK = 256  # rows that one thread works on: they fit into its cache
 
 

@@ -3,6 +3,7 @@
 A soft edge is of no use there: its pixels hold some of the background's colour, which would end up on the 3D model. So the masks from here are hard, and a pixel smaller than the object."""
 import collections, hashlib, pathlib, subprocess, sys, threading
 import numpy as np
+import cores
 from PIL import Image
 from sheets import Failed
 
@@ -43,7 +44,7 @@ class Cutter:
         with lock:
             if key in kept: kept.move_to_end(key); return kept[key]
         try:
-            if not self.p: self.p = subprocess.Popen([str(PROGRAM), "--model", self.model, "--limit", str(self.limit)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, env=self.env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if not self.p: self.p = subprocess.Popen([str(PROGRAM), "--model", self.model, "--limit", str(self.limit)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, env=self.env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)); cores.full_speed(self.p)
             self.p.stdin.write(data); self.p.stdin.flush(); got = self.p.stdout.read(SIDE * SIDE)  # the program ends itself after its time limit
         except OSError as x: self.close(); raise Failed(str(x))
         if len(got) != SIDE * SIDE: self.close(); raise Failed("the program that cuts objects out ended early")

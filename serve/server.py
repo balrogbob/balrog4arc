@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import chats, cutouts, downloads, image_files, images, link, mcp_client, memory, mesh_clean, mixer, music, music_files, omni, options, pictures, relay, solid_files, solids, speech, speech_files, tunnel, video_files, videos, workspace
+import chats, cores, cutouts, downloads, image_files, images, link, mcp_client, memory, mesh_clean, mixer, music, music_files, omni, options, pictures, relay, solid_files, solids, speech, speech_files, tunnel, video_files, videos, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -274,7 +274,7 @@ class Engine:
             self.log.clear()
             self.heard = threading.Event()
             try:
-                self.proc = subprocess.Popen(self.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, creationflags=HIDDEN)
+                self.proc = subprocess.Popen(self.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, creationflags=HIDDEN); cores.full_speed(self.proc)
             except OSError as x:
                 self.state, self.error = "failed", f"could not start balrog.exe: {x}"
                 return
@@ -3271,6 +3271,7 @@ def read_models(a):
 
 
 def main():
+    cores.full_speed()
     a = argparse.ArgumentParser(description="Chat page, monitor and OpenAI-compatible API for balrog4arc.")
     o = a.add_argument
     o("model", nargs="?", help="the GGUF file")
