@@ -282,7 +282,7 @@ Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat
 | `-c N` | Context size (default 131,072). |
 | `--mtp F`, `--draft N` | Drafting, with an MTP layer (up to 3 tokens) or a DFlash2 drafter (up to 7, or 15 if it was made for blocks of 16). Works with sampling too. |
 | `--draft-model F` | An ordinary small model writes ahead, for models without a drafter: see [A drafter for any model](#a-drafter-for-any-model-experimental). |
-| `--prune P`, `--merge P`, `--thin-order`, `--thin-by`, `--thin-spread`, `--thin-keep`, `--thin-layers` | Leave out experts in system RAM: see [Leaving experts out](#leaving-experts-out-experimental). |
+| `--prune P`, `--merge P`, `--thin-order`, `--thin-by`, `--thin-spread`, `--thin-keep`, `--thin-layers` | Leave out experts in system RAM: see [Leaving experts out](#leaving-experts-out-experimental). Mistral 5, Ling and Hy4 know only `--prune`. So does Inkling, up to 25% of all its experts and never more than do not fit into VRAM. |
 | `--batch N` | 2,048 reads 5 to 12% faster than the default 1,024, for about 0.1 GiB of VRAM. |
 | `--checkpoints N` | Points a conversation can go back to, in system RAM (default 16). |
 | `--park-gib X` | System RAM for conversations put aside while another runs (default 8). |
@@ -1097,7 +1097,7 @@ Mixture-of-experts models that do not fit on the card keep some experts in syste
 - **By which use:** all sessions so far, or since the model was loaded. Use is only counted while nothing is left out. To fit the choice to one kind of work, do that work with all experts for a while, then prune by the use since loading.
 - **By layer:** wherever experts are used least, the same share of every layer, or own amounts for single layers, such as `0-9=0/0, 12=50/25` (layers = prune/merge).
 - **For scripts:** `POST /api/model` with `{"model": NAME, "options": {"prune": 40}}`. A script can watch the text and turn the share up or down as it goes. `draft_most` and `draft_sure` work the same way. The other names are `merge`, `thin_order` (`prune`, `merge`), `thin_by` (`all`, `recent`), `thin_spread` (`model`, `layer`), `thin_keep` and `thin_layers`; `models.json` takes them too.
-- **Which models:** Qwen3.6, Qwen3-Coder-Next, Qwen3.8 Coder, Flash Next, Swift Flash Next, Qwen4, Pack-of-Pups and Mistral 5 Nano (pruning only, no merging).
+- **Which models:** Qwen3.6, Qwen3-Coder-Next, Qwen3.8 Coder, Flash Next, Swift Flash Next, Qwen4, Pack-of-Pups. Pruning only, no merging: Mistral 5 Nano, Ling 3.2 Air, Hy4 Flash and Inkling 2 Mini. For Ling and Hy4 the log says how many percent leave out the experts that fit in neither VRAM nor RAM, so that hardly anything waits for the drive. Do not go far beyond that: Ling found 18 of 20 numbers in a long text with 14,288 of its 20,480 experts left out, and only 5 with 15,360 (`--prune 85`). Inkling takes at most 25%, counted from all its experts, because it uses them evenly, and never leaves out more than do not fit into VRAM. It is meant for a context of 1M: there 25% brings all other experts onto the card, and a pass while writing took 79 ms instead of 92 ([results](../results-tq-large-models-a770m.txt)).
 
 Qwen3-Coder-Next on the A770M, with 12,277 of 18,432 experts in RAM. The questions are 20 short ones on facts and arithmetic; the programs are three small Python functions, which were run. This is a small test: a question more or less means nothing.
 

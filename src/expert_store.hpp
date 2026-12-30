@@ -126,6 +126,7 @@ private:
             take_in(&miss[a], from, to, n); run(lot); }
     }
 public:
+    std::vector<int> not_in_vram() const { std::vector<int> r; for (size_t i = order.size(); i--;) if (!all[order[i]].vram) r.push_back(order[i]); return r; }  // least used first
     std::vector<int> only_in_file() const { std::vector<int> r; for (size_t i = order.size(); i--;) if (!all[order[i]].vram && !all[order[i]].home) r.push_back(order[i]); return r; }  // least used first
     void forget() { for (auto& gs : guests) for (auto& g : gs) { if (g.id >= 0) all[g.id].guest = -1; g.id = -1; g.used = 0; } }
     const Kind& kind_of(int layer, int e) const { return kinds[all[size_t(layer) * per + e].kind]; }

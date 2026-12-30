@@ -6,7 +6,8 @@ import image_files, music_files, solid_files, video_files, speech_files
 
 LAB = "Experimental"
 PRUNES = ("qwen35moe", "qwen3next", "qwen4exp")  # those whose engine can leave experts out
-SOLO = ("nemochonk",)  # those that can only leave out the least used of the whole model
+LIGHT = {"inkling2_loop": 25}  # those that can only prune, and at most this many percent
+SOLO = ("nemochonk", "bailing_hybrid", "hy_v4")  # those that can only leave out the least used of the whole model
 THIN = ("prune", "thin_by", "thin_spread", "thin_keep", "thin_layers", "merge", "thin_order")  # which experts are left out
 LIVE = {**{k: "thin" for k in THIN[:5]}, "draft_most": "guide", "draft_sure": "guide"}  # these reach a running engine at once; those of THIN only while nothing is merged
 
@@ -163,6 +164,8 @@ class Options:
             add("draft_sure", LAB, "How sure it must be, in percent", "number", "It stops guessing below this chance that all its guesses are right.", min=1, max=99, step=1, whole=True)
         if own and f["arch"] in SOLO:
             add("prune", LAB, "Prune experts in system RAM", "slider", "Leaves out this share of the experts that did not fit into video memory, the least used first. With too little free RAM some experts stay on the drive: the log says how many percent leave those out, so that nothing waits for the drive. Works at once, and 0 brings all back.", min=0, max=100, step=1, whole=True)
+        if own and f["arch"] in LIGHT:
+            add("prune", LAB, "Prune experts", "slider", "Leaves out up to this share of all experts, the least used first, but never more than did not fit into video memory: with everything on the card it changes nothing. Meant for very long contexts, which push some experts into system RAM. This model uses its experts evenly, so more than 25% would harm it too much. Works at once, and 0 brings all back.", min=0, max=LIGHT[f["arch"]], step=1, whole=True)
         if own and f["arch"] in PRUNES:
             add("prune", LAB, "Prune experts in system RAM", "slider", "Leaves out this share of the experts that did not fit into video memory, the least used first. Faster, and the answers get worse: try how far your work allows it. The model file is not changed." + (" While experts are merged, a change needs a reload." if merged else " Works at once."), min=0, max=100, step=1, whole=True)
             add("merge", LAB, "Merge experts in system RAM", "slider", "Of the experts that pruning left there, this share hands its work to the most similar expert in video memory, as far as the two are alike. Their weights are not mixed. Needs a reload.", min=0, max=100, step=1, whole=True)
@@ -210,6 +213,7 @@ class Options:
             if k not in there: raise ValueError(f"this model has no setting named {k}")
             now.pop(k, None)
             if v is not None and (v := self.check(k, v)) != self.suggested(k): now[k] = v
+            if k == "prune" and v is not None and v > there[k]["max"]: raise ValueError(f"at most {there[k]['max']}% of this model's experts can be left out")
             if k == "kv" and v is not None and v not in [c[0] for c in there[k]["choices"]]: raise ValueError(f"this model's cache cannot be {v}")
             if k == "device" and v is not None and v not in [c[0] for c in there[k]["choices"]]: raise ValueError("this model does not run on the processor" if v == "cpu" else "this model only runs on the graphics card")
             if k == "loop_passes" and v is not None and v not in [c[0] for c in there[k]["choices"]]: raise ValueError(f"this model cannot run {v} loops")

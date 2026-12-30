@@ -100,6 +100,18 @@ except SystemExit as x: check("models.json", False, x)
 def mark(**more): return server.start_mark(types.SimpleNamespace(**dict(muse=False, mistral=False, dsml=False, marked=False, bos="<b>") | more))
 check("start marks", [mark(), mark(marked=True), mark(mistral=True), mark(muse=True)[:3], mark(dsml=True)[-1]] == ["", "<b>", "<s>", "<|b", ">"], mark(dsml=True))
 
+# Every model that can only prune shows the one slider, with its own limit.
+def sliders(arch):
+    o = object.__new__(server.options.Options)
+    class Base(types.SimpleNamespace):  # what the page does not need to know about a model
+        def __getattr__(self, key): return None
+    o.base = Base(guest=False, batch=1024, draft=1)
+    o.about = {"arch": arch, "units": ["arc"], "trained": 1 << 20, "spills": False, "fixed": server.options.formats(arch, 1 << 20, "x"), "loops": 0, "steps": False}
+    o.args = lambda: types.SimpleNamespace(merge=0, thin_layers="")
+    o.suggested = lambda key: None
+    return {f["key"]: f["max"] for f in o.fields() if f["key"] in server.options.THIN and "max" in f}
+check("prune only", all(sliders(a) == {"prune": m} for a, m in (("nemochonk", 100), ("bailing_hybrid", 100), ("hy_v4", 100), ("inkling2_loop", 25))), [sliders(a) for a in ("bailing_hybrid", "inkling2_loop")])
+
 # Leaving experts out: pruning reaches a running engine, unless anything is merged now or was when it loaded. Merging always waits for the next load.
 def told(now, new):
     plain = dict(prune=0, merge=0, thin_order="prune", thin_by="all", thin_spread="model", thin_keep=25, thin_layers="", draft_most=3, draft_sure=50)

@@ -74,6 +74,12 @@ static int trace(B4aEngine* e, int t, char* err, int n) { return guard(err, n, [
 static const char* stats(B4aEngine* e) { if (guard(nullptr, 0, [&] { e->text = e->e->stats(); })) e->text = "unavailable"; return e->text.c_str(); }
 static void close(B4aEngine* e) { delete e; }
 using EngineT = Engine<Config>; struct B4aMark { std::unique_ptr<EngineT::Mark> m; };
+#if defined(B4A_ENGINE) && !defined(B4A_CPU)
+// The functions below look for what an engine can do, and a private member looks like none at all. So a leave_out that is there but out of reach stops the build.
+struct SameName { int leave_out; }; template <class T> struct Both : T, SameName {}; template <class T> constexpr bool has_leave_out = !requires { &Both<T>::leave_out; };
+template <class T> constexpr bool reaches_leave_out = requires(T& x) { x.leave_out(1); } || requires(T& x) { x.tune(0, 0); };
+static_assert(!has_leave_out<EngineT> || reaches_leave_out<EngineT>, "leave_out must be public");
+#endif
 static int read(B4aEngine* e, const int* t, int n, char* err, int en) { return guard(err, en, [&] { e->e->read(t, n); }); }
 static int propose(B4aEngine* e, int token, int size, int* t, int* n, const float** l, char* err, int en) { return guard(err, en, [&] { *n = e->e->propose(token, size, t, l); }); }
 static int accept(B4aEngine* e, int keep, char* err, int en) { return guard(err, en, [&] { e->e->accept(keep); }); }

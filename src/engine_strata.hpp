@@ -133,12 +133,21 @@ protected:
 
     // biases: of the layers with experts, in order.
     void leave_out(const std::string& profile, const std::vector<const float*>& biases, int group) {
+        bias_of = biases; group_of = group; for (auto* b : biases) { true_bias.emplace_back(store.per); q.memcpy(true_bias.back().data(), b, size_t(store.per) * 4).wait_and_throw(); }
         const char* w = drop_wish(); if (!w) return; const int per = store.per; const size_t all = size_t(store.layers) * per; std::vector<uint8_t> out; if (biases.size() != size_t(store.layers)) throw std::logic_error("leave_out: layers");
         if (std::string(w) == "file") { const auto away = store.only_in_file(); out = drop_in_order(away, away.size(), all, group, group / 4); fprintf(stderr, "[experiment] %zu of %zu experts are left out; %zu were only in the file\n", size_t(std::count(out.begin(), out.end(), 1)), all, away.size()); } else out = drop_least_used(profile, all, 0, group, group / 4);
-        for (int l = 0; l < store.layers; l++) { std::vector<float> b(per); q.memcpy(b.data(), biases[l], b.size() * 4).wait_and_throw(); for (int e = 0; e < per; e++) if (out[size_t(l) * per + e]) b[e] = -1e9f; q.memcpy(const_cast<float*>(biases[l]), b.data(), b.size() * 4).wait_and_throw(); }
+        shut(out);
     }
+    std::vector<const float*> bias_of; std::vector<std::vector<float>> true_bias; int group_of = 0; bool lacking = false;
+    void shut(const std::vector<uint8_t>& out) { for (int l = 0; l < store.layers; l++) { auto b = true_bias[l]; for (int e = 0; e < store.per; e++) if (out[size_t(l) * store.per + e]) b[e] = -1e9f; q.memcpy(const_cast<float*>(bias_of[l]), b.data(), b.size() * 4).wait_and_throw(); } }
 
 public:
+    // Leaves out this many percent of the experts that are not in VRAM, the least used first by the profile; 0 brings all back. Of every group of experts a quarter stays. w: the numbers of Thin in serve.hpp, of which only the first means something here.
+    int leave_out(const int* w) { return leave_out(w[0]); }
+    int leave_out(int percent) {
+        percent = std::clamp(percent, 0, 100); if (true_bias.empty() || (!percent && !lacking)) return 0; q.wait_and_throw(); const auto away = store.not_in_vram(); const size_t all = size_t(store.layers) * store.per, file_n = store.only_in_file().size(); const auto out = drop_in_order(away, away.size() * size_t(percent) / 100, all, group_of, group_of / 4); shut(out); lacking = percent > 0;
+        size_t n = 0, waits = 0; for (int id : away) { n += out[size_t(id)]; } for (int id : store.only_in_file()) waits += !out[size_t(id)]; if (!percent) fprintf(stderr, "[experiment] all experts are back\n"); else fprintf(stderr, "[experiment] %zu of %zu experts are left out; %zu that are only in the file can still be asked for%s\n", n, all, waits, waits ? (". " + std::to_string((file_n * 100 + away.size() - 1) / away.size()) + "% or a little more leaves most of those out").c_str() : ""); return int(n);
+    }
     void reset() { q.wait_and_throw(); asked = 0; pos = last_next = shift = 0; past[0] = past[1] = -1; clear(); q.wait_and_throw(); }
     int eval(const int* t, int n, float* logits) { for (int i = 0; i < n;) { int k = std::min(cap, n - i); pass(t + i, k, i + k == n); i += k; } if (logits) q.memcpy(host_logits, LOGIT, size_t(C::VOCAB) * 4); q.memcpy(host_next, NEXT, 4).wait_and_throw(); if (logits) std::memcpy(logits, host_logits, size_t(C::VOCAB) * 4); return last_next = *host_next; }
     void read(const int* t, int n) { if (n < 1) throw std::logic_error("read: bad batch"); for (int i = 0; i < n;) { const int k = std::min(cap, n - i); pass(t + i, k, false); i += k; } }

@@ -55,4 +55,21 @@ Recall as above: 20 numbers hidden in a text, asked for one by one, temperature 
     Left out: a text for which tq3 found 0 of 20 both times it was tried, because it thought aloud until the few tokens allowed for an answer were used up. tq2 is not offered for it unless the server runs with --allow-tq2-all, until it is measured again.
 
   Both LFM3 models were tested above without the start mark that their chat template asks for: until 2026-12-30 the server left it out for all LFM3 models.
-  With it, LFM3-VL completes plain texts correctly, and tq2 found a number in a saved conversation of 5,522 tokens that it missed before. The recall tests have not been repeated yet.
+  With it, LFM3-VL completes plain texts correctly, and tq2 found a number in a saved conversation of 5,522 tokens that it missed before.
+  Recall repeated with the mark (2026-12-30), 128,000 tokens of context, about 17,000 tokens of text:
+    LFM3-VL      int8 20 of 20    tq4 20    tq3 20    tq2 19
+    LFM3-Audio   int8 18, 19      tq4 20, 18    tq3 19, 20    tq2 15, 11, two texts. It thinks aloud before it answers, so it got up to 400 tokens for each. With 24 tokens, most of its answers were cut off.
+    So tq2 stays off for LFM3-Audio unless the server runs with --allow-tq2-all.
+
+  Inkling 2 Mini with tq2, text of 74,311 tokens, DSpark drafter. Pruning leaves out the experts used least
+    context     pruned             found        reading    code     prose    VRAM in use    experts in RAM
+    524,288     -                  20 of 20     540        30.3     19.2     13.27 GiB      0
+    1,048,576   -                  20           434        22.1     17.9     13.70          700 of 3,072 (2.07 GiB)
+    1,048,576   10% (307)          18           456        30.4     17.4     13.69          396
+    1,048,576   25% (703)          18           501        34.6     19.1     13.70          0
+    The experts left out had 1.2% and 4.6% of the uses. Both misses of both pruned runs were answers cut off by the limit of 24 tokens, not wrong numbers.
+    The pruned runs wrote another program, whose drafts fitted more often (190 and 193 of 300 tokens instead of 155), so their code speeds flatter them: a pass took 92 ms without pruning, 89 with 10% and 79 with 25%.
+    How pruned Inkling answers everyday questions has not been tested.
+
+  Ling 3.2 Air, tq4, 131,072 tokens of context, text of 17,981 tokens, --prune 85: 15,360 of 20,480 experts left out
+    5 of 20, and it answered beside the point. Reading 48.7 tok/s, code 23.1. With 14,288 left out (above, tq3) it found 18. So about 1,000 experts more were too many.

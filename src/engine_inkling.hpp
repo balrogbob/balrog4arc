@@ -100,6 +100,22 @@ template <class C> class Engine {
             for (auto& l : L) if (touched[l.at]) { uint8_t** t = host_table + l.at * ink::EXPERTS; std::copy(l.ptr.begin(), l.ptr.end(), t); q.memcpy(l.table, t, ink::EXPERTS * 8); } moved += P; q.wait_and_throw(); }
         move_s += secs() - a;
     }
+    // Leaves out up to `percent` of all experts, the least used first, but never more than have to wait in system RAM: while all are in VRAM nothing is won. At most 25, since this model uses its experts evenly. A bias far below the others
+    // keeps them from being chosen; those among them that are in VRAM change places with ones in use (rearrange). 0 brings all back. Uses are counted while none is missing.
+    std::vector<std::vector<float>> true_bias; std::vector<uint32_t> whole, counted; bool lacking = false;
+public:  // module.cpp looks for it
+    int leave_out(const int* w) { return leave_out(w[0]); }  // w: the numbers of Thin in serve.hpp, of which only the first means something here
+    int leave_out(int percent) {
+        using namespace ink; percent = std::clamp(percent, 0, 25); if (!percent && !lacking) return 0; q.wait_and_throw();
+        if (true_bias.empty()) for (auto& l : L) { true_bias.emplace_back(EXPERTS); q.memcpy(true_bias.back().data(), l.bias, EXPERTS * 4).wait_and_throw(); }
+        whole.resize(N_EX, 0); counted.resize(N_EX, 0); if (counting) { std::vector<uint32_t> c(N_EX); q.memcpy(c.data(), USES, size_t(N_EX) * 4).wait_and_throw(); if (!lacking) for (int i = 0; i < N_EX; i++) whole[i] += c[i] - counted[i]; counted = std::move(c); }
+        std::vector<int> order(N_EX); std::iota(order.begin(), order.end(), 0); auto uses = [&](int i) { return double(rank[i]) + whole[i]; }; std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return uses(a) < uses(b); });
+        const int most = std::min(N_EX * percent / 100, cold_n); std::vector<uint8_t> gone(N_EX, 0); std::vector<int> per(LAYERS, 0); double lost = 0, all = 0; int n = 0; for (int i = 0; i < N_EX; i++) all += uses(i);
+        for (int id : order) { if (n == most) break; if (per[id / EXPERTS] == EXPERTS / 2) continue; per[id / EXPERTS]++; gone[id] = 1; lost += uses(id); n++; }
+        for (int l = 0; l < LAYERS; l++) { auto b = true_bias[l]; for (int e = 0; e < EXPERTS; e++) if (gone[l * EXPERTS + e]) { b[e] = -1e9f; if (!heat.empty()) heat[l * EXPERTS + e] = 0; } q.memcpy(const_cast<float*>(L[l].bias), b.data(), EXPERTS * 4).wait_and_throw(); }
+        lacking = n > 0; if (n) std::fprintf(stderr, "[experiment] %d of %d experts are left out, which had %.1f%% of the uses; %d wait in RAM\n", n, N_EX, all > 0 ? 100 * lost / all : 0.0, cold_n - n); else std::fprintf(stderr, cold_n ? "[experiment] all experts are back\n" : "[experiment] every expert is in VRAM, so none is left out\n"); return n;
+    }
+private:
     void table(uint32_t type) {
         if (tabs.count(type)) return; auto v = std::make_shared<std::vector<uint8_t>>(m_table_data(type)); const void*& p = tabs[type]; p = nullptr; if (v->empty()) return; want(v->size(), "a codebook", dense_bytes, [&p](uint8_t* a) { p = a; }, [this, &p, v] { send(const_cast<void*>(p), v->data(), v->size()); }); }
     void plan() {
