@@ -1,0 +1,90 @@
+# RotQuant: a context cache at half a bit a number that the model reads while it is packed
+
+*balrog4arc, 30 December 2026. Describes RotQuant as released in version 0.2.1.*
+
+## Summary
+
+While a language model works, it keeps keys and values for every token it has read. This cache grows with the text and competes with the model for video memory. RotQuant stores it at about 1, 0.5 or 0.25 bit a number, and the attention kernels read it in that form, without unpacking it first.
+
+With Qwen3.6-35B on an Intel Arc A770M (16 GB), a token takes 704 bytes at half a bit instead of about 10,560 in int8. After a text of 103,067 tokens the model still found 20 of 20 hidden numbers. The price is speed: it read 333 tokens a second instead of 706, and wrote 38 instead of about 50.
+
+The step that made sizes below 1 bit usable is small. Coarse rounding makes keys shorter, and shortened keys lose the attention to tokens that are stored more exactly. Storing a corrected length for each token and layer repairs this and costs nothing when reading.
+
+## Method
+
+**One code for all layers.** The keys that all attending layers keep of one token are put side by side, and the values likewise. In Qwen3.6-35B these are 10 layers with 2 key/value heads of 256 numbers, so 5,120 numbers each. Every layer's part is first brought to the same length, which is stored apart, and an average is taken off.
+
+**A rotation, learned once for each model.** The server lets the model read about 90,000 characters of text and works out the principal directions of its keys and values. After turning a token's numbers into these directions, few of them carry nearly all of the energy. Nothing is trained, and the model's weights stay as they are. On our test PC this took one to four minutes, and the table is 63 MB.
+
+**Rotary positions stay in place.** A part of each key is turned by the token's position. We mix those numbers only within one frequency, by complex rotations. Such rotations can be swapped with the turning by position, so keys are packed and read just as they stand in the cache.
+
+**Bits where they count.** Every direction gets a whole number of bits from 0 to 8, where they lower the error most. Keys get 62% of all bits. With an even split the model looks in the wrong place long before the values are too coarse. At a quarter bit, 1,096 of the 5,120 directions of the keys are kept, and 718 of the values.
+
+**Reading without unpacking.** The codes are cut into digits of 2 bits and 1 bit, which the card's matrix units multiply directly with 8-bit numbers. A question is turned into the code's terms once. After that, each packed token costs only a few of these products. The weighted sum of the values is formed in the code's terms as well and turned back at the end.
+
+**The newest tokens wait in int8.** A token can be packed only when all layers are done with it. So the newest 1,024 to 4,096 tokens stay in int8, and the attention over both parts is joined.
+
+## Why small sizes failed at first
+
+Our first version found 20 of 20 numbers at half a bit in one text. In a text of another kind it found none of those that stood in the packed part.
+
+Let $k$ be a layer's true key and $\hat k$ what the code makes of it. Rounding and dropped directions make $\hat k$ behave like a projection of $k$, so the product $\langle k, \hat k\rangle$ is smaller than $\langle k, k\rangle$. A question that fits the key well then gets too low a score. If all tokens lost the same share, little would change. But they stand beside tokens in int8, which lose nothing, and the softmax turns a small difference in scores into a large one in weights.
+
+So we store with each token and layer the length at which that product is right:
+
+$$g = \frac{\langle k, k\rangle}{\langle k, \hat k\rangle}, \qquad \text{score}(q, k) \approx g\,\langle q, \hat k\rangle$$
+
+The length is stored anyway, so $g$ is multiplied into it when the token is packed. On average, $g$ was about 1.1 at 1 bit, 1.2 at half a bit and 1.3 at a quarter, and up to 1.46 in one layer.
+
+Our first attempt at a repair went the wrong way. It kept a third of the tokens at 1 bit, chosen by how much they lost. Those tokens then took the attention from all others.
+
+We compared the variants on saved caches with every token packed: four texts (documentation, made-up prose in three languages, a mix of 12 languages and records, program code), each with 10 hidden numbers and 10 hidden things in words.
+
+| Variant | Found, of 80 |
+|---|---|
+| 1 bit, lengths not corrected | 79 |
+| Half a bit, not corrected | 72 |
+| Half a bit, a third of the tokens at 1 bit, not corrected | 53 |
+| **Half a bit, corrected** | **79** |
+| **A quarter bit, corrected** | **75** |
+
+At an eighth of a bit it breaks down, with the correction too: 10 of 60 on three of the texts.
+
+## Results
+
+Qwen3.6-35B-A3B on an Arc A770M with 16 GB, a context of 131,072 tokens and no thinking. 20 numbers are hidden in the text and asked for one by one. Text 1 is documentation of this project; about a quarter of the learning text stands in it, too. Text 2 is made-up prose in German, French and English and shares nothing with the learning text.
+
+| | int8 | 1 bit | half a bit | a quarter bit |
+|---|---|---|---|---|
+| Bytes a token | about 10,560 | 1,328 | 704 | 376 |
+| Cache at 262,144 tokens | 2.6 GiB | 0.33 GiB | 0.17 GiB | 0.09 GiB |
+| **Text 1, 74,079 tokens:** found | 20 | 20 | 20 | 19 |
+| reads / writes, tokens a second | 855 / 53 | 276 / 34 | 414 / 42 | 571 / 47 |
+| **Text 2, 103,067 tokens:** found | 20 | 20 * | 20 | 16 |
+| reads / writes, tokens a second | 706 / 50 | 202 / 28 * | 333 / 38 | 485 / 46 |
+
+\* Measured before the lengths were corrected.
+
+The bytes a token include the lengths, so the real sizes are 1.04, 0.55 and 0.29 bits a number. The int8 window for the newest tokens and the table add about 0.1 GiB.
+
+Half a bit found as much as 1 bit in these long texts, at half the size, and it is faster because there is less to read. Three other models of the same family found 20 of 20 at half and at a quarter bit after 8,465 tokens. Six answers of 3,000 tokens each showed no loops. [All measurements](../results-rotquant-a770m.txt).
+
+## Limits
+
+- **It is slower than int8** in every case we measured. It pays when the context would not fit otherwise, or when the memory it frees is worth more elsewhere.
+- **A quarter bit is lossy.** Some names and numbers of a long text come back wrong or not at all.
+- **The wording of replies differs** a little from int8, at every size.
+- **Only four models so far:** Qwen3.6-35B, its REAP50 version, and two Qwen3.8 35B distills. All have the same shape of cache.
+- **Our test is narrow.** It asks for facts that stand in the text word for word. We did not run public benchmarks, and we did not measure reasoning over long texts.
+- **One card, one PC.** Nothing here was measured on other hardware.
+
+## Where the ideas come from
+
+- That all layers can share one code for each token, and that attention can read this code without unpacking it, is from **The 2KB Token** ([arXiv 2612.40502](https://arxiv.org/abs/2612.40502)). It trains an encoder and a decoder for each model, for hours on a GPU, and runs on NVIDIA cards. We worked from the paper alone, without its code. What we add is a rotation in place of the training, uneven bits, and kernels for Intel's matrix units.
+- That a stored length should make the product with the true vector right is the idea of **RaBitQ** ([arXiv 2405.12497](https://arxiv.org/abs/2405.12497)), a method for vector search.
+
+**Similar work, not used.** NVIDIA's **KVTC** ([arXiv 2511.01815](https://arxiv.org/abs/2511.01815)) is earlier and codes in much the same way: one rotation over all layers, found without training, and uneven bits. It is made for storing and moving caches and unpacks them before the model uses them. RotQuant was written without its paper or code, though the AI that wrote it with us may have known of it from its training. [xKV](https://arxiv.org/abs/2503.18893), [CommonKV](https://arxiv.org/abs/2508.16134) and [XQuant](https://arxiv.org/abs/2510.11236) also share caches between layers without training.
+
+## Try it
+
+Choose `rq1`, `rq05` or `rq025` as **Cache format** on the Model page, or start the server with `--kv rq05`. The code is in [src/rotquant.hpp](../src/rotquant.hpp) (packing and reading) and [serve/rotquant.py](../serve/rotquant.py) (the rotation). [src/test_rotquant.cpp](../src/test_rotquant.cpp) compares the kernels with plain arithmetic. How to use it from day to day is in the [full README](FULL_README.md#rotquant-1-a-half-or-a-quarter-bit).

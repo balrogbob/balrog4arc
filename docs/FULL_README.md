@@ -967,7 +967,9 @@ How it works:
 - **The first time, the server learns the rotation** for your model file. It lets the model read a sample text and works for one to four minutes. The table (64 MB) is kept in the folder `learned`.
 - **The wording of replies differs** a little from int8, at 1 bit too.
 
-The idea that all layers can share one code is from [arXiv 2612.40502](https://arxiv.org/abs/2612.40502), and the corrected length is the idea of RaBitQ ([arXiv 2405.12497](https://arxiv.org/abs/2405.12497)). The rest is our own work. An earlier project is similar: NVIDIA's KVTC ([arXiv 2511.01815](https://arxiv.org/abs/2511.01815)) also has one rotation over all layers, found without training, and bits where they count. RotQuant was written without its paper or code, though the AI that wrote it with us may have known of it from its training. KVTC unpacks the cache before the model uses it. RotQuant's kernels let the model read the packed cache directly while it writes ([src/rotquant.hpp](../src/rotquant.hpp), [serve/rotquant.py](../serve/rotquant.py)).
+The [paper on RotQuant](ROTQUANT.md) tells the whole story, with all results and limits.
+
+That all layers can share one code, and that attention can read it without unpacking, is from The 2KB Token ([arXiv 2612.40502](https://arxiv.org/abs/2612.40502)). The corrected length is the idea of RaBitQ ([arXiv 2405.12497](https://arxiv.org/abs/2405.12497)). The rest is our own work. An earlier project is similar: NVIDIA's KVTC ([arXiv 2511.01815](https://arxiv.org/abs/2511.01815)) also has one rotation over all layers, found without training, and bits where they count. RotQuant was written without its paper or code, though the AI that wrote it with us may have known of it from its training. KVTC unpacks the cache before the model uses it. RotQuant's kernels let the model read the packed cache directly while it writes ([src/rotquant.hpp](../src/rotquant.hpp), [serve/rotquant.py](../serve/rotquant.py)).
 
 ### The large models have small formats too
 
