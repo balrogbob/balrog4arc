@@ -13,6 +13,7 @@
 #include "echo.hpp"
 #include "guide.hpp"
 #include "repeat.hpp"
+#include "sampler.hpp"
 #include "vision_api.h"
 #include <atomic>
 #include <chrono>
@@ -90,21 +91,6 @@ class Server {
         }
         { std::lock_guard<std::mutex> g(mu); if (current >= 0) stopped = current.load(); if (aside >= 0) aside_stopped = aside.load(); closed = true; } cv.notify_one();
     }
-
-    // Picks a token from the scores after the context so far.
-    struct Sampler {
-        const Job& j; std::mt19937_64 rng; std::unordered_map<int, int> seen; std::vector<int> id; std::vector<double> p;
-        explicit Sampler(const Job& job) : j(job), rng(job.seed) {}
-        bool greedy() const { return j.temp <= 0 && j.presence == 0 && j.frequency == 0; }
-        int pick(const float* l, int n, std::vector<float>& own) {
-            if (j.presence != 0 || j.frequency != 0) { own.assign(l, l + n); for (auto& [t, c] : seen) own[t] -= float(j.presence + j.frequency * c); l = own.data(); }
-            if (j.temp <= 0) return int(std::max_element(l, l + n) - l);
-            const float best = *std::max_element(l, l + n), low = best - float(25 * j.temp); id.clear(); for (int i = 0; i < n; i++) if (l[i] >= low) id.push_back(i);  // below that a token has less than 1e-10 of the best one's chance
-            const int k = std::min(int(id.size()), j.top_k > 0 ? j.top_k : INT32_MAX); std::partial_sort(id.begin(), id.begin() + k, id.end(), [&](int a, int b) { return l[a] != l[b] ? l[a] > l[b] : a < b; });
-            p.resize(k); double s = 0; for (int i = 0; i < k; i++) s += p[i] = std::exp(double(l[id[i]] - l[id[0]]) / j.temp); double c = 0; int m = 0; while (m < k && (m == 0 || (c < j.top_p * s && p[m] >= j.min_p * p[0]))) c += p[m++];
-            double r = std::uniform_real_distribution<double>(0, c)(rng); for (int i = 0; i < m; i++) if ((r -= p[i]) <= 0) return id[i]; return id[0];
-        }
-    };
 
     void save_mark() {
         const int at = int(have.size()); if (o.marks < 1 || at < 64 || (!marks.empty() && at - marks.back().pos < 64)) return; std::shared_ptr<B4aMark> m(M->mark(e, 0, err, sizeof err), M->unmark); if (!m) throw std::runtime_error(err); marks.push_back({at, std::move(m)});
@@ -252,7 +238,7 @@ class Server {
         for (int c : cuts) if (c > int(have.size())) { read_to(c); if (!stop) save_mark(); } read_to(P - 1);
         while (!stop && int(have.size()) < P - 1) { feed(std::min(4, P - 1 - int(have.size())), false); stop = gone(); }
         // The prompt's last token is fed by the first step below, which also yields the first new one.
-        const double t2 = now(); double t3 = t2; int made = 0; const char* why = "cancel"; Sampler s(j); std::vector<float> own; long long rounds = 0, right = 0; int next = t[P - 1]; const bool greedy = s.greedy(); bool go = !stop;
+        const double t2 = now(); double t3 = t2; int made = 0; const char* why = "cancel"; Sampler<Job> s(j); std::vector<float> own; long long rounds = 0, right = 0; int next = t[P - 1]; const bool greedy = s.greedy(); bool go = !stop;
         const int hints = echoes() ? std::min(hint_module(e, nullptr, 0), 15) : 0; if (hints > 0) { const int pays = hint_module(e, nullptr, -1); echo.bar = pays > 0 ? pays / 100.0 : 1.6; echo.begin(hints, o.guide ? 1 : std::min(drafts(), 15)); }
         // A reply that goes in circles is stopped. If that happens while the model thinks, its thinking is closed first, once, so that it can still answer.
         static const int raise_after = [] { const char* s = std::getenv("B4A_RAISE_AFTER"); return s ? std::clamp(std::atoi(s), 50, int(Circles::THINKING)) : int(Circles::RAISE); }();

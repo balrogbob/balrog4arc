@@ -84,3 +84,10 @@ WORK FROM A RECORDING, 2026-12-29 (cover, a part made anew, longer, reworded, on
     only a copy counts as failed. Asked for strings, one try gave what the listening model took for a synthesizer, so that task is the least certain one.
   While another program drew 3D on the same card, some steps came back as not-numbers (about 1 in 100 passes, also with the older program) and were repeated;
     now up to six times, with a short wait. 50 steps then took 7.8 s instead of 5.1 s.
+BLAND SONGS FROM CHATS, 2026-12-29 (fast model, instrumental, 120 to 160 s). Contrast: how far loud and quiet seconds lie apart (95th against 10th percentile), in dB. It scatters a lot by seed and is no
+  measure of beauty; what a song is was judged by ACE-Step's own listening planner, not by ear.
+  the planner before its fixes of 2026-12-29    19.6 (6 songs, 5 of 6 above the next line with the same seed)
+  the planner now, the same requests             9.2
+    one fix undone at a time, 4 songs each (11.0 with all): guidance while describing 8.3, closed turn 14.1, the instruction for a sketch 12.1. None explains it alone; the closed turn brings stray voices.
+  now, a better description (genre with its drums and bass, and how the piece moves), 3 seeds   15.3, and 26.2 when the planner keeps the wording
+  The planner turned three of the four dubstep requests of one chat into hardstyle or house. With the wording kept, 2 of 3 songs were heard at 75 bpm, dubstep's half time.

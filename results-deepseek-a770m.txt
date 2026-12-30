@@ -48,3 +48,10 @@ How good is this file? Perplexity on the same two texts, lower is better
   rounding of cached rows to 8 bits (and of the search keys to 4) is left out here.
   This file has 44% of its experts merged away and the rest in about 2 bits. In short questions at temperature 0 without thinking it made 17 * 23 into 414 and once only repeated the question.
   Not recommended for agents as it is; for 16 GB the Qwen models answer better and faster.
+
+2026-12-29: how much RAM is pinned now depends on what Windows can still promise (src/commit.hpp), not only on the 40% limit. tq4, 131,072 tokens of context, 64 GB of RAM with other programs open.
+  before   25.4 GiB pinned: Windows enlarged its page file to 19 GB, until its drive had 54 MB left; 1 to 8 tok/s
+  now      11.9 GiB pinned, 26 GiB as pages of the model file: the drive kept 9.8 GB. After all experts were in RAM (612 s from a USB drive), 200 tokens each, five rounds:
+           a story 8.6 10.4 8.5 13.9 9.5, code 9.2 12.2 12.8 12.3 8.8 tok/s. Nothing is read from the drive while it writes.
+  Questions asked while the experts are still being read get 1 to 5 tok/s and make the loading slower.
+  Recordings (B4A_EAGER=0, not the normal way) are made anew every 128 launches, too. It runs, but the gain was not measured with a fully loaded model.

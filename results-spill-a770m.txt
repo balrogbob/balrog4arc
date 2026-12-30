@@ -61,3 +61,7 @@ arithmetic it does (73 ms for both), and in the arithmetic after a read, 16 to 2
 4. A CRASH ON THE WAY
 Giving such a range back with one call leaves the driver with blocks that no longer exist: about one start in 12 ended with a null pointer inside
 ze_intel_gpu64.dll. Given back block by block, 50 starts of an engine and 60 of src/diag_stress.cpp had none.
+
+2026-12-29: the recordings of this path are made anew every 128 launches, too (src/recordings.hpp). SmolSwarm-9B, 6 layers in RAM, copied, 2,386 tokens read, greedy:
+  2,000 tokens written    recordings kept 12.7 tok/s, made anew 14.7
+  200 tokens              the same text with recordings kept and made anew every 4 launches

@@ -12,6 +12,8 @@
 #include <functional>
 #include <sstream>
 #include <sycl/ext/oneapi/experimental/graph.hpp>
+#include "recordings.hpp"
+#include "commit.hpp"
 #include "cpu_experts.hpp"  // last: it brings in the Windows headers
 
 namespace b4a {
@@ -105,26 +107,6 @@ template <class C> class Engine {
     enum : uint8_t { AWAY, COMING, HERE }; std::vector<std::atomic<uint8_t>> state; std::mutex gate; std::condition_variable news; std::thread loader; std::atomic<bool> stop{false}; std::atomic<int> loaded{0}; int to_load = 0, early = 0; std::string trouble; double load_s = 0;
     static constexpr size_t FILE_MAT = size_t(nemo::FF) * nemo::LAT / 32 * 17;
     static void read_mats(const Gguf& g, uint64_t base, int e, int n, uint8_t* to) { g.read(base + e * FILE_MAT, to, n * FILE_MAT); }
-    // How much more Windows may promise by enlarging a page file it manages itself: at most to an eighth of the drive or three times the RAM, and 6 GiB of the drive stay free (other programs ask for memory, too).
-    static uint64_t page_file_room() {
-#ifdef _WIN32
-#pragma comment(lib, "advapi32")
-        const char* const where = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management"; char set[512] = {}, now[512] = {}; DWORD n = sizeof set - 2, k = sizeof now - 2;
-        if (RegGetValueA(HKEY_LOCAL_MACHINE, where, "PagingFiles", RRF_RT_REG_MULTI_SZ, nullptr, set, &n) || RegGetValueA(HKEY_LOCAL_MACHINE, where, "ExistingPageFiles", RRF_RT_REG_MULTI_SZ, nullptr, now, &k) || set[0] != '?') return 0;
-        const char* colon = strchr(now, ':'); if (!colon || colon == now) return 0; const std::string drive = std::string(1, colon[-1]) + ":\\"; ULARGE_INTEGER mine{}, all{}, left{}; if (!GetDiskFreeSpaceExA(drive.c_str(), &mine, &all, &left)) return 0;
-        WIN32_FILE_ATTRIBUTE_DATA f{}; const uint64_t size = GetFileAttributesExA((drive + "pagefile.sys").c_str(), GetFileExInfoStandard, &f) ? (uint64_t(f.nFileSizeHigh) << 32 | f.nFileSizeLow) : 0;
-        MEMORYSTATUSEX m{}; m.dwLength = sizeof m; GlobalMemoryStatusEx(&m); const uint64_t top = std::min<uint64_t>(all.QuadPart / 8, m.ullTotalPhys * 3), keep = 6 * GiB; return std::min(left.QuadPart > keep ? left.QuadPart - keep : 0, top > size ? top - size : 0);
-#else
-        return 0;
-#endif
-    }
-    static uint64_t free_commit() {
-#ifdef _WIN32
-        MEMORYSTATUSEX m{}; m.dwLength = sizeof m; GlobalMemoryStatusEx(&m); return m.ullAvailPageFile;
-#else
-        return ~uint64_t(0) / 2;
-#endif
-    }
     struct Source { const Gguf* g[2]; uint64_t at[2]; }; Source source(int il) const { const std::string b = "blk." + std::to_string(il) + ".ffn_"; const std::string u = b + "up_exps.weight", d = b + "down_exps.weight"; return {{&of(u), &of(d)}, {of(u).at(u).offset, of(d).at(d).offset}}; }
     static void pack(const uint8_t* in, int side, uint8_t* blob) { using namespace nemo; fp4_pack(in, side ? LAT : FF, side ? FF : LAT, blob + side * MAT); }
     // Reads the experts e .. e + n - 1 of a layer, those that nobody has claimed yet.
@@ -218,7 +200,7 @@ private:
         // With too little RAM for all, guests give up half of their places. What then does not fit, the least used, stays on the drive and is read each time.
         size_t places = slots.size() == all ? 0 : slots.size() * 11 / 20; const size_t room = fr > extra + o.ram_reserve ? (fr - extra - o.ram_reserve) / BLOB : 0, least = std::max<size_t>(64, places / 2); while (places > least && all - slots.size() + places > room) places--; if (room < 1024) throw BudgetError("needs at least " + fmt_gib(1024 * BLOB + extra) + " of system RAM, but only " + fmt_gib(fr) + " is free and " + fmt_gib(o.ram_reserve) + " is reserved");
         // Video memory and pinned RAM both count against what Windows can promise. Beyond that it enlarges the page file, which filled a drive (2026-12-29). Pages of the file do not count, so they hold the rest.
-        const uint64_t grow = page_file_room(), ask = free_commit() + grow, others = vram.planned() + extra + 9 * GiB;  /* it enlarges it when less than a tenth is left */ const size_t most = std::min({most_, room, std::max<size_t>(256, ask > others ? size_t((ask - others) / BLOB) : 0)});
+        const auto [ask, grow, spare] = promised(); const uint64_t others = vram.planned() + extra + spare; const size_t most = std::min({most_, room, std::max<size_t>(256, ask > others ? size_t((ask - others) / BLOB) : 0)});
         const uint64_t taken = vram.planned() + most * BLOB + extra + o.ram_reserve + 4 * GiB; const size_t own = std::min(ask > taken ? size_t((ask - taken) / BLOB) : 0, room - most); hot = int(slots.size() - places); cold = int(all) - hot; for (size_t i = 0; i < all; i++) { const int id = order[i]; if (i < size_t(hot)) { hot_slots.push_back({id, slots[i]}); L[id / EXPERTS].hot[id % EXPERTS] = 1; } else if (i >= hot + most) { { L[id / EXPERTS].hot[id % EXPERTS] = i < hot + most + own ? 2 : 3; away++; if (i >= hot + most + own) in_file++; if (i >= hot + room) { on_drive[id] = 1; drive_n++; } } } }
         for (size_t i = all; i-- > size_t(hot);) seldom.push_back(order[i]); if (drive_n) fprintf(stderr, "[loading] %d of the %d experts outside video memory stay on the drive, the least used: %s of system RAM is free for all of them, %s would be needed. Leaving out %d percent would make up for it\n", drive_n, cold, fmt_gib(fr - extra - o.ram_reserve).c_str(), fmt_gib(uint64_t(cold) * BLOB).c_str(), (drive_n * 100 + cold - 1) / cold); fprintf(stderr, "[loading] %s of the experts go into pinned RAM, %s into ordinary RAM, the rest are pages of the file; Windows can still promise %s, %s of it by enlarging its page file%s\n", fmt_gib(uint64_t(most) * BLOB).c_str(), fmt_gib(uint64_t(own) * BLOB).c_str(), fmt_gib(ask).c_str(), fmt_gib(grow).c_str(), most < std::min(most_, room) ? (". With " + fmt_gib((std::min(most_, room) - most) * BLOB) + " more free on that drive all that may be pinned would be").c_str() : ""); guest_slots.assign(slots.begin() + hot, slots.end());
     }
@@ -322,6 +304,8 @@ private:
         const double a = secs(); q.wait_and_throw(); Pieces out; std::unique_ptr<ex::command_graph<ex::graph_state::modifiable>> g; auto begin = [&] { g = std::make_unique<ex::command_graph<ex::graph_state::modifiable>>(q.get_context(), q.get_device()); g->begin_recording(q); }; auto end = [&](int layer, int ids, bool gate) { g->end_recording(q); out.push_back({std::make_unique<Graph>(g->finalize()), layer, ids, gate}); g.reset(); };
         if (cold) cut = [&](int il, int n, bool gate) { if (!gate) choice(n); end(gate ? -1 : il, n * nemo::USED, gate); begin(); }; begin(); try { f(); } catch (...) { if (g) g->end_recording(q); cut = nullptr; throw; } end(-1, 0, false); cut = nullptr; record_s += secs() - a; return out;
     }
+    Age age[W + 1], guess_age; int renewed = 0;  // see recordings.hpp
+    template <class Fn> void fresh(Pieces& p, Age& a, Fn&& f, int runs = 1) { if (!p.empty() && a.over()) { q.wait_and_throw(); p.clear(); renewed++; } if (p.empty()) { p = record(f); a.fresh(); } a.ran(runs); }
     template <class Fn> void attended(Fn&& f) { if (cold && pool) cut = [&](int il, int n, bool gate) { if (!gate) choice(n); else { q.wait_and_throw(); compute(il, n * nemo::USED); lap("experts on the CPU"); } }; else if (cold) cut = [&](int il, int n, bool gate) { if (gate) { q.memcpy(host_ids, IDS, size_t(n) * nemo::USED * 4).wait_and_throw(); invite(il, host_ids, n * nemo::USED); } }; Awake up(pool.get()); f(); cut = nullptr; }  // the same without a recording
     void play(const Pieces& p) {  // the CPU waits only for the router's choice; the piece after it runs meanwhile
         Awake up(pool.get()); sycl::event chosen; int il = -1, n = 0;
@@ -330,7 +314,7 @@ private:
     }
     // n tokens, filled up to a size we have a recording for. The extra rows are overwritten by the next pass.
     void pass(const int* t, int n) {
-        if (pos + n > ctx) throw std::runtime_error("the context is full"); const int T = n == 1 ? 1 : W, s = ++turn % SLOTS; if (!s) q.wait_and_throw(); if (graphs[T].empty()) graphs[T] = record([&] { body(T); finish(T); if (mtp) show(T); });
+        if (pos + n > ctx) throw std::runtime_error("the context is full"); const int T = n == 1 ? 1 : W, s = ++turn % SLOTS; if (!s) q.wait_and_throw(); fresh(graphs[T], age[T], [&] { body(T); finish(T); if (mtp) show(T); });
         if (pool) move_in(); real = n; upload(t, n, T, host_x + size_t(s) * W * E, host_win + s); play(graphs[T]); real = W; passes[T]++; from = n - 1;
     }
     void bulk(const int* t, int n) {
@@ -362,7 +346,7 @@ public:
     void learn(int right) { rounds[right]++; earning += (right - earning) * 0.15; if (single_s ? (1 + earning) * single_s < round_s : earning < 0.7) { resting = 24; earning = std::max(earning, 1.2 * round_s / (single_s ? single_s : round_s) - 1); } }
     int guesses(int size) { return !mtp || resting > 0 || pos < 1 || size < 1 || ctx - pos < W + 1 ? 0 : std::min(size, W - 1); }
     void think(int token, int size, int* t) {
-        const double a = secs(); if (guessing.empty()) guessing = record([&] { guess(); }); q.memcpy(HN, HB + size_t(1 + from) * E, size_t(E) * 4); t[0] = token;
+        const double a = secs(); fresh(guessing, guess_age, [&] { guess(); }, size); q.memcpy(HN, HB + size_t(1 + from) * E, size_t(E) * 4); t[0] = token;
         for (int i = 0; i < size; i++) { const int k = ++turn % SLOTS; if (!k) q.wait_and_throw(); float* x = host_x + size_t(k) * W * E; embed(t[i], x); host_win[k] = {pos, 0, pos - 1 + i, {}}; q.memcpy(MWIN, host_win + k, sizeof(nemo::Win)); q.memcpy(XE, x, size_t(E) * 4); play(guessing); q.memcpy(host_guess, GUESS, 4).wait_and_throw(); t[i + 1] = *host_guess; } guess_s += secs() - a;
     }
     // Guesses that come from outside, for the next draft() or propose(): see echo.hpp. Returns how many of them that will check.
@@ -404,7 +388,7 @@ public:
     std::pair<double, double> use() { std::vector<uint32_t> c(size_t(BLOCKS) * nemo::EXPERTS); q.memcpy(c.data(), USES, c.size() * 4).wait_and_throw(); double all = 0, ram = 0; for (int l = 0; l < BLOCKS; l++) if (L[l].moe) for (int e = 0; e < nemo::EXPERTS; e++) { const double u = c[size_t(l) * nemo::EXPERTS + e]; all += u; if (!L[l].ptr[e]) ram += u; } return {all, ram}; }
     Status status() { auto [a, r] = use(); return {pos, ctx, ctx, hot + cold, cold, 0, gib(vram.planned()), gib(runtime_bytes), gib(dense_bytes), gib((hot + guests.size()) * nemo::BLOB), gib(free_vram(q)), a, r, double(copied_n)}; }
     std::string stats() {
-        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (all in VRAM, KV " << (tq ? "tq4" : "int8") << ") | VRAM " << gib(vram.planned()) << " GiB (runtime " << gib(runtime_bytes) << ", dense " << gib(dense_bytes) << ", experts " << gib((hot + guests.size()) * nemo::BLOB) << "), free " << gib(free_vram(q)) << " GiB" << vram.moved() << " | experts: " << hot << " stay in VRAM, " << guests.size() << " places for guests, " << cold << " in RAM (" << gib(uint64_t(cold) * nemo::BLOB) << " GiB, " << gib(uint64_t(cold - away) * nemo::BLOB) << " pinned, " << gib(uint64_t(in_file) * nemo::BLOB) << " as pages of the file)"; if (loaded < to_load) s << ", " << to_load - loaded << " still to be read from the disk"; if (early) s << ", " << early << " chosen before they were loaded"; if (pool && asked) s << ", the CPU computed " << cpu_n << " of " << asked << " choices (" << 100.0 * double(cpu_n) / double(asked) << "%) in " << cpu_time << " s, waited " << wait_time << " s for the card, " << fetched << " moved in"; else if (asked) s << ", " << 100 - 100.0 * double(fetched) / double(asked) << "% of choices found in VRAM, " << (fetched ? fetch_s * 1000 / double(fetched) : 0) << " ms for each other"; s << " | recording " << record_s << " s";
+        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (all in VRAM, KV " << (tq ? "tq4" : "int8") << ") | VRAM " << gib(vram.planned()) << " GiB (runtime " << gib(runtime_bytes) << ", dense " << gib(dense_bytes) << ", experts " << gib((hot + guests.size()) * nemo::BLOB) << "), free " << gib(free_vram(q)) << " GiB" << vram.moved() << " | experts: " << hot << " stay in VRAM, " << guests.size() << " places for guests, " << cold << " in RAM (" << gib(uint64_t(cold) * nemo::BLOB) << " GiB, " << gib(uint64_t(cold - away) * nemo::BLOB) << " pinned, " << gib(uint64_t(in_file) * nemo::BLOB) << " as pages of the file)"; if (loaded < to_load) s << ", " << to_load - loaded << " still to be read from the disk"; if (early) s << ", " << early << " chosen before they were loaded"; if (pool && asked) s << ", the CPU computed " << cpu_n << " of " << asked << " choices (" << 100.0 * double(cpu_n) / double(asked) << "%) in " << cpu_time << " s, waited " << wait_time << " s for the card, " << fetched << " moved in"; else if (asked) s << ", " << 100 - 100.0 * double(fetched) / double(asked) << "% of choices found in VRAM, " << (fetched ? fetch_s * 1000 / double(fetched) : 0) << " ms for each other"; s << " | recording " << record_s << " s, " << renewed << " made anew";
         if (bulk_n) { s << " | " << bulk_n << " prompt tokens in batches of " << cap << " at " << double(bulk_n) / bulk_s << " tok/s"; for (auto& [k, t] : laps) s << "\n    " << k << ": " << t * 1e6 / double(bulk_n) << " us per token"; }
         int all = 0; for (int x : rounds) all += x; if (all) { s << " | drafts: " << all << " rounds, right"; for (int i = 0; i < W; i++) s << (i ? "/" : " ") << rounds[i]; s << " times for 0 to 3 tokens, " << guess_s * 1000 / all << " ms guessing + " << check_s * 1000 / all << " ms checking each, lately " << round_s * 1000 << " ms against " << single_s * 1000 << " ms for a single token"; }
         if (prof) for (int T : {1, W}) if (passes[T]) s << parts(T); return s.str();

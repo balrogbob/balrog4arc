@@ -14,6 +14,7 @@
 #include "loader.hpp"
 #include "module_lists.hpp"
 #include "spill.hpp"
+#include "recordings.hpp"
 #include <immintrin.h>
 #include <sycl/ext/oneapi/experimental/graph.hpp>
 #include <sstream>
@@ -244,10 +245,10 @@ template <class C> class Engine {
     }
     void flush() { if (fl && prev.n) { fl->inject(prev.n, prev.pos, prev.rope); prev.n = 0; } }  // shows the DFlash2 drafter the last pass's real tokens
     // Dense models only: layers whose feed-forward half comes from RAM (spill.hpp).
-    static constexpr bool SPILLS = !MOE && !HYPER; Spill<E, C::FF> spill; std::vector<std::unique_ptr<Graph>> split[W + 1];
+    static constexpr bool SPILLS = !MOE && !HYPER; Spill<E, C::FF> spill; std::vector<std::unique_ptr<Graph>> split[W + 1]; Age split_age[W + 1], far_age[W + 1], cut_age[W + 1];  // see recordings.hpp
     void start_spill() { if constexpr (SPILLS) { spill.v.clear(); for (int l = 0; l < C::LAYERS; l++) for (auto& a : m.away) if (a.layer == in_file(l)) { spill.v.push_back(a); spill.v.back().layer = l; }  /* a layer that runs twice is copied twice */ spill.slot = m.away_slot; spill.places = m.away_places; spill.aim = [this](int j, uint8_t* at) { m.aim_away(in_file(spill.v[j].layer), at); }; spill.begin(q); } }
     void run_split(int T) {
-        if constexpr (SPILLS) { auto& g = split[T]; if (g.empty()) { const double t = Model::secs(); q.wait_and_throw(); int parts, runs; shape(bucket, parts, runs); std::vector<std::unique_ptr<Graph>> made; int from = 0;
+        if constexpr (SPILLS) { auto& g = split[T]; if (split_age[T].over() && !g.empty()) { q.wait_and_throw(); g.clear(); renewed++; } if (g.empty()) split_age[T].fresh(); split_age[T].ran(); if (g.empty()) { const double t = Model::secs(); q.wait_and_throw(); int parts, runs; shape(bucket, parts, runs); std::vector<std::unique_ptr<Graph>> made; int from = 0;
                 auto part = [&]<int N> { auto whole = [&](int to) { for (; from < to; from++) { front_t<N>(from, X, from == 0, WIN, parts, runs); half_t<N>(from); } };
                     for (auto& a : spill.v) { made.push_back(record([&] { whole(a.layer); front_t<N>(a.layer, X, a.layer == 0, WIN, parts, runs); })); spill.aim_for(N, int(&a - &spill.v[0])); made.push_back(record([&] { half_t<N>(a.layer); })); from = a.layer + 1; }
                     made.push_back(record([&] { whole(C::LAYERS); norm(q, N, X, Y1, f32("output_norm.weight"), sign<E>(), C::EPS, TA, nullptr); })); };
@@ -263,7 +264,7 @@ template <class C> class Engine {
     void run_far(int T) {
         if constexpr (!HYPER) { constexpr int H = C::HEADS, D = C::HEAD_DIM, R = H / C::KV_HEADS; if (!away.pool) { const char* n = std::getenv("B4A_CPU_THREADS"); away.pool = std::make_unique<cpu::Pool>(n ? std::clamp(std::atoi(n), 1, 32) : 6); away.q = m.template pin<int8_t>(size_t(W) * AD); away.s = m.template pin<float>(size_t(W) * H * 4); away.top = m.template pin<float>(size_t(W) * H); away.sum = m.template pin<float>(size_t(W) * H); away.val = m.template pin<float>(size_t(W) * AD); away.here = m.template pin<int>(16);
                 away.near_ = sycl::malloc_device<Step<C::ROPE_DIM>>(W, q); away.there = sycl::malloc_device<int>(16, q); std::vector<Step<C::ROPE_DIM>> s(W); for (auto& x : s) x.pos = resident - 1; q.memcpy(away.near_, s.data(), W * sizeof(s[0])); q.fill(away.there, 1, 16).wait_and_throw(); }
-            auto& P = away.pieces[T]; if (P.empty()) { const double t = Model::secs(); q.wait_and_throw(); int parts, runs; shape(bucket, parts, runs); std::unique_ptr<ex::command_graph<ex::graph_state::modifiable>> g; auto begin = [&] { g = std::make_unique<ex::command_graph<ex::graph_state::modifiable>>(q.get_context(), q.get_device()); g->begin_recording(q); }; auto end = [&](int l, int what) { g->end_recording(q); P.push_back({std::make_unique<Graph>(g->finalize()), l, what}); g.reset(); };
+            auto& P = away.pieces[T]; if (far_age[T].over() && !P.empty()) { q.wait_and_throw(); P.clear(); renewed++; } if (P.empty()) far_age[T].fresh(); far_age[T].ran(); if (P.empty()) { const double t = Model::secs(); q.wait_and_throw(); int parts, runs; shape(bucket, parts, runs); std::unique_ptr<ex::command_graph<ex::graph_state::modifiable>> g; auto begin = [&] { g = std::make_unique<ex::command_graph<ex::graph_state::modifiable>>(q.get_context(), q.get_device()); g->begin_recording(q); }; auto end = [&](int l, int what) { g->end_recording(q); P.push_back({std::make_unique<Graph>(g->finalize()), l, what}); g.reset(); };
                 away.cut = [&](int l, int what) { if (what == 0) { q.memcpy(away.q, QI, size_t(T) * AD); q.memcpy(away.s, QS, size_t(T) * H * 16); q.memcpy(const_cast<int*>(away.here), away.there, 4); } end(l, what); begin(); }; begin();
                 try { kernels(Body, T, parts, runs); } catch (...) { if (g) g->end_recording(q); away.cut = nullptr; P.clear(); throw; } end(-1, 2); away.cut = nullptr; record_s += Model::secs() - t; if (P.size() < 2) { P.clear(); throw std::runtime_error("B4A_CPU_ATTENTION: this model's layers do not hand their attention to the CPU"); } }
             away.pool->awake(true); struct Rest { cpu::Pool& p; ~Rest() { p.awake(false); } } rest{*away.pool}; const int C_ = (R * T + 7) / 8 * 8, KV_ = C::KV_HEADS; std::vector<int8_t> qv(size_t(KV_) * C_ * D); std::vector<float> qs(size_t(KV_) * C_ * 4), top(size_t(KV_) * C_), sum(top.size()), val(size_t(KV_) * C_ * D); std::vector<int> until(C_, -1); for (int c = 0; c < R * T; c++) until[c] = away.at + std::min(c / R, away.real - 1) - resident; away.passes++;
@@ -389,7 +390,7 @@ template <class C> class Engine {
         cut = [&](int l, int n, bool gate) { if (once) { if (gate) return; q.memcpy(host_chosen, IDS, size_t(n) * C::EXPERTS_USED * 4); end(l, true); begin(); experts_now = l; return; } if (!gate) q.memcpy(host_chosen, IDS, size_t(n) * C::EXPERTS_USED * 4); end(gate ? -1 : l, gate); begin(); }; begin(); try { kernels(Body, T, parts, runs); } catch (...) { if (g) g->end_recording(q); cut = nullptr; cuts[T].clear(); throw; } end(-1, false); cut = nullptr; experts_now = -1; record_s += Model::secs() - a;
     }
     static bool eager() { static const bool e = [] { const char* s = std::getenv("B4A_EAGER"); return !s || *s != '0'; }(); return e; }
-    void play_cuts(int T) { if (!eager() && cuts[T].empty()) record_cuts(T); int l = -1; double t = Model::secs(); static const int every = [] { const char* s = std::getenv("B4A_STATS"); return s ? std::atoi(s) : 0; }();
+    void play_cuts(int T) { if (!eager()) { if (cut_age[T].over() && !cuts[T].empty()) { q.wait_and_throw(); cuts[T].clear(); renewed++; } if (cuts[T].empty()) { record_cuts(T); cut_age[T].fresh(); } cut_age[T].ran(); } int l = -1; double t = Model::secs(); static const int every = [] { const char* s = std::getenv("B4A_STATS"); return s ? std::atoi(s) : 0; }();
         if (every && cut_n % every == 0) { static double w = 0, la = 0, br = 0, at = 0, rd = 0, pk = 0; static uint64_t f = 0, p = 0, fi = 0, cp = 0, mv = 0; static int n = 0; const double now = Model::secs(), d = 1e3 / every; if (cut_n) std::fprintf(stderr, "[passes %d] %.1f ms each: launch %.1f, wait %.1f, bring %.1f | on the CPU %.1f, moved in %.1f | fetched %.1f, from ordinary RAM %.1f, from the file %.1f (read %.1f ms, pack %.1f) | free VRAM %.2f GiB, RAM %.1f, commit %.1f\n", int(cut_n), (now - at) * d, (cut_launch - la) * d, (cut_wait - w) * d, (cut_bring - br) * d, double(m.computed - cp) / every, double(m.moved_in - mv) / every, double(m.fetched - f) / every, double(m.from_plain - p) / every, double(m.from_file - fi) / every, (m.lift_read - rd) * 1e3 / std::max(1, m.lift_n - n), (m.lift_pack - pk) * 1e3 / std::max(1, m.lift_n - n), gib(free_vram(q)), gib(free_ram()), gib(Model::free_commit()));
             if constexpr (WIDE) if (on_cpu() && cut_n) { static double o[6] = {}; const double c[6] = {split_s, cpu_run.spent[0], cpu_run.spent[1], cpu_run.spent[2], cpu_run.busy * 1e-9, m.move_s}; std::fprintf(stderr, "[   of which] sorting and sending %.1f, gate and up %.1f (threads' own time %.1f), activation %.1f, down %.1f; between passes, moving %.1f\n", (c[0] - o[0]) * d, (c[1] - o[1]) * d, (c[4] - o[4]) * d, (c[2] - o[2]) * d, (c[3] - o[3]) * d, (c[5] - o[5]) * d); std::copy(c, c + 6, o); }
             w = cut_wait; la = cut_launch; br = cut_bring; at = now; cp = m.computed; mv = m.moved_in; f = m.fetched; p = m.from_plain; fi = m.from_file; rd = m.lift_read; pk = m.lift_pack; n = m.lift_n; }
@@ -671,7 +672,7 @@ template <class C> class Engine {
     static int piece_count() { static const int n = [] { const char* s = std::getenv("B4A_PIECES"); const int v = s ? std::atoi(s) : WIDE ? 4 : 1; return v < 1 ? 1 : v > MAX_PIECES ? MAX_PIECES : v; }(); return n; }
     // A recording takes longer to launch each time it runs, and nothing but a new one cures it: after 2,500 passes Qwen3.8 Distill wrote 28 tokens a second instead of 57, in a new
     // conversation too. So each is made anew after some launches. B4A_RENEW=N: after how many (0: never).
-    static int renew() { static const int n = [] { const char* s = std::getenv("B4A_RENEW"); return s ? std::clamp(std::atoi(s), 0, 1 << 30) : 128; }(); return n; }
+    static int renew() { return renew_after(); }
     int age[KINDS][W + 1] = {}, piece_age[W + 1] = {}; uint64_t renewed = 0;
     void launch(Kind k, int T) {
         if constexpr (WIDE) if (k == Body && m.fetching) { play_cuts(T); return; }

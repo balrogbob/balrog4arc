@@ -11,6 +11,7 @@
 #include <functional>
 #include <sstream>
 #include <sycl/ext/oneapi/experimental/graph.hpp>
+#include "recordings.hpp"
 
 namespace b4a {
 namespace ex = sycl::ext::oneapi::experimental;
@@ -215,7 +216,7 @@ template <class C> class Engine {
     }
 
     // ---- Passes.
-    using Graph = ex::command_graph<ex::graph_state::executable>; std::unique_ptr<Graph> graphs[W + 1]; double record_s = 0; int passes[W + 1] = {}; static constexpr int SLOTS = 8;
+    using Graph = ex::command_graph<ex::graph_state::executable>; std::unique_ptr<Graph> graphs[W + 1]; double record_s = 0; int passes[W + 1] = {}; static constexpr int SLOTS = 8; Age age[W + 1], guess_age[W]; int renewed = 0;  // see recordings.hpp
     float *host_x = nullptr, *host_logits = nullptr, *host_tau = nullptr, *bulk_x = nullptr, *bulk_tau = nullptr; ink::Win* host_win = nullptr; int* host_next = nullptr; int turn = 0, pos = 0, last_next = 0, proposed = 0, by_hint = 0; const float* given = nullptr;
     uint64_t bulk_n = 0; double bulk_s = 0, lap_t = 0; bool prof = std::getenv("B4A_PROF") != nullptr, timing = false; std::map<std::string, double> laps;
     static double secs() { return Model::secs(); }
@@ -241,8 +242,8 @@ template <class C> class Engine {
     void upload(const int* t, int n, int T, float* hx, float* ht, ink::Win* hw) { for (int i = 0; i < T; i++) { embed(t[std::min(i, n - 1)], hx + size_t(i) * E); ht[i] = tau(pos + i); } hw->pos = pos; q.memcpy(X, hx, size_t(T) * E * 4); q.memcpy(TAU, ht, size_t(T) * 4); q.memcpy(WIN, hw, sizeof(ink::Win)); }
     // n tokens, filled up to a size we have a recording for. The extra rows are overwritten by the next pass.
     void pass(const int* t, int n) {
-        if (pos + n > ctx) throw std::runtime_error("the context is full"); const int T = n == 1 ? 1 : n <= 4 ? 4 : 8, s = ++turn % SLOTS; if (!s) q.wait_and_throw(); if (!graphs[T]) { const double a = secs(); q.wait_and_throw(); graphs[T] = record([&] { body(T, true); finish(T); if (sp) show(T); }); record_s += secs() - a; }
-        upload(t, n, T, host_x + size_t(s) * W * E, host_tau + s * W, host_win + s); q.ext_oneapi_graph(*graphs[T]); passes[T]++; if (sp) sp->row = n - 1;
+        if (pos + n > ctx) throw std::runtime_error("the context is full"); const int T = n == 1 ? 1 : n <= 4 ? 4 : 8, s = ++turn % SLOTS; if (!s) q.wait_and_throw(); if (age[T].over()) { q.wait_and_throw(); graphs[T].reset(); renewed++; } if (!graphs[T]) { age[T].fresh(); const double a = secs(); q.wait_and_throw(); graphs[T] = record([&] { body(T, true); finish(T); if (sp) show(T); }); record_s += secs() - a; }
+        upload(t, n, T, host_x + size_t(s) * W * E, host_tau + s * W, host_win + s); q.ext_oneapi_graph(*graphs[T]); passes[T]++; age[T].ran(); if (sp) sp->row = n - 1;
     }
     template <class Fn> std::unique_ptr<Graph> record(Fn&& f) { ex::command_graph g{q.get_context(), q.get_device()}; g.begin_recording(q); try { f(); } catch (...) { g.end_recording(q); throw; } g.end_recording(q); return std::make_unique<Graph>(g.finalize()); }
     // It waits after every visit: all 48 in one go are 1.3 to 2.1 s of queued work per batch.
@@ -272,8 +273,8 @@ public:
     void learn(int right) { rounds[right]++; earning += (right - earning) * 0.2; if (earning < 0.7) { resting = 24; earning = 1.1; } wide = earning > (wide ? 1.7 : 2.2); }  // 7 guesses cost a quarter more than 3
     int guesses(int size) { if (!sp || resting > 0 || pos < 1) return 0; size = std::min({size, W - 1, ctx - pos - 1}); return size >= 7 && wide ? 7 : size >= 3 ? 3 : 0; }
     void think(int token, int size, int* t) {
-        const double a = secs(); Spark& s = *sp; if (!guessing[size]) { q.wait_and_throw(); guessing[size] = record([&] { guess(size); }); record_s += secs() - a; } const int k = ++turn % SLOTS; if (!k) q.wait_and_throw(); float* x = s.host_x + size_t(k) * E; any_row(emb_type, emb_store.data() + size_t(token) * emb_row, E, x); double z = 0; for (int i = 0; i < E; i++) z += double(x[i]) * x[i]; const float f = float(1 / std::sqrt(z / E + ink::EPS)); for (int i = 0; i < E; i++) x[i] *= f * s.tok_norm[i];
-        s.host_win[k].pos = pos; s.host_win[k].pad[0] = s.row; s.host_win[k].pad[1] = token; q.memcpy(s.win, s.host_win + k, sizeof(ink::Win)); q.memcpy(s.block, x, size_t(E) * 4); q.ext_oneapi_graph(*guessing[size]); q.memcpy(s.host_guess, s.guess, size_t(size + 1) * 4).wait_and_throw(); t[0] = token; std::copy(s.host_guess + 1, s.host_guess + size + 1, t + 1); guess_s += secs() - a;
+        const double a = secs(); Spark& s = *sp; if (guess_age[size].over()) { q.wait_and_throw(); guessing[size].reset(); renewed++; } if (!guessing[size]) { guess_age[size].fresh(); q.wait_and_throw(); guessing[size] = record([&] { guess(size); }); record_s += secs() - a; } const int k = ++turn % SLOTS; if (!k) q.wait_and_throw(); float* x = s.host_x + size_t(k) * E; any_row(emb_type, emb_store.data() + size_t(token) * emb_row, E, x); double z = 0; for (int i = 0; i < E; i++) z += double(x[i]) * x[i]; const float f = float(1 / std::sqrt(z / E + ink::EPS)); for (int i = 0; i < E; i++) x[i] *= f * s.tok_norm[i];
+        s.host_win[k].pos = pos; s.host_win[k].pad[0] = s.row; s.host_win[k].pad[1] = token; q.memcpy(s.win, s.host_win + k, sizeof(ink::Win)); q.memcpy(s.block, x, size_t(E) * 4); q.ext_oneapi_graph(*guessing[size]); guess_age[size].ran(); q.memcpy(s.host_guess, s.guess, size_t(size + 1) * 4).wait_and_throw(); t[0] = token; std::copy(s.host_guess + 1, s.host_guess + size + 1, t + 1); guess_s += secs() - a;
     }
     // Guesses that come from outside, for the next draft() or propose(): see echo.hpp. Returns how many of them that will check.
     int hints[W], hint_n = 0;
@@ -319,7 +320,7 @@ public:
     struct Status { int pos, ctx, resident, experts, experts_ram, lodging; double planned, runtime, dense, hot, free, uses = 0, uses_ram = 0, copied = 0; };
     Status status() { return {pos, ctx, ctx, N_EX - cold_n, cold_n, 0, gib(vram.planned()), gib(runtime_bytes), gib(dense_bytes), gib(hot_bytes), gib(free_vram(q)), double(uses_all), double(uses_ram), double(moved)}; }
     std::string stats() {
-        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (" << ctx << " in VRAM, KV " << (tq ? "tq4" : "int8") << ") | VRAM " << gib(vram.planned()) << " GiB (runtime " << gib(runtime_bytes) << ", dense " << gib(dense_bytes) << ", experts " << gib(hot_bytes) << "), free " << gib(free_vram(q)) << " GiB" << vram.moved() << " | recording " << record_s << " s"; if (cold_n) s << " | experts: " << N_EX - cold_n << " in VRAM, " << cold_n << " (" << gib(cold_bytes) << " GiB) in RAM" << (homes ? "" : ", in fixed places") << "; " << (uses_all ? 100.0 * double(uses_ram) / double(uses_all) : 0) << "% of the uses came from RAM, " << moved << " moved in " << move_s << " s";
+        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (" << ctx << " in VRAM, KV " << (tq ? "tq4" : "int8") << ") | VRAM " << gib(vram.planned()) << " GiB (runtime " << gib(runtime_bytes) << ", dense " << gib(dense_bytes) << ", experts " << gib(hot_bytes) << "), free " << gib(free_vram(q)) << " GiB" << vram.moved() << " | recording " << record_s << " s, " << renewed << " made anew"; if (cold_n) s << " | experts: " << N_EX - cold_n << " in VRAM, " << cold_n << " (" << gib(cold_bytes) << " GiB) in RAM" << (homes ? "" : ", in fixed places") << "; " << (uses_all ? 100.0 * double(uses_ram) / double(uses_all) : 0) << "% of the uses came from RAM, " << moved << " moved in " << move_s << " s";
         if (bulk_n) { s << " | " << bulk_n << " prompt tokens in batches of " << cap << " at " << double(bulk_n) / bulk_s << " tok/s"; for (auto& [k, t] : laps) s << "\n    " << k << ": " << t * 1e6 / double(bulk_n) << " us per token"; }
         int all = 0, right = 0; for (int i = 0; i < W; i++) all += rounds[i], right += i * rounds[i]; if (all) { s << " | " << all << " drafts, " << double(right) / all << " right on average (by number right:"; for (int i = 0; i < W; i++) s << " " << rounds[i]; s << "), guessing " << guess_s * 1000 / all << " ms each"; }
         if (prof) for (int T : {1, 4, 8}) if (passes[T]) s << parts(T); return s.str();

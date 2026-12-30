@@ -37,3 +37,7 @@ During the long planning test the card reached 80 C and the server slowed itself
 Its image encoder: rows against PyTorch are 1.26 % apart on average (15 % at worst) at 560 x 504 pixels, 0.55 % at 168 x 140. 0.87 s and 0.47 s per picture.
 Its weights take about 4 GB of system RAM.
 Through the server: answers with and without thinking, two tool calls at once, the reply after them, and a picture's shapes, colours, places and text are right.
+
+2026-12-29: recordings made anew every 128 launches (src/recordings.hpp). The same two questions 14 times, 200 tokens each, temperature 0, 128K context in tq4, drafts:
+  with it and without it the same: a story 17.0 to 17.1 tok/s and code 43 to 44, for 900 launches and more. This engine starts few recordings, so their age hardly shows.
+  After 1 to 2 minutes of writing both fall in one step to about 13.8 and 35. That is heat: at 76 to 78 C the card's clock goes from about 2050 to 1700 MHz.

@@ -16,3 +16,6 @@ Two faults on the way, both fixed:
   - The CPU went on when it saw a flag that the card copies after the queries. In 12 to 290 of 1,600 cases the queries were still the old ones. The text differed
     from run to run, and once 1 of 20 codes was found. Now it waits for the event.
   - Queries for tq4 lie in another order than for int8, and the CPU read them as int8: 0 of 20 codes. bench_cpu_attn makes its own queries and did not notice.
+
+2026-12-29: the recordings of this path are made anew every 128 launches, too (src/recordings.hpp). int8, 12,288 tokens of context, 4,096 in video memory, 149 tokens written (then the model ended):
+  the same text with recordings kept, made anew every 4 and every 128 launches; 45.3, 39.3 and 45.2 tok/s. Too short to show the slowdown itself.

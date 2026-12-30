@@ -36,3 +36,7 @@ Through the server at 6.3 GiB with the image encoder: all API checks pass, pictu
 The usage profile (profiles/inkling-2-mini.bin) comes from three texts and five answers. On two other answers, with 75 % of the experts in VRAM, 7.1 and
 5.5 % of the uses miss, against 12.5 % when only the three passes of the looped layers are counted.
 The CPU computes none of these experts: at 6.2 GiB about 30 to 50 a token are missing, and 48 hand-overs a token are estimated to cost what that would save. Not measured.
+
+2026-12-29: recordings grow old (src/recordings.hpp). The same two questions 14 times, 200 tokens each, temperature 0, 128K context in tq4, drafts:
+  recordings kept (B4A_RENEW=0)         a story 33.2 at first, 31.1 at the end, a little less every time; code 61.7, then 60.2
+  made anew every 128 launches (now)    a story 32.9 to 33.2; code 61.5 to 61.8. No fall.

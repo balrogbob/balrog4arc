@@ -11,6 +11,7 @@
 #include <functional>
 #include <sstream>
 #include <sycl/ext/oneapi/experimental/graph.hpp>
+#include "recordings.hpp"
 
 namespace b4a {
 namespace ex = sycl::ext::oneapi::experimental;
@@ -111,7 +112,7 @@ template <class C> class Engine {
 
     // ---- Passes.
     using Graph = ex::command_graph<ex::graph_state::executable>; std::vector<std::unique_ptr<Graph>> graphs[W + 1];  // of each size: one recording, or with layers in RAM two for each of them and one for the rest
-    double record_s = 0; int passes[W + 1] = {}; static constexpr int SLOTS = 8;
+    double record_s = 0; int passes[W + 1] = {}; static constexpr int SLOTS = 8; Age age[W + 1]; int renewed = 0;  // see recordings.hpp
     float *host_x = nullptr, *host_logits = nullptr, *bulk_x = nullptr; muse::Win* host_win = nullptr; int* host_next = nullptr; int turn = 0, pos = 0, last_next = 0, proposed = 0, by_hint = 0; const float* given = nullptr;
     uint64_t bulk_n = 0; double bulk_s = 0, lap_t = 0; bool prof = std::getenv("B4A_PROF") != nullptr, timing = false; std::map<std::string, double> laps;
     static double secs() { return Model::secs(); }
@@ -123,8 +124,8 @@ template <class C> class Engine {
     static int size_for(int n) { return n == 1 ? 1 : n <= 4 ? 4 : n <= 8 ? 8 : 16; }
     // n tokens, filled up to a size we have a recording for. The extra rows are overwritten by the next pass.
     void pass(const int* t, int n) {
-        if (pos + n > ctx) throw std::runtime_error("the context is full"); const int T = size_for(n), s = ++turn % SLOTS; if (!s) q.wait_and_throw(); if (graphs[T].empty()) { const double a = secs(); q.wait_and_throw(); int from = 0; for (auto& s : spill.v) { graphs[T].push_back(record([&] { for (int i = from; i < s.layer; i++) { front(i, T); half(i, T); } front(s.layer, T); })); spill.aim_for(T, int(&s - &spill.v[0])); graphs[T].push_back(record([&] { half(s.layer, T); })); from = s.layer + 1; } graphs[T].push_back(record([&] { for (int i = from; i < LAYERS; i++) { front(i, T); half(i, T); } last(T); })); record_s += secs() - a; }
-        float* x = host_x + size_t(s) * W * E; for (int i = 0; i < T; i++) embed(t[std::min(i, n - 1)], x + size_t(i) * E); host_win[s].pos = pos; q.memcpy(X, x, size_t(T) * E * 4); q.memcpy(WIN, host_win + s, sizeof(muse::Win)); run(T); passes[T]++;
+        if (pos + n > ctx) throw std::runtime_error("the context is full"); const int T = size_for(n), s = ++turn % SLOTS; if (!s) q.wait_and_throw(); if (age[T].over()) { q.wait_and_throw(); graphs[T].clear(); renewed++; } if (graphs[T].empty()) { age[T].fresh(); const double a = secs(); q.wait_and_throw(); int from = 0; for (auto& s : spill.v) { graphs[T].push_back(record([&] { for (int i = from; i < s.layer; i++) { front(i, T); half(i, T); } front(s.layer, T); })); spill.aim_for(T, int(&s - &spill.v[0])); graphs[T].push_back(record([&] { half(s.layer, T); })); from = s.layer + 1; } graphs[T].push_back(record([&] { for (int i = from; i < LAYERS; i++) { front(i, T); half(i, T); } last(T); })); record_s += secs() - a; }
+        float* x = host_x + size_t(s) * W * E; for (int i = 0; i < T; i++) embed(t[std::min(i, n - 1)], x + size_t(i) * E); host_win[s].pos = pos; q.memcpy(X, x, size_t(T) * E * 4); q.memcpy(WIN, host_win + s, sizeof(muse::Win)); run(T); passes[T]++; age[T].ran();
     }
     void kept(int n) { if (fl) fl->inject(n, pos, pos); pos += n; }  // the first n tokens of the last pass were right: the drafter sees them too
     void bulk(const int* t, int n) {
@@ -216,7 +217,7 @@ public:
     struct Status { int pos, ctx, resident, experts, experts_ram, lodging; double planned, runtime, dense, hot, free, uses = 0, uses_ram = 0, copied = 0; };
     Status status() { return {pos, ctx, ctx, 0, 0, 0, gib(vram.planned()), gib(runtime_bytes), gib(dense_bytes), 0, gib(free_vram(q))}; }
     std::string stats() {
-        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (all in VRAM, KV " << (bits == 8 ? "int8" : bits == 4 ? "tq4" : bits == 3 ? "tq3" : "tq2") << ") | VRAM " << gib(vram.planned()) << " GiB (runtime " << gib(runtime_bytes) << ", weights " << gib(dense_bytes) << "), free " << gib(free_vram(q)) << " GiB" << vram.moved() << spill.about() << " | recording " << record_s << " s";
+        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (all in VRAM, KV " << (bits == 8 ? "int8" : bits == 4 ? "tq4" : bits == 3 ? "tq3" : "tq2") << ") | VRAM " << gib(vram.planned()) << " GiB (runtime " << gib(runtime_bytes) << ", weights " << gib(dense_bytes) << "), free " << gib(free_vram(q)) << " GiB" << vram.moved() << spill.about() << " | recording " << record_s << " s, " << renewed << " made anew";
         if (bulk_n) { s << " | " << bulk_n << " prompt tokens in batches of " << cap << " at " << double(bulk_n) / bulk_s << " tok/s"; for (auto& [k, t] : laps) s << "\n    " << k << ": " << t * 1e6 / double(bulk_n) << " us per token"; }
         int all = 0, good = 0; for (int i = 0; i < W; i++) all += rounds[i], good += i * rounds[i]; if (all) { s << " | " << all << " drafts, " << double(good) / all << " right on average (by number right:"; for (int i = 0; i < W; i++) s << " " << rounds[i]; s << "), guessing " << guess_all * 1000 / std::max(1, guessed) << " ms each | checked 0, 3, 7, 15 guesses: " << chosen[0] << " " << chosen[1] << " " << chosen[2] << " " << chosen[3]; }
         s << " | ms per pass of 1, 4, 8, 16:"; for (double c : cost) s << " " << c * 1000; if (prof) for (int T : {1, 4, 8, 16}) if (passes[T]) s << parts(T); return s.str();

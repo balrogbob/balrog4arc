@@ -263,9 +263,21 @@ Steps:
 1. Write the kernel in the file that matches its family. If it is used by one model only, put it in a new `kernels_<model>.hpp`.
 2. Add a `using` line to the model's `Config` (via `make_module.py`), so `pick()` can find it.
 3. Add a call in the right layer function in `engine.hpp`. Keep the same shape as the others: take inputs and outputs as pointers, launch on `q`.
-4. Make the launch graph-safe. Each pass is recorded once and replayed (`record()` and `launch()` in `engine.hpp`). A kernel must not depend on host values that change between replays. Token ids and expert ids go through device memory (DESIGN.md, "Record once"). An engine of its own that replays recordings has to make them anew now and then, as `launch()` does: each launch of the same recording takes a little longer than the last.
+4. Make the launch graph-safe. Each pass is recorded once and replayed (`record()` and `launch()` in `engine.hpp`). A kernel must not depend on host values that change between replays. Token ids and expert ids go through device memory (DESIGN.md, "Record once"). An engine of its own that replays recordings must follow "Recordings grow old" below.
 5. Do not allocate memory during a pass. DESIGN.md decision 4 says there is no allocation after startup. Put any buffer you need in the scratch layout (`Bulk::layout()` and `take<T>()`). `take()` throws "scratch is too small" if the scratch block is full. `SCRATCH` is 80, 64 or 192 MiB depending on the path.
 6. Add a check in a bench (section 5).
+
+#### Recordings grow old
+
+**A recording (a SYCL command graph) starts more slowly each time it runs on the A770M.** Every engine that replays one must count its launches and make it anew after `renew_after()` of them (128, or `B4A_RENEW=N`; 0: never). Use `Age` from `src/recordings.hpp`: its header shows the four lines. Wait for the queue before you drop the old recording, because it may still be running.
+
+- **How it looks:** the first answers are fast, then the speed falls with every answer, in new chats too, until the model is loaded again. The card is hardly busy (19% instead of 95%), nothing is read from the drive, and drafts are as good as before.
+- **What it cost:** Mistral fell from 19 to 6.6 tok/s after 20 minutes of writing, a Qwen from 56 to 28. An engine that cuts its pass into many recordings, for experts in RAM, suffers most. Inkling lost 6% in 14 answers, Muse nothing that could be measured.
+- **Short tests do not show it.** Ask a new model the same question at least 14 times in one session and compare the last speed with the first. Compare the card's clock and temperature, too: heat also slows long tests, but in one step (2050 to 1700 MHz at 76 to 78 C), not a little more with every answer.
+- **Test with the settings that people use**, not only at temperature 0. A second slowdown of Mistral hid that way: its file sets no `top_k`, so the server sorted nearly all 262,144 tokens for every token it picked (68 ms per round at temperature 0, 256 ms at temperature 1). The picker is now `src/sampler.hpp`, and `src/test_sampler.cpp` compares it with a plain one.
+- **How to be sure:** drop the recordings in the running engine. If the speed comes back at once, this was it.
+- `serve/test_recordings.py` fails if an engine replays recordings without `Age`. It runs on GitHub, too.
+- An engine with several ways to replay needs a count for each of them. `engine.hpp` has five.
 
 ### 3.5 Adding a quant format
 
@@ -432,7 +444,7 @@ Pinned memory is still a little faster (10 to 11 GB/s) and leaves the processor 
 
 ### 4.12 Watch committed memory, not only free RAM
 
-Windows limits the memory that all programs together have asked for (RAM plus page file), and it counts VRAM in it. With Mistral 5 Nano fully loaded this ran out while 9 GB of RAM were still free, and other programs could no longer start (error 0xC000012D). Compare `ullAvailPageFile` of `GlobalMemoryStatusEx` with what you will ask for, VRAM included. The way out is not to own the memory: `engine_nemo.hpp` reads the rarest experts through the system's file cache, which does not count.
+Windows limits the memory that all programs together have asked for (RAM plus page file), and it counts VRAM in it. With Mistral 5 Nano fully loaded this ran out while 9 GB of RAM were still free, and other programs could no longer start (error 0xC000012D). Compare `ullAvailPageFile` of `GlobalMemoryStatusEx` with what you will ask for, VRAM included. The way out is not to own the memory: `engine_nemo.hpp` reads the rarest experts through the system's file cache, which does not count. Use `promised()` in `src/commit.hpp` for this: it says how much is left, how much of that would enlarge the page file, and how much to leave to other programs. Without it DeepSeek and Mistral each filled the page file's drive to its last 60 to 500 MB, and everything became slow.
 
 ---
 
@@ -695,6 +707,7 @@ Before you open a pull request, check each item.
 - [ ] No `es::reduce` with `std::bit_or` on `uint32`. OR by hand.
 - [ ] No variable or parameter named `OUT`.
 - [ ] Allocations are in blocks of 256 MiB to 1 GiB, and nothing is allocated during a pass.
+- [ ] Recordings are made anew after `renew_after()` launches (`src/recordings.hpp`), `python serve/test_recordings.py` passes, and the same question asked 14 times stays as fast as at first.
 - [ ] A new format has all its parts: the enum, `MTr<>`, `ggml_type()`, `with_fmt()` or `with_mfmt()`'s count, `block_info()`, and the script's tables.
 
 **Correctness**

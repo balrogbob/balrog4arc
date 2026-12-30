@@ -72,3 +72,6 @@ The n-gram table on a faster drive (B4A_NGRAM), with Flash Next's MTP layer and 
   reading 6.2K to 6.4K new tokens meanwhile   58.6 tok/s              369 (another text)
   code / refactoring / story with it in RAM   20.2 / 17.2 / 14.1      19.0 / 17.2 / 14.4
   Only the first minutes differ. The model itself was on the USB drive both times (ready after 478 and 489 s).
+
+2026-12-29: with B4A_EAGER=0 the recorded pieces between the experts are made anew every 128 launches, too (src/recordings.hpp). 500 tokens: 13.3 tok/s with recordings kept, 13.7 made anew;
+the same text for 200 tokens, also when made anew every 4 launches. The normal way launches kernels directly and has no recordings that could age.
