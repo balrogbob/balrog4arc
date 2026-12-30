@@ -78,7 +78,7 @@ Speeds are for writing code on [our test PC](docs/FULL_README.md#test-setup) wit
 | Qwen4-35B-A3B V | experts | 38 GB | 76-79 tok/s | Optional [Loop adapter](docs/FULL_README.md#models) |
 | Qwen4 Compact V | experts | 72 GB with Qwen4 | 64 tok/s | Can repeat itself while thinking |
 | Pack-of-Pups V | ternary experts | 55 GB with Qwen4 | 76 tok/s | |
-| Inkling-2-Mini V | experts | 13 GB | 71 tok/s | Runs in 6.2 GiB of video memory at 32 tok/s |
+| Inkling-2-Mini V | experts | 13 GB | 71 tok/s | Runs in 6.2 GiB of video memory at 32 tok/s. A [context of 262K](results-tq-large-models-a770m.txt) fits into 16 GB |
 | Qwen3-Coder-Next REAM | experts | 35 GB | 25 tok/s | About 27 GB of free RAM |
 | Qwen3.8 Coder | experts | 58 GB | 16-20 tok/s | About 30 GB of free RAM |
 | Qwen3.8 Flash Next, Swift Flash Next | experts | 84 GB | 20-25 tok/s | About 50 GB of free RAM. Swift, and the drafter for both, [are not on the Downloads tab](docs/FULL_README.md#models) |

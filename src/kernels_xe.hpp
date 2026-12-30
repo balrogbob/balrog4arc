@@ -145,13 +145,15 @@ constexpr int PARTS = 4;
 template <int HD> struct Cache { int8_t *k, *v; float *ks, *vs; int rows; };  // [key/value head][rows][HD]; scales: [head][rows][PARTS]
 // Turns queries and keys to their positions (cs: [position][HD / 2] cosines, then as many sines, or null to leave them) and stores keys and values.
 // qn, kn: weights of an RMS norm over each head's queries and keys, before that, or null. With eps < 0 they are numbers for all heads, only to be multiplied by.
+template <int HD> SYCL_ESIMD_FUNCTION inline void normed(es::simd<float, HD>& x, const float* weight, float eps) { es::simd<float, HD> sq = x * x, w = es::block_load<float, HD>(weight); x *= w; if (eps >= 0) { const float f = es::rsqrt(es::reduce<float>(sq, std::plus<>()) / HD + eps); x *= f; } }
+template <int HD> SYCL_ESIMD_FUNCTION inline void turned(es::simd<float, HD>& x, const float* cs) { es::simd<float, HD> r = es::block_load<float, HD>(cs); es::simd<float, HD / 2> a = x.template select<HD / 2, 1>(0), b = x.template select<HD / 2, 1>(HD / 2), co = r.template select<HD / 2, 1>(0), si = r.template select<HD / 2, 1>(HD / 2); x.template select<HD / 2, 1>(0) = a * co - b * si; x.template select<HD / 2, 1>(HD / 2) = b * co + a * si; }
 template <int HD> void prepare(sycl::queue& q, const float* qf, const float* kf, const float* vf, const float* cs, int pos, int N, int H, int KH, int8_t* qi, float* qs, Cache<HD> c, const float* qn = nullptr, const float* kn = nullptr, float eps = 0) {
     static_assert(HD == 128);
     q.parallel_for(sycl::nd_range<2>({size_t(N), size_t(H + 2 * KH)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         const int n = it.get_group(0), j = it.get_group(1), what = j < H ? 0 : j < H + KH ? 1 : 2, h = what == 0 ? j : what == 1 ? j - H : j - H - KH; const size_t p = size_t(pos) + n;
         es::simd<float, HD> x = es::block_load<float, HD>(what == 0 ? qf + (size_t(n) * H + h) * HD : what == 1 ? kf + (size_t(n) * KH + h) * HD : vf + (size_t(n) * KH + h) * HD);
-        const float* nw = what == 0 ? qn : what == 1 ? kn : nullptr; if (nw) { es::simd<float, HD> sq = x * x, w = es::block_load<float, HD>(eps < 0 ? nw + size_t(h) * HD : nw); x *= w; if (eps >= 0) { const float f = es::rsqrt(es::reduce<float>(sq, std::plus<>()) / HD + eps); x *= f; } }
-        if (cs && what < 2) { es::simd<float, HD> r = es::block_load<float, HD>(cs + p * HD); es::simd<float, HD / 2> a = x.template select<HD / 2, 1>(0), b = x.template select<HD / 2, 1>(HD / 2), co = r.template select<HD / 2, 1>(0), si = r.template select<HD / 2, 1>(HD / 2); x.template select<HD / 2, 1>(0) = a * co - b * si; x.template select<HD / 2, 1>(HD / 2) = b * co + a * si; }
+        const float* nw = what == 0 ? qn : what == 1 ? kn : nullptr; if (nw) normed<HD>(x, eps < 0 ? nw + size_t(h) * HD : nw, eps);
+        if (cs && what < 2) turned<HD>(x, cs + p * HD);
         es::simd<int8_t, HD> o; es::simd<float, PARTS> d;
 #pragma unroll
         for (int i = 0; i < PARTS; i++) { es::simd<float, 32> y = x.template select<32, 1>(i * 32), ab = es::abs(y); const float most = es::hmax<float>(ab), inv = most > 0 ? 127.f / most : 0.f; es::simd<int32_t, 32> w = es::rnde<float>(es::simd<float, 32>(y * inv)); o.template select<32, 1>(i * 32) = w; d[i] = most / 127.f; }

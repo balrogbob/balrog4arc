@@ -43,7 +43,7 @@ template <class C> class Engine : public StrataEngine<C> {
     // What the states' step took from a pass with guesses, by layer: when only some of its tokens stay, that step runs again with those, and nothing else.
     static constexpr size_t KEEP_F = size_t(Base::W) * 3 * ling::CH, KEEP_B = KEEP_F + size_t(Base::W) * ling::CH, KEEP_P = KEEP_B + size_t(Base::W) * ling::H, KEPT = KEEP_P + size_t(Base::W) * 3 * ling::CH; float* kept = nullptr;
     void redo(int n) override { unhold(); for (auto& l : L) if (!l.row) { const float* k = kept + size_t(&l - L.data()) * KEPT; const float* p = k + KEEP_P; const size_t s = size_t(Base::W) * ling::CH; ling::keep_past(q, n, p, p + s, p + 2 * s, l.past); ling::scan(q, n, k, k + KEEP_F, k + KEEP_B, l.state, O); } }
-    void attend(Layer& l, int N, int p0) { if (bits == 4) attend_as<4>(l, N, p0); else attend_as<16>(l, N, p0); }
+    void attend(Layer& l, int N, int p0) { if (bits == 4) attend_as<4>(l, N, p0); else if (bits == 3) attend_as<3>(l, N, p0); else if (bits == 2) attend_as<2>(l, N, p0); else attend_as<16>(l, N, p0); }
     template <int BITS> void attend_as(Layer& l, int N, int p0) {
         const hy4::At places{Base::AT, 0};
         using namespace ling; const float scale = 0.07216878364870322f;  // 1 / sqrt(192)
@@ -76,7 +76,6 @@ template <class C> class Engine : public StrataEngine<C> {
 
 public:
     Engine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int, double, const KvPair& kv, bool, int batch) : Base(qq, path, o, context, batch, Shape{E, ling::USED, ling::EXPERTS, E, ling::LAT, E}, kv.bits), rows(ctx + 32) {
-        if (bits != 16 && bits != 4) throw std::runtime_error("this model's cache is fp16 or tq4");
         try { plan(); scratch(); } catch (FitError& x) { throw BudgetError(std::string(x.what()) + ". Use a smaller context or batch"); }
         store.plan(o); Base::fill(); this->embeddings("model.word_embeddings.weight"); this->raw.clear(); this->raw.shrink_to_fit(); this->pin_common(); store.fill(); { std::vector<const float*> b; for (auto& l : L) if (l.bias) b.push_back(l.bias); this->leave_out(o.profile, b, 64); } this->reset();
     }

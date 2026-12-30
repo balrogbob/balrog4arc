@@ -37,14 +37,29 @@ CPU = ("qwen2", "qwen3")  # and these on the processor itself
 ROWS16 = "16-bit floats (most exact)"
 # These engines keep the whole cache in VRAM. For each: the formats it has, and what the page says about them. "int8" is their usual one, whatever it is.
 FIXED = {
-    "nemochonk": ({"int8": KV["int8"], "tq4": KV["tq4"]}, "tq4 fits twice the context into the same video memory and is less exact."),
-    "inkling": ({"int8": KV["int8"], "tq4": KV["tq4"]}, "tq4 fits almost twice the context into the same video memory and is less exact. Layers that only see the last 1,024 tokens stay int8."),
+    "nemochonk": ({"int8": KV["int8"], "tq4": KV["tq4"], "tq3": KV["tq3"], "tq2": KV["tq2"]}, "Smaller formats fit more context into the same video memory (tq4 twice as much as int8, tq2 almost four times) and are less exact."),
+    "inkling": ({"int8": KV["int8"], "tq4": KV["tq4"], "tq3": KV["tq3"], "tq2": KV["tq2"]}, "Smaller formats fit more context into the same video memory (tq4 almost twice as much as int8, tq2 more than three times) and are less exact. Layers that only see the last 1,024 tokens stay int8."),
     "muse-glimmer": ({"int8": KV["int8"], "tq4": KV["tq4"], "tq3": KV["tq3"], "tq2": KV["tq2"]}, "Smaller formats fit more context into the same video memory (tq4 almost twice as much as int8, tq2 almost four times) and are less exact. Layers that only see the last 2,048 tokens stay int8."),
     "hy_v4": ({"int8": ROWS16, "tq4": "tq4 (about a third of the size)", "tq3": "tq3", "tq2": "tq2 (smallest, least exact)"}, "Smaller formats fit more context into video memory and are less exact. Layers that only see the last 512 tokens stay as they are."),
-    "bailing": ({"int8": ROWS16, "tq4": "tq4 (less than a third of the size)"}, "tq4 fits about three times the context into the same video memory and is less exact."),
+    "bailing": ({"int8": ROWS16, "tq4": "tq4 (less than a third of the size)", "tq3": "tq3", "tq2": "tq2 (smallest, least exact)"}, "Smaller formats fit more context into the same video memory (tq4 about three times as much, tq2 more than five times) and are less exact."),
     "dory2": ({"int8": KV["int8"], "tq4": KV["tq4"], "tq3": KV["tq3"], "tq2": KV["tq2"]}, "Smaller formats take less memory (tq4 less than half of int8, tq2 a quarter) and are less exact. With more loops the model keeps more, so they save more there."),
-    "deepseek4": ({"int8": KV["int8"], "tq4": KV["tq4"]}, "For the compressed rows of older text; the latest 2,048 tokens are always int8. tq4 leaves more video memory to the experts, most of all with a long context."),
+    "deepseek4": ({"int8": KV["int8"], "tq4": KV["tq4"], "tq3": KV["tq3"], "tq2": KV["tq2"]}, "For the compressed rows of older text; the latest 2,048 tokens are always int8. Smaller formats leave more video memory to the experts, most of all with a long context. Below tq4 little more is gained."),
 }
+SMALL = ({"int8": KV["int8"], "tq4": KV["tq4"], "tq3": KV["tq3"], "tq2": KV["tq2"]}, "Smaller formats take less memory (tq4 less than half of int8, tq2 a quarter) and are less exact. On the processor itself the cache is always int8.")
+ONE = ({"int8": KV["int8"]}, "")  # nothing to choose
+TQ2_ALL = False  # --allow-tq2-all
+WEAK = {("qwen2", "vibethinker"): ("tq3", "tq2"), ("lfm3", "audio"): ("tq2",)}  # architecture and part of the name: with these formats the model found less than 60% of the numbers hidden in a long text (results-tq-large-models-a770m.txt)
+
+
+def weak(arch, name): return () if TQ2_ALL else next((v for (a, n), v in WEAK.items() if arch == a and n in name.lower()), ())
+
+
+def formats(arch, trained, name):
+    """The cache formats of a model whose cache stays in one place, or None if the engine can also keep a part of it in system RAM. Small models get smaller ones if they can read more than 64K tokens."""
+    if arch in ("qwen2", "qwen3", "lfm3"): f = SMALL if (trained or 0) > 65536 and "omni" not in name.lower() else ONE  # LFM3 Omni reads at most 32K, whatever its file says
+    else: f = next((v for x, v in FIXED.items() if x in arch.lower()), None)
+    if not f or not (out := [k for k in weak(arch, name) if k in f[0]]): return f
+    return {k: v for k, v in f[0].items() if k not in out}, f[1].replace(", tq2 a quarter", "") + f" Left out: {' and '.join(out)}, because this model forgot too much with {'it' if len(out) == 1 else 'them'} in our tests. The server's option --allow-tq2-all brings {'it' if len(out) == 1 else 'them'} back."
 
 
 def strata(f):
@@ -108,7 +123,8 @@ class Options:
         if self.about is None:
             h, d = head(self.base.model), head(self.base.mtp) if self.base.mtp else {}
             arch = str(h.get("general.architecture", ""))
-            self.about = {"arch": arch, "units": [k for k in UNITS if k != "cpu" or arch in CPU] if arch in BOTH else ["arc"], "trained": h.get(arch + ".context_length"), "spills": not self.base.guest and not any(x in arch.lower() for x in FIXED), "fixed": next((v for x, v in FIXED.items() if x in arch.lower()), None), "loops": int(h.get(arch + ".loop_conditioning.max_loops") or 0) if arch == "dory2" else 0, "steps": arch == "qwen4exp" or "dflash" in str(d.get("general.architecture", "")) or self.base.draft == 7}
+            fixed = formats(arch, h.get(arch + ".context_length"), f"{h.get('general.name')} {self.name}")
+            self.about = {"arch": arch, "units": [k for k in UNITS if k != "cpu" or arch in CPU] if arch in BOTH else ["arc"], "trained": h.get(arch + ".context_length"), "spills": not self.base.guest and not fixed, "fixed": fixed, "loops": int(h.get(arch + ".loop_conditioning.max_loops") or 0) if arch == "dory2" else 0, "steps": arch == "qwen4exp" or "dflash" in str(d.get("general.architecture", "")) or self.base.draft == 7}
         return self.about
 
     def fields(self):
@@ -121,7 +137,7 @@ class Options:
         if own and f["spills"]:
             add("kv", "Context", "Cache format", "choice", "Smaller formats fit more context into video memory and are less exact.", choices=[[k, v] for k, v in KV.items()])
             add("kv_in_vram", "Context", "Tokens of cache in video memory", "number", "The rest goes to system RAM, which is slower to read.", min=256, max=1048576, step=1, whole=True, empty="As many as fit")
-        elif own and f["fixed"]: add("kv", "Context", "Cache format", "choice", f["fixed"][1], choices=[[k, v] for k, v in f["fixed"][0].items()])
+        elif own and f["fixed"] and len(f["fixed"][0]) > 1: add("kv", "Context", "Cache format", "choice", f["fixed"][1], choices=[[k, v] for k, v in f["fixed"][0].items()])
         if own: add("batch", "Speed", "Tokens per step when reading", "choice", "2048 is best for most models. More only helps those with many experts in system RAM, and takes video memory from the rest.", choices=[[n, str(n)] for n in sorted({128, 256, 512, 1024, 2048, 3072, 4096, b.batch})])
         if b.mtp and own:
             add("use_drafter", "Speed", "Draft tokens ahead", "switch", "Guesses the next tokens and checks them together.")
@@ -228,6 +244,8 @@ class Options:
             elif k == "use_small": a.small_on = v
             else: setattr(a, k, v)
         a.igpu = a.device == "xe"
+        if a.device == "cpu": a.kv = "int8"  # its engine has nothing else
+        elif (f := self.facts()["fixed"]) and a.kv in ("tq3", "tq2") and a.kv not in f[0]: a.kv = "tq3" if "tq3" in f[0] else "tq4" if "tq4" in f[0] else "int8"  # asked for in a start file, or chosen before it was left out
         if not a.small_on or a.mtp: a.draft_model = None
         return a
 

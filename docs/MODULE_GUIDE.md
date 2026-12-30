@@ -598,7 +598,7 @@ Add an object to the `models` list. The keys are checked by `read_models()` in `
 | `tokenizer` | For a model file without a tokenizer: a GGUF of the same model, or its `tokenizer.json`. |
 | `image_tokens` | The most tokens one image may take. |
 | `context` | The context size. |
-| `kv` | The cache format, for example `int8`, `int8/int4`, `tq4`. |
+| `kv` | The cache format, for example `int8`, `int8/int4`, `tq4`. Which ones a model has: `formats()` in `serve/options.py`, which must agree with `find_kv` of its engine. |
 | `batch` | The prompt batch size. |
 | `vram_gib`, `kv_in_vram` | Memory options (see the options table in FULL_README.md). |
 | `temp`, `no_think` | Defaults for requests that do not set them. |

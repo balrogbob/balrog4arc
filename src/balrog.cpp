@@ -65,6 +65,7 @@ static const char* kUsage =
     "  --vram-gib X       cap VRAM use      --reserve-gib X   VRAM to leave for the desktop (default 1)\n"
     "  --kv-in-vram N     keep the first N tokens of context in VRAM and the rest in system RAM (default: all in VRAM)\n"
     "  --kv FORMAT        KV cache precision, keys/values: int8 (default), int8/int4, int4, tq4, tq4/tq3, tq3, tq4/tq2, tq3/tq2, tq2\n"
+    "                     (models with kernels of their own: int8, tq4, tq3 or tq2)\n"
     "  --fixed-experts    leave unused cache empty, instead of keeping experts there until the context needs it\n"
     "  --rope-scale F     YaRN factor (default: 1, or what a context beyond the trained one needs)\n"
     "  --spread N         long-context test: spread the prompt, in 8 pieces, over positions up to N\n"

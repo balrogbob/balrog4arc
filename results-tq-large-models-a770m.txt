@@ -19,3 +19,40 @@ Mistral and Inkling answered four short questions (a sum, planets, a function, t
     2026-12-25. Without the experts that do not fit in memory. The prose speed was a lucky stretch: 224 of its 300 tokens came from drafts.
   Inkling 2 Mini    131,072   61,571      512         20 of 20   44.3          19.2         now with its image encoder loaded, 2.7 GiB left free
     2026-12-25. A table of numbers, a follow-up question on it, a large chart and two pictures in one question were all answered rightly.
+
+tq4, tq3 and tq2 for every model that can read more than 64K tokens, 2026-12-30
+Kernels on made-up numbers: test_tq 150 checks, test_ds4 1,263, test_xe_tq on the A770M and on the Iris Xe: 0 wrong.
+Recall as above: 20 numbers hidden in a text, asked for one by one, temperature 0. One layout of the numbers unless stated.
+
+  LFM3-VL-2B, 128,000 tokens of context, text of 16,758 tokens, graphics card
+    int8 20 of 20    tq4 20    tq3 20    tq2 19         code 118 / 114 / 118 / 119 tok/s
+
+  Inkling 2 Mini, 131,072 tokens of context, text of 74,311 tokens, DSpark drafter
+    tq4 20 of 20    tq3 20    tq2 20               code 29.6 / 28.6 / 30.8 tok/s, prose 14.3 / 19.2 / 20.2
+    VRAM in use 12.04 / 11.76 / 11.48 GiB. The card reached 80 C in the first two runs and slowed itself down, so the speeds do not tell the formats apart.
+
+  VibeThinker-3B, 131,072 tokens of context, about 17,000 tokens of text, 7 of the numbers, up to 1,500 tokens of thinking for each
+    int8 5 of 7    tq4 5    tq3 1    tq2 0         with tq3 and tq2 most answers ran on until the limit
+    VRAM in use 5.29 / 3.96 / 3.67 / 3.39 GiB. tq3 and tq2 are therefore not offered for it, unless the server runs with --allow-tq2-all.
+
+  DeepSeek V4 Flash (REAM144), drafts from the conversation's own text
+    tq3, 131,072 tokens of context, text of 12,389 tokens: 20 of 20. Reading 103 tok/s, code 8.0 tok/s.
+    tq2, 1,048,576 tokens of context, text of 67,755 tokens: 20 of 20. Reading 87 tok/s, prose 12.1 tok/s (159 of 300 tokens were drafts that fit). VRAM in use 13.63 GiB. The context was not filled further than this.
+
+  Mistral 5 Nano, 131,072 tokens of context, text of 16,448 tokens, with its drafter
+    tq3 20 of 20    tq2 18         reading 328 / 336 tok/s, code 28.9 / 33.4 tok/s, prose 19.2 / 18.8
+
+  Ling 3.2 Air, 131,072 tokens of context, text of 17,981 tokens, with B4A_DROP=file: 14,288 (tq3) and 14,320 (tq2) of its 20,480 experts were left out, because they fit in neither VRAM nor RAM, so this is not the whole model
+    tq3 18 of 20    tq2 19         reading 39 / 43 tok/s, code 23.2 / 12.7 tok/s (243 and 82 tokens of 300 were drafts that fit)
+
+  Inkling 2 Mini, 262,144 tokens of context, text of 209,297 tokens, DSpark drafter
+    tq4 20 of 20    tq2 18         one of the two misses ran into the limit of the answer's length
+    VRAM in use 13.20 / 12.07 GiB. Reading 243 / 322 tok/s, code 15.5 / 25.0 (156 and 201 of 300 tokens were drafts that fit), prose 9.0 / 11.5
+    The card reached 80 C in the tq4 run and slowed itself down, so the speeds do not tell the formats apart.
+
+  LFM3-Audio, 128,000 tokens of context, about 17,000 tokens of text, other numbers in every run
+    int8 18, 20, 20 of 20    tq4 17, 16, 19    tq3 17, 17, 19    tq2 10, the only run that counts so far
+    Left out: a text for which tq3 found 0 of 20 both times it was tried, because it thought aloud until the few tokens allowed for an answer were used up. tq2 is not offered for it unless the server runs with --allow-tq2-all, until it is measured again.
+
+  Both LFM3 models were tested above without the start mark that their chat template asks for: until 2026-12-30 the server left it out for all LFM3 models.
+  With it, LFM3-VL completes plain texts correctly, and tq2 found a number in a saved conversation of 5,522 tokens that it missed before. The recall tests have not been repeated yet.

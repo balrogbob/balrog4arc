@@ -182,7 +182,7 @@ class Engine:
         self.info, self.status, self.live = {}, {}, {}
         self.ids, self.log = iter(range(1, 1 << 62)), collections.deque(maxlen=200)
         self.write_total, self.read_rate = 0, 0.0  # tokens written so far; speed of the latest batch read
-        self.json_calls, self.started, self.template, self.ink, self.efforts, self.mistral, self.tags, self.dsml, self.muse, self.lfm, self.tts, self.bos = False, 0.0, None, False, False, False, None, False, False, False, None, ""
+        self.json_calls, self.started, self.template, self.ink, self.efforts, self.mistral, self.tags, self.dsml, self.muse, self.lfm, self.tts, self.bos, self.marked = False, 0.0, None, False, False, False, None, False, False, False, None, "", False
         self.thinks = True
         self.resume = 0.0  # load the conversations saved since this time when it starts next
         self.late = None  # a process that was stopped for loading too long
@@ -342,6 +342,7 @@ class Engine:
                     self.template, self.ink, self.info, self.efforts, self.mistral, self.tags = compile_template(source), INK in source, m, "('xhigh', 'high', 'low', 'off')" in source, "[MODEL_SETTINGS]" in source, ":opensource" if "':opensource'" in source else "" if "<arg_key>" in source and "<|role_end|>" in source else None  # Hy4, Ling
                     self.json_calls = "<tool_call>" in source and "<args-json-object>" in source  # Qwen3, Qwen2.5
                     self.dsml, self.muse = DsmlParser.D in source, MuseParser.CALLS in source  # DeepSeek V4, Muse-Glimmer
+                    self.marked = "bos_token" in source  # its texts begin with a mark
                     self.thinks = self.muse or self.args.open_think or can_think(source)
                     self.lfm, self.tts = "<|audio_out|>" in source or '"<|audio|>"' in source, compile_template(tts) if tts and m.get("can", 0) & 4 else None  # LFM3
                     with self.lock:
@@ -944,6 +945,11 @@ class Generation(jinja2.ext.Extension):
 
 
 INK = "<|content_invoke_tool_json|>"  # in the chat template of Inkling, which marks everything with control tokens
+
+
+def start_mark(e):
+    """What a text of its own has to begin with, for models whose chat template puts it there. Without it LFM3 only repeats its last words."""
+    return "<|begin_of_text|>" if e.muse else "<s>" if e.mistral else "<\uff5cbegin\u2581of\u2581sentence\uff5c>" if e.dsml else e.bos if e.marked else ""
 
 
 def can_think(source):
@@ -2133,7 +2139,7 @@ class App:
         if e.muse: more["bos_token"], more["reasoning_effort"] = "<|begin_of_text|>", "low" if not think else {"minimal": "low", "low": "low", "medium": "medium", "high": "high"}.get(str(b.get("reasoning_effort")), "xhigh")
         if e.mistral: more |= {"bos_token": "<s>", "eos_token": "</s>", "reasoning_effort": {"minimal": "low", "low": "low", "xhigh": "max", "max": "max"}.get(str(b.get("reasoning_effort")), "high") if think else "low"}
         if e.dsml: more["bos_token"] = "<\uff5cbegin\u2581of\u2581sentence\uff5c>"
-        if e.lfm: more["bos_token"] = e.bos
+        if mark := start_mark(e): more["bos_token"] = mark
         see = Media(e, self.omni, check)
         if isinstance(e, Guest):  # llama-server has the template. It wants the arguments of tool calls as text
             told = clean_messages(b.get("messages"), see)
@@ -3156,7 +3162,7 @@ class Handler(BaseHTTPRequestHandler):
                 text, think, tools, images = app.prompt(b, e)
             parser = parse()
             for k, v in parser.feed(go[0]) if go else (): said[k].append(v)  # the client has this part
-            if e.mistral and not chat and not text.startswith("<s>"): text = "<s>" + text
+            if not chat and (mark := start_mark(e)) and not text.startswith(mark): text = mark + text
             return {"prompt": text, "stop": stops} if guest and not chat else text, app.sampling(b, e), images
 
         recall, whole = None, b.get("messages")
@@ -3369,6 +3375,7 @@ def main():
     o("--omni-device", choices=("auto", "gpu", "igpu"), default="auto", help="auto: on the graphics card if 5 GiB of VRAM are free when it is needed, otherwise on the graphics unit inside the processor (default). gpu: always the card, loaded before the main model, which gets 4 GiB less. igpu: always the unit inside the processor")
     o("--batch", type=int, default=1024, help="tokens per pass when reading (default 1024)")
     o("--kv", default="int8", help="cache format (default int8)")
+    o("--allow-tq2-all", action="store_true", help="offer the tq2 cache format for every model that has it, also for those that forgot too much with it in our tests (they use the next larger one instead). The same for tq3")
     o("--kv-in-vram", type=int, default=0, help="tokens of cache to keep in VRAM (default: all)")
     o("--vram-gib", type=float, default=0, help="cap VRAM use")
     o("--max-temp", type=float, help="the graphics card's temperature in degrees C at which the engine starts to pause between steps, so that it cools. 0: never (default: as last set on the monitor page, at first 80)")
@@ -3395,6 +3402,7 @@ def main():
     o("--name", help="model name to report (default: the file name)")
     a = a.parse_args()
     for f in (sys.stdout, sys.stderr): f.reconfigure(encoding="utf8", errors="replace")
+    options.TQ2_ALL = a.allow_tq2_all
     if a.host not in ("127.0.0.1", "localhost", "::1") and not a.api_key: sys.exit("--host opens the server to the network: set an --api-key too")
     if not 16 <= a.memory_kb <= 4096: sys.exit("--memory-kb must be from 16 to 4096")
     if a.tunnel_host and not a.tunnel: sys.exit("--tunnel-host needs --tunnel")

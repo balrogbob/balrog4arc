@@ -8,7 +8,7 @@
 
 namespace b4a {
 struct KvPair { const char* name; };
-inline const KvPair& find_kv(const std::string& n) { static const KvPair k[] = {{"int8"}, {"tq4"}, {"tq3"}, {"tq2"}}; for (auto& x : k) if (n == x.name) return x; throw std::runtime_error("this model's cache is int8, tq4, tq3 or tq2, not " + n); }  // the smaller ones only in engine_dory.hpp
+inline const KvPair& find_kv(const std::string& n) { static const KvPair k[] = {{"int8"}, {"tq4"}, {"tq3"}, {"tq2"}}; for (auto& x : k) if (n == x.name) return x; throw std::runtime_error("this model's cache is int8, tq4, tq3 or tq2, not " + n); }
 
 struct XeParts {
     struct Mat { uint8_t* w = nullptr; sycl::half* sup = nullptr; xe::Fmt f{}; int R = 0, K = 0; };

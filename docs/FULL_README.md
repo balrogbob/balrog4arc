@@ -948,13 +948,15 @@ Mistral 5, Inkling, Muse-Glimmer, Ling 3.2 Air, Hy4 Flash and DeepSeek V4 Flash 
 
 | Model | Formats | Cache in VRAM |
 |---|---|---|
-| Ling 3.2 Air | 16-bit, tq4 | 64K: 504 MiB in 16-bit. 128K: 294 MiB in tq4 |
+| Ling 3.2 Air | 16-bit, tq4, tq3, tq2 | 64K: 504 MiB in 16-bit. 128K: 294 MiB in tq4 |
 | Hy4 Flash | 16-bit, tq4, tq3, tq2 | 32K: 456 MiB in 16-bit. 64K: 300 MiB in tq4. 128K: 600 in tq4, 504 in tq3. 120K: 382 in tq2 |
-| Mistral 5 Nano | int8, tq4 | tq4 holds twice the context of int8 in the same space |
-| Inkling 2 Mini | int8, tq4 (the layers without a window) | 88K: about 1.6 GiB in int8, 0.8 in tq4 |
+| Mistral 5 Nano | int8, tq4, tq3, tq2 | tq4 holds twice the context of int8 in the same space |
+| Inkling 2 Mini | int8, tq4, tq3, tq2 (the layers without a window) | 88K: about 1.6 GiB in int8, 0.8 in tq4. 262K: the whole model takes 13.2 GiB with tq4 and 12.1 with tq2 |
 | Muse-Glimmer 1.5 | int8, tq4, tq3, tq2 (the layers without a window) | 128K: 0.42 GiB in tq4. 256K: 0.84 in tq4, 0.63 in tq3, 0.43 in tq2. 1M: 3.35 in tq4, 1.73 in tq2. With the drafter, 128K in int8 does not fit |
 | Dory2.0-4B (also on the Iris Xe) | int8, tq4, tq3, tq2 | 64K at 4 loops: 2.1 GiB in int8, 1.0 in tq4, 0.76 in tq3, 0.53 in tq2 |
-| DeepSeek V4 Flash | int8, tq4 | nothing below 4 bits: its cache is already compressed 4 to 128 times |
+| DeepSeek V4 Flash | int8, tq4, tq3, tq2 | its cache is already compressed 4 to 128 times, so tq3 and tq2 save little more. With tq2 a context of 1M fits into VRAM ([results](../results-tq-large-models-a770m.txt)) |
+| VibeThinker-3B (also on the Iris Xe) | int8, tq4 | 128K: 2.53 GiB in int8, 1.20 in tq4. With tq3 (0.91) and tq2 (0.63) it forgot too much in our test, so they need `--allow-tq2-all` |
+| LFM3-VL and LFM3-Audio (also on the Iris Xe) | int8, tq4, tq3, tq2 | 125K, the most they can read: 1.51 GiB in int8, 0.71 in tq4, 0.55 in tq3, 0.38 in tq2. LFM3-Audio offers tq2 only with `--allow-tq2-all` |
 
 Hy4's layers with a window and its search keys stay in 16-bit. Recall and speeds: [results-tq-large-models](../results-tq-large-models-a770m.txt). `src/test_tq.cpp` compares the kernels of each format with the usual ones on made-up numbers.
 
@@ -969,13 +971,13 @@ The size of the cache is what decides how long a context fits, and it differs a 
 | Swift 1.5, Bonsai-2-27B-Swift, Qwen3.8-27B ASCII-Condensed | 16 of 64 layers | 65.5 | 33.8 | 16.9 | 42K tokens in int8/int4 |
 | SenseNova Loop 9B | 14 of 56 | 57.3 | 29.6 | 14.8 | 36K tokens in int8 |
 | Dory2.0-4B, 2 loops | 9 (3 more per loop) | 36.9 | 20.7 | 9.8 | 52K tokens in int8, 110K in tq4 |
-| VibeThinker-3B | all 36 | 36.9 | 20.7 | - | 52K tokens in int8 |
+| VibeThinker-3B | all 36 | 36.9 | 20.7 | 9.8 | 52K tokens in int8, 110K in tq4 |
 | Inkling 2 Mini, 3 passes | 4 of 24, two of them three times | 32.8 | 16.6 | 8.4 | 127K tokens in tq4 |
 | SmolSwarm 9B | 8 of 32 | 32.8 | 16.9 | 8.4 | 64K tokens in int8 |
 | Qwen2.5-Coder-1.5B | all 28 | 28.7 | 16.1 | - | 67K tokens in int8 |
 | Qwen3.8 Coder, Qwen3.8 Flash Next, Swift Flash Next | 12 of 48 | 25.3 | 13.4 | 7.1 | 80K tokens in int8 |
 | Qwen3-Coder-Next | 12 of 48 | 24.6 | 12.7 | 6.3 | 85K tokens in int8 |
-| LFM3 2B (Omni, Audio, VL) | 11 of 24 | 22.5 | 12.7 | - | 85K tokens in int8 |
+| LFM3 2B (Audio, VL; Omni in int8 only) | 11 of 24 | 22.5 | 12.7 | 6.0 | 85K tokens in int8, 179K in tq4 |
 | Qwen4-35B-A3B, Qwen4-Compact, Pack-of-Pups | 10 of 40 | 21.1 | 11.2 | 5.9 | 96K tokens in int8 |
 | Qwen3.6-35B-A3B, REAP50, Qwen3.8-35B Distill | 10 of 40 | 20.5 | 10.6 | 5.3 | 102K tokens in int8 |
 | Hy4 Flash | 12 of 42, compressed by design | 14.6 | - | 4.8 | 224K tokens in tq4 |
@@ -1523,6 +1525,7 @@ The main options from the usage text in [src/balrog.cpp](../src/balrog.cpp):
 | `--no-save-profile` | For the server: do not learn. Otherwise each model counts which experts your work uses and adds that to `learned/<module>.bin` (after requests, at most every two minutes, and when it closes), and its next load places the experts by it, before `profiles/<module>.bin`. The file holds counts only, no text, and stays on this computer. Delete it to start over. `"no_save_profile": true` does this for one model in `models.json`. |
 | `--vram-gib X` | Cap VRAM use. |
 | `--reserve-gib X` | VRAM to leave for the desktop (default 1). |
+| `--allow-tq2-all` | Offer the tq2 cache format for every model that has it, and tq3 too. Without this, a model does not offer a format with which it found less than 60% of the numbers hidden in a long text, and takes the next larger one where a start file asks for it. |
 | `--kv-in-vram N` | Keep the first N tokens of context in VRAM and the rest in system RAM (default: all in VRAM). |
 | `--kv FORMAT` | KV cache format. See [TurboQuant and the other cache formats](#turboquant-and-the-other-cache-formats). |
 | `--fixed-experts` | Leave unused cache empty instead of lodging experts in it. |

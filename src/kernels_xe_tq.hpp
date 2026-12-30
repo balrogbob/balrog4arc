@@ -40,12 +40,13 @@ template <int BITS> SYCL_ESIMD_FUNCTION inline float to_codes(es::simd<float, 12
         else if constexpr (BITS == 3) { es::simd<uint32_t, 16> hi = (c >> 2) << ln; const uint32_t h = es::reduce<uint32_t>(hi, std::plus<>()); if (j % 2) w[8 + j / 2] = uint32_t(w[8 + j / 2]) | h << 16; else w[8 + j / 2] = h; } }
     return z * float(es::simd<float, 1>(es::rsqrt(es::simd<float, 1>(rec)))[0]);
 }
-// Like prepare(), without positions and norms. k: [head][16 rows together: words][16 rows], v: [head][row][words], ks, vs: [head][row].
-template <int BITS> void prepare_tq(sycl::queue& q, const float* qf, const float* kf, const float* vf, int pos, int N, int H, int KH, int8_t* qi, float* qs, Cache<128> c) {
+// Like prepare(). k: [head][16 rows together: words][16 rows], v: [head][row][words], ks, vs: [head][row].
+template <int BITS> void prepare_tq(sycl::queue& q, const float* qf, const float* kf, const float* vf, int pos, int N, int H, int KH, int8_t* qi, float* qs, Cache<128> c, const float* cs = nullptr, const float* qn = nullptr, const float* kn = nullptr, float eps = 0) {
     constexpr int HD = 128, WORDS = tq_words(BITS);
     q.parallel_for(sycl::nd_range<2>({size_t(N), size_t(H + 2 * KH)}, {1, 1}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
         const int n = it.get_group(0), j = it.get_group(1), what = j < H ? 0 : j < H + KH ? 1 : 2, h = what == 0 ? j : what == 1 ? j - H : j - H - KH; const size_t p = size_t(pos) + n, row = size_t(h) * c.rows + p;
-        es::simd<float, HD> x = es::block_load<float, HD>(what == 0 ? qf + (size_t(n) * H + h) * HD : what == 1 ? kf + (size_t(n) * KH + h) * HD : vf + (size_t(n) * KH + h) * HD); mix128(x, false);
+        es::simd<float, HD> x = es::block_load<float, HD>(what == 0 ? qf + (size_t(n) * H + h) * HD : what == 1 ? kf + (size_t(n) * KH + h) * HD : vf + (size_t(n) * KH + h) * HD);
+        const float* nw = what == 0 ? qn : what == 1 ? kn : nullptr; if (nw) normed<HD>(x, eps < 0 ? nw + size_t(h) * HD : nw, eps); if (cs && what < 2) turned<HD>(x, cs + p * HD); mix128(x, false);
         if (what == 0) { es::simd<int8_t, HD> o; es::simd<float, PARTS> d;
 #pragma unroll
             for (int i = 0; i < PARTS; i++) { es::simd<float, 32> y = x.template select<32, 1>(i * 32), ab = es::abs(y); const float most = es::hmax<float>(ab), in = most > 0 ? 127.f / most : 0.f; es::simd<int32_t, 32> w = es::rnde<float>(es::simd<float, 32>(y * in)); o.template select<32, 1>(i * 32) = w; d[i] = most / 127.f; }
@@ -61,15 +62,15 @@ template <int BITS> void prepare_tq(sycl::queue& q, const float* qf, const float
 template <int BITS, int R> SYCL_ESIMD_FUNCTION inline es::simd<uint32_t, R> upper(const es::simd<uint32_t, R>& up, int j) { if constexpr (BITS == 3) { if (j % 2) return up >> 16; return up & 0xFFFFu; } else return up; }
 // attend() for this cache: leaves the chunks in `part`, still mixed. Returns how many there are.
 // The kernel for the card says that it needs the matrix units, although it does not use them: so the compiler keeps it apart, and the Iris Xe's driver never sees it.
-template <int BITS, int P, bool CARD> int attend_tq_on(sycl::queue& q, const int8_t* qi, const float* qs, Cache<128> c, int pos, int N, int H, int KH, int chunk, float* part);
-template <int BITS, int P> int attend_tq(sycl::queue& q, const int8_t* qi, const float* qs, Cache<128> c, int pos, int N, int H, int KH, int chunk, float* part) {
-    if (BITS == 4 && q.get_device().has(sycl::aspect::ext_intel_matrix)) return attend_tq_on<BITS, P, BITS == 4>(q, qi, qs, c, pos, N, H, KH, chunk, part); return attend_tq_on<BITS, P, false>(q, qi, qs, c, pos, N, H, KH, chunk, part);
+template <int BITS, int P, bool CARD> int attend_tq_on(sycl::queue& q, const int8_t* qi, const float* qs, Cache<128> c, int pos, int N, int H, int KH, int chunk, float* part, int window);
+template <int BITS, int P> int attend_tq(sycl::queue& q, const int8_t* qi, const float* qs, Cache<128> c, int pos, int N, int H, int KH, int chunk, float* part, int window = 1 << 30) {
+    if (BITS == 4 && q.get_device().has(sycl::aspect::ext_intel_matrix)) return attend_tq_on<BITS, P, BITS == 4>(q, qi, qs, c, pos, N, H, KH, chunk, part, window); return attend_tq_on<BITS, P, false>(q, qi, qs, c, pos, N, H, KH, chunk, part, window);
 }
 template <class F> struct OnCard { F f; [[sycl::device_has(sycl::aspect::ext_intel_matrix)]] void operator()(sycl::nd_item<3> it) const SYCL_ESIMD_KERNEL { f(it); } };
-template <int BITS, int P, bool CARD> int attend_tq_on(sycl::queue& q, const int8_t* qi, const float* qs, Cache<128> c, int pos, int N, int H, int KH, int chunk, float* part) {
-    constexpr int HD = 128, WORDS = tq_words(BITS); const int chunks = (pos + N + chunk - 1) / chunk; const float f0 = 1.4426950408889634f / std::sqrt(float(HD));
+template <int BITS, int P, bool CARD> int attend_tq_on(sycl::queue& q, const int8_t* qi, const float* qs, Cache<128> c, int pos, int N, int H, int KH, int chunk, float* part, int window) {
+    constexpr int HD = 128, WORDS = tq_words(BITS); const int skip = std::max(0, pos + 1 - window) / chunk, chunks = (pos + N + chunk - 1) / chunk - skip; const float f0 = 1.4426950408889634f / std::sqrt(float(HD));
     const sycl::nd_range<3> all({size_t(N), size_t(chunks), size_t(H / P)}, {1, 1, 1}); auto one = [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
-        const int n = it.get_group(0), ch = it.get_group(1), p = it.get_group(2), kh = p * P / (H / KH), most = pos + n + 1, first = ch * chunk, end = most < (ch + 1) * chunk ? most : (ch + 1) * chunk; const size_t base = size_t(kh) * c.rows; const uint32_t *K = reinterpret_cast<const uint32_t*>(c.k), *V = reinterpret_cast<const uint32_t*>(c.v);
+        const int n = it.get_group(0), ci = it.get_group(1), ch = ci + skip, p = it.get_group(2), kh = p * P / (H / KH), most = pos + n + 1, from = most > window ? most - window : 0, first = from / 16 * 16 > ch * chunk ? from / 16 * 16 : ch * chunk, end = most < (ch + 1) * chunk ? most : (ch + 1) * chunk; const size_t base = size_t(kh) * c.rows; const uint32_t *K = reinterpret_cast<const uint32_t*>(c.k), *V = reinterpret_cast<const uint32_t*>(c.v);
         es::simd<int32_t, HD / 4 * P> qv; es::simd<float, P * PARTS> f;
 #pragma unroll
         for (int h = 0; h < P; h++) { qv.template select<HD / 4, 1>(h * HD / 4) = es::block_load<int32_t, HD / 4>(reinterpret_cast<const int32_t*>(qi + (size_t(n) * H + p * P + h) * HD)); f.template select<PARTS, 1>(h * PARTS) = es::block_load<float, PARTS>(qs + (size_t(n) * H + p * P + h) * PARTS) * f0; }
@@ -88,7 +89,7 @@ template <int BITS, int P, bool CARD> int attend_tq_on(sycl::queue& q, const int
                 for (int h = 0; h < P; h++) { es::simd<float, 16> y = s.template select<16, 1>(h * 16); sc.template select<16, 1>(h * 16) += y * float(f[h * PARTS + u]); } }
             es::simd<float, 16 * P> w; es::simd<int32_t, 16> at(g, 1);
 #pragma unroll
-            for (int h = 0; h < P; h++) { es::simd<float, 16> x = sc.template select<16, 1>(h * 16) * ks; x.merge(es::simd<float, 16>(-1e30f), at >= end); const float top = es::hmax<float>(x), was = m[h];
+            for (int h = 0; h < P; h++) { es::simd<float, 16> x = sc.template select<16, 1>(h * 16) * ks; x.merge(es::simd<float, 16>(-1e30f), at >= end || at < from); const float top = es::hmax<float>(x), was = m[h];
                 if (top > was) { es::simd<float, 1> e = es::exp2(es::simd<float, 1>(was - top)); acc.template select<HD, 1>(h * HD) *= float(e[0]); z[h] = z[h] * float(e[0]); m[h] = top; }
                 es::simd<float, 16> e = es::exp2(es::simd<float, 16>(x - float(m[h]))); z[h] = z[h] + es::reduce<float>(e, std::plus<>()); w.template select<16, 1>(h * 16) = e * vs; }
             for (int r = 0; r < 16; r += 2) { es::simd<uint32_t, 2 * WORDS> raw = es::block_load<uint32_t, 2 * WORDS>(V + (base + g + r) * WORDS);
@@ -103,7 +104,7 @@ template <int BITS, int P, bool CARD> int attend_tq_on(sycl::queue& q, const int
 #pragma unroll
                         for (int h = 0; h < P; h++) acc.template select<16, 1>(h * HD + i) += x * float(w[h * 16 + r + k]); } } } }
 #pragma unroll
-        for (int h = 0; h < P; h++) { float* to = part + ((size_t(n) * H + p * P + h) * chunks + ch) * 132; es::simd<float, HD> a = acc.template select<HD, 1>(h * HD); es::block_store(to, a); es::simd<float, 4> t = 0.f; t[0] = m[h]; t[1] = z[h]; es::block_store(to + HD, t); }
+        for (int h = 0; h < P; h++) { float* to = part + ((size_t(n) * H + p * P + h) * chunks + ci) * 132; es::simd<float, HD> a = acc.template select<HD, 1>(h * HD); es::block_store(to, a); es::simd<float, 4> t = 0.f; t[0] = m[h]; t[1] = z[h]; es::block_store(to + HD, t); }
     };
     if constexpr (CARD) q.parallel_for(all, OnCard<decltype(one)>{one}); else q.parallel_for(all, one);
     return chunks;

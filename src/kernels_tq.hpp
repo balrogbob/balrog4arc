@@ -39,11 +39,11 @@ template <int R = 8> inline float store_tq4(const sycl::sub_group& sg, const flo
     _Pragma("unroll") for (int j = 0; j < R; j++) { const uint32_t lo = sum_sg(sg, (id[j] & 3) << sh), hi = sum_sg(sg, (id[j] >> 2) << sh); const int at = j / 8 * 16 + j % 8; if (ln == 0) { w[at * step] = lo; w[(at + 8) * step] = hi; } } return q;
 }
 // The same for 4, 3 or 2 bits: 4 * BITS words. 3 bits: the third bits of two times 16 values share a word; 2 bits: only the first 8 words.
-template <int BITS> inline float store_tq(const sycl::sub_group& sg, const float* v, int8_t* to, int step = 1) {
-    if constexpr (BITS == 4) return store_tq4(sg, v, to, step);
-    else { const int ln = sg.get_local_linear_id(), sh = (ln & 3) * 8 + (ln >> 2) * 2; uint32_t id[8]; const float q = tq_codes<BITS, 8>(sg, v, id); uint32_t* w = reinterpret_cast<uint32_t*>(to);
-        _Pragma("unroll") for (int j = 0; j < 8; j++) { const uint32_t lo = sum_sg(sg, (id[j] & 3) << sh); if (ln == 0) w[j * step] = lo; }
-        if constexpr (BITS == 3) _Pragma("unroll") for (int j = 0; j < 4; j++) { const uint32_t hi = sum_sg(sg, (id[2 * j] >> 2) << ln | (id[2 * j + 1] >> 2) << (16 + ln)); if (ln == 0) w[(8 + j) * step] = hi; }
+template <int BITS, int R = 8> inline float store_tq(const sycl::sub_group& sg, const float* v, int8_t* to, int step = 1) {
+    static_assert(BITS >= 2 && BITS <= 4); if constexpr (BITS == 4) return store_tq4<R>(sg, v, to, step);
+    else { const int ln = sg.get_local_linear_id(), sh = (ln & 3) * 8 + (ln >> 2) * 2; uint32_t id[R]; const float q = tq_codes<BITS, R>(sg, v, id); uint32_t* w = reinterpret_cast<uint32_t*>(to);
+        _Pragma("unroll") for (int j = 0; j < R; j++) { const uint32_t lo = sum_sg(sg, (id[j] & 3) << sh); if (ln == 0) w[(j / 8 * 4 * BITS + j % 8) * step] = lo; }
+        if constexpr (BITS == 3) _Pragma("unroll") for (int j = 0; j < R / 2; j++) { const uint32_t hi = sum_sg(sg, (id[2 * j] >> 2) << ln | (id[2 * j + 1] >> 2) << (16 + ln)); if (ln == 0) w[(j / 4 * 12 + 8 + j % 4) * step] = hi; }
         return q; }
 }
 // R rows of 128 values as signed bytes, in plain order. raw: their 16 words each.
@@ -55,6 +55,16 @@ template <int R> B4A_ESIMD es::simd<uint32_t, 32 * R> open_tq4(es::simd<uint32_t
     for (int i = 0; i < 4; i++) o.template select<8 * R, 4>(i) = values4v<KvQ::TQ4, 8 * R>(lo, hi, i);
     return o;
 }
+// The same for rows of 4, 3 or 2 bits, 4 * BITS words each.
+template <int BITS, int R> B4A_ESIMD es::simd<uint32_t, 32 * R> open_tq(es::simd<uint32_t, 4 * BITS * R> raw) {
+    static_assert(BITS >= 2 && BITS <= 4); if constexpr (BITS == 4) return open_tq4<R>(raw);
+    else { es::simd<uint32_t, 8 * R> lo, hi = 0u; es::simd<uint32_t, 32 * R> o;
+#pragma unroll
+        for (int r = 0; r < R; r++) { lo.template select<8, 1>(r * 8) = raw.template select<8, 1>(r * 4 * BITS); if constexpr (BITS == 3) { es::simd<uint32_t, 4> up = raw.template select<4, 1>(r * 12 + 8); hi.template select<4, 2>(r * 8) = up & 0xFFFFu; hi.template select<4, 2>(r * 8 + 1) = up >> 16; } }
+#pragma unroll
+        for (int i = 0; i < 4; i++) o.template select<8 * R, 4>(i) = values4v<tq_format(BITS), 8 * R>(lo, hi, i);
+        return o; }
+}
 // Only values part * 32 .. part * 32 + 31 of 8 such rows, [row][8 words].
 B4A_ESIMD es::simd<uint32_t, 64> tq4_part(es::simd<uint32_t, 128>& raw, int part) {
     es::simd<uint32_t, 16> lo, hi; es::simd<uint32_t, 64> o;
@@ -63,6 +73,16 @@ B4A_ESIMD es::simd<uint32_t, 64> tq4_part(es::simd<uint32_t, 128>& raw, int part
 #pragma unroll
     for (int i = 0; i < 4; i++) { es::simd<uint32_t, 16> u = values4v<KvQ::TQ4, 16>(lo, hi, i); o.template select<8, 8>(i) = u.template select<8, 2>(0); o.template select<8, 8>(4 + i) = u.template select<8, 2>(1); }
     return o;
+}
+
+template <int BITS> B4A_ESIMD es::simd<uint32_t, 64> tq_part(es::simd<uint32_t, 32 * BITS>& raw, int part) {
+    if constexpr (BITS == 4) return tq4_part(raw, part);
+    else { es::simd<uint32_t, 16> lo, hi = 0u; es::simd<uint32_t, 64> o;
+#pragma unroll
+        for (int r = 0; r < 8; r++) { lo.template select<2, 1>(r * 2) = raw.template select<2, 1>(r * 4 * BITS + part * 2); if constexpr (BITS == 3) { const uint32_t up = raw[r * 12 + 8 + part]; hi[r * 2] = up & 0xFFFFu; hi[r * 2 + 1] = up >> 16; } }
+#pragma unroll
+        for (int i = 0; i < 4; i++) { es::simd<uint32_t, 16> u = values4v<tq_format(BITS), 16>(lo, hi, i); o.template select<8, 8>(i) = u.template select<8, 2>(0); o.template select<8, 8>(4 + i) = u.template select<8, 2>(1); }
+        return o; }
 }
 
 // ---- Compressed attention rows (MLA) of 512 values and the 64 of the position key. 32 of the 512 make a piece of BITS words: the low two bits of the codes (2 words), then

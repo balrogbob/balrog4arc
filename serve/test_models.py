@@ -96,6 +96,10 @@ try: server.main()
 except Read as x: check("models.json", {"pixal3d", "moss-image"} <= set(x.args[0]), x.args[0])
 except SystemExit as x: check("models.json", False, x)
 
+# A plain completion begins with the mark that the model's chat template would have set.
+def mark(**more): return server.start_mark(types.SimpleNamespace(**dict(muse=False, mistral=False, dsml=False, marked=False, bos="<b>") | more))
+check("start marks", [mark(), mark(marked=True), mark(mistral=True), mark(muse=True)[:3], mark(dsml=True)[-1]] == ["", "<b>", "<s>", "<|b", ">"], mark(dsml=True))
+
 # Leaving experts out: pruning reaches a running engine, unless anything is merged now or was when it loaded. Merging always waits for the next load.
 def told(now, new):
     plain = dict(prune=0, merge=0, thin_order="prune", thin_by="all", thin_spread="model", thin_keep=25, thin_layers="", draft_most=3, draft_sure=50)
@@ -117,6 +121,15 @@ def refused(k, v):
     except ValueError: return True
 check("wrong amounts are refused", all(refused("thin_layers", x) for x in ("9-3=1/1", "1=101", "x", "1=2/3/4", "1=5; rm", 5)) and refused("thin_keep", 24) and refused("merge", 101) and refused("prune", 1.5))
 check("layers are read", O.layers("0-9=0/0, 12=50/25,14=30") == "0-9=0/0,12-12=50/25,14-14=30/0" and O.layers("") == "")
+
+# Cache formats: whoever can read more than 64K tokens has all of TurboQuant's, and engines that keep the whole cache in one place offer nothing else.
+F = lambda arch, trained, name="": (v := O.formats(arch, trained, name)) and list(v[0])
+ALL = ["int8", "tq4", "tq3", "tq2"]
+check("cache formats", all(F(a, 1 << 20) == ALL for a in ("nemochonk", "inkling2_loop", "muse-glimmer", "deepseek4", "dory2", "bailing_hybrid", "hy_v4")) and F("lfm3", 128000, "LFM3-VL-2B") == ALL)
+check("tq2 is left out where it forgets too much", F("lfm3", 128000, "LFM3 Audio 2B") == ALL[:3] and F("qwen2", 131072, "VibeThinker 3B") == ALL[:2])
+O.TQ2_ALL = True; check("--allow-tq2-all brings it back", F("lfm3", 128000, "LFM3 Audio 2B") == ALL); O.TQ2_ALL = False
+check("small contexts keep int8", F("qwen3", 40960) == F("qwen2", 32768) == F("lfm3", 128000, "LFM3 Omni 2B") == ["int8"])
+check("the Qwen engine has its own list", F("qwen35moe", 262144) is F("qwen3next", 262144) is F("qwen4exp", 1 << 20) is None)
 
 print("all right" if not bad else f"{bad} failed")
 sys.exit(bool(bad))
