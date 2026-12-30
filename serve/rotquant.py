@@ -6,7 +6,7 @@ The server does all this by itself, once per model file, when a cache format of 
 
 One code holds a token's keys of all attending layers, a second one its values. The rows are brought to length 1 (as RMS), their mean is taken off, and one rotation turns them so that
 few numbers carry nearly all of the energy; the engine gives those the bits. The rotary part of the keys is mixed only within a frequency, by complex rotations: these commute with the
-turning by position, so the engine can encode and read keys as they stand in the cache. The idea of one code for all layers is from arXiv 2612.40502; ours needs no training. NVIDIA's KVTC (arXiv 2511.01815), which we found later, codes the same way for storage.
+turning by position, so the engine can encode and read keys as they stand in the cache. The idea of one code for all layers is from arXiv 2612.40502; ours needs no training. A similar, earlier project is NVIDIA's KVTC (arXiv 2511.01815), for stored caches.
 
 File: "RQT1", int32 layers, kv heads, head size, rotary numbers, then for keys and values: int32 n; float32 deviation[n], mean[layers * heads * size]; float16 turn[layers * heads * size][n]."""
 import argparse, hashlib, os, pathlib, subprocess, sys, numpy as np

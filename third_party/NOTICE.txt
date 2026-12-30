@@ -235,10 +235,14 @@ IDEAS FROM PAPERS, WRITTEN HERE ANEW
 
   RotQuant                     src/rotquant.hpp, serve/rotquant.py. That all layers of a model can share one code for each token of the context is from
                                "The 2KB Token", arXiv 2612.40502. Written from the paper, without use of the authors' code. The kernels that
-                               read the packed cache are our own. NVIDIA's KVTC, "KV Cache Transform Coding for Compact Storage in LLM Inference",
-                               arXiv 2511.01815, had a rotation over all layers without training and uneven bits before us, for stored caches;
-                               we found it after writing ours (paper only, no code). That the stored length of a rounded
+                               read the packed cache are our own. That the stored length of a rounded
                                row should make its product with the true one right is the idea of RaBitQ, arXiv 2405.12497 (paper only, no code)
+
+SIMILAR WORK, NOT USED
+
+  KVTC (NVIDIA)                "KV Cache Transform Coding for Compact Storage in LLM Inference", arXiv 2511.01815. Earlier than RotQuant, with a
+                               rotation over all layers without training and uneven bits, for stored caches. RotQuant was written without its
+                               paper or code; the AI that wrote it with us may have known of it from its training
 
 LOOKED AT, NOTHING USED YET
 
