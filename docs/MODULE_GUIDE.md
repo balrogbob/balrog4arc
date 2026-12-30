@@ -382,11 +382,13 @@ Either wait for the submission's event (`run_far()` in `engine.hpp`), or fill th
 
 `src/rotquant.hpp` packs the keys and values of all attending layers of a token into one code. An engine that offers it (so far `src/engine.hpp`, for the models with 2 key/value heads of 256) must do this:
 
-- **Keep the newest tokens in another format.** A token can be packed only when every layer has written its row. `engine.hpp` keeps a window of 4,096 tokens in int8 and packs whole units (96 tokens at half a bit, 192 at a quarter).
+- **Keep the newest tokens in another format.** A token can be packed only when every layer has written its row. `engine.hpp` keeps a window of 4,096 tokens in int8 and packs the older ones in units of 32.
 - **Say which keys count.** The attention over the window tells its best score and its sum, and `Cache::ask` merges the answer from the packed part with it. This has a template flag of its own, so that the other formats do not pay for it.
-- **Save the order, too.** At less than 1 bit, `place` says where each token of a unit lies. A saved conversation without it cannot be read.
+- **Do not mix sizes without correcting the lengths.** Rounded keys are shorter than the true ones, the more the fewer bits they have. Beside keys in int8, or in a larger size, they lose the attention although they are the right ones. `Part::lot` stores the length at which each layer's keys give the right product with the true ones. This holds for any format that stands next to a finer one.
 
-The table belongs to one model file. `serve/rotquant.py` learns it from an int8 conversation, so the model also needs int8. Then add the architecture to `ARCHS` there, and run the recall test (5.5), also on a text of another kind than the sample and at full depth: a quarter bit found 16 of 20 numbers after 9,470 tokens and 10 of 20 after 74,000. The first version at half a bit found 9 of 20 in the short text. A text of another kind (German, French and English prose) still finds 0 of the 12 packed numbers at a half bit, but all at 1 bit, so only 1 bit is offered without `--allow-tq2-all`. What brought the first text to 20: more bits for keys than for values (62%), more bits for the tokens that lose the most, and a scale for every 128 digits of a question instead of one for each question. The second of these is the weak point: the tokens that the rotation fits worst are not always the ones that matter. A better choice of tokens is open.
+The table belongs to one model file. `serve/rotquant.py` learns it from an int8 conversation, so the model also needs int8. Then add the architecture to `ARCHS` there, and run the recall test (5.5), also on a text of another kind than the sample and at full depth.
+
+What we got wrong first: half a bit found 9 of 20 numbers, so a third of the tokens, those that lost most, got 1 bit. That gave 20 of 20 in one text and none of the 12 packed numbers in another, because the finer tokens took the attention from the rest. With the corrected lengths and one size for all, half a bit finds 20 of 20 in both texts, even at 74,000 and 103,000 tokens, and a quarter bit 16 to 20. What helped besides: more bits for keys than for values (62%), and a scale for every 128 digits of a question instead of one for each question.
 
 ### 4.8c Not every model uses 8 experts per token
 

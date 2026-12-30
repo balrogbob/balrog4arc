@@ -48,15 +48,12 @@ FIXED = {
 }
 SMALL = ({"int8": KV["int8"], "tq4": KV["tq4"], "tq3": KV["tq3"], "tq2": KV["tq2"]}, "Smaller formats take less memory (tq4 less than half of int8, tq2 a quarter) and are less exact. On the processor itself the cache is always int8.")
 ONE = ({"int8": KV["int8"]}, "")  # nothing to choose
-ROT = "RotQuant is far smaller still (an eighth of int8 at 1 bit), so that very long contexts fit, but it reads and writes more slowly." + " Below 1 bit, names and numbers of a long text often get lost. The newest tokens always stay in int8. The first time, the server learns a table for this model, which takes one to four minutes."
+ROT = "RotQuant is far smaller still (an eighth of int8 at 1 bit), so that very long contexts fit, but it reads and writes more slowly." + " Half a bit found as much as 1 bit in our tests, and is faster. A quarter bit is lossy: up to a fifth of the numbers in a text of 100,000 tokens got lost. The newest tokens always stay in int8. The first time, the server learns a table for this model, which takes one to four minutes."
 TQ2_ALL = False  # --allow-tq2-all
 WEAK = {("qwen2", "vibethinker"): ("tq3", "tq2")}  # architecture and part of the name: with these formats the model found less than 60% of the numbers hidden in a long text (results-tq-large-models-a770m.txt)
 
 
-WEAK_ROT = ("rq05", "rq025")  # the same for RotQuant: 8 of 20 in a text of 9,000 tokens in several languages (results-rotquant-a770m.txt)
-
-
-def rot(arch): return {k: v for k, v in rotquant.FORMATS.items() if TQ2_ALL or k not in WEAK_ROT} if arch in rotquant.ARCHS else {}
+def rot(arch): return {k: v for k, v in rotquant.FORMATS.items()} if arch in rotquant.ARCHS else {}
 
 
 def weak(arch, name): return () if TQ2_ALL else next((v for (a, n), v in WEAK.items() if arch == a and n in name.lower()), ())

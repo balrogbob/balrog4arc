@@ -10,7 +10,7 @@
 #include <fstream>
 
 namespace b4a::rot {
-constexpr int D = 256, KVH = 2, ROW = KVH * D, H = 16, BLOCK = 32;
+constexpr int D = 256, KVH = 2, ROW = KVH * D, H = 16, BLOCK = 32; constexpr float GAIN_MOST = 3;
 using dt = es::xmx::dpas_argument_type; using I64 = es::simd<int, 64>; using W16 = es::simd<uint32_t, 16>; constexpr auto any = es::properties{es::alignment<4>};
 B4A_ESIMD I64 mul2(I64 a, W16 w, es::simd<uint32_t, 64> x) { return es::xmx::dpas<8, 8, int, int, uint32_t, int8_t, dt::u2, dt::s8>(a, w, es::simd<int8_t, 256>(x.template bit_cast_view<int8_t>())); }
 B4A_ESIMD I64 mul8(I64 a, es::simd<int8_t, 256> w, es::simd<int8_t, 256> x) { return es::xmx::dpas<8, 8, int, int, int8_t, int8_t>(a, w, x); }
@@ -53,7 +53,7 @@ struct Table {
 // Everything on the card: tables, codes and scratch. rows: the most tokens that can be packed; most: how many tokens may ask at once.
 class Part {
     struct Side { int comps, n2, n1, n; float *turn, *bias, *off, *mid, *mean; int *top, *comp, *shift, *digit; int8_t* table; float *cs, *rs; uint32_t* code; half* length; size_t words; } s[2]{};
-    sycl::queue& q; std::vector<void*> mine; int L, rows, most, vspan, vspans, groups16[2]; float *gs, *go, *gf, *part, *sums, *wsc, *Zp, *X, *best; int8_t *gi, *wb; uint8_t* C; int* n_dev; uint64_t total = 0; int scales; float *near_loss; double mean2 = 0;
+    sycl::queue& q; std::vector<void*> mine; int L, rows, most, vspan, vspans, groups16[2]; float *gs, *go, *gf, *part, *sums, *wsc, *Zp, *X, *best; int8_t *gi, *wb; uint8_t* C; int* n_dev; uint64_t total = 0; int scales; float *steps, *dots;
     template <class T> T* dev(size_t n) { T* p = sycl::malloc_device<T>(n, q); if (!p) throw std::runtime_error("no video memory left for RotQuant"); mine.push_back(p); total += n * sizeof(T); return p; }
     template <class T> T* send(const std::vector<T>& v) { T* p = dev<T>(v.size()); q.memcpy(p, v.data(), v.size() * sizeof(T)).wait(); return p; }
     static constexpr int LOT = 8;  // blocks packed at a time
@@ -72,7 +72,7 @@ public:
             x.off = send(off); x.table = send(tab[k]); std::vector<float> mid(G * 32, 0.0f); std::vector<int> digit(G * 32, 0);  // for unpacking: [middle of the code, step squared], and [first digit of 2 bits, digit of 1 bit or -1]
             for (int c = 0, two = 0, one = o.n2; c < o.comps; c++) { mid[c * 2] = float(1 << (o.width[c] - 1)) - 0.5f; mid[c * 2 + 1] = o.step[c] * o.step[c]; digit[c * 2] = two; two += o.width[c] / 2; digit[c * 2 + 1] = o.width[c] % 2 ? one++ : -1; } x.mid = send(mid); x.digit = send(digit); x.mean = send(raw.mean); x.cs = send(cs[k]); x.rs = send(rs[k]); x.words = k == 0 ? o.bytes() / 4 * 8 : o.bytes() / 4 * BLOCK; x.code = dev<uint32_t>(x.words * (k == 0 ? rows / 8 : rows / BLOCK)); x.length = dev<half>(size_t(L) * rows); }
         const size_t M = most, B = rows / BLOCK, MV = 4 * size_t(vspans) + 2 * M; scales = (s[0].n2 / 32 + 3) / 4 + (s[0].n1 / 32 + 3) / 4; gs = dev<float>(M * H * scales); go = dev<float>(M * H); gi = dev<int8_t>(M * (s[0].n / 32) * 512); gf = dev<float>(M * (s[0].n / 32) * 512); part = dev<float>(M * B * 512); best = dev<float>(M * H); sums = dev<float>(MV * 128); wsc = dev<float>(M * B * 16); wb = dev<int8_t>(M * B * 512); Zp = dev<float>(MV * 256 * (s[1].n / 16));
-        top = dev<float>(M * H); sum = dev<float>(M * H); val = dev<float>(M * H * D); X = dev<float>(size_t(LOT) * R * BLOCK); near_loss = dev<float>(size_t(LOT) * BLOCK * (groups16[0] + 1)); for (float x : t.raw[0].mean) mean2 += double(x) * x; C = dev<uint8_t>(size_t(LOT) * std::max(groups16[0], groups16[1]) * 16 * BLOCK); n_dev = dev<int>(1); q.fill(n_dev, 0, 1).wait();
+        top = dev<float>(M * H); sum = dev<float>(M * H); val = dev<float>(M * H * D); X = dev<float>(size_t(LOT) * R * BLOCK); steps = dev<float>(size_t(LOT) * groups16[0] * L * 512); dots = dev<float>(size_t(LOT) * groups16[0] * L * BLOCK); C = dev<uint8_t>(size_t(LOT) * std::max(groups16[0], groups16[1]) * 16 * BLOCK); n_dev = dev<int>(1); q.fill(n_dev, 0, 1).wait();
     }
     ~Part() { q.wait(); for (void* p : mine) sycl::free(p, q); } Part(const Part&) = delete;
     void use(int n) { packed = n; q.fill(n_dev, n / BLOCK, 1); }  // n: a multiple of 32. Fewer than before goes back to that point
@@ -80,24 +80,6 @@ public:
     void encode(const std::vector<KvHalf>& keys, const std::vector<KvHalf>& values, const int* at, int count) {
         if (count % BLOCK || packed + count > rows) throw std::logic_error("RotQuant: a wrong number of rows");
         for (int done = 0; done < count; done += LOT * BLOCK) { const int B = std::min(LOT, (count - done) / BLOCK); for (int k = 0; k < 2; k++) lot(s[k], groups16[k], k, k ? values : keys, at + done, packed + done, B); } use(packed + count);
-    }
-    // How much of each token's keys this size would lose. Nothing is packed.
-    std::vector<float> loss(const std::vector<KvHalf>& keys, const int* at, int count) {
-        std::vector<float> out(count); const int G = groups16[0]; std::vector<float> part_(size_t(LOT) * BLOCK * (G + 1)); if (count % BLOCK) throw std::logic_error("RotQuant: a wrong number of rows");
-        for (int done = 0; done < count; done += LOT * BLOCK) { const int B = std::min(LOT, (count - done) / BLOCK); const size_t R = size_t(L) * ROW; spread(keys, at + done, nullptr, B); const float *X_ = X, *mean = s[0].mean, *turn = s[0].turn, *bias = s[0].bias, *mid = s[0].mid; const int* most_ = s[0].top; float* to = near_loss;
-            q.parallel_for(sycl::range<1>(size_t(B) * BLOCK), [=](sycl::id<1> id) { const int t = int(id[0] % BLOCK), b = int(id[0] / BLOCK); float e = 0; for (size_t d = 0; d < R; d++) e += X_[(size_t(b) * R + d) * BLOCK + t] * mean[d]; to[(size_t(b) * (G + 1) + G) * BLOCK + t] = e; });
-            launch_esimd<1, 64>(q, size_t(B) * G, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { const int id = int(it.get_global_linear_id()), g = id % G, b = id / G; es::simd<float, 512> a = 0.0f; const es::simd<float, 16> bs = es::block_load<float, 16>(bias + g * 16, any); const es::simd<int, 16> tp = es::block_load<int, 16>(most_ + g * 16, any); const es::simd<float, 32> md = es::block_load<float, 32>(mid + g * 32, any);
-                const float *E = turn + size_t(g) * R * 16, *Y = X_ + size_t(b) * R * BLOCK;
-                for (int d = 0; d < int(R); d++) { es::simd<float, 16> e = es::block_load<float, 16>(E + size_t(d) * 16, any); es::simd<float, 32> y = es::block_load<float, 32>(Y + size_t(d) * 32, any);
-#pragma unroll
-                    for (int c = 0; c < 16; c++) a.template select<32, 1>(c * 32) += y * float(e[c]); }
-                es::simd<float, 32> got = 0.0f;
-#pragma unroll
-                for (int c = 0; c < 16; c++) { es::simd<float, 32> x = a.template select<32, 1>(c * 32); x += float(bs[c]); es::simd<float, 32> f = es::rndd<float, 32>(x); f = es::max(f, 0.0f); f = es::min(f, float(int(tp[c]))); f -= float(md[c * 2]); x -= float(md[c * 2]) + 0.5f; got += f * (2.0f * x - f) * float(md[c * 2 + 1]); }
-                es::block_store<float, 32>(to + (size_t(b) * (G + 1) + g) * BLOCK, got, any); });
-            q.memcpy(part_.data(), to, size_t(B) * (G + 1) * BLOCK * 4).wait();
-            for (int t = 0; t < B * BLOCK; t++) { const float* p = &part_[size_t(t / BLOCK) * (G + 1) * BLOCK + t % BLOCK]; double e = double(R) + mean2 - 2 * p[size_t(G) * BLOCK]; for (int g = 0; g < G; g++) e -= p[size_t(g) * BLOCK]; out[done + t] = float(e); } }
-        return out;
     }
     // Unpacks `count` tokens from token `at` on (both multiples of 32) into the int8 rows row[0], row[1], ...
     void decode(const std::vector<KvHalf>& keys, const std::vector<KvHalf>& values, int at, int count, const int* row) {
@@ -133,16 +115,34 @@ private:
     }
     void lot(const Side& x, int G, int k, const std::vector<KvHalf>& all, const int* from, int at, int B) {
         const float* X_ = X; uint8_t* C_ = C; const size_t R = size_t(L) * ROW; spread(all, from, x.length + at, B);
-        const float *turn = x.turn, *bias = x.bias; const int* most_ = x.top;
+        const float *turn = x.turn, *bias = x.bias, *mid = x.mid; const int* most_ = x.top; const int L_ = L; const bool even = k == 0; float *cum = steps, *dot = dots;
         launch_esimd<1, 64>(q, size_t(B) * G, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { const int id = int(it.get_global_linear_id()), g = id % G, b = id / G; es::simd<float, 512> a; es::simd<float, 16> bs = es::block_load<float, 16>(bias + g * 16, any); es::simd<int, 16> tp = es::block_load<int, 16>(most_ + g * 16, any);
 #pragma unroll
             for (int c = 0; c < 16; c++) a.template select<32, 1>(c * 32) = float(bs[c]);
             const float *E = turn + size_t(g) * R * 16, *Y = X_ + size_t(b) * R * BLOCK;
             for (int d = 0; d < int(R); d++) { es::simd<float, 16> e = es::block_load<float, 16>(E + size_t(d) * 16, any); es::simd<float, 32> y = es::block_load<float, 32>(Y + size_t(d) * 32, any);
 #pragma unroll
-                for (int c = 0; c < 16; c++) a.template select<32, 1>(c * 32) += y * float(e[c]); }
+                for (int c = 0; c < 16; c++) a.template select<32, 1>(c * 32) += y * float(e[c]);
+                if (even && d % ROW == ROW - 1) { float* to = cum + (size_t(id) * L_ + d / ROW) * 512;
 #pragma unroll
-            for (int c = 0; c < 16; c++) { es::simd<float, 32> f = es::rndd<float, 32>(es::simd<float, 32>(a.template select<32, 1>(c * 32))); f = es::max(f, 0.0f); f = es::min(f, float(int(tp[c]))); es::simd<int, 32> i = es::convert<int>(f); es::simd<uint8_t, 32> o = es::convert<uint8_t>(i); es::block_store<uint8_t, 32>(C_ + (size_t(b) * G * 16 + g * 16 + c) * 32, o, any); } });
+                    for (int i = 0; i < 8; i++) es::block_store<float, 64>(to + i * 64, a.template select<64, 1>(i * 64), any); } }
+            const es::simd<float, 32> md = es::block_load<float, 32>(mid + g * 32, any);
+#pragma unroll
+            for (int c = 0; c < 16; c++) { es::simd<float, 32> f = es::rndd<float, 32>(es::simd<float, 32>(a.template select<32, 1>(c * 32))); f = es::max(f, 0.0f); f = es::min(f, float(int(tp[c]))); es::simd<int, 32> i = es::convert<int>(f); es::simd<uint8_t, 32> o = es::convert<uint8_t>(i); es::block_store<uint8_t, 32>(C_ + (size_t(b) * G * 16 + g * 16 + c) * 32, o, any); a.template select<32, 1>(c * 32) = (f - float(md[c * 2])) * float(md[c * 2 + 1]); }
+            if (even) for (int l = 0; l < L_; l++) { es::simd<float, 32> o = 0.0f; const float* now = cum + (size_t(id) * L_ + l) * 512;  // these digits' part of the product of each layer's keys with what the code makes of them
+#pragma unroll
+                for (int c = 0; c < 16; c++) { es::simd<float, 32> p = es::block_load<float, 32>(now + c * 32, any); if (l) p -= es::block_load<float, 32>(now - 512 + c * 32, any); else p -= float(bs[c]); o += p * a.template select<32, 1>(c * 32); }
+                es::block_store<float, 32>(dot + (size_t(id) * L_ + l) * BLOCK, o, any); } });
+        // Rounding makes keys shorter, by a tenth at 1 bit and a third at a quarter. A token that is right for a question would then lose against the newest ones in the int8 window, or against one that was
+        // rounded less. So each layer's keys get the length at which their product with the true ones is right. The idea is that of RaBitQ's unbiased estimate (arXiv 2405.12497).
+        if (even) { const float* mean = x.mean; half* len = x.length; const int rows_ = rows;
+            launch_esimd<1, 64>(q, size_t(B) * L, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL { const int id = int(it.get_global_linear_id()), l = id % L_, b = id / L_; es::simd<float, 32> e = 0.0f, p = 0.0f; const float* Y = X_ + (size_t(b) * R + size_t(l) * ROW) * BLOCK;
+                for (int d = 0; d < ROW; d += 16) { es::simd<float, 16> m = es::block_load<float, 16>(mean + size_t(l) * ROW + d, any);
+#pragma unroll
+                    for (int i = 0; i < 16; i++) { es::simd<float, 32> y = es::block_load<float, 32>(Y + size_t(d + i) * 32, any); e += y * y; p += y * float(m[i]); } }
+                for (int g = 0; g < G; g++) p += es::block_load<float, 32>(dot + ((size_t(b) * G + g) * L_ + l) * BLOCK, any);
+                es::simd<float, 32> by = e / es::max(p, 1e-3f); by = es::max(es::min(by, GAIN_MOST), 0.5f); half* at_ = len + size_t(l) * rows_ + at + b * BLOCK; es::simd<uint32_t, 16> w = ld<16>(reinterpret_cast<const uint32_t*>(at_)); es::simd<half, 32> h = w.template bit_cast_view<half>(); es::simd<float, 32> n = es::convert<float>(h); n *= by; h = es::convert<half>(n);
+                es::block_store<uint32_t, 16>(reinterpret_cast<uint32_t*>(at_), h.template bit_cast_view<uint32_t>(), any); }); }
         const int *comp = x.comp, *shift = x.shift; const int n2 = x.n2; const size_t words = x.words; auto digit = [=](int b, int i, int t) { const int c = comp[i]; return c < 0 ? 0u : uint32_t(C_[(size_t(b) * G * 16 + c) * 32 + t]) >> shift[i]; };
         if (k == 0) { uint32_t* to = x.code + size_t(at / 8) * words;  // [8 tokens][16 digits of 2 bits, or 32 of 1 bit][token]
             q.parallel_for(sycl::range<1>(size_t(B) * 4 * words), [=](sycl::id<1> id) { const size_t w = id[0] % words; const int o = int(id[0] / words), t = o % 4 * 8 + int(w % 8), g = int(w / 8); uint32_t v = 0;
@@ -244,38 +244,25 @@ public:
     std::vector<uint32_t> codes(int k) const { std::vector<uint32_t> v(s[k].words * (k == 0 ? packed / 8 : packed / BLOCK)); q.memcpy(v.data(), s[k].code, v.size() * 4).wait(); return v; }  // for tests and saved conversations
 };
 
-// What the engine uses. At 1 bit all tokens are packed alike. Below that, the tokens that the small size serves worst (names, numbers, rare words) get 1 bit, and the others far less:
-// of every `unit` tokens in a row, the 32 with the largest loss go into `fine` and the rest into `coarse`. Attention does not care in which order rows lie.
+// What the engine uses: the packed tokens, and what joins them with a slice of a prompt.
 class Cache {
-    sycl::queue& q; std::unique_ptr<Part> fine, coarse; std::vector<void*> mine; int most, *idx; uint8_t* place; int8_t* row_q; float* row_s; static constexpr int HARD = BLOCK;  // place: where in its unit each packed token stood
+    sycl::queue& q; std::vector<void*> mine; Part all; int most, *idx; int8_t* row_q; float* row_s;
     template <class T> T* get(size_t n, bool host = false) { T* p = host ? sycl::malloc_host<T>(n, q) : sycl::malloc_device<T>(n, q); if (!p) throw std::runtime_error("no memory left for RotQuant"); mine.push_back(p); return p; }
-    int hard(int n) const { return coarse ? n / unit * HARD : n; }
+    static const Table& at(Table& t, double bits) { t.set(bits); return t; }
 public:
-    static constexpr int SLICE_MOST = 2048; int unit = BLOCK, packed = 0; float *near_top, *near_sum, *top, *sum, *val;  // near_*: what attn_batch leaves; top, sum, val: what ask() leaves
-    Cache(sycl::queue& q_, Table& t, double bits, int tokens, int most_) : q(q_) {
-        const double rest = bits >= 1 ? 0 : bits >= .5 ? .25 : .1; if (rest) unit = bits >= .5 ? 96 : 192; const int lots = (tokens + unit - 1) / unit, n = lots * unit; t.set(rest ? 1 : bits); fine = std::make_unique<Part>(q, t, rest ? lots * HARD : n, most_); if (rest) { t.set(rest); coarse = std::make_unique<Part>(q, t, lots * (unit - HARD), most_); }
-        most = coarse ? std::min(fine->at_once(), coarse->at_once()) : fine->at_once(); idx = get<int>(n, true); place = get<uint8_t>(n, true); row_q = get<int8_t>(size_t(most) * H * D); row_s = get<float>(size_t(most) * H * 4); near_top = get<float>(size_t(SLICE_MOST) * H); near_sum = get<float>(size_t(SLICE_MOST) * H); top = fine->top; sum = fine->sum; val = fine->val; }
+    static constexpr int SLICE_MOST = 2048, unit = BLOCK; int packed = 0; float *near_top, *near_sum, *top, *sum, *val;  // near_*: what attn_batch leaves; top, sum, val: what ask() leaves
+    Cache(sycl::queue& q_, Table& t, double bits, int tokens, int most_) : q(q_), all(q_, at(t, bits), (tokens + unit - 1) / unit * unit, most_), most(all.at_once()) {
+        idx = get<int>((tokens + unit - 1) / unit * unit, true); row_q = get<int8_t>(size_t(most) * H * D); row_s = get<float>(size_t(most) * H * 4); near_top = get<float>(size_t(SLICE_MOST) * H); near_sum = get<float>(size_t(SLICE_MOST) * H); top = all.top; sum = all.sum; val = all.val; }
     ~Cache() { q.wait(); for (void* p : mine) sycl::free(p, q); } Cache(const Cache&) = delete;
-    void use(int n) { packed = n; fine->use(hard(n)); if (coarse) coarse->use(n - hard(n)); }  // n: a multiple of `unit`. Fewer than before goes back to that point
-    uint64_t bytes() const { return fine->bytes() + (coarse ? coarse->bytes() : 0); } double per_token() const { return coarse ? (double(fine->per_token()) * HARD + double(coarse->per_token()) * (unit - HARD)) / unit + 1 : double(fine->per_token()); } int at_once() const { return most; }
+    void use(int n) { packed = n; all.use(n); }  // n: a multiple of `unit`. Fewer than before goes back to that point
+    uint64_t bytes() const { return all.bytes(); } double per_token() const { return double(all.per_token()); } int at_once() const { return most; }
     // Packs `count` tokens from row `from` on.
-    void encode(const std::vector<KvHalf>& keys, const std::vector<KvHalf>& values, int from, int count) {
-        if (count % unit) throw std::logic_error("RotQuant: a wrong number of rows"); q.wait(); for (int i = 0; i < count; i++) idx[i] = from + i; if (!coarse) { fine->encode(keys, values, idx, count); packed = fine->packed; return; }
-        const auto lost = coarse->loss(keys, idx, count); const int h = hard(count); std::vector<int> o(unit); std::vector<uint8_t> is(unit);
-        for (int u = 0; u < count / unit; u++) { const float* e = &lost[size_t(u) * unit]; for (int i = 0; i < unit; i++) o[i] = i; std::nth_element(o.begin(), o.begin() + HARD, o.end(), [&](int a, int b) { return e[a] != e[b] ? e[a] > e[b] : a < b; }); std::fill(is.begin(), is.end(), uint8_t(0)); for (int i = 0; i < HARD; i++) is[o[i]] = 1;
-            int a = u * HARD, b = h + u * (unit - HARD); uint8_t *pa = place + packed + size_t(u) * unit, *pb = pa + HARD; for (int i = 0; i < unit; i++) { idx[is[i] ? a++ : b++] = from + u * unit + i; *(is[i] ? pa++ : pb++) = uint8_t(i); } }
-        fine->encode(keys, values, idx, h); coarse->encode(keys, values, idx + h, count - h); packed += count; }
+    void encode(const std::vector<KvHalf>& keys, const std::vector<KvHalf>& values, int from, int count) { q.wait(); for (int i = 0; i < count; i++) idx[i] = from + i; all.encode(keys, values, idx, count); packed = all.packed; }
     // Unpacks `count` tokens from token `at` on (both multiples of `unit`) into the rows from `row` on.
-    void decode(const std::vector<KvHalf>& keys, const std::vector<KvHalf>& values, int at, int count, int row) {
-        if (at % unit || count % unit) throw std::logic_error("RotQuant: a wrong part to unpack"); q.wait(); if (!coarse) { for (int i = 0; i < count; i++) idx[i] = row + i; fine->decode(keys, values, at, count, idx); return; }
-        const int h = hard(count); for (int i = 0; i < count; i++) { const int u = i / unit, k = i % unit; idx[k < HARD ? u * HARD + k : h + u * (unit - HARD) + k - HARD] = row + u * unit + place[at + i]; } fine->decode(keys, values, hard(at), h, idx); coarse->decode(keys, values, at - hard(at), count - h, idx + h); }
+    void decode(const std::vector<KvHalf>& keys, const std::vector<KvHalf>& values, int at, int count, int row) { q.wait(); for (int i = 0; i < count; i++) idx[i] = row + i; all.decode(keys, values, at, count, idx); }
     // f(pointer, bytes) for all that n packed tokens consist of (n: a multiple of `unit`): for checkpoints and saved conversations.
-    template <class Fn> void raw(int n, Fn&& f) { fine->raw(hard(n), f); if (coarse) { coarse->raw(n - hard(n), f); if (n) f(place, size_t(n)); } }
-    size_t raw_bytes(int n) const { return fine->raw_bytes(hard(n)) + (coarse ? coarse->raw_bytes(n - hard(n)) + n : 0); }
-    void ask(int l, const int8_t* qv, const float* qs, int T) {  // as Part::ask, for both; can be recorded
-        fine->ask(l, qv, qs, T); if (!coarse) return; coarse->ask(l, qv, qs, T); float *t1 = top, *s1 = sum, *v1 = val; const float *t2 = coarse->top, *s2 = coarse->sum, *v2 = coarse->val;
-        q.parallel_for(sycl::range<1>(size_t(T) * H * D), [=](sycl::id<1> id) { const size_t i = id[0], r = i / D; const float m = sycl::fmax(t1[r], t2[r]); v1[i] = sycl::exp(t1[r] - m) * v1[i] + sycl::exp(t2[r] - m) * v2[i]; });
-        q.parallel_for(sycl::range<1>(size_t(T) * H), [=](sycl::id<1> id) { const size_t r = id[0]; const float m = sycl::fmax(t1[r], t2[r]); s1[r] = sycl::exp(t1[r] - m) * s1[r] + sycl::exp(t2[r] - m) * s2[r]; t1[r] = m; }); }
+    template <class Fn> void raw(int n, Fn&& f) { all.raw(n, f); } size_t raw_bytes(int n) const { return all.raw_bytes(n); }
+    void ask(int l, const int8_t* qv, const float* qs, int T) { all.ask(l, qv, qs, T); }  // as Part::ask; can be recorded
     // A slice of a prompt: qi, qf as attn_prepare_batch leaves them, out as attn_batch does, with near_top and near_sum. Adds what the packed tokens contribute.
     void join_batch(int l, const uint32_t* qi, const float* qf, int n, float* out) {
         if (!packed) return; if (n > SLICE_MOST) throw std::logic_error("RotQuant: too long a slice");

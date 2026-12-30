@@ -3410,7 +3410,7 @@ def main():
     o("--omni-device", choices=("auto", "gpu", "igpu"), default="auto", help="auto: on the graphics card if 5 GiB of VRAM are free when it is needed, otherwise on the graphics unit inside the processor (default). gpu: always the card, loaded before the main model, which gets 4 GiB less. igpu: always the unit inside the processor")
     o("--batch", type=int, default=1024, help="tokens per pass when reading (default 1024)")
     o("--kv", default="int8", help="cache format (default int8)")
-    o("--allow-tq2-all", action="store_true", help="offer the tq2 cache format for every model that has it, also for those that forgot too much with it in our tests (they use the next larger one instead). The same for tq3, rq05 and rq025")
+    o("--allow-tq2-all", action="store_true", help="offer the tq2 cache format for every model that has it, also for those that forgot too much with it in our tests (they use the next larger one instead). The same for tq3")
     o("--kv-in-vram", type=int, default=0, help="tokens of cache to keep in VRAM (default: all)")
     o("--vram-gib", type=float, default=0, help="cap VRAM use")
     o("--max-temp", type=float, help="the graphics card's temperature in degrees C at which the engine starts to pause between steps, so that it cools. 0: never (default: as last set on the monitor page, at first 80)")

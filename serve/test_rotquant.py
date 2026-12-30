@@ -47,5 +47,5 @@ with tempfile.TemporaryDirectory() as d:
 
 check("every engine with it is listed", {m.parent.name for m in (root / "modules").glob("*/config.hpp") if any(f'"{a}"' in m.read_text("utf8") for a in R.ARCHS)} >= {"qwen3.6-35b-a3b-apex-i-mini", "qwen3.8-35b-a3b-distill-quality"} if (root / "modules").is_dir() else True)
 check("the settings know the formats", set(R.FORMATS) <= set(O.Options.LISTS["kv"]) and not set(R.FORMATS) & set(O.KV))
-check("less than 1 bit only on request", list(O.rot("qwen35moe")) == ["rq1"] and O.rot("lfm3") == {}); O.TQ2_ALL = True; check("--allow-tq2-all brings it back", list(O.rot("qwen35moe")) == list(R.FORMATS)); O.TQ2_ALL = False
+check("all three sizes are offered, where the engine has them", list(O.rot("qwen35moe")) == list(R.FORMATS) and O.rot("lfm3") == {})
 print("all right" if not bad else f"{bad} failed"); sys.exit(bool(bad))

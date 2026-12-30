@@ -945,31 +945,29 @@ int8 is the default. It has the lowest mean KL of the nine formats (0.0092) and 
 
 ### RotQuant: 1, a half or a quarter bit
 
-`--kv rq1` (**Cache format** on the Model page) stores the context at 1 bit a number. `rq05` and `rq025` are only offered if the server was started with `--allow-tq2-all`, because they lose too much in some texts. RotQuant stores the context far smaller than TurboQuant does. It exists for the four Qwen3.6 and Qwen3.8 35B models with experts so far. The other formats stay the better choice while the context fits: RotQuant reads and writes more slowly. It is for very long contexts, or for giving the space to more experts.
+`--kv rq05` (**Cache format** on the Model page) stores the context at half a bit a number, `rq1` at 1 bit and `rq025` at a quarter. RotQuant stores the context far smaller than TurboQuant does. It exists for the four Qwen3.6 and Qwen3.8 35B models with experts so far. The other formats stay the better choice while the context fits: RotQuant reads and writes more slowly. It is for very long contexts, or for giving the space to more experts.
 
-Qwen3.6-35B on an A770M, 20 numbers hidden in this README and asked for one by one ([all results](../results-rotquant-a770m.txt)):
+Qwen3.6-35B on an A770M, 20 numbers hidden in a text and asked for one by one ([all results](../results-rotquant-a770m.txt)). The first text is this README and other files of the project, the second is made-up prose in German, French and English:
 
-| Format | Cache at 262K | Found after 9,470 tokens | After 74,079 tokens | Reads those 74,079 at | Then writes at |
+| Format | Cache at 262K | Found after 74,079 tokens | Reads / writes | Found after 103,067 tokens | Reads / writes |
 |---|---|---|---|---|---|
-| int8 | 2.6 GiB | 20 | 20 | 855 tok/s | 53 tok/s |
-| rq1 | 0.33 GiB | 20 | 20 | 258 tok/s | 34 tok/s |
-| rq05 | 0.17 GiB | 20 | 18 | 424 tok/s | 36 tok/s |
-| rq025 | 0.09 GiB | 16 | 10 | 494 tok/s | 41 tok/s |
+| int8 | 2.6 GiB | 20 | 855 / 53 tok/s | 20 | 706 / 50 tok/s |
+| rq1 | 0.33 GiB | 20 | 276 / 34 tok/s | 20 | 202 / 28 tok/s |
+| rq05 | 0.17 GiB | 20 | 414 / 42 tok/s | 20 | 333 / 38 tok/s |
+| rq025 | 0.09 GiB | 19 | 571 / 47 tok/s | 16 | 485 / 46 tok/s |
 
 About 0.1 GiB comes on top for the newest tokens, which stay in int8, and for the table.
 
-With 103,067 tokens of another kind of text, rq1 found 20 of 20 as well, read 202 tokens a second and wrote 25 to 31 (int8: 706 and 49 to 51).
-
-**Below 1 bit it depends on the text.** In a second text, prose in German, French and English (8,438 tokens and the hidden numbers), int8 and rq1 found 20 of 20 again, but rq05 and rq025 only the 8 that still stood in the int8 part: none of the 12 in the packed part.
+**Which size?** `rq05` found as much as `rq1` in every test here, at half the size, and is faster. `rq025` is lossy: some numbers and names of a long text come back wrong or not at all.
 
 How it works:
 - **One code for all layers.** The keys that all layers keep of one token have much in common, and so have the values. A rotation, found once for each model, gathers what matters in few numbers. Those get up to 8 bits each, the weak ones 1 or none.
-- **Below 1 bit, more bits for the tokens that lose the most.** At a half bit, of every 96 tokens the 32 that the rotation fits worst are stored at 1 bit and the others at a quarter. At a quarter bit it is 32 of every 192, and a tenth of a bit for the others. Without this, a half bit found 9 of 20 numbers in this README, and with it 20. It goes wrong where names and numbers are not among the hardest tokens, as in the second text.
+- **Every token keeps its weight.** Rounding makes keys shorter, by about a tenth at 1 bit and a third at a quarter. A rounded token would then lose against the newest ones, which are not rounded. So each layer stores the length at which a token gets the score it should have. Without this, half a bit found none of the 12 packed numbers in a short text of the second kind.
 - **The newest 1,024 to 4,096 tokens stay in int8.** A token can only be packed when all layers are done with it.
 - **The first time, the server learns the rotation** for your model file. It lets the model read a sample text and works for one to four minutes. The table (64 MB) is kept in the folder `learned`.
 - **The wording of replies differs** a little from int8, at 1 bit too.
 
-The idea that all layers can share one code is from [arXiv 2612.40502](https://arxiv.org/abs/2612.40502). The way to the code, without training, and the kernels are our own ([src/rotquant.hpp](../src/rotquant.hpp), [serve/rotquant.py](../serve/rotquant.py)).
+The idea that all layers can share one code is from [arXiv 2612.40502](https://arxiv.org/abs/2612.40502), and the corrected length is the idea of RaBitQ ([arXiv 2405.12497](https://arxiv.org/abs/2405.12497)). The way to the code, without training, and the kernels are our own ([src/rotquant.hpp](../src/rotquant.hpp), [serve/rotquant.py](../serve/rotquant.py)).
 
 ### The large models have small formats too
 
@@ -1555,7 +1553,7 @@ The main options from the usage text in [src/balrog.cpp](../src/balrog.cpp):
 | `--no-save-profile` | For the server: do not learn. Otherwise each model counts which experts your work uses and adds that to `learned/<module>.bin` (after requests, at most every two minutes, and when it closes), and its next load places the experts by it, before `profiles/<module>.bin`. The file holds counts only, no text, and stays on this computer. Delete it to start over. `"no_save_profile": true` does this for one model in `models.json`. |
 | `--vram-gib X` | Cap VRAM use. |
 | `--reserve-gib X` | VRAM to leave for the desktop (default 1). |
-| `--allow-tq2-all` | Offer the tq2 cache format for every model that has it, and tq3, rq05 and rq025 too. Without this, a model does not offer a format with which it found less than 60% of the numbers hidden in a long text, and takes the next larger one where a start file asks for it. |
+| `--allow-tq2-all` | Offer the tq2 cache format for every model that has it, and tq3 too. Without this, a model does not offer a format with which it found less than 60% of the numbers hidden in a long text, and takes the next larger one where a start file asks for it. |
 | `--kv-in-vram N` | Keep the first N tokens of context in VRAM and the rest in system RAM (default: all in VRAM). |
 | `--kv FORMAT` | KV cache format. See [TurboQuant and the other cache formats](#turboquant-and-the-other-cache-formats). |
 | `--fixed-experts` | Leave unused cache empty instead of lodging experts in it. |
