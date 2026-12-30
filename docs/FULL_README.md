@@ -282,7 +282,7 @@ Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat
 | `-c N` | Context size (default 131,072). |
 | `--mtp F`, `--draft N` | Drafting, with an MTP layer (up to 3 tokens) or a DFlash2 drafter (up to 7, or 15 if it was made for blocks of 16). Works with sampling too. |
 | `--draft-model F` | An ordinary small model writes ahead, for models without a drafter: see [A drafter for any model](#a-drafter-for-any-model-experimental). |
-| `--prune P`, `--merge P`, `--thin-order`, `--thin-by`, `--thin-spread`, `--thin-keep`, `--thin-layers` | Leave out experts in system RAM: see [Leaving experts out](#leaving-experts-out-experimental). Mistral 5, Ling and Hy4 know only `--prune`. So does Inkling, up to 25% of all its experts and never more than do not fit into VRAM. |
+| `--prune P`, `--autoprune`, `--merge P`, `--thin-order`, `--thin-by`, `--thin-spread`, `--thin-keep`, `--thin-layers` | Leave out experts in system RAM: see [Leaving experts out](#leaving-experts-out-experimental). Mistral 5, Ling and Hy4 know only `--prune`. So does Inkling, up to 25% of all its experts and never more than do not fit into VRAM. |
 | `--batch N` | 2,048 reads 5 to 12% faster than the default 1,024, for about 0.1 GiB of VRAM. |
 | `--checkpoints N` | Points a conversation can go back to, in system RAM (default 16). |
 | `--park-gib X` | System RAM for conversations put aside while another runs (default 8). |
@@ -497,6 +497,7 @@ Build the encoders once with `build_vision.bat` and give the server the model's 
 - **Keep a mix as a file:** the tab [Utilities](#mix-loras-and-image-models-into-one-file) makes one file out of several LoRAs or models.
 - **Looking at them:** every picture gets a card with its prompt, size, steps, seed, model, VAE and LoRAs. A click shows it large: zoom with the buttons, the mouse wheel or two fingers, drag to move, and download it there. The page keeps the pictures only until it is closed.
 - **Download catalog** saves all of them in a folder you choose: a page named by date and time (`2026-12-25-041500-balrog.html`) with the same cards and large view, and an `images` folder beside it. It works without the server. Only Chrome and Edge can write into a folder, on the computer itself or over https; elsewhere the same files come as one zip.
+- **Improve prompt:** type a few words and press it: the loaded chat model turns them into a full description in the form MOSS-Image understands best. It takes the size, the chosen model and LoRAs and a starting picture into account, and can look at that picture if it sees images. **Undo** brings your words back. If the chat model had to leave the card for a picture, it is loaded again first. The Video tab has the same button for LTX-2.5.
 - **Start from a picture:** choose or drop one, or press **Edit** on a card. Paint over what should change and describe the whole picture as it should be; everything outside the marks keeps its pixels. Without marks, the whole picture is made anew over the old one, and the slider says how far it may move away. With the [AnyPaint LoRA](https://huggingface.co/yijunwang2/moss-anypaint) set under **Image model**, marked places look at a small copy of the rest of the picture while they are filled.
 - **In a chat** ([example](#-new-ask-for-make-pretty-beach-and-the-chat-model-paints-it-checks-it-and-changes-it))**:** with **Make pictures** ticked under the message box, the chat model can make pictures and show them in its replies. It turns a short wish into a full prompt, gets the picture to check before you see it, and can change a part of one step by step, also of a picture you attached. It uses the model, speed and LoRAs chosen on the Pictures tab. Name another image model or a LoRA in your message, and it takes that one instead, also with a strength ("with the ink LoRA at half strength"); it is told not to choose by itself. On one card the two models take turns, so each picture also costs the time for swapping. A model without vision cannot check. These pictures stay in the browser with the chat. Ask for a file, and the model saves it: into the workspace if it works in one, for example into the web page it is building, otherwise as a download in your browser, as PNG, JPEG or WebP.
 - **LoRAs:** applied beside the int8 weights, so these are not rounded again. Several can be combined, each with its strength. DoRA files are refused.
@@ -914,7 +915,7 @@ All runs are in [results-margin-a770m.txt](../results-margin-a770m.txt).
 
 ## TurboQuant and the other cache formats
 
-The KV cache precision is set with `--kv keys/values`, or in the Model tab. Nine formats are available: `int8` (default), `int8/int4`, `int4`, `tq4`, `tq4/tq3`, `tq3`, `tq4/tq2`, `tq3/tq2` and `tq2`.
+The KV cache precision is set with `--kv keys/values`, or in the Model tab. These formats are available: `int8` (default), `int8/int4`, `int4`, `tq4`, `tq4/tq3`, `tq3`, `tq4/tq2`, `tq3/tq2` and `tq2`, and for some models [RotQuant](#rotquant-1-a-half-or-a-quarter-bit) (`rq1`, `rq05`, `rq025`).
 
 The TurboQuant formats (tq4, tq3, tq2) use the design of the [llama-cpp-turboquant-SYCL](https://github.com/balrogbob/llama-cpp-turboquant-SYCL) fork by balrogbob, which follows [TurboQuant (arXiv 2504.19874)](https://arxiv.org/abs/2504.19874). See [third_party/NOTICE.txt](../third_party/NOTICE.txt).
 
@@ -942,6 +943,34 @@ The weak side of the lower-bit formats:
 
 int8 is the default. It has the lowest mean KL of the nine formats (0.0092) and recalled 24 of 24 in the spread test at native context. It is also the largest, at 2.6 GiB at 262K.
 
+### RotQuant: 1, a half or a quarter bit
+
+`--kv rq1` (**Cache format** on the Model page) stores the context at 1 bit a number. `rq05` and `rq025` are only offered if the server was started with `--allow-tq2-all`, because they lose too much in some texts. RotQuant stores the context far smaller than TurboQuant does. It exists for the four Qwen3.6 and Qwen3.8 35B models with experts so far. The other formats stay the better choice while the context fits: RotQuant reads and writes more slowly. It is for very long contexts, or for giving the space to more experts.
+
+Qwen3.6-35B on an A770M, 20 numbers hidden in this README and asked for one by one ([all results](../results-rotquant-a770m.txt)):
+
+| Format | Cache at 262K | Found after 9,470 tokens | After 74,079 tokens | Reads those 74,079 at | Then writes at |
+|---|---|---|---|---|---|
+| int8 | 2.6 GiB | 20 | 20 | 855 tok/s | 53 tok/s |
+| rq1 | 0.33 GiB | 20 | 20 | 258 tok/s | 34 tok/s |
+| rq05 | 0.17 GiB | 20 | 18 | 424 tok/s | 36 tok/s |
+| rq025 | 0.09 GiB | 16 | 10 | 494 tok/s | 41 tok/s |
+
+About 0.1 GiB comes on top for the newest tokens, which stay in int8, and for the table.
+
+With 103,067 tokens of another kind of text, rq1 found 20 of 20 as well, read 202 tokens a second and wrote 25 to 31 (int8: 706 and 49 to 51).
+
+**Below 1 bit it depends on the text.** In a second text, prose in German, French and English (8,438 tokens and the hidden numbers), int8 and rq1 found 20 of 20 again, but rq05 and rq025 only the 8 that still stood in the int8 part: none of the 12 in the packed part.
+
+How it works:
+- **One code for all layers.** The keys that all layers keep of one token have much in common, and so have the values. A rotation, found once for each model, gathers what matters in few numbers. Those get up to 8 bits each, the weak ones 1 or none.
+- **Below 1 bit, more bits for the tokens that lose the most.** At a half bit, of every 96 tokens the 32 that the rotation fits worst are stored at 1 bit and the others at a quarter. At a quarter bit it is 32 of every 192, and a tenth of a bit for the others. Without this, a half bit found 9 of 20 numbers in this README, and with it 20. It goes wrong where names and numbers are not among the hardest tokens, as in the second text.
+- **The newest 1,024 to 4,096 tokens stay in int8.** A token can only be packed when all layers are done with it.
+- **The first time, the server learns the rotation** for your model file. It lets the model read a sample text and works for one to four minutes. The table (64 MB) is kept in the folder `learned`.
+- **The wording of replies differs** a little from int8, at 1 bit too.
+
+The idea that all layers can share one code is from [arXiv 2612.40502](https://arxiv.org/abs/2612.40502). The way to the code, without training, and the kernels are our own ([src/rotquant.hpp](../src/rotquant.hpp), [serve/rotquant.py](../serve/rotquant.py)).
+
 ### The large models have small formats too
 
 Mistral 5, Inkling, Muse-Glimmer, Ling 3.2 Air, Hy4 Flash and DeepSeek V4 Flash each lay out their cache in their own way, so they have their own kernels for it ([src/kernels_tq.hpp](../src/kernels_tq.hpp)) and fewer choices. For them the point is a longer context in the same VRAM, not speed.
@@ -956,7 +985,7 @@ Mistral 5, Inkling, Muse-Glimmer, Ling 3.2 Air, Hy4 Flash and DeepSeek V4 Flash 
 | Dory2.0-4B (also on the Iris Xe) | int8, tq4, tq3, tq2 | 64K at 4 loops: 2.1 GiB in int8, 1.0 in tq4, 0.76 in tq3, 0.53 in tq2 |
 | DeepSeek V4 Flash | int8, tq4, tq3, tq2 | its cache is already compressed 4 to 128 times, so tq3 and tq2 save little more. With tq2 a context of 1M fits into VRAM ([results](../results-tq-large-models-a770m.txt)) |
 | VibeThinker-3B (also on the Iris Xe) | int8, tq4 | 128K: 2.53 GiB in int8, 1.20 in tq4. With tq3 (0.91) and tq2 (0.63) it forgot too much in our test, so they need `--allow-tq2-all` |
-| LFM3-VL and LFM3-Audio (also on the Iris Xe) | int8, tq4, tq3, tq2 | 125K, the most they can read: 1.51 GiB in int8, 0.71 in tq4, 0.55 in tq3, 0.38 in tq2. LFM3-Audio offers tq2 only with `--allow-tq2-all` |
+| LFM3-VL and LFM3-Audio (also on the Iris Xe) | int8, tq4, tq3, tq2 | 125K, the most they can read: 1.51 GiB in int8, 0.71 in tq4, 0.55 in tq3, 0.38 in tq2. With tq2, LFM3-Audio found 57 of 80 numbers in four texts (int8: 37 of 40 in two) |
 
 Hy4's layers with a window and its search keys stay in 16-bit. Recall and speeds: [results-tq-large-models](../results-tq-large-models-a770m.txt). `src/test_tq.cpp` compares the kernels of each format with the usual ones on made-up numbers.
 
@@ -1091,6 +1120,7 @@ On the A770M, greedy, four questions (code, C++, a story, an explanation):
 Mixture-of-experts models that do not fit on the card keep some experts in system RAM, and each one used has to come over the bus. This setting leaves out a share of them, the least used first: the router then takes its next best choice. The model file is not changed.
 
 - **To set it:** tab **Experimental**, **Prune experts in system RAM**, 0 to 100 percent. It works at once, also in the middle of a reply. 0 brings all experts back.
+- **Autoprune** (Mistral 5, Ling, Hy4): a checkbox above the slider, or `--autoprune`. It leaves out just enough of the least used experts that all others fit into video memory and system RAM, so that hardly anything waits for the drive. The amount follows the free memory at each load, and the log names it. All other models keep every expert in memory anyway. With little free RAM it can leave out a lot, and it does not know when the answers begin to suffer.
 - **Merging:** **Merge experts in system RAM** also leaves a share of them out, but the most similar expert of the same layer in video memory answers for each. It gets the other's chances to be chosen too, less by how unlike the two are. The weights are not mixed, as REAM does. Merging needs a reload, and so does any change to pruning while something is merged.
 - **Order:** prune first and then merge a share of what is left, or the other way round.
 - **The most used always stay:** at least the 25% most used of all the model's experts, or more if you choose so. So both together never take more than 75%.
@@ -1470,7 +1500,7 @@ How the batch size matters, on a 3,407-token prompt:
 - Set the batch with `--batch N`, a multiple of 32 up to 8,192. The default is 1,024. `--batch 0` reads 4 tokens per pass.
 - 2,048 is faster but takes about 0.1 GiB more VRAM than 1,024, which moves roughly 100 more experts to system RAM.
 - **More than 2,048 helps only models with many experts in system RAM**, since each batch fetches an expert once. Qwen3.8 Coder went from 307-310 to 428-442 tok/s with 4,096 instead of 1,024, and Swift Flash Next from 186-208 to 209-226 with 3,072 instead of 2,048 (texts of about 11,000 tokens, after the n-gram table was loaded). Their start files use these sizes. On a 29,566-token prompt Qwen3.6 read 1,071 tok/s with batches of 1,024, 1,257 with 2,048, 1,192 with 4,096 and 1,147 with 8,192: each step takes VRAM from the experts. Bonsai Loop4 read 391 tok/s at every size. A size whose memory does not fit in one allocation is refused: 8,192 for Coder, 4,096 for Swift Flash Next. For Qwen3.6, Loop4 and Coder the top scores after the prompt were the same at every size tried.
-- All nine cache formats work with batches. Their scores against llama.cpp are close to those of the 4-token path. Results are not bit-identical, so a near-tie can pick another word.
+- All cache formats work with batches. Their scores against llama.cpp are close to those of the 4-token path. Results are not bit-identical, so a near-tie can pick another word.
 - At long context, attention takes most of the time.
 
 ## Build and run
@@ -1525,7 +1555,7 @@ The main options from the usage text in [src/balrog.cpp](../src/balrog.cpp):
 | `--no-save-profile` | For the server: do not learn. Otherwise each model counts which experts your work uses and adds that to `learned/<module>.bin` (after requests, at most every two minutes, and when it closes), and its next load places the experts by it, before `profiles/<module>.bin`. The file holds counts only, no text, and stays on this computer. Delete it to start over. `"no_save_profile": true` does this for one model in `models.json`. |
 | `--vram-gib X` | Cap VRAM use. |
 | `--reserve-gib X` | VRAM to leave for the desktop (default 1). |
-| `--allow-tq2-all` | Offer the tq2 cache format for every model that has it, and tq3 too. Without this, a model does not offer a format with which it found less than 60% of the numbers hidden in a long text, and takes the next larger one where a start file asks for it. |
+| `--allow-tq2-all` | Offer the tq2 cache format for every model that has it, and tq3, rq05 and rq025 too. Without this, a model does not offer a format with which it found less than 60% of the numbers hidden in a long text, and takes the next larger one where a start file asks for it. |
 | `--kv-in-vram N` | Keep the first N tokens of context in VRAM and the rest in system RAM (default: all in VRAM). |
 | `--kv FORMAT` | KV cache format. See [TurboQuant and the other cache formats](#turboquant-and-the-other-cache-formats). |
 | `--fixed-experts` | Leave unused cache empty instead of lodging experts in it. |

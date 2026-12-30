@@ -18,6 +18,15 @@ inline std::vector<uint8_t> drop_in_order(const std::vector<int>& order, size_t 
     std::vector<uint8_t> out(all); std::vector<int> left(all / size_t(group), group); size_t n = 0;
     for (int id : order) { if (n == most) break; if (left[size_t(id / group)] > least) { left[size_t(id / group)]--; out[size_t(id)] = 1; n++; } } return out;
 }
+// Autoprune: the smallest `most` for drop_in_order() that leaves out every expert marked in `slow` that can be left out at all.
+inline size_t enough_for(const std::vector<int>& order, const std::vector<uint8_t>& slow, int group, int least) {
+    std::vector<int> left(slow.size() / size_t(group), group); size_t n = 0, last = 0;
+    for (int id : order) if (left[size_t(id / group)] > least) { left[size_t(id / group)]--; n++; if (slow[size_t(id)]) last = n; } return last;
+}
+inline std::string auto_told(size_t n, size_t away, size_t all, size_t waits) {
+    if (!n && !waits) return "autoprune: no expert waits on the drive, so nothing is left out";
+    char s[320]; snprintf(s, sizeof s, "autoprune: %zu experts are left out, %.1f%% of those outside VRAM and %.1f%% of all; %zu that stay are only on the drive%s", n, 100.0 * double(n) / double(std::max<size_t>(away, 1)), 100.0 * double(n) / double(std::max<size_t>(all, 1)), waits, waits ? ", because each group of experts has to keep a quarter" : ""); return s;
+}
 inline std::vector<uint8_t> drop_least_used(const std::string& own, size_t all, int first, int group, int least, double percent = -1) {  // first: the id of the first expert whose layer chooses by score
     const char* other = std::getenv("B4A_DROP_PROFILE"); const std::string path = other ? other : own; std::vector<uint32_t> c(all); uint32_t magic = 0;
     std::unique_ptr<FILE, int (*)(FILE*)> f(fopen(path.c_str(), "rb"), [](FILE* p) { return p ? fclose(p) : 0; }); if (!f || fread(&magic, 4, 1, f.get()) != 1 || magic != 0x50453451u || fread(c.data(), 4, all, f.get()) != all) throw std::runtime_error("B4A_DROP needs an expert profile of this model");

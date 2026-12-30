@@ -259,8 +259,10 @@ const Art = {
   },
 };
 const SHAPES = { square: 1, landscape: 4 / 3, portrait: 3 / 4, wide: 16 / 9, tall: 9 / 16, sheet: 2.8 };
+// How MOSS-Image wants to be told what to paint. Polish uses it too.
+const PAINTS_FROM = `one or two paragraphs of plain, concrete prose that keep everything the user named and add what is open. Say the medium first (photograph, watercolour, 3D render), then subject and action, setting, framing, light, materials, colours, mood. Put words that must be readable in the picture in "quotes", exactly. No lists of tags, no "masterpiece", nothing the picture should not contain.`;
 const DRAW = { type: "function", function: { name: "make_picture", description: `Makes a picture with the image model on this computer. Use it when the user asks for a picture, or when showing something explains it better than words. Not for charts or exact diagrams.
-Write the prompt yourself, in English, even if the user's wish is short ("make pretty beach"): one or two paragraphs of plain, concrete prose that keep everything the user named and add what is open. Say the medium first (photograph, watercolour, 3D render), then subject and action, setting, framing, light, materials, colours, mood. Put words that must be readable in the picture in "quotes", exactly. No lists of tags, no "masterpiece", nothing the picture should not contain.
+Write the prompt yourself, in English, even if the user's wish is short ("make pretty beach"): ${PAINTS_FROM}
 You get the picture back to look at, and the user does not see it yet. If it is right, show it: write ![short description](picture:NUMBER) on a line of its own in your reply. If something that matters is wrong, make a new one with a better prompt.`,
   parameters: { type: "object", properties: {
     prompt: { type: "string", description: "The complete description of the picture" },
@@ -750,6 +752,7 @@ function optNotes() {
         const c = v ?? f.suggested; if (opt.trained_context && c > opt.trained_context) say.push("The model was trained for " + num(opt.trained_context) + " tokens. Beyond that its positions are stretched, and it recalls the text less reliably.");
         if (c > f.suggested) say.push(opt.spills ? "Longer than suggested: more of the model or of the cache may go to system RAM, and it gets slower." : "This model keeps its whole cache in video memory. If the context does not fit there, the model does not load."); }
       if (f.help) say.push(f.help); if (other) say.push("Suggested: " + optShow(f) + "."); }
+    if (f.key === "prune" && $("o-autoprune")) $("o-prune").disabled = $("o-autoprune").checked;
     n.textContent = say.join(" "); n.classList.toggle("error-text", !!wrong); $("o-" + f.key).setAttribute("aria-invalid", !!wrong); }
   const edits = Object.keys(optEdits()), n = edits.length, now = n && live && edits.every(k => opt.fields.find(f => f.key === k).live), on = ["ready", "loading"].includes(mine), busy = mine === "unloading";
   const st = s.status, split = live && typeof st.resident === "number" && st.resident < st.context;

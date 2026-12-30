@@ -23,8 +23,8 @@ The small models also run on the processor's graphics unit (tested: Iris Xe), an
 
 ## Quick start
 
-1. **Install.** Get the installer or the zip from [Releases](https://github.com/balrogbob/balrog4arc/releases). Releases after 0.1.1 also have one `balrog4arc-VERSION.exe` that you only start: it sets itself up and has a window of its own. Python and Intel's runtime are included. The installer is not signed, so Windows may ask before it starts.
-2. **Start balrog4arc** from the start menu, or run `balrog4arc.exe` (in 0.1.1 `start-all-models.bat`) in the zip's folder. The page opens at http://127.0.0.1:8484.
+1. **Install.** Get it from [Releases](https://github.com/balrogbob/balrog4arc/releases): the installer, a zip, or one `balrog4arc-VERSION.exe` that you only start, which sets itself up and has a window of its own. Python and Intel's runtime are included. The installer is not signed, so Windows may ask before it starts.
+2. **Start balrog4arc** from the start menu, or run `balrog4arc.exe` in the zip's folder. The page opens at http://127.0.0.1:8484.
 3. **Get a model.** Open the tab **Downloads** and pick one. Muse-Glimmer 1.5 30B is the default; Qwen3.6-35B-A3B is a quick all-rounder. Then press **Restart the server to use the new models**.
 4. **Chat.** Switch models at the top of the page. The server swaps them by itself.
 
@@ -33,8 +33,6 @@ The small models also run on the processor's graphics unit (tested: Iris Xe), an
 **Only one model:** every model has a start file with its tested settings, such as `start-qwen3.6.bat`. Options can follow, for example `start-qwen3.6.bat -c 65536 --port 9000`.
 
 **In your coding tool:** use `http://127.0.0.1:8484/v1` as the base URL. An [example for opencode](tests/coding-task/opencode.example.json) is included.
-
-> **Release 0.1.1 is older than this page.** Videos, Qwen3-TTS, MCP tools, 3D model repair, the Experimental tab, Dory2.0, Qwen3-Coder-Next, the REAP50 model and the small Qwen models came later. Until the next release, they need [your own build](#build-it-yourself).
 
 ## Features
 
@@ -46,7 +44,7 @@ The small models also run on the processor's graphics unit (tested: Iris Xe), an
 | **Many models** | Swapped on request, each with its own settings; downloads with pause and checksum | [Swapping](docs/FULL_README.md#several-models-behind-one-address) · [Downloads](docs/FULL_README.md#download-models-from-the-page) |
 | **Saved context** | Agents take turns without reading everything again: 89% of 2 million prompt tokens came from saved context, in RAM or on disk | [Agents](docs/FULL_README.md#-run-a-whole-team-of-agents-on-one-graphics-card) |
 | **Models larger than the card** | Experts and layers that do not fit wait in system RAM and trade places while it writes | [How](docs/FULL_README.md#-47-gib-of-experts-on-a-16-gb-card-at-up-to-27-toks) |
-| **Long context** | 131,072 tokens for most models, with nine cache formats down to 2 bits | [Cache formats](docs/FULL_README.md#turboquant-and-the-other-cache-formats) · [Memory per token of each model](docs/FULL_README.md#how-much-memory-a-token-takes) |
+| **Long context** | 131,072 tokens for most models, with cache formats down to 2 bits, and to 1 bit on the Qwen 35B models | [Cache formats](docs/FULL_README.md#turboquant-and-the-other-cache-formats) · [RotQuant](docs/FULL_README.md#rotquant-1-a-half-or-a-quarter-bit) · [Memory per token of each model](docs/FULL_README.md#how-much-memory-a-token-takes) |
 | **Drafting** | MTP, DFlash2 and DSpark drafters guess ahead, up to 3 times as fast | [Drafting](docs/FULL_README.md#mtp-drafting) |
 | **Workspace** | The model reads, edits and runs code in a folder you choose; commands run in a sandbox and ask first | [Workspace](docs/FULL_README.md#work-in-a-folder) |
 | **MCP tools** | Tools of other programs, such as Blender | [MCP](docs/FULL_README.md#add-tools-of-other-programs-mcp) |

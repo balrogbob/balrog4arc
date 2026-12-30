@@ -57,7 +57,7 @@ In `src/balrog.cpp` (around lines 96 to 100), the host:
 - `b4a_cancel(asked)` hands the module a function that says whether the request at work was cancelled. Engines whose batches can take long (experts from a slow drive) call `may_stop()` (`src/cancel.hpp`) between layers and between lots of experts. `read` then fails with the message "cancelled", and the server goes back to its last checkpoint, because the batch has left the recurrent states half changed. A new engine should call it at the top of its layer loop, but only in batches, never while the GPU waits for the CPU.
 - `b4a_hint(engine, guesses, n)` gives the engine guesses for its next `draft` or `propose`, instead of its drafter's. The server takes them from the conversation's text (`src/echo.hpp`). It returns how many will be checked. `guesses = NULL` asks for the most it can check, and with `n = -1` for how many hundredths of a single pass one with guesses costs (0: not known). An engine without `hint()` answers 0, and the server then leaves it alone.
 - `b4a_back(engine, n)` goes back to the first n tokens of the conversation, cheaply. Only models that draft for others need it (`src/guide.hpp`). Such a module is compiled with a namespace name of its own (`#define b4a b4a_guide` in its config), because two DLLs with kernels of the same names cannot be loaded in one process.
-- `b4a_thin(engine, wish)` leaves out experts outside VRAM and returns how many, or -1. `wish` holds PRUNE and MERGE in percent, MERGE-FIRST, RECENT and EVEN (0 or 1), KEEP in percent, the number of layers that follow, and for each layer its own PRUNE and MERGE (-1: as the others). All zeros brings them back. It may be called between any two passes. See `Thin` in `src/engine.hpp`.
+- `b4a_thin(engine, wish)` leaves out experts outside VRAM and returns how many, or -1. `wish` holds PRUNE and MERGE in percent, MERGE-FIRST, RECENT and EVEN (0 or 1), KEEP in percent, the number of layers that follow, and for each layer its own PRUNE and MERGE (-1: as the others). All zeros brings them back. PRUNE = -1 is autoprune: just enough that no expert has to be read from the drive (`enough_for` in `src/prune.hpp`); an engine that keeps all of them in RAM takes it as 0. It may be called between any two passes. See `Thin` in `src/engine.hpp`.
 - `b4a_prune(engine, percent)` is the older form with the first number only.
 - `src/test_hint.cpp` checks an engine's side of this: right and wrong guesses must leave the same probabilities as one token at a time.
 
@@ -377,6 +377,16 @@ Either wait for the submission's event (`run_far()` in `engine.hpp`), or fill th
 ### 4.8b Queries lie in another order for every cache format but int8
 
 `store_query()` puts them in the order of the bit planes; `query_at(i)` says where value `i` is. Code that reads queries itself, as the CPU's attention does, has to undo that. A test that makes up its own queries does not notice.
+
+### 4.8b2 RotQuant needs three things from an engine
+
+`src/rotquant.hpp` packs the keys and values of all attending layers of a token into one code. An engine that offers it (so far `src/engine.hpp`, for the models with 2 key/value heads of 256) must do this:
+
+- **Keep the newest tokens in another format.** A token can be packed only when every layer has written its row. `engine.hpp` keeps a window of 4,096 tokens in int8 and packs whole units (96 tokens at half a bit, 192 at a quarter).
+- **Say which keys count.** The attention over the window tells its best score and its sum, and `Cache::ask` merges the answer from the packed part with it. This has a template flag of its own, so that the other formats do not pay for it.
+- **Save the order, too.** At less than 1 bit, `place` says where each token of a unit lies. A saved conversation without it cannot be read.
+
+The table belongs to one model file. `serve/rotquant.py` learns it from an int8 conversation, so the model also needs int8. Then add the architecture to `ARCHS` there, and run the recall test (5.5), also on a text of another kind than the sample and at full depth: a quarter bit found 16 of 20 numbers after 9,470 tokens and 10 of 20 after 74,000. The first version at half a bit found 9 of 20 in the short text. A text of another kind (German, French and English prose) still finds 0 of the 12 packed numbers at a half bit, but all at 1 bit, so only 1 bit is offered without `--allow-tq2-all`. What brought the first text to 20: more bits for keys than for values (62%), more bits for the tokens that lose the most, and a scale for every 128 digits of a question instead of one for each question. The second of these is the weak point: the tokens that the rotation fits worst are not always the ones that matter. A better choice of tokens is open.
 
 ### 4.8c Not every model uses 8 experts per token
 

@@ -101,7 +101,7 @@ def mark(**more): return server.start_mark(types.SimpleNamespace(**dict(muse=Fal
 check("start marks", [mark(), mark(marked=True), mark(mistral=True), mark(muse=True)[:3], mark(dsml=True)[-1]] == ["", "<b>", "<s>", "<|b", ">"], mark(dsml=True))
 
 # Every model that can only prune shows the one slider, with its own limit.
-def sliders(arch):
+def fields_of(arch):
     o = object.__new__(server.options.Options)
     class Base(types.SimpleNamespace):  # what the page does not need to know about a model
         def __getattr__(self, key): return None
@@ -109,12 +109,17 @@ def sliders(arch):
     o.about = {"arch": arch, "units": ["arc"], "trained": 1 << 20, "spills": False, "fixed": server.options.formats(arch, 1 << 20, "x"), "loops": 0, "steps": False}
     o.args = lambda: types.SimpleNamespace(merge=0, thin_layers="")
     o.suggested = lambda key: None
-    return {f["key"]: f["max"] for f in o.fields() if f["key"] in server.options.THIN and "max" in f}
-check("prune only", all(sliders(a) == {"prune": m} for a, m in (("nemochonk", 100), ("bailing_hybrid", 100), ("hy_v4", 100), ("inkling2_loop", 25))), [sliders(a) for a in ("bailing_hybrid", "inkling2_loop")])
+    return {f["key"]: f for f in o.fields()}
+def sliders(arch): return {k: f["max"] for k, f in fields_of(arch).items() if k in server.options.THIN and "max" in f}
+import pathlib, re
+built = {m[1] for f in pathlib.Path(__file__).resolve().parent.parent.glob("modules/*/config.hpp") if (m := re.search(r'\*arch = "([^"]+)"', f.read_text("utf8")))}
+check("names of models that can prune are those of their files", {*server.options.SOLO, *server.options.LIGHT, *server.options.PRUNES} <= built, sorted({*server.options.SOLO, *server.options.LIGHT, *server.options.PRUNES} - built))
+check("prune only", all(sliders(a) == {"prune": m} for a, m in (("nemochonk", 100), ("bailing_hybrid", 100), ("hy_v4_flash", 100), ("inkling2_loop", 25))), [sliders(a) for a in ("bailing_hybrid", "inkling2_loop")])
+check("autoprune where experts can stay on the drive", [a for a in ("nemochonk", "bailing_hybrid", "hy_v4_flash", "inkling2_loop", "qwen35moe") if "autoprune" in fields_of(a)] == ["nemochonk", "bailing_hybrid", "hy_v4_flash"])
 
 # Leaving experts out: pruning reaches a running engine, unless anything is merged now or was when it loaded. Merging always waits for the next load.
 def told(now, new):
-    plain = dict(prune=0, merge=0, thin_order="prune", thin_by="all", thin_spread="model", thin_keep=25, thin_layers="", draft_most=3, draft_sure=50)
+    plain = dict(prune=0, autoprune=False, merge=0, thin_order="prune", thin_by="all", thin_spread="model", thin_keep=25, thin_layers="", draft_most=3, draft_sure=50)
     e, out = object.__new__(server.Engine), []
     e.state, e.args, e.send = "ready", types.SimpleNamespace(**plain | now), out.append
     e.wanted = lambda: types.SimpleNamespace(**plain | new)
@@ -122,6 +127,7 @@ def told(now, new):
     return out, e.args == e.wanted()
 O = server.options
 check("prune alone is live", told({}, {"prune": 40}) == ([b"thin 40 0 0 0 0 25 -\n"], True), told({}, {"prune": 40}))
+check("autoprune is live, and goes before the slider", told({"prune": 40}, {"prune": 40, "autoprune": True}) == ([b"thin -1 0 0 0 0 25 -\n"], True) and told({"autoprune": True}, {}) == ([b"thin 0 0 0 0 0 25 -\n"], True))
 check("own amounts of layers are live", told({}, {"thin_layers": "0-9=0/0, 12-12=50/0", "thin_by": "recent"})[0] == [b"thin 0 0 0 1 0 25 0-9=0/0,12-12=50/0\n"])
 check("merge waits for a load", told({}, {"merge": 10}) == ([], False))
 check("prune waits while merging", told({"merge": 10}, {"merge": 10, "prune": 40}) == ([], False))
@@ -131,15 +137,15 @@ check("other live settings still arrive", told({"merge": 10}, {"merge": 10, "pru
 def refused(k, v):
     try: O.Options.check(O.Options, k, v)
     except ValueError: return True
-check("wrong amounts are refused", all(refused("thin_layers", x) for x in ("9-3=1/1", "1=101", "x", "1=2/3/4", "1=5; rm", 5)) and refused("thin_keep", 24) and refused("merge", 101) and refused("prune", 1.5))
+check("wrong amounts are refused", all(refused("thin_layers", x) for x in ("9-3=1/1", "1=101", "x", "1=2/3/4", "1=5; rm", 5)) and refused("thin_keep", 24) and refused("merge", 101) and refused("prune", 1.5) and refused("prune", -1) and refused("autoprune", 1))
 check("layers are read", O.layers("0-9=0/0, 12=50/25,14=30") == "0-9=0/0,12-12=50/25,14-14=30/0" and O.layers("") == "")
 
 # Cache formats: whoever can read more than 64K tokens has all of TurboQuant's, and engines that keep the whole cache in one place offer nothing else.
 F = lambda arch, trained, name="": (v := O.formats(arch, trained, name)) and list(v[0])
 ALL = ["int8", "tq4", "tq3", "tq2"]
 check("cache formats", all(F(a, 1 << 20) == ALL for a in ("nemochonk", "inkling2_loop", "muse-glimmer", "deepseek4", "dory2", "bailing_hybrid", "hy_v4")) and F("lfm3", 128000, "LFM3-VL-2B") == ALL)
-check("tq2 is left out where it forgets too much", F("lfm3", 128000, "LFM3 Audio 2B") == ALL[:3] and F("qwen2", 131072, "VibeThinker 3B") == ALL[:2])
-O.TQ2_ALL = True; check("--allow-tq2-all brings it back", F("lfm3", 128000, "LFM3 Audio 2B") == ALL); O.TQ2_ALL = False
+check("tq2 is left out where it forgets too much", F("qwen2", 131072, "VibeThinker 3B") == ALL[:2] and F("lfm3", 128000, "LFM3 Audio 2B") == ALL)
+O.TQ2_ALL = True; check("--allow-tq2-all brings it back", F("qwen2", 131072, "VibeThinker 3B") == ALL); O.TQ2_ALL = False
 check("small contexts keep int8", F("qwen3", 40960) == F("qwen2", 32768) == F("lfm3", 128000, "LFM3 Omni 2B") == ["int8"])
 check("the Qwen engine has its own list", F("qwen35moe", 262144) is F("qwen3next", 262144) is F("qwen4exp", 1 << 20) is None)
 

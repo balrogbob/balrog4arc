@@ -182,15 +182,15 @@ template <class C> class Engine {
     uint8_t* in_vram(int il, int e) const { const int g = guest_of[size_t(il) * nemo::EXPERTS + e]; return L[il].ptr[e] ? L[il].ptr[e] : g >= 0 ? guests[g].at : nullptr; }
     std::vector<std::pair<int, Slot>> hot_slots; std::vector<Slot> guest_slots;
     int in_file = 0, drive_n = 0; std::vector<uint8_t> on_drive = std::vector<uint8_t>(size_t(BLOCKS) * nemo::EXPERTS); std::vector<int> seldom;  // seldom: those outside VRAM, the least used first
-    // Leaves out this many percent of the experts outside VRAM, the least used first, by a bias that no score makes up for: the router takes the next best. 0 brings them back.
+    // Leaves out this many percent of the experts outside VRAM, the least used first, by a bias that no score makes up for: the router takes the next best. 0 brings them back, -1 leaves out just enough that nothing has to be read from the drive.
     std::vector<std::vector<float>> true_bias;
 public:  // the module looks for it
     int leave_out(const int* w) { return leave_out(w[0]); }
     int leave_out(int percent) {
         using namespace nemo; q.wait_and_throw(); if (true_bias.empty()) { true_bias.resize(BLOCKS); for (int il = 0; il < BLOCKS; il++) if (L[il].moe) { true_bias[il].resize(EXPERTS); q.memcpy(true_bias[il].data(), L[il].bias, EXPERTS * 4).wait_and_throw(); } }
-        const size_t most = seldom.size() * size_t(std::clamp(percent, 0, 100)) / 100; const auto out = drop_in_order(seldom, most, size_t(BLOCKS) * EXPERTS, EXPERTS, EXPERTS / 4); int n = 0, still = 0;
+        const bool automatic = percent < 0; const size_t most = automatic ? enough_for(seldom, on_drive, EXPERTS, EXPERTS / 4) : seldom.size() * size_t(std::clamp(percent, 0, 100)) / 100; const auto out = drop_in_order(seldom, most, size_t(BLOCKS) * EXPERTS, EXPERTS, EXPERTS / 4); int n = 0, still = 0;
         for (int il = 0; il < BLOCKS; il++) if (L[il].moe) { auto b = true_bias[il]; for (int e = 0; e < EXPERTS; e++) { const size_t id = size_t(il) * EXPERTS + e; if (out[id]) b[e] = -1e9f, n++; else still += on_drive[id]; } q.memcpy(const_cast<float*>(L[il].bias), b.data(), EXPERTS * 4).wait_and_throw(); }
-        fprintf(stderr, "[experiment] %d of the %d experts outside VRAM are left out; %d are still read from the drive\n", n, cold, still); return n;
+        if (automatic) fprintf(stderr, "[experiment] %s\n", auto_told(size_t(n), seldom.size(), size_t(BLOCKS) * EXPERTS, size_t(still)).c_str()); else fprintf(stderr, "[experiment] %d of the %d experts outside VRAM are left out; %d are still read from the drive\n", n, cold, still); return n;
     }
 private:
     void place(const LoadOptions& o) {  // hot: 1 in VRAM for good, 0 in pinned RAM, 2 in ordinary RAM, 3 only in the file

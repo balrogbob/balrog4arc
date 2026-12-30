@@ -165,6 +165,7 @@ dt { color: var(--st-ink-muted); } dd { margin: 0; overflow-wrap: anywhere; }
 .paint label > * { color: var(--st-ink); font-size: var(--st-fs-md); }
 .ask-picture { display: flex; flex-direction: column; gap: var(--st-s-3); }
 .ask-picture .row { align-items: flex-end; }
+.ask-picture .row.polish { align-items: center; }
 .ask-picture select { font-family: inherit; height: 40px; }
 .ask-picture input[type="number"] { height: 40px; }
 .ask-picture .row:has(#p-go) { align-items: center; }

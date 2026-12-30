@@ -303,7 +303,7 @@ template <KvQ F, bool QUERY> B4A_ESIMD es::simd<uint32_t, 64> cached_row(const u
                 for (int a = 0; a < 16 / WG; a++) w.template select<WG, 1>(a * WG * 4 + i * WG) = u.template select<WG, 1>(a * WG); } }
         return w; }
 }
-template <class R, int D, int H, int KVH, KvQ KF, KvQ VF> void attn_batch(sycl::queue& q, const uint32_t* qi, const float* qs, KvHalf kc, KvHalf vc, int p0, int n, float* out, const uint32_t* bits = nullptr) {  // bits: which blocks of 4 positions each token may see, [128 positions][token]
+template <class R, int D, int H, int KVH, KvQ KF, KvQ VF, bool TELL = false> void attn_batch(sycl::queue& q, const uint32_t* qi, const float* qs, KvHalf kc, KvHalf vc, int p0, int n, float* out, const uint32_t* bits = nullptr, float* tops = nullptr, float* sums = nullptr) {  // TELL, tops, sums: each token's and head's largest score and sum of weights, for joining this with rows that lie elsewhere (rotquant.hpp). bits: which blocks of 4 positions each token may see, [128 positions][token]
     // In a long cache weights count down to 1e-9 of the largest, as in kernels_team.hpp. The gain keeps them exact in fp16, and cancels out in the division by the sum.
     const bool fine = p0 + n > 8192; const float cut = fine ? -20.7f : -16.1f, gain = fine ? 32768.0f : 1.0f;
     static_assert(D == 256); const int NB = n / 16, NG = (NB + 3) / 4;
@@ -392,7 +392,7 @@ template <class R, int D, int H, int KVH, KvQ KF, KvQ VF> void attn_batch(sycl::
             es::barrier();  // before the next keys replace the values
         }
         if (!on) return;
-        es::simd<float, 16> one = es::inv(S);
+        es::simd<float, 16> one = es::inv(S); if constexpr (TELL) if (me == 0) { es::simd<uint32_t, 16> at((nb * 16 * H + h) * 4, uint32_t(H * 4)); es::scatter<float, 16>(tops, at, M); es::scatter<float, 16>(sums, at, es::simd<float, 16>(S * (1.0f / gain))); }
 #pragma unroll
         for (int t = 0; t < 2; t++) { F8 k = one.template select<8, 1>(t * 8); es::simd<uint32_t, 8> at(uint32_t(((nb * 16 + t * 8) * H + h) * D + me * 16) * 4, uint32_t(H * D * 4));
 #pragma unroll

@@ -59,7 +59,7 @@ Recall as above: 20 numbers hidden in a text, asked for one by one, temperature 
   Recall repeated with the mark (2026-12-30), 128,000 tokens of context, about 17,000 tokens of text:
     LFM3-VL      int8 20 of 20    tq4 20    tq3 20    tq2 19
     LFM3-Audio   int8 18, 19      tq4 20, 18    tq3 19, 20    tq2 15, 11, two texts. It thinks aloud before it answers, so it got up to 400 tokens for each. With 24 tokens, most of its answers were cut off.
-    So tq2 stays off for LFM3-Audio unless the server runs with --allow-tq2-all.
+    Two more texts the same day: tq2 13 and 18. That makes 57 of 80 (71%) over four texts, so tq2 is offered for LFM3-Audio, too. The spread is wide: 11 to 18.
 
   Inkling 2 Mini with tq2, text of 74,311 tokens, DSpark drafter. Pruning leaves out the experts used least
     context     pruned             found        reading    code     prose    VRAM in use    experts in RAM

@@ -11,12 +11,12 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import chats, cores, cutouts, downloads, image_files, images, link, mcp_client, memory, mesh_clean, mixer, music, music_files, omni, options, pictures, relay, solid_files, solids, speech, speech_files, tunnel, video_files, videos, workspace
+import chats, cores, cutouts, downloads, image_files, images, link, mcp_client, memory, mesh_clean, mixer, music, music_files, omni, options, pictures, relay, rotquant, solid_files, solids, speech, speech_files, tunnel, video_files, videos, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 JS, CSS, FONT = "text/javascript; charset=utf-8", "text/css; charset=utf-8", "font/woff2"
-WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/mixer.js": ("mixer.js", JS), "/web/beside.js": ("beside.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/mend.js": ("mend.js", JS), "/web/wave.js": ("wave.js", JS), "/web/speech.js": ("speech.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS), "/web/videos.js": ("videos.js", JS), "/web/videos.css": ("videos.css", CSS),
+WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/mixer.js": ("mixer.js", JS), "/web/beside.js": ("beside.js", JS), "/web/polish.js": ("polish.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/mend.js": ("mend.js", JS), "/web/wave.js": ("wave.js", JS), "/web/speech.js": ("speech.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS), "/web/videos.js": ("videos.js", JS), "/web/videos.css": ("videos.css", CSS),
        "/web/favicon.svg": ("favicon.svg", "image/svg+xml"), "/web/fonts/outfit-latin-wght.woff2": ("fonts/outfit-latin-wght.woff2", FONT), "/web/fonts/outfit-latin-ext-wght.woff2": ("fonts/outfit-latin-ext-wght.woff2", FONT)}
 BODY_LIMIT = 64 << 20
 QUIET = ":no-think"  # added to the model name: answer without thinking. Harnesses can use it for titles and summaries
@@ -189,6 +189,7 @@ class Engine:
         self.over = 0.0  # when its last process ended
         self.paced = 0  # the pause it was told to make after every step, in ms
         self.takes = self.media()  # what it understands without the omni model's help
+        self.prep = None  # what runs before the engine can start: RotQuant's table is learned at the first use
         self.on = None  # the graphics unit that omni.py chose for its helper: xe or arc. Other models: args.device
 
     def seat(self): return "cpu" if self.args.image_device == "cpu" or self.args.device == "cpu" else "igpu" if self.args.igpu else "card"  # models on different ones do not get in each other's way
@@ -202,8 +203,8 @@ class Engine:
         if (r := self.margin()) is not None: c += ["--reserve-gib", f"{r / 1024:g}"]
         if a.mtp: c += ["--mtp", a.mtp, "--draft", str(a.draft)]
         if a.draft_model: c += ["--draft-model", a.draft_model, "--draft-most", str(a.draft_most), "--draft-sure", str(a.draft_sure), "--draft-device", a.draft_device]
-        if a.prune or a.merge or a.thin_layers:
-            c += ["--prune", str(a.prune), "--merge", str(a.merge), "--thin-keep", str(a.thin_keep), *(["--merge-first"] if a.thin_order == "merge" else []), *(["--thin-recent"] if a.thin_by == "recent" else []), *(["--thin-even"] if a.thin_spread == "layer" else [])]
+        if a.prune or a.autoprune or a.merge or a.thin_layers:
+            c += ["--prune", "-1" if a.autoprune else str(a.prune), "--merge", str(a.merge), "--thin-keep", str(a.thin_keep), *(["--merge-first"] if a.thin_order == "merge" else []), *(["--thin-recent"] if a.thin_by == "recent" else []), *(["--thin-even"] if a.thin_spread == "layer" else [])]
             if l := options.layers(a.thin_layers): c += ["--thin-layers", l]
         if a.loop: c += ["--loop", a.loop, "--loop-passes", str(a.loop_passes)]
         elif self.options.facts()["loops"]: c += ["--loop-passes", str(a.loop_passes)]
@@ -273,6 +274,32 @@ class Engine:
             self.paced = 0
             self.log.clear()
             self.heard = threading.Event()
+            if self.args.kv in rotquant.FORMATS and "B4A_ROT_TABLE" not in env:
+                try: env["B4A_ROT_TABLE"] = str(rotquant.table(self.args.model)); known = os.path.exists(env["B4A_ROT_TABLE"])
+                except OSError: known = True  # no such model file: the engine says so
+                if not known:
+                    self.prep = True
+                    threading.Thread(target=self.learn_table, args=(env,), daemon=True).start()
+                    return
+            self.launch(env)
+
+    def learn_table(self, env):
+        def started(p):
+            with self.lock:
+                if self.state != "loading": p.kill()
+                self.prep = p
+        def say(s): self.log.append(s); journal(self.name, "|", s); print(s, file=sys.stderr, flush=True)
+        why = ""
+        try: rotquant.prepare(str(ROOT / "bin" / "balrog.exe"), self.args.model, env, say, started)
+        except (OSError, RuntimeError) as x: why = str(x)
+        with self.lock:
+            self.prep = None
+            if self.state != "loading": self.state = "stopped"  # unloaded meanwhile
+            elif why: self.state, self.error = "failed", why
+            else: self.started = time.time(); self.launch(env)
+
+    def launch(self, env):
+        with self.lock:
             try:
                 self.proc = subprocess.Popen(self.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, creationflags=HIDDEN); cores.full_speed(self.proc)
             except OSError as x:
@@ -296,8 +323,15 @@ class Engine:
     def stop(self, hold=False):
         """Unloads the model. Returns when its memory is free; saving long conversations first can take a while."""
         with self.lock:
-            p = self.proc
+            p, early = self.proc, self.prep
             if hold: self.held = True
+            if early:
+                self.state = "unloading"
+                if early is not True: early.kill()
+        for _ in range(600 if early else 0):  # learn_table() sets the state when it has ended
+            if not self.prep: return
+            time.sleep(0.1)
+        with self.lock:
             if not p or p.poll() is not None: return
             self.state = "unloading"
             journal(self.name, "unloading")
@@ -3272,7 +3306,7 @@ def read_models(a):
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
     small = os.path.expandvars(listed.get("small_drafter", ""))
-    known = {"id": "name", "was": "was", "prune": "prune", "merge": "merge", "thin_order": "thin_order", "thin_by": "thin_by", "thin_spread": "thin_spread", "thin_keep": "thin_keep", "thin_layers": "thin_layers", "draft_most": "draft_most", "draft_sure": "draft_sure", "draft_device": "draft_device", "file": "model", "drafter": "mtp", "draft": "draft", "draft_model": "draft_model", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "device": "device", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "raise_loops": "raise_loops", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "video_model": "video_model", "video_encoder": "video_encoder", "video_vae": "video_vae", "video_sound_vae": "video_sound_vae", "video_upscaler": "video_upscaler", "solid_shape": "solid_shape", "solid_colour": "solid_colour", "solid_cutter": "solid_cutter"}
+    known = {"id": "name", "was": "was", "prune": "prune", "autoprune": "autoprune", "merge": "merge", "thin_order": "thin_order", "thin_by": "thin_by", "thin_spread": "thin_spread", "thin_keep": "thin_keep", "thin_layers": "thin_layers", "draft_most": "draft_most", "draft_sure": "draft_sure", "draft_device": "draft_device", "file": "model", "drafter": "mtp", "draft": "draft", "draft_model": "draft_model", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "device": "device", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "raise_loops": "raise_loops", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "video_model": "video_model", "video_encoder": "video_encoder", "video_vae": "video_vae", "video_sound_vae": "video_sound_vae", "video_upscaler": "video_upscaler", "solid_shape": "solid_shape", "solid_colour": "solid_colour", "solid_cutter": "solid_cutter"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
@@ -3323,6 +3357,7 @@ def main():
     o("--draft-device", choices=("auto", "cpu"), default="auto", help="where the universal drafter runs: auto, on the same as the model (default); cpu, on the processor, which leaves about 1 GiB more video memory")
     o("--draft-sure", type=int, default=60, choices=range(1, 100), metavar="P", help="it stops when the chance that all its guesses are right falls below this, in percent (default 60)")
     o("--prune", type=int, default=0, choices=range(0, 101), metavar="P", help="an experiment, for Qwen3.6, Qwen3-Coder-Next, Qwen4 and their kin, Mistral 5, Ling and Hy4 (Inkling: at most 25, of all its experts): leave out this many percent of the experts outside video memory, the least used first. Faster, and the answers get worse. The file is not changed")
+    o("--autoprune", action="store_true", help="an experiment, for Mistral 5, Ling and Hy4, instead of --prune: leave out just enough experts that all others fit into video memory and system RAM, so that hardly any has to be read from the drive")
     o("--merge", type=int, default=0, choices=range(0, 101), metavar="P", help="an experiment for the same models: of the experts that pruning left outside video memory, this many percent hand their work to the most similar expert in it")
     o("--thin-order", default="prune", choices=("prune", "merge"), help="which of the two comes first; the second takes its share of what is left (default: prune)")
     o("--thin-by", default="all", choices=("all", "recent"), help="go by the use in all sessions, or since the model was loaded (default: all)")
@@ -3375,7 +3410,7 @@ def main():
     o("--omni-device", choices=("auto", "gpu", "igpu"), default="auto", help="auto: on the graphics card if 5 GiB of VRAM are free when it is needed, otherwise on the graphics unit inside the processor (default). gpu: always the card, loaded before the main model, which gets 4 GiB less. igpu: always the unit inside the processor")
     o("--batch", type=int, default=1024, help="tokens per pass when reading (default 1024)")
     o("--kv", default="int8", help="cache format (default int8)")
-    o("--allow-tq2-all", action="store_true", help="offer the tq2 cache format for every model that has it, also for those that forgot too much with it in our tests (they use the next larger one instead). The same for tq3")
+    o("--allow-tq2-all", action="store_true", help="offer the tq2 cache format for every model that has it, also for those that forgot too much with it in our tests (they use the next larger one instead). The same for tq3, rq05 and rq025")
     o("--kv-in-vram", type=int, default=0, help="tokens of cache to keep in VRAM (default: all)")
     o("--vram-gib", type=float, default=0, help="cap VRAM use")
     o("--max-temp", type=float, help="the graphics card's temperature in degrees C at which the engine starts to pause between steps, so that it cools. 0: never (default: as last set on the monitor page, at first 80)")
