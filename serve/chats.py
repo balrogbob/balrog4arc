@@ -53,6 +53,9 @@ class Chats:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        try: old = path.stat().st_mtime_ns  # the version is the file's time, and Windows' clock may stand still for 16 ms: two saves must never look the same
+        except FileNotFoundError: old = 0
+        if (st := new.stat()).st_mtime_ns <= old: os.utime(new, ns=(st.st_atime_ns, old + 1_000_000))
         os.replace(new, path)
 
     def read(self, path):

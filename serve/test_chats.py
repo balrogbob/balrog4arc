@@ -32,6 +32,9 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
     check("a new chat never replaces one", fails(lambda: k.put("mjabc123", {"title": "x", "msgs": [], "rev": None}), "chat_changed"))
     check("the same again is fine", k.put("mjabc123", {"title": "Größe 🙂", "msgs": [U("hello"), U("one")], "rev": None})["rev"] == b["rev"])
     check("nothing was lost", len(k.get("mjabc123")["msgs"]) == 2)
+    r = [k.put("mjfast01", {"title": "t", "msgs": [U("0")], "rev": None})["rev"]]
+    for i in range(1, 60): r.append(k.put("mjfast01", {"title": "t", "msgs": [U(str(i))], "rev": r[-1]})["rev"])
+    check("quick saves have versions of their own", len(set(r)) == 60 and r == sorted(r, key=int)); k.delete("mjfast01")
     for x in ("..", "con", "a/b", "../../server", "ABCDEFG", "a" * 60, "mjabc123.json", None): check(f"name {x!r}", fails(lambda: k.get(x), status=400))
     for x in ({}, {"title": 1, "msgs": []}, {"title": "a", "msgs": "b"}, {"title": "a", "msgs": [1]}, {"title": "a", "msgs": [], "rev": 5}): check(f"wrong chat {x}", fails(lambda: k.put("mjabc124", x), status=400))
     k.put("mjodd123", {"title": "half \ud83d", "msgs": [U("\ud83d")], "rev": None}); check("half a character", k.get("mjodd123")["msgs"] == [U("\ud83d")]); k.delete("mjodd123")

@@ -2,7 +2,7 @@
 // the model (serve/rotquant.py) that gathers nearly all of the energy in few numbers; those get the bits. As a code needs all layers, a token can only be packed when
 // its pass is done: the newest tokens stay in an int8 window, and older ones are packed 32 at a time (encode). ask() reads the packed ones for one layer and leaves the
 // largest score, the sum of the weights and the weighted values of every head, which attn_out joins with the window's (FarPart).
-// That layers can share one code is the idea of arXiv 2612.40502, written here from the paper alone; the rotation without training and the kernels are our own.
+// That layers can share one code is the idea of arXiv 2612.40502, written here from the paper alone; the kernels that read the packed cache are our own. KVTC (arXiv 2511.01815), found later, has a rotation without training over all layers, too, for storage.
 #pragma once
 #include "kernels_team.hpp"
 #include <cmath>
