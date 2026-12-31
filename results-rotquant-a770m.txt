@@ -40,5 +40,22 @@ Tried on saved caches with everything packed; four texts (documentation, made-up
   an eighth of a bit, corrected (three of the texts)            10 of 60
 Also needed: 62% of the bits for the keys, and a scale for every 128 digits of a question.
 
+The 27B models, the same evening. 16 attending layers with 4 key/value heads; one code for every 4 layers. Bytes a token: tq4 16,896; rq1 4,224 (not tested); rq05 2,184; rq025 1,152. Context 131,072, batch 1,024, temperature 0, no thinking, text 2.
+  Kernels: 0 wrong, answers differ from plain arithmetic by up to 3.6%. A layer with 131,072 packed tokens: 1.47 ms for 1 token, 6.9 ms for 8.
+                                        tokens    found      reads   writes code / prose
+  Qwen3.8-27B ASCII-Condensed  tq4        9,768   20 of 20   -       15.7 / 14.4
+                               rq05       9,768   20 of 20   -       14.5 / 13.5
+                               rq025      9,768   18 of 20   -       14.6 / 14.0
+                               tq4      103,485   20 of 20   202      8.8 /  9.1
+                               rq05     103,485   20 of 20   102      9.1 /  9.1
+    with DFlash2, 7 drafts     rq05       9,768   20 of 20   246     33.0 / 15.0
+  Swift 1.5                    rq05       8,465   20 of 20   235     14.1 / 13.4
+  Bonsai Swift                 rq05       8,465   20 of 20   327     24.9 / 24.5
+  Qwen3.6-35B with the new kernels, rq05: 20 of 20, writes 56.8 / 55.4 (before: 55.3 / 54.2 in text 1).
+  Loops: three answers of 3,000 tokens (ASCII-Condensed with DFlash2, rq05, 30,000 characters before them): no repeated run of 8 words at the end.
+  Through the server (ASCII-Condensed, rq05, about 9,100 tokens): a number from the packed part, switching conversations, going back, a saved conversation after a restart: all right.
+    The same question again at temperature 0 gives another answer after 30 characters. The model does this in every format: after 263 characters with int8, 345 with tq4. The 35B models repeat theirs exactly.
+  Not tested: rq1, and rq025 behind a long text.
+
 Autoprune with Ling 3.2 Air, tq4, context 131,072, the same day: 13,978 experts left out by itself (68.3% of all), 323 of the rest only on the drive.
   17,981 tokens: 20 of 20 found, writes code at 13.4 and prose at 22.0 tok/s; read at 37 tok/s, but its experts were still being loaded for 423 of those 481 seconds, so this says nothing about its reading speed.

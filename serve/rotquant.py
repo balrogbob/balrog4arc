@@ -1,6 +1,6 @@
 """Learns RotQuant's rotation for a model from a conversation saved with an int8 cache (about 20,000 tokens of mixed text), and writes the table that the engine loads.
 
-    python serve/rotquant.py CONVERSATION.ses OUT.rot [--test OTHER.ses]      (for the Qwen3.5 / Qwen3.6 family: every 4th layer attends)
+    python serve/rotquant.py CONVERSATION.ses OUT.rot [--test OTHER.ses]      (for the Qwen3.5 / Qwen3.6 family: every 4th layer attends; --layers 64 --heads 4 for its 27B models)
 
 The server does all this by itself, once per model file, when a cache format of RotQuant is chosen for the first time: see prepare().
 
@@ -12,7 +12,7 @@ File: "RQT1", int32 layers, kv heads, head size, rotary numbers, then for keys a
 import argparse, hashlib, os, pathlib, subprocess, sys, numpy as np
 
 STEP = np.array([0, 1.596, .9957, .586, .3352, .1881, .1041, .0569, .0308])  # the best step for a normal distribution at 0-8 bits, in deviations
-KEEP = 384  # numbers kept of each layer before the layers are joined
+KEEP = 3840  # numbers kept, of all layers together, before the layers are joined
 
 
 def widths(lam, bits):
@@ -48,7 +48,7 @@ def basis(a):
 
 def free(Y, at, total):
     """One rotation per layer, then one over the strongest parts of all. at[l]: where layer l's numbers stand among all."""
-    one = [basis(y)[0][:, :KEEP] for y in Y]; k = one[0].shape[1]; U, lam = basis(np.concatenate([y @ o for y, o in zip(Y, one)], 1)); P = np.zeros((total, len(lam)), "f4")
+    one = [basis(y)[0][:, :KEEP // len(Y)] for y in Y]; k = one[0].shape[1]; U, lam = basis(np.concatenate([y @ o for y, o in zip(Y, one)], 1)); P = np.zeros((total, len(lam)), "f4")
     for l, o in enumerate(one): P[at[l]] = o @ U[l * k:(l + 1) * k]
     return P, lam
 
@@ -69,20 +69,29 @@ def error(X, P, dev, mean, bits):
     e = ((np.clip(np.floor(z / s), -h, h - 1) + .5) * s).astype("f4") @ P[:, on].T + mean - Y; return float(np.mean([(e[:, l * n:(l + 1) * n] ** 2).sum() / (Y[:, l * n:(l + 1) * n] ** 2).sum() for l in range(len(X))]))
 
 
-def write(conversation, out, test=None, heads=2, dim=256, rot=64):
-    K, V = rows(conversation); test = rows(test) if test else None; print(f"{len(K[0])} tokens, {len(K)} attending layers", flush=True); part = pathlib.Path(str(out) + ".part")
+SHAPES = {(40, 2): dict(width=2048, window=4, group=10), (64, 4): dict(width=5120, window=8, group=4)}  # (layers, key heads): the model's width and tokens a pass, and how many attending layers share a code. Shorter codes are faster: each layer reads a whole one
+
+
+def write(conversation, out, test=None, layers=40, heads=2, dim=256, rot=64):
+    s = SHAPES[layers, heads]; get = lambda p: rows(p, layers, heads, dim, width=s["width"], window=s["window"]); K, V = get(conversation); test = get(test) if test else None; print(f"{len(K[0])} tokens, {len(K)} attending layers", flush=True); part = pathlib.Path(str(out) + ".part")
     with open(part, "wb") as f:
-        f.write(b"RQT1" + np.array([len(K), heads, dim, rot], "<i4").tobytes())
-        for name, X, r in (("keys", K, rot), ("values", V, 0)):
+      for a in range(0, len(K), s["group"]):
+        some = slice(a, a + s["group"]); f.write(b"RQT1" + np.array([len(K[some]), heads, dim, rot], "<i4").tobytes())
+        for name, X, r in (("keys", K[some], rot), ("values", V[some], 0)):
             P, dev, mean = learn([x[4:] for x in X], heads, dim, r); f.write(np.array([len(dev)], "<i4").tobytes() + dev.astype("<f4").tobytes() + mean.astype("<f4").tobytes() + P.astype("<f2").tobytes()); print(f"{name}: {len(dev)} components", flush=True)
-            if test: print("  lost on another text: " + ", ".join(f"{b} bit {error([x[4:2052] for x in test[name == 'values']], P, dev, mean, b):.4f}" for b in (1, .5, .25)), flush=True)
+            if test: print("  lost on another text: " + ", ".join(f"{b} bit {error([x[4:2052] for x in test[name == 'values'][some]], P, dev, mean, b):.4f}" for b in (1, .5, .25)), flush=True)
     os.replace(part, out); print(f"{os.path.getsize(out) / 1e6:.1f} MB", flush=True)
 
 
 # ---- For the server
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FORMATS = {"rq1": "rq1 (RotQuant, 1 bit)", "rq05": "rq05 (RotQuant, half a bit)", "rq025": "rq025 (RotQuant, a quarter bit)"}
-ARCHS = ("qwen35moe",)  # the models whose engine has it
+FAMILIES = {("qwen35moe", 40, 2), ("qwen35", 64, 4)}  # the models whose engine has it: architecture, layers, key heads. Loop4 (68 layers) not yet
+
+
+def family(h):
+    """(architecture, layers without the drafting ones, key heads) of what a GGUF file says about itself, or None if its engine has no RotQuant."""
+    a = str(h.get("general.architecture", "")); f = (a, int(h.get(a + ".block_count") or 0) - int(h.get(a + ".nextn_predict_layers") or 0), h.get(a + ".attention.head_count_kv")); return f if f in FAMILIES else None
 
 
 def table(model):
@@ -97,6 +106,8 @@ def sample(chars=45000):
 
 def prepare(engine, model, env, say, started):
     """Learns the table of a model: the engine reads the sample with an int8 cache and saves its context, and a second program works out the rotation. started(process): so that it can be stopped."""
+    import options; f = family(options.head(model))
+    if not f: raise RuntimeError("this model cannot use RotQuant yet")
     out = table(model); out.parent.mkdir(exist_ok=True); text, ses = out.with_suffix(".txt"), out.with_suffix(".ses"); quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "env": env, "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
     def run(what, c):
         say(what); p = subprocess.Popen(c, **quiet); started(p); last = ""
@@ -104,11 +115,11 @@ def prepare(engine, model, env, say, started):
         if p.wait(): raise RuntimeError(f"{what} failed: {last[:300]}")
     try:
         text.write_text(sample(), "utf8"); run("RotQuant: learning this model's table, once (one to four minutes). Reading a sample", [engine, model, "--file", str(text), "-c", "32768", "--kv", "int8", "-n", "1", "--save-session", str(ses)])
-        run("RotQuant: working out the rotation", [sys.executable, "-X", "utf8", str(pathlib.Path(__file__).resolve()), str(ses), str(out)])
+        run("RotQuant: working out the rotation", [sys.executable, "-X", "utf8", str(pathlib.Path(__file__).resolve()), str(ses), str(out), "--layers", str(f[1]), "--heads", str(f[2])])
     finally:
         for f in (text, ses): f.unlink(missing_ok=True)
     return out
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument("conversation"); p.add_argument("out"); p.add_argument("--test", help="another conversation, to see how much is lost there"); a = p.parse_args(); write(a.conversation, a.out, a.test)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument("conversation"); p.add_argument("out"); p.add_argument("--test", help="another conversation, to see how much is lost there"); p.add_argument("--layers", type=int, default=40); p.add_argument("--heads", type=int, default=2, help="key heads"); a = p.parse_args(); write(a.conversation, a.out, a.test, a.layers, a.heads)

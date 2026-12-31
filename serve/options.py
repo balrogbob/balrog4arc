@@ -53,7 +53,7 @@ TQ2_ALL = False  # --allow-tq2-all
 WEAK = {("qwen2", "vibethinker"): ("tq3", "tq2")}  # architecture and part of the name: with these formats the model found less than 60% of the numbers hidden in a long text (results-tq-large-models-a770m.txt)
 
 
-def rot(arch): return {k: v for k, v in rotquant.FORMATS.items()} if arch in rotquant.ARCHS else {}
+def rot(h): return dict(rotquant.FORMATS) if rotquant.family(h) else {}
 
 
 def weak(arch, name): return () if TQ2_ALL else next((v for (a, n), v in WEAK.items() if arch == a and n in name.lower()), ())
@@ -129,7 +129,7 @@ class Options:
             h, d = head(self.base.model), head(self.base.mtp) if self.base.mtp else {}
             arch = str(h.get("general.architecture", ""))
             fixed = formats(arch, h.get(arch + ".context_length"), f"{h.get('general.name')} {self.name}")
-            self.about = {"arch": arch, "units": [k for k in UNITS if k != "cpu" or arch in CPU] if arch in BOTH else ["arc"], "trained": h.get(arch + ".context_length"), "spills": not self.base.guest and not fixed, "rot": rot(arch), "fixed": fixed, "loops": int(h.get(arch + ".loop_conditioning.max_loops") or 0) if arch == "dory2" else 0, "steps": arch == "qwen4exp" or "dflash" in str(d.get("general.architecture", "")) or self.base.draft == 7}
+            self.about = {"arch": arch, "units": [k for k in UNITS if k != "cpu" or arch in CPU] if arch in BOTH else ["arc"], "trained": h.get(arch + ".context_length"), "spills": not self.base.guest and not fixed, "rot": rot(h), "fixed": fixed, "loops": int(h.get(arch + ".loop_conditioning.max_loops") or 0) if arch == "dory2" else 0, "steps": arch == "qwen4exp" or "dflash" in str(d.get("general.architecture", "")) or self.base.draft == 7}
         return self.about
 
     def fields(self):

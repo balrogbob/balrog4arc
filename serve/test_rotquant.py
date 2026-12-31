@@ -3,6 +3,7 @@ import os, pathlib, subprocess, sys, tempfile, threading, time, types
 import numpy as np
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import options as O, rotquant as R
+family, R.family = R.family, lambda h: ("qwen35moe", 40, 2)  # the engines of these tests are small scripts
 
 bad = 0
 def check(what, ok):
@@ -45,7 +46,10 @@ with tempfile.TemporaryDirectory() as d:
     S.rotquant.prepare = lambda *a: None; e.state, e.prep = "loading", True; S.Engine.learn_table(e, {}); check("then the model is loaded", e.state == "loading" and len(e.launched) == 1 and e.prep is None)
     R.ROOT, S.rotquant.prepare = root, real
 
-check("every engine with it is listed", {m.parent.name for m in (root / "modules").glob("*/config.hpp") if any(f'"{a}"' in m.read_text("utf8") for a in R.ARCHS)} >= {"qwen3.6-35b-a3b-apex-i-mini", "qwen3.8-35b-a3b-distill-quality"} if (root / "modules").is_dir() else True)
+R.family = family; about = lambda a, layers, heads, draft=0: {"general.architecture": a, a + ".block_count": layers, a + ".attention.head_count_kv": heads, a + ".nextn_predict_layers": draft}
+check("a 35B and a 27B have it, with a drafting layer too", [R.family(about(*x)) for x in (("qwen35moe", 40, 2), ("qwen35moe", 41, 2, 1), ("qwen35", 64, 4), ("qwen35", 65, 4, 1))] == [("qwen35moe", 40, 2)] * 2 + [("qwen35", 64, 4)] * 2)
+check("others do not", not any(R.family(h) for h in (about("qwen35", 68, 4), about("qwen35", 32, 4), about("lfm3", 24, 8), {})))
+check("every family has its shape", all(f[1:] in R.SHAPES for f in R.FAMILIES))
 check("the settings know the formats", set(R.FORMATS) <= set(O.Options.LISTS["kv"]) and not set(R.FORMATS) & set(O.KV))
-check("all three sizes are offered, where the engine has them", list(O.rot("qwen35moe")) == list(R.FORMATS) and O.rot("lfm3") == {})
+check("all three sizes are offered, where the engine has them", list(O.rot(about("qwen35", 64, 4))) == list(R.FORMATS) and O.rot(about("lfm3", 24, 8)) == {})
 print("all right" if not bad else f"{bad} failed"); sys.exit(bool(bad))

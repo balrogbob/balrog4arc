@@ -1,6 +1,6 @@
 # RotQuant: a context cache at half a bit a number that the model reads while it is packed
 
-*balrog4arc, 30 December 2026. Describes RotQuant as released in version 0.2.1.*
+*balrog4arc, 30 December 2026. Describes RotQuant as released in version 0.2.1, and the 27B models, which came after it.*
 
 ## Summary
 
@@ -69,12 +69,40 @@ The bytes a token include the lengths, so the real sizes are 1.04, 0.55 and 0.29
 
 Half a bit found as much as 1 bit in these long texts, at half the size, and it is faster because there is less to read. Three other models of the same family found 20 of 20 at half and at a quarter bit after 8,465 tokens. Six answers of 3,000 tokens each showed no loops. [All measurements](../results-rotquant-a770m.txt).
 
+## Models with more attending layers
+
+Qwen3.8-27B has 16 attending layers with 4 key/value heads each, so 16,384 keys a token instead of 5,120. Each layer has to read the whole code that it shares. With one code for all 16, that would be about four times the work of a layer in the 35B.
+
+So the layers share a code in groups of four. This is the energy lost on another text than the one learned from, as an average over the groups:
+
+| Layers that share a code | Keys, half a bit | Keys, a quarter bit | Values, half a bit | Values, a quarter bit |
+|---|---|---|---|---|
+| 8 | 17% | 24% | 30% | 39% |
+| **4** | **18%** | **26%** | **31%** | **40%** |
+| 2 | 20% | 30% | 33% | 44% |
+
+At 131,072 packed tokens, a layer of the 27B now takes 1.47 ms for one question token, the same as a layer of the 35B. (The table was measured with at most 384 directions for each layer; the released tables keep more, which helps the values.)
+
+Results with Qwen3.8-27B ASCII-Condensed and text 2, a context of 131,072 tokens and no drafter:
+
+| | tq4 | half a bit | a quarter bit |
+|---|---|---|---|
+| Bytes a token | 16,896 | 2,184 | 1,152 |
+| Cache at 262,144 tokens | 4.12 GiB | 0.53 GiB | 0.28 GiB |
+| **9,768 tokens:** found, of 20 | 20 | 20 | 18 |
+| writes code / prose, tokens a second | 15.7 / 14.4 | 14.5 / 13.5 | 14.6 / 14.0 |
+| **103,485 tokens:** found, of 20 | 20 | 20 | not tested |
+| reads, tokens a second | 202 | 102 | |
+| writes code / prose, tokens a second | 8.8 / 9.1 | 9.1 / 9.1 | |
+
+Behind the long text, half a bit writes as fast as TurboQuant at 4 bits. Reading takes twice as long. Swift 1.5 and Bonsai Swift, two models of the same shape, found 20 of 20 at half a bit after 8,465 tokens. Three answers of 3,000 tokens with ASCII-Condensed showed no loops.
+
 ## Limits
 
-- **It is slower than int8** in every case we measured. It pays when the context would not fit otherwise, or when the memory it frees is worth more elsewhere.
+- **It is slower than int8** in every case we measured on the 35B, and reads prompts at half the speed of tq4 on the 27B. It pays when the context would not fit otherwise, or when the memory it frees is worth more elsewhere.
 - **A quarter bit is lossy.** Some names and numbers of a long text come back wrong or not at all.
 - **The wording of replies differs** a little from int8, at every size.
-- **Only four models so far:** Qwen3.6-35B, its REAP50 version, and two Qwen3.8 35B distills. All have the same shape of cache.
+- **Only seven models so far**, with two shapes of cache: Qwen3.6-35B, its REAP50 version and two Qwen3.8 35B distills, and the three 27B models above.
 - **Our test is narrow.** It asks for facts that stand in the text word for word. We did not run public benchmarks, and we did not measure reasoning over long texts.
 - **One card, one PC.** Nothing here was measured on other hardware.
 

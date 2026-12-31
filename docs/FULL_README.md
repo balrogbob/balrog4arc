@@ -945,7 +945,7 @@ int8 is the default. It has the lowest mean KL of the nine formats (0.0092) and 
 
 ### RotQuant: 1, a half or a quarter bit
 
-`--kv rq05` (**Cache format** on the Model page) stores the context at half a bit a number, `rq1` at 1 bit and `rq025` at a quarter. RotQuant stores the context far smaller than TurboQuant does. It exists for the four Qwen3.6 and Qwen3.8 35B models with experts so far. The other formats stay the better choice while the context fits: RotQuant reads and writes more slowly. It is for very long contexts, or for giving the space to more experts.
+`--kv rq05` (**Cache format** on the Model page) stores the context at half a bit a number, `rq1` at 1 bit and `rq025` at a quarter. RotQuant stores the context far smaller than TurboQuant does. It exists for the four Qwen3.6 and Qwen3.8 35B models with experts and, since 2026-12-30, for three 27B models: Qwen3.8 ASCII-Condensed, Swift 1.5 and Bonsai Swift. Loop4 does not have it yet. The other formats stay the better choice while the context fits: RotQuant reads and writes more slowly. It is for very long contexts, or for giving the space to more experts.
 
 Qwen3.6-35B on an A770M, 20 numbers hidden in a text and asked for one by one ([all results](../results-rotquant-a770m.txt)). The first text is this README and other files of the project, the second is made-up prose in German, French and English:
 
@@ -958,13 +958,23 @@ Qwen3.6-35B on an A770M, 20 numbers hidden in a text and asked for one by one ([
 
 About 0.1 GiB comes on top for the newest tokens, which stay in int8, and for the table.
 
+The 27B models gain the most, as they have the largest caches here. Qwen3.8-27B ASCII-Condensed, second text, without a drafter:
+
+| Format | Cache at 131K / 262K | Found after 9,768 tokens | Writes | Found after 103,485 tokens | Reads / writes |
+|---|---|---|---|---|---|
+| tq4 | 2.06 / 4.12 GiB | 20 | 15.7 / 14.4 tok/s | 20 | 202 / 9 tok/s |
+| rq05 | 0.27 / 0.53 GiB | 20 | 14.5 / 13.5 tok/s | 20 | 102 / 9 tok/s |
+| rq025 | 0.14 / 0.28 GiB | 18 | 14.6 / 14.0 tok/s | not tested | |
+
+Writes: code / prose; in the long text both are about 9. So half a bit writes as fast as tq4 behind a long text, but takes twice as long to read it. With the DFlash2 drafter it wrote code at 33 tok/s in the short text and prose at 15. Swift 1.5 and Bonsai Swift found 20 of 20 at half a bit in the short text. `rq1` runs on the 27B models too, but is untested there. The table and the working memory of these models take some more room than on the 35B.
+
 **Which size?** `rq05` found as much as `rq1` in every test here, at half the size, and is faster. `rq025` is lossy: some numbers and names of a long text come back wrong or not at all.
 
 How it works:
-- **One code for all layers.** The keys that all layers keep of one token have much in common, and so have the values. A rotation, found once for each model, gathers what matters in few numbers. Those get up to 8 bits each, the weak ones 1 or none.
+- **One code for all layers.** The keys that all layers keep of one token have much in common, and so have the values. A rotation, found once for each model, gathers what matters in few numbers. Those get up to 8 bits each, the weak ones 1 or none. The 27B models have 16 such layers and one code for every four of them: each layer has to read its whole code, and a shorter one is faster.
 - **Every token keeps its weight.** Rounding makes keys shorter, by about a tenth at 1 bit and a third at a quarter. A rounded token would then lose against the newest ones, which are not rounded. So each layer stores the length at which a token gets the score it should have. Without this, half a bit found none of the 12 packed numbers in a short text of the second kind.
 - **The newest 1,024 to 4,096 tokens stay in int8.** A token can only be packed when all layers are done with it.
-- **The first time, the server learns the rotation** for your model file. It lets the model read a sample text and works for one to four minutes. The table (64 MB) is kept in the folder `learned`.
+- **The first time, the server learns the rotation** for your model file. It lets the model read a sample text and works for one to four minutes. The table (64 MB, 155 MB for a 27B) is kept in the folder `learned`.
 - **The wording of replies differs** a little from int8, at 1 bit too.
 
 The [paper on RotQuant](ROTQUANT.md) tells the whole story, with all results and limits.

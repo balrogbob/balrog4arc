@@ -146,10 +146,11 @@ template <class C> class Engine {
     float* ROOM = nullptr; size_t ROOM_N = 0;  // for attention over a long cache while writing: the memory of `b`, which is only in use while a prompt is read. B4A_TEAM=0: do without
     // RotQuant (rotquant.hpp): the cache holds only the newest tokens, `cells` rows of which row 0 is token `base`; all before it are packed. How many are packed when a conversation is
     // put aside or saved depends on its length alone (packed_at), so that such a copy has a known size.
-    static constexpr bool ROTS = C::EXPERTS > 0 && !HYPER && !TERN && !TWIN && C::HEAD_DIM == rot::D && C::KV_HEADS == rot::KVH && C::HEADS == rot::H; static constexpr int NEWEST = 1024;
-    std::unique_ptr<rot::Cache> rq; int base = 0; bool far_on = false; std::vector<int> rq_of; std::vector<KvHalf> rq_k, rq_v;
-    static std::unique_ptr<rot::Cache> make_rot(sycl::queue& q, const KvPair& kv, int ctx) {
-        if (!kv.rot) return nullptr; if constexpr (ROTS) { const char* p = std::getenv("B4A_ROT_TABLE"); if (!p || !*p) throw std::runtime_error("RotQuant needs a table of this model (B4A_ROT_TABLE)"); rot::Table t(p); int n = 0; for (int l = 0; l < C::LAYERS; l++) n += !recurrent(l); if (t.layers != n || t.rot != C::ROPE_DIM) throw std::runtime_error("this RotQuant table is for another model"); return std::make_unique<rot::Cache>(q, t, kv.rot, ctx, W); }
+    static constexpr bool ROTS = !HYPER && !TWIN && C::LAYERS <= 64 && C::HEAD_DIM == rot::D && ((C::EXPERTS > 0 && C::KV_HEADS == 2 && C::HEADS == 16) || (C::EXPERTS == 0 && C::KV_HEADS == 4 && C::HEADS == 24)); static constexpr int NEWEST = 1024;  // not yet: Loop4 (68 layers), whose loops keep caches of their own
+    using Rot = rot::Cache<ROTS ? C::KV_HEADS : 2, ROTS ? C::HEADS : 16>;
+    std::unique_ptr<Rot> rq; int base = 0; bool far_on = false; std::vector<int> rq_of; std::vector<KvHalf> rq_k, rq_v;
+    static std::unique_ptr<Rot> make_rot(sycl::queue& q, const KvPair& kv, int ctx) {
+        if (!kv.rot) return nullptr; if constexpr (ROTS) { const char* p = std::getenv("B4A_ROT_TABLE"); if (!p || !*p) throw std::runtime_error("RotQuant needs a table of this model (B4A_ROT_TABLE)"); auto t = rot::Table::open(p); int n = 0; for (int l = 0; l < C::LAYERS; l++) n += !recurrent(l); for (auto& x : t) { n -= x.layers; if (x.rot != C::ROPE_DIM || x.heads != C::KV_HEADS) n = -1; } if (n) throw std::runtime_error("this RotQuant table is for another model"); return std::make_unique<Rot>(q, t, kv.rot, ctx, W); }
         else throw std::runtime_error("this model cannot use RotQuant yet"); }
     static int cells_for(const KvPair& kv, int ctx, int batch) { static const int asked = [] { const char* p = std::getenv("B4A_ROT_WINDOW"); return p ? std::atoi(p) : 4096; }(); return kv.rot ? std::min(ctx, (std::max(asked, batch + 2 * NEWEST) + 15) / 16 * 16) : ctx; }  // B4A_ROT_WINDOW: tokens in int8 before the oldest are packed
     int packed_at(int p) const { return rq ? std::max(0, (p - NEWEST) / rq->unit * rq->unit) : 0; }
@@ -344,6 +345,13 @@ template <class C> class Engine {
         part("attention", 1, [&](int l) { with_kv(l, [&]<KvQ K, KvQ V> { attn_prepare<C::HEAD_DIM, C::HEADS, C::KV_HEADS, C::ROPE_DIM, K, V, T>(q, QG, KI, VI, w(l, "attn_q_norm.weight"), w(l, "attn_k_norm.weight"), C::EPS, st, QI, QS, kcs[l], vcs[l]); attend<C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, T>(q, QG, QI, QS, kcs[l], vcs[l], st, bucket, parts, runs, PM, PS, PV, GO, ROOM, ROOM_N); }); });
         o << " together " << all << " ms"; return o.str();
     }
+    // Attention for tokens s to s + k of a prompt's pass, whose keys and values attn_prepare_batch has just written: over the cached rows and, with RotQuant, the packed tokens before them. Leaves b.O.
+    template <KvQ K, KvQ V> void attend_b(int l, int s, int k) {
+        const int p0 = pos - base + s; if (rq && p0 + k > cells) throw std::logic_error("RotQuant: a prompt runs past the rows of the newest tokens");
+        auto rows = [&]<bool TELL>(float* nt, float* ns) { auto go = [&]<class R> { attn_batch<R, C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, TELL>(q, b.QI, b.QS, kcs[l], vcs[l], p0, k, b.O, nullptr, nt, ns); }; if (bf16) go.template operator()<sycl::ext::oneapi::bfloat16>(); else go.template operator()<half>(); };
+        if constexpr (ROTS && K == KvQ::Int8 && V == KvQ::Int8) if (const int fi = rq && base ? rq_of[l] : -1; fi >= 0) { rows.template operator()<true>(rq->near_top, rq->near_sum); rq->join_batch(fi, b.QI, b.QS, k, b.O); return; }
+        rows.template operator()<false>(nullptr, nullptr);
+    }
     // For prompts: n tokens, in slices that go through the whole layer one after the other.
     void layer_tb(int l, float* x, bool first, int n, bool keys_only) {
         auto w = [&](const char* s) { return f32(blk_(l, s)); }; const bool rec = recurrent(l); if (const int j = keys_only ? -1 : spill.find(l); j >= 0) { spill.bring_now(q, j); lap("6 copies from RAM"); }
@@ -356,7 +364,7 @@ template <class C> class Engine {
             } else {
                 float *ki = b.Z, *vi = b.Z + size_t(k) * KV; if (!keys_only) mat_b(blk_(l, "attn_q.weight"), b.TA, k, b.QK); mat_b(blk_(l, "attn_k.weight"), b.TA, k, ki); mat_b(blk_(l, "attn_v.weight"), b.TA, k, vi); lap("1 matrices");
                 with_kv(l, [&]<KvQ K, KvQ V> { attn_prepare_batch<C::HEAD_DIM, C::HEADS, C::KV_HEADS, C::ROPE_DIM, K, V>(q, b.QK, ki, vi, w("attn_q_norm.weight"), w("attn_k_norm.weight"), C::EPS, st, b.QI, b.QS, kcs[l], vcs[l], k, keys_only); if (keys_only) return;
-                    attn_batch<half, C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V>(q, b.QI, b.QS, kcs[l], vcs[l], pos + s, k, b.O); attn_out_batch<C::HEAD_DIM, C::HEADS, V, float*>(q, b.QK, b.O, k, b.GO); }); lap("4 attention"); if (keys_only) continue;
+                    attend_b<K, V>(l, s, k); attn_out_batch<C::HEAD_DIM, C::HEADS, V, float*>(q, b.QK, b.O, k, b.GO); }); lap("4 attention"); if (keys_only) continue;
             }
             plain(q, k, b.GO, sign<AD>(), b.TO); lap("2 transforms"); mat_b(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), b.TO, k, y); lap("1 matrices");
             enter(l, true, k, s, px, y, s2, cf, b.TA, nullptr, nullptr); lap("2 transforms"); mat_b(blk_(l, "ffn_gate.weight"), b.TA, k, b.G5); mat_b(blk_(l, "ffn_up.weight"), b.TA, k, b.U5); lap("1 matrices");
@@ -650,9 +658,7 @@ template <class C> class Engine {
             } else {
                 float *ki = b.Z, *vi = b.Z + size_t(k) * KV; if (!keys_only) dense_b(blk_(l, "attn_q.weight"), A, k, b.QK); dense_b(blk_(l, "attn_k.weight"), A, k, ki); dense_b(blk_(l, "attn_v.weight"), A, k, vi); lap("1 dense");
                 auto run = [&]<KvQ K, KvQ V> {
-                    attn_prepare_batch<C::HEAD_DIM, C::HEADS, C::KV_HEADS, C::ROPE_DIM, K, V>(q, b.QK, ki, vi, w("attn_q_norm.weight"), w("attn_k_norm.weight"), C::EPS, st, b.QI, b.QS, kcs[l], vcs[l], k, keys_only); if (keys_only) return; const int p0 = pos - base + s; const int fi = rq && base ? rq_of[l] : -1; float *nt = fi >= 0 ? rq->near_top : nullptr, *ns = fi >= 0 ? rq->near_sum : nullptr;
-                    bool joined_ = false; if constexpr (ROTS && K == KvQ::Int8 && V == KvQ::Int8) if (fi >= 0) { joined_ = true; if (bf16) attn_batch<sycl::ext::oneapi::bfloat16, C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, true>(q, b.QI, b.QS, kcs[l], vcs[l], p0, k, b.O, nullptr, nt, ns); else attn_batch<half, C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, true>(q, b.QI, b.QS, kcs[l], vcs[l], p0, k, b.O, nullptr, nt, ns); rq->join_batch(fi, b.QI, b.QS, k, b.O); }
-                    if (joined_) {} else if (bf16) attn_batch<sycl::ext::oneapi::bfloat16, C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V>(q, b.QI, b.QS, kcs[l], vcs[l], p0, k, b.O); else attn_batch<half, C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V>(q, b.QI, b.QS, kcs[l], vcs[l], p0, k, b.O);
+                    attn_prepare_batch<C::HEAD_DIM, C::HEADS, C::KV_HEADS, C::ROPE_DIM, K, V>(q, b.QK, ki, vi, w("attn_q_norm.weight"), w("attn_k_norm.weight"), C::EPS, st, b.QI, b.QS, kcs[l], vcs[l], k, keys_only); if (keys_only) return; attend_b<K, V>(l, s, k);
                     attn_out_batch<C::HEAD_DIM, C::HEADS, V>(q, b.QK, b.O, k, b.AO); };
                 [&]<size_t... I>(std::index_sequence<I...>) { (void)((kKvPairs[I].k == kcs[l].fmt && kKvPairs[I].v == vcs[l].fmt && (run.template operator()<kKvPairs[I].k, kKvPairs[I].v>(), true)) || ...); }(std::make_index_sequence<std::size(kKvPairs)>{}); lap("3 attention");
                 if (!keys_only) { dense_b(blk_(l, "attn_output.weight"), b.AO, k, y); lap("1 dense"); }

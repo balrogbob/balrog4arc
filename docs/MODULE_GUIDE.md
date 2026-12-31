@@ -378,15 +378,18 @@ Either wait for the submission's event (`run_far()` in `engine.hpp`), or fill th
 
 `store_query()` puts them in the order of the bit planes; `query_at(i)` says where value `i` is. Code that reads queries itself, as the CPU's attention does, has to undo that. A test that makes up its own queries does not notice.
 
-### 4.8b2 RotQuant needs three things from an engine
+### 4.8b2 What RotQuant needs from an engine
 
-`src/rotquant.hpp` packs the keys and values of all attending layers of a token into one code. An engine that offers it (so far `src/engine.hpp`, for the models with 2 key/value heads of 256) must do this:
+`src/rotquant.hpp` packs the keys and values of all attending layers of a token into one code. An engine that offers it (so far `src/engine.hpp`, for the models with 2 key/value heads of 256 and 16 that ask, or 4 and 24: see `ROTS`) must do this:
 
 - **Keep the newest tokens in another format.** A token can be packed only when every layer has written its row. `engine.hpp` keeps a window of 4,096 tokens in int8 and packs the older ones in units of 32.
 - **Say which keys count.** The attention over the window tells its best score and its sum, and `Cache::ask` merges the answer from the packed part with it. This has a template flag of its own, so that the other formats do not pay for it.
 - **Do not mix sizes without correcting the lengths.** Rounded keys are shorter than the true ones, the more the fewer bits they have. Beside keys in int8, or in a larger size, they lose the attention although they are the right ones. `Part::lot` stores the length at which each layer's keys give the right product with the true ones. This holds for any format that stands next to a finer one.
 
-The table belongs to one model file. `serve/rotquant.py` learns it from an int8 conversation, so the model also needs int8. Then add the architecture to `ARCHS` there, and run the recall test (5.5), also on a text of another kind than the sample and at full depth.
+- **Count rows from the oldest token in the window, not from the start.** Every pass that writes or reads rows must use `pos - base`. The models without experts read prompts through a function of their own (`layer_tb`), which used `pos`. It wrote behind the end of the cache as soon as the first tokens were packed, and the driver reset three times. Both ways now go through `attend_b`, which refuses such a row.
+- **Split the code when many layers attend.** Each layer reads its whole code, so the time for one layer grows with the number of layers that share it. For the 27B, one code for 4 layers instead of 16 loses 18% instead of 16% of the keys' energy at half a bit, and a layer has a quarter to read. How many share one stands in `SHAPES` in `serve/rotquant.py`; the kernels take at most 4,096 digits a code.
+
+The table belongs to one model file. `serve/rotquant.py` learns it from an int8 conversation, so the model also needs int8. Then add the model's shape to `SHAPES` and `FAMILIES` there, run `src/test_rotquant.cpp` on the card, and the recall test (5.5), also on a text of another kind than the sample and at full depth.
 
 What we got wrong first: half a bit found 9 of 20 numbers, so a third of the tokens, those that lost most, got 1 bit. That gave 20 of 20 in one text and none of the 12 packed numbers in another, because the finer tokens took the attention from the rest. With the corrected lengths and one size for all, half a bit finds 20 of 20 in both texts, even at 74,000 and 103,000 tokens, and a quarter bit 16 to 20. What helped besides: more bits for keys than for values (62%), and a scale for every 128 digits of a question instead of one for each question.
 
