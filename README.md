@@ -4,6 +4,17 @@
 
 balrog4arc is an inference engine written from scratch for the Arc A770M and A770, in SYCL on Level Zero. Each model gets an engine built for exactly its file. That makes it quick: reading a prompt of about 9,700 tokens is [4 to 9 times as fast as in llama.cpp](docs/FULL_README.md#against-llamacpp-on-this-card) on the same card, and writing up to 2.3 times.
 
+**Agents that work side by side.** One 16 GB card answers several conversations in the same pass, and the more of them write at once, the faster it is:
+
+| All writing at once, A770M | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| SmolSwarm-9B | 46 tok/s | 84 | 138 | **229 tok/s** (5.0x) |
+| Qwen3.6-35B-A3B | 97 tok/s (with drafting) | 113 | **150 tok/s** (1.5x) | |
+
+Agents also read what their tools return, and that is still done one at a time. With such steps in between, SmolSwarm did the same kind of work 2.2 times as fast with four agents side by side as in turns, and 2.8 times with eight; Qwen3.6 1.3 times with four.
+
+The weights are loaded once, each agent has a context of its own in video memory, and the answers are the same as alone. A model can lead two swarms of four that talk on a message board while they work. [How it works](docs/FULL_README.md#several-conversations-at-once) · [Measurements](results-parallel-a770m.txt)
+
 ![Left: a sunny beach with palm trees. Right: the same beach with a small wooden sailboat on the water](docs/images/chat-pictures.jpg)
 
 *"make pretty beach", then "add a small wooden sailboat on the water": the chat model writes the prompt, has the picture painted on the same card, and changes only that part.*
@@ -39,7 +50,7 @@ The small models also run on the processor's graphics unit (tested: Iris Xe), an
 | | What you get | More |
 |---|---|---|
 | **Chat page** | Thinking shown apart, files and pictures as attachments, chats saved on your computer, a phone view | [Chat](docs/FULL_README.md#chat-page-monitor-and-api) |
-| **Agents** | The model hands parts of a task to up to four agents with contexts of their own. They write to each other, and you to them | [How](docs/FULL_README.md#agents) |
+| **Agents** | The model hands parts of a task to up to eight agents with contexts of their own, or to swarms of four with a message board. They write to each other, and you to them | [How](docs/FULL_README.md#agents) |
 | **Talk while it works** | Queue messages, steer a task halfway, or let a copy of the model answer at once | [How](docs/FULL_README.md#talk-to-the-model-while-it-works) |
 | **API** | OpenAI-compatible: chat, completions, tool calls, streaming, pictures, sound | [API](docs/FULL_README.md#chat-page-monitor-and-api) |
 | **Many models** | Swapped on request, each with its own settings; downloads with pause and checksum, or point to files you already have | [Swapping](docs/FULL_README.md#several-models-behind-one-address) · [Downloads](docs/FULL_README.md#download-models-from-the-page) |

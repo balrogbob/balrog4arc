@@ -1,5 +1,5 @@
 """Checks which model answers when others make pictures in between. Needs no model and no graphics card; the page's part needs Node.js."""
-import collections, json, pathlib, re, shutil, subprocess, sys, threading, types
+import collections, json, pathlib, re, shutil, subprocess, sys, threading, time, types
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -148,6 +148,13 @@ check("tq2 is left out where it forgets too much", F("qwen2", 131072, "VibeThink
 O.TQ2_ALL = True; check("--allow-tq2-all brings it back", F("qwen2", 131072, "VibeThinker 3B") == ALL); O.TQ2_ALL = False
 check("small contexts keep int8", F("qwen3", 40960) == F("qwen2", 32768) == F("lfm3", 128000, "LFM3 Omni 2B") == ["int8"])
 check("the Qwen engine has its own list", F("qwen35moe", 262144) is F("qwen3next", 262144) is F("qwen4exp", 1 << 20) is None)
+
+# a long reply that began before many short ones and ends last must still be there for its page
+tapes = {"long": server.Tape(), "open": server.Tape()}
+for i in range(60): tapes[i] = server.Tape(); tapes[i].close(); tapes[i].left = time.time() - 100 + i
+tapes["long"].close(); old = server.Tape.old(tapes)
+check("the replies that ended last are kept", "long" not in old and "open" not in old and old == list(range(len(old))) and len(tapes) - 1 - len(old) == server.Tape.MOST, old)
+tapes[59].left -= 9999; check("none is kept for ever", 59 in server.Tape.old(tapes))
 
 print("all right" if not bad else f"{bad} failed")
 sys.exit(bool(bad))

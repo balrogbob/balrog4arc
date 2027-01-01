@@ -1,0 +1,74 @@
+Several conversations computed in one pass, A770M (16 GB, laptop chip), 2027-01-01
+
+What it is: with --seats N the engine keeps N conversations in video memory and computes the next token of all those that
+are writing in one pass over the weights. Dense layers take up to 8 rows at once in SmolSwarm's engine, up to 4 in that of
+the Qwen3.6 35B family.
+
+1. Are the answers the same? (tests/test_crew.cpp, each conversation once alone and once together with others)
+   SmolSwarm-9B, 4 and 8 conversations; Qwen3.6-35B-A3B (APEX-I-Mini), 4 conversations:
+   256 of 256 first choices the same, KL divergence 0.00000 on average, 0.0000 at most, also with groups that change at every
+   step and with conversations that go back to an earlier point.
+
+2. The engine alone (test_crew, contexts of 8,192 tokens for SmolSwarm and 32,768 for Qwen3.6, tokens a second of all together)
+   at once          1      2      3      4      5      6      7      8
+   SmolSwarm-9B    48.7   88.7  112.7  145.5  170.5  195.4  217.8  236.2
+   Qwen3.6 35B     80.6  122.6  146.9  161.5
+
+3. Through the server (API, different short prompts sent at the same moment, 400 tokens each, the models' own sampling
+   settings, int8 cache, from the first token of any to the last of all, one run each)
+   SmolSwarm-9B, 8 x 57,344 tokens of context, 12.98 GiB of VRAM:
+      1: 46.2    2: 84.1    4: 137.5    8: 229.4 tokens/s
+   Qwen3.6-35B-A3B, 4 x 32,768 tokens, 1,320 of 10,240 experts in system RAM:
+      1: 76.9    2: 112.8   4: 150.3 tokens/s
+      one conversation with the MTP drafter, as it runs without --seats: 96.9 and 96.7 tokens/s
+   Qwen3.6-35B-A3B, 4 x 131,072 tokens (300 tokens each): 4,409 experts in system RAM, and 1: 59.6   2: 81.5   4: 93.3 tokens/s.
+   With contexts that long, one at a time with the drafter is as fast.
+
+   SmolSwarm-9B with smaller cache formats, 8 at once, 250 tokens each:
+      8 x 98,304 tokens, tq4:   223.9 tokens/s, 11.94 GiB of VRAM
+      8 x 131,072 tokens, tq3:  224.5 tokens/s, 12.01 GiB
+      8 x 131,072 tokens, tq2:  227.4 tokens/s, 10.01 GiB
+   Questions about a list of 13,759 tokens were answered right with tq3 and tq2 too (5 of 5 each). That is no test of long recall.
+
+4. Mixed work (SmolSwarm, while the other modules were being compiled, so the times are not for comparing)
+   A prompt of 13,759 tokens was read while another reply was written: the longest pause in that reply was 1.5 s.
+   Three more conversations with the same 13,728 first tokens took them over from the first one in 0.19 s each.
+   A reply that its reader broke off did not disturb the others. All answers about the list in the prompt were right.
+   8 x 65,536 tokens in int8 did not fit, and the server loaded the model for 6 by itself; 8 x 131,072 became 4.
+
+5. The work of agents (through the server, one run each, the models' own sampling settings)
+   Every agent shares a start of about 11,000 tokens, which is read beforehand, and then takes 6 steps: it writes 200 tokens
+   and gets a tool's result of about 430 tokens to read. The same work once in turns (one agent after the other, one
+   conversation loaded, with the drafting that the model has then) and once side by side:
+                               written     read      time    tokens/s   first token after
+   SmolSwarm  4 in turns        4,697   10,600    129.4 s       36.3    0.65 s
+   SmolSwarm  4 side by side    4,411   10,285     56.0 s       78.8    1.33 s
+   SmolSwarm  8 side by side    8,801   20,684     88.0 s      100.0    1.88 s
+   Qwen3.6    4 in turns        4,800   10,591     81.0 s       59.3    1.00 s   (MTP drafter)
+   Qwen3.6    4 side by side    4,800   10,588     64.4 s       74.6    2.46 s
+
+6. Real swarms on the page (4 x SmolSwarm, thinking off, message board, Python at hand), two problems with a known answer,
+   one run each. Pairs a < b <= 200 with a + b dividing a^2 + b^2 (210): side by side 174 s, in turns 172 s.
+   Sum of the composite n < 3000 that divide 2^n - 2 (17,707): in turns 212 s; side by side it cannot be compared, as it
+   waited for a person's permission for a while. The swarms came to the right answer on both problems in both modes, so
+   this says nothing about quality.
+   Side by side the members wrote far more to each other and checked more, which used up the time they gained.
+   (Before the change that made the pauses while reading fit the length of what is read.)
+
+7. A real piece of work on the page: Muse-Glimmer-1.5-30B leads two swarms of four SmolSwarm (8 x 57,344 tokens, int8, thinking
+   off). Task: two small Python libraries without dependencies, one for CSV files and one for text tables, with tests. One run each.
+   First run, stopped by hand after 46 minutes of swarm work, as it went backwards: about 169,000 tokens in 422 steps. The swarms
+   wrote whole files anew 80 times, over each other's work; csvlite had 23 of 23 tests right after 24 minutes and 17 at the end.
+   Then the page was changed: an agent cannot replace a file that another one has changed since it read it, finished members put
+   their result on the board, and the lead is called every 15 minutes to look after them.
+   Second run: finished. Muse's two looks, and its check at the end, found a wrong test that no code could pass, named the error in the parser, and
+   put two members right that went round in circles; it ran all tests itself at the end and removed the scratch files. 65 of 65 tests
+   pass. A check of our own, apart from the agents' tests, found no error either (20,000 random tables written and read again).
+   The swarms wrote about 227,000 tokens in 695 steps, 82 minutes of card time; 06:41 to 08:26 with Muse's work. Not a fair time:
+   we loaded the page again several times while they worked, a full drive and an error in our program (below) stopped some of
+   them for minutes, and the card was at its limit of 80 C.
+   What it says: the easy library was right after about 40 minutes without help. The CSV parser was too hard for the small model alone,
+   and came right only when the lead gave it the whole procedure.
+
+8. Waiting for a start that several prompts share (10,240 tokens; eight requests, the first 0.7 s ahead and writing 1,200 tokens).
+   First token of the other seven: before 15 to 45 s, as those that waited could not get in while the first one wrote; now 10 to 12 s.

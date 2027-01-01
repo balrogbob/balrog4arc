@@ -10,6 +10,11 @@ const Compact = (() => {
   // Tokens in the context now: counted by the server up to the last reply, estimated for what came after it. 0: not known.
   function used(msgs) { const i = msgs.findLastIndex(m => m.used); return i < 0 || i <= lastOf(msgs) ? 0 : msgs[i].used + sum(msgs.slice(i + 1)); }
 
+  const SPARE = 5000;  // what the handoff document may take, with the request for it
+  // How long the next reply may become, so that there is room left for the document (an idea seen in Strata). 0: no limit
+  function left(msgs, model) { const room = roomOf(model), now = used(msgs) || sum(view(msgs)) + 12000; return at() && room > 4 * SPARE ? Math.max(1000, room - now - SPARE) : 0; }
+  const CUT = "(Automatic message, not from the user. Your last reply was cut off, because the context was full; whatever it was writing is not saved, and a tool call in it was not made. Go on from there. Write long files in several parts: the first with write_file, the others with edit_file.)";
+
   const ASK = `(Automatic message, not from the user. Your context is nearly full. Write a handoff document now: after it, you go on with only the most recent messages and this document. Everything else is gone for you, so what is missing in it is lost. Do not use tools and do not go on with the work; write only the document, at most about 2,000 words:
 
 1. What the user wants: the task, in the user's own words where they matter, with all limits, preferences and decisions, also those from earlier.
@@ -33,7 +38,7 @@ Point to files by path instead of copying what is in them. Leave out passwords a
   function plan(msgs, room) {
     const first = lastOf(msgs) + 1; let i = msgs.length, n = 0, from = msgs.length;  // a cut stands before a user's message or a reply, never between a call and its result
     while (i > first) { n += size(msgs[--i]); if (n > room * MOST && from < msgs.length) break; if (msgs[i].role !== "tool") from = i; if (n >= room * KEEP && from === i) break; }
-    let end = msgs.length, over = used(msgs) + 5000 - room * .97; while (over > 0 && end > from) { over -= size(msgs[--end]); while (end > from && msgs[end].role === "tool") over -= size(msgs[--end]); }
+    let end = msgs.length, over = used(msgs) + SPARE - room * .97; while (over > 0 && end > from) { over -= size(msgs[--end]); while (end > from && msgs[end].role === "tool") over -= size(msgs[--end]); }
     return from <= first ? null : { keep: msgs.length - from, end };  // nothing older to take out
   }
   function due(c, model) { const room = roomOf(model), p = at(); return !!p && room > 0 && !c.msgs.at(-1)?.handoff && c.noCompact !== c.msgs.length && used(c.msgs) >= room * p && !!plan(c.msgs, room); }
@@ -52,5 +57,5 @@ Point to files by path instead of copying what is in them. Leave out passwords a
     b.className = "msg handoff"; const d = el("details"); d.append(el("summary", "", "The context was nearly full. The model goes on from this handoff document and the last " + num(m.handoff.keep) + " messages."), markdown(m.content)); b.replaceChildren(d); return b;
   }
   function begin() { const f = $("s-compact"); f.value = settings.compact ?? 80; f.onchange = () => { const v = Math.round(Number(f.value)); settings.compact = f.value.trim() === "" || !(v >= 0) ? 80 : v === 0 ? 0 : Math.min(95, Math.max(20, v)); f.value = settings.compact; store.set("settings", settings); }; }
-  return { view, plan, used, due, write, settle, box, begin };
+  return { view, plan, used, due, left, CUT, write, settle, box, begin };
 })();

@@ -92,6 +92,7 @@ const Keep = (() => {
   async function resume(c) {
     const m = c.msgs.at(-1); if (!m?.rid || jobOf(c) || elsewhere(m)) return;
     if (talk) { answers.delete(m.rid); talk.postMessage({ ask: m.rid }); await wait(300); if (answers.has(m.rid)) { held.add(m.rid); if (c === chat && m.box) fill(m); return; } }
+    for (let i = 0; i < 200 && (!state || space === null); i++) await wait(50);  // the next step needs to know which model answers, how many at once, and the tools
     if ((chat === c || c.agent) && !jobOf(c) && c.msgs.at(-1) === m) reply(m, c);
   }
   const take = m => { held.delete(m.rid); m.by = me(); notice(""); reply(m); };

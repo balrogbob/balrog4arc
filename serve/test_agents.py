@@ -4,7 +4,7 @@ import os, shutil, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__)); NODE = shutil.which("node")
 if not NODE: print("skipped: node is not installed"); sys.exit(0)
 app = open(os.path.join(HERE, "web", "app.js"), encoding="utf8").read().replace("\r\n", "\n"); cut = lambda a, b: app[app.index(a):app.index(b, app.index(a))]
-REAL = cut("const jobs = []; let working", "function jobsMoved()") + cut("const Waiting = (() => {", "function showWaiting()") + cut("function said(c, x, steer)", "function say(x)") + cut("async function reply(back", "// What the model is sent")
+REAL = cut("const jobs = [], atWork", "function jobsMoved()") + cut("const Waiting = (() => {", "function showWaiting()") + cut("function said(c, x, steer)", "function say(x)") + cut("async function reply(back", "// What the model is sent")
 JS = r"""
 const assert = require("assert"), none = () => {}, node = () => new Proxy(none, { get: (t, k) => k === "contains" ? () => false : k === "querySelector" ? () => null : k === Symbol.toPrimitive ? () => "" : node(), set: () => true, apply: () => node() });
 const $ = node, el = node, kept = {}, store = { get: (k, d) => kept[k] ?? d, set: (k, v) => { kept[k] = v; } }, settings = { ws: true }, space = { folder: "x" }, mcpTools = () => [], talks = m => !m.paints, notice = t => { throw new Error(t); };
@@ -12,13 +12,14 @@ const state = { model: "big", models: [{ id: "big" }, { id: "fast" }, { id: "pai
 let chats = [], chat = null, script = {}, order = []; const open = c => { chat = c; };
 const useTool = (c, m, k, stop) => Agents.use(c, m, k, stop);
 // What a model "writes": script[name] is a list of steps; each is a text, [tool, args] or a function of the chat.
-const num = String, markdown = node, toast = none; let sent = [];
+const num = String, markdown = node, toast = none; let sent = [], writing = 0, together = 0;
 async function turn(c, stop, back, other) {
   sent.push(Compact.view(other?.msgs || c.msgs));
   if (other) { const s = (script.handoff || ["DOC"]).shift(), m = { role: "assistant", content: s, handoff: other.handoff, ...(s === "" ? { error: "no room" } : {}) }; c.msgs.push(m); return m; }
-  await new Promise(ok => setTimeout(ok, 2)); if (stop.signal.aborted) { const m = { role: "assistant", content: "half", stats: "Stopped" }; c.msgs.push(m); return m; }
-  const name = c.agent ? c.agent.name : "lead"; state.model = stop.model; order.push(name); assert.equal(working, stop, "only one at a time"); let s = (script[name] || []).shift() ?? "ok"; if (typeof s === "function") s = s(c);
-  const m = typeof s === "string" ? { role: "assistant", content: s, think: "thinking of " + s } : { role: "assistant", content: "", calls: [s].map(([name, args]) => ({ id: "c" + order.length, name, args })) }; if (script.used) m.used = script.used.shift(); c.msgs.push(m); return m;
+  assert(atWork.has(stop)); together = Math.max(together, ++writing); assert(writing <= (state.models.find(m => m.id === stop.model).seats || 1), "too many at a time"); assert([...atWork].every(w => w.model === stop.model));
+  await new Promise(ok => setTimeout(ok, 2)); writing--; if (stop.signal.aborted) { const m = { role: "assistant", content: "half", stats: "Stopped" }; c.msgs.push(m); return m; }
+  const name = c.agent ? c.agent.name : "lead"; state.model = stop.model; order.push(name); let s = (script[name] || []).shift() ?? (c.agent?.swarm && c.msgs.findLast(m => m.role === "assistant" && m.content)?.content || "ok"); if (typeof s === "function") s = s(c);
+  const m = s.cut ? { role: "assistant", content: s.cut, cut: true } : typeof s === "string" ? { role: "assistant", content: s, think: "thinking of " + s } : { role: "assistant", content: "", calls: [s].map(([name, args]) => ({ id: "c" + order.length, name, args })) }; if (script.used) m.used = script.used.shift(); c.msgs.push(m); return m;
 }
 """
 TEST = r"""
@@ -44,11 +45,28 @@ const agent = n => chats.find(c => c.agent?.name === n);
   // whoever is waited for goes first, then the one whose model is loaded
   c = await begin({ lead: [start("slow", { model: "fast" }), start("two"), start("three"), ["message_agent", { to: "three", text: "ready?", wait: true }], "s", "fin"] }); assert.deepEqual(order.slice(0, 10), ["lead", "lead", "lead", "lead", "three", "three", "lead", "two", "slow", "lead"], order.join());
 
+  // a model with several places: the agents work side by side, no more than it has places, and a message reaches one in the middle of its work
+  assert.equal(together, 1); state.models[1].seats = 3; const four = ["a", "b", "c", "d"], busy = n => [["agent_log", {}], ["agent_log", {}], ["agent_log", {}], n + " done"];
+  c = await begin({ lead: [...four.map(n => start(n, { model: "fast" })), "s", "fin"], a: [["message_agent", { to: "b", text: "I need g()" }], "a done"], b: busy("b"), c: busy("c"), d: ["d done"] }); assert.equal(together, 3); assert.equal(c.msgs.at(-1).content, "fin"); assert.equal(users(c).length, 2);
+  const seen = agent("b").msgs, got = seen.findIndex(m => m.from === "a"); assert(got > 0 && got < seen.length - 1 && seen.at(-1).content === "b done" && seen[got].content.includes("I need g()")); delete state.models[1].seats; assert.equal(atWork.size, 0);
+
+  // swarms: four with the same task and a board; a post reaches the named one at once and the others when they look; two swarms do not see each other; the lead gets all answers in one message
+  const sw = (name, more) => ["start_swarm", { name, task: TASK, ...more }], put = (post, more) => ["board", { post, ...more }], last = x => results(x).at(-1); state.models[1].seats = 8; together = 0;
+  c = await begin({ lead: [sw("p", { model: "fast" }), sw("q", { model: "fast" }), sw("r"), "s", ["board", { swarm: "p" }], "fin"],
+    "p-1": [put("I try algebra"), ["board", { wait: true }], x => { assert(/@p-[23]: /.test(last(x)), last(x)); return ["agent_log", {}]; }, "p1 says 7"], "p-2": [["agent_log", {}], ["agent_log", {}], put("@p-1 is 7 right?"), ["agent_log", { agent: "q-1" }], "p2 says 7"], "p-3": ["p3 says 8", put("8, by hand"), "p3 says 8"], "p-4": ["p4 says 7", "p4 says 7", "p4 says 7"],
+    "q-1": [["board", { wait: true }], x => { assert(/others|@q-[234]: I am finished/.test(last(x)), last(x)); return "q1 done"; }] });
+  assert(together > 4, "side by side: " + together); assert(/2 swarms are at work/.test(results(c)[2])); const all4 = users(c).at(-1).content; for (const t of ["p1 says 7", "p2 says 7", "p3 says 8", "p4 says 7", "q1 done"]) assert(all4.includes(t), t); assert.equal(users(c).length, 2); assert.equal(c.msgs.at(-1).content, "fin");
+  assert(/no agent .q-1/.test(last(agent("p-2")))); assert(!/q-1/.test(results(agent("p-2"))[0]) && /p-4/.test(results(agent("p-2"))[0])); const said3 = agent("p-1").agent.posts; assert.equal(said3.filter(p => !p.end).length, 3); assert.deepEqual([1, 2, 3, 4].map(n => said3.filter(p => p.end && p.from === "p-" + n).length), [1, 1, 1, 1], "each result is on the board once"); const told = users(agent("p-4")).filter(m => m.from === "board"); assert.equal(told.length, 2, "reminded twice at most"); assert(/posted nothing yet/.test(told[0].content) && /@p-1: I try algebra/.test(told[0].content + told[1].content)); assert(users(agent("p-3")).some(m => m.from === "board")); assert(/Nothing new/.test(last(c)), "what is in the answers is not told twice: " + last(c)); assert(agent("q-1").agent.posts.every(p => p.end));
+  assert(JSON.stringify(agent("p-1").msgs).includes("@p-1 is 7 right")); assert(agent("p-3").msgs[0].content.includes(TASK) && agent("p-3").msgs[0].content.includes("p-1, p-2, p-3, p-4"));
+  // all of them wait at the board: it comes to an end. And the lead writes on it
+  c = await begin({ lead: [sw("w"), put("use tabs", { swarm: "w" }), "s", "fin"], ...Object.fromEntries([1, 2, 3, 4].map(n => ["w-" + n, [["board", { wait: true }], "done " + n]])) }); assert.equal(c.msgs.at(-1).content, "fin"); for (const n of [1, 2, 3, 4]) assert(JSON.stringify(agent("w-" + n).msgs).includes("use tabs"), "w-" + n);
+  settings.crew = "2"; c = await begin({ lead: [sw("w"), start("a"), start("b"), start("c"), "s", "fin"] }); assert(/single agents/.test(results(c)[0])); assert(/2 agents are at work/.test(results(c)[3])); assert(!Agents.tools().some(t => t.function.name === "start_swarm")); delete settings.crew; delete state.models[1].seats;
+
   // another one's report does not end the wait
   c = await begin({ lead: [start("one"), start("two"), ["message_agent", { to: "one", text: "q", wait: true }], x => { assert(/the answer/.test(results(x).at(-1)), results(x).at(-1)); assert(users(x).at(-1).content.includes("two is done")); return "fin"; }], one: [["message_agent", { to: "two", text: "q2", wait: true }], "the answer"], two: ["two is done", "two is done"] }); assert.equal(c.msgs.at(-1).content, "fin");
 
   // both wait for each other, and it still comes to an end
-  c = await begin({ lead: [start("one"), start("two"), "s", "fin"], one: [["message_agent", { to: "two", text: "1", wait: true }], "one done"], two: [["message_agent", { to: "lead", text: "2", wait: true }], "two done"] }); assert.equal(c.msgs.at(-1).content.length > 0, true); assert(!jobs.length && !working);
+  c = await begin({ lead: [start("one"), start("two"), "s", "fin"], one: [["message_agent", { to: "two", text: "1", wait: true }], "one done"], two: [["message_agent", { to: "lead", text: "2", wait: true }], "two done"] }); assert.equal(c.msgs.at(-1).content.length > 0, true); assert(!jobs.length && !atWork.size);
   c = await begin({ lead: [start("one"), ["message_agent", { to: "one", text: "q", wait: true }], "s", "fin"], one: [["message_agent", { to: "lead", text: "q back", wait: true }], "one done"] }); assert(!jobs.length);
 
   // the log: thoughts are in it, and it can be searched
@@ -69,9 +87,25 @@ const agent = n => chats.find(c => c.agent?.name === n);
   assert(/1 found/.test(results(c)[0]), results(c)[0]); c.msgs.at(-1).used = 900; c.msgs.push(U("u4")); sent = []; script = { lead: ["fin2"], used: [200], handoff: ["DOC2"] }; reply(); await calm(); assert(sent[0].some(m => m.content.endsWith("DOC1")), "the new document is written from the old one"); assert(!sent[1].some(m => m.content.includes("DOC1")) && sent[1].at(-1).content.endsWith("DOC2")); assert.equal(c.msgs.at(-1).content, "fin2");
   const task = { role: "user", from: "The lead", content: "TASK" }; assert.equal(Compact.view([task, U("u1"), A("a1", 1), { role: "user", steer: true, handoff: { keep: 1, done: true }, content: "D" }])[0], task, "an agent keeps its task");
   // it fails: the chat goes on as it was, and does not try again at once
-  chats = [chat = { id: "l3", title: "t", msgs: [U("u1"), A("a1", 850), U("u2")] }]; script = { lead: ["fin"], handoff: [""] }; reply(); await calm(); assert(!chat.msgs.some(m => m.handoff)); assert.equal(chat.msgs.at(-1).content, "fin"); state.context = undefined;
+  chats = [chat = { id: "l3", title: "t", msgs: [U("u1"), A("a1", 850), U("u2")] }]; script = { lead: ["fin"], handoff: [""] }; reply(); await calm(); assert(!chat.msgs.some(m => m.handoff)); assert.equal(chat.msgs.at(-1).content, "fin");
+  // a reply that fills the context is cut in time; the chat is compacted and goes on by itself, but not for ever
+  state.context = 60000; assert.equal(Compact.left([U("u1"), A("a1", 40000)], "big"), 15000); assert.equal(Compact.left([U("u1"), A("a1", 59000)], "big"), 1000); settings.compact = 0; assert.equal(Compact.left([U("u1"), A("a1", 40000)], "big"), 0); settings.compact = undefined;
+  chats = [chat = { id: "l4", title: "t", msgs: [U("u1"), A("a1", 30000), U("u2")] }]; script = { lead: [{ cut: "half a file, " + "x".repeat(60000) }, "whole"], used: [56000, 20000], handoff: ["DOC4"] }; reply(); await calm(); assert.deepEqual(chat.msgs.slice(3).map(m => m.content.slice(0, 20)), ["half a file, xxxxxxx", Compact.CUT.slice(0, 20), "DOC4", "whole"]);
+  chats = [chat = { id: "l5", title: "t", msgs: [U("u1")] }]; script = { lead: Array.from({ length: 9 }, () => ({ cut: "on and on" })) }; reply(); await calm(); assert.equal(chat.msgs.filter(m => m.cut).length, 4); state.context = undefined;
 
   const names = Agents.tools().map(t => t.function.name); assert.deepEqual(names, Agents.NAMES); assert.deepEqual(Agents.tools()[0].function.parameters.properties.model.enum, ["big", "fast"]);
+  // while the agents work for long, the lead is called to look after them, before those in line; what it writes reaches them, and it is not called twice or without need
+  const nap = () => new Promise(ok => setTimeout(ok, 1)), many = n => [...Array.from({ length: 60 }, (_, i) => ["agent_log", { from: i + 1 }]), n + " done"]; state.models[1].seats = 4; script = { lead: [sw("w", { model: "fast" }), "s", x => { assert(/A look at your agents/.test(users(x).at(-1).content) && /w-3: /.test(users(x).at(-1).content)); return put("the quote is the cause", { swarm: "w" }); }, "told them", "fin"], ...Object.fromEntries([1, 2, 3, 4].map(n => ["w-" + n, many("w" + n)])) }; store.set("model", "big");
+  order = []; chats = [chat = c = { id: "lead-7", title: "t", msgs: [] }]; said(c, { content: "go" }); reply(); while (order.length < 30) await nap(); const late = Date.now() + 16 * 60000;
+  assert.equal(await Agents.look(c), false, "too early"); settings.look = 0; assert.equal(await Agents.look(c, late), false, "switched off"); delete settings.look; const at7 = order.length; assert.equal(await Agents.look(c, late), true); assert.equal(await Agents.look(c, late + 1), false); await calm();
+  const l7 = order.indexOf("lead", at7); assert(l7 > 0 && l7 - at7 < 9, "it goes first: " + (l7 - at7)); assert.equal(order[l7 + 1], "lead", "and keeps the card until it has looked"); assert(order.slice(l7 + 2).length > 50, "they go on"); assert(agent("w-2").msgs.some(m => JSON.stringify(m).includes("the quote is the cause"))); assert.equal(users(c).length, 3); assert.equal(c.msgs.at(-1).content, "fin"); assert.equal(await Agents.look(c, late * 2), false, "nobody at work"); delete state.models[1].seats; store.set("model", "");
+  // nobody replaces a file without having seen what another agent last wrote into it
+  const [fa, fb] = ["fa", "fb"].map(n => ({ id: n, agent: { of: "L9", name: n }, msgs: [] })), fk = (name, path) => ({ name, args: { path } }), did = (c, k) => { assert.equal(Agents.guard(c, k), ""); Agents.touched(c, k); };
+  did(fa, fk("write_file", "x.py")); did(fa, fk("write_file", "x.py")); assert(/last time by fa/.test(Agents.guard(fb, fk("write_file", ".\\X.py")))); did(fb, fk("edit_file", "x.py")); assert(Agents.guard(fb, fk("write_file", "x.py")), "an edit is not a look at the rest"); did(fb, fk("read_file", "./x.py")); did(fb, fk("write_file", "x.py"));
+  assert(/last time by fb/.test(Agents.guard(fa, fk("write_file", "x.py")))); space.folder = "F:\\Work"; assert(Agents.guard(fa, fk("write_file", "f:/work/x.py")), "the same file by its whole path"); space.folder = "x"; assert.equal(Agents.guard(fa, fk("write_file", "y.py")), ""); assert.equal(Agents.guard({ id: "other", msgs: [] }, fk("write_file", "x.py")), ""); assert.equal(Agents.guard(fa, fk("run", "x.py")), "");
+  // the user's wish for help goes into the message, for the lead only
+  const lead9 = { id: "h1", msgs: [] }, was = [settings.hint, settings.crew]; settings.hint = false; assert.equal(Agents.hint(lead9), ""); settings.hint = true; settings.crew = "swarms"; assert(/up to 2 swarms with start_swarm/.test(Agents.hint(lead9))); settings.crew = "3"; assert(/up to 3 agents with start_agent/.test(Agents.hint(lead9))); assert.equal(Agents.hint({ id: "h2", msgs: [], agent: { of: "h1" } }), ""); [settings.hint, settings.crew] = was;
+  chats.push(lead9); said(lead9, { content: "Do it", hint: "(H)" }); assert.equal(lead9.msgs[0].hint, "(H)");
   console.log("all agent checks pass"); process.exit(0);
 })().catch(e => { console.log(e.stack.slice(0, 1500)); console.log(JSON.stringify(chats.map(c => [c.agent?.name, c.msgs.map(m => m.role + ": " + (m.content || JSON.stringify(m.calls || "")).slice(0, 160))]), null, 1).slice(0, 5000)); process.exit(1); });
 """

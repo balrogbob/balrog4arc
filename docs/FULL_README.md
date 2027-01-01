@@ -285,6 +285,7 @@ Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat
 | `--prune P`, `--autoprune`, `--merge P`, `--thin-order`, `--thin-by`, `--thin-spread`, `--thin-keep`, `--thin-layers` | Leave out experts in system RAM: see [Leaving experts out](#leaving-experts-out-experimental). Mistral 5, Ling and Hy4 know only `--prune`. So does Inkling, up to 25% of all its experts and never more than do not fit into VRAM. |
 | `--batch N` | 2,048 reads 5 to 12% faster than the default 1,024, for about 0.1 GiB of VRAM. |
 | `--checkpoints N` | Points a conversation can go back to, in system RAM (default 16). |
+| `--seats N` | Conversations answered at once, each with the whole context length in VRAM: up to 8 with SmolSwarm, 4 with Qwen3.6 35B (default 1). See [Several conversations at once](#several-conversations-at-once). |
 | `--park-gib X` | System RAM for conversations put aside while another runs (default 8). |
 | `--mmproj F`, `--image-tokens N` | The model's vision encoder, and the most tokens one image may take (default 1,024, about a megapixel). |
 | `--no-think`, `--temp T` | Defaults for requests that do not say. |
@@ -438,6 +439,7 @@ When a chat on the page has filled 80 % of the model's context, the model first 
 - **Agents** do the same, each for its own context, and keep their task word for word.
 - If the document cannot be written, the chat goes on as it was.
 - The share is set in the chat's settings; 0 turns it off. This is done by the page; for other programs see `--memory` below.
+- **A single reply cannot fill the context either.** It is cut in time to leave room for the document (an idea from Strata); then the chat or agent compacts itself and goes on.
 
 ### Conversations longer than the context
 
@@ -881,13 +883,45 @@ What the tools may do:
 With a workspace (or tools of other programs) in use, the model may hand parts of the work to agents. Untick **Use agents** under the message box if you do not want that.
 
 - **An agent starts with an empty context:** the system prompt, the tools, the skills, and the task that the chat's model (the lead) wrote for it. Only its report goes back. So the lead's context stays small, and the team together can hold far more than one context.
-- **Up to four work on a task.** They take turns on the graphics card: each keeps it until it is finished or waits for an answer. The lead gets their reports together, when the last one is done.
+- **Side by side or in turns.** With a model that [answers several conversations at once](#several-conversations-at-once), such as SmolSwarm, the agents work at the same time, and a message reaches another one in the middle of its work. With other models they take turns: each keeps the card until it is finished or waits for an answer. The lead gets their reports together, when the last one is done.
+- **You choose how many,** beside **Use agents**: two swarms of four (the default), one swarm, or 1 to 8 single agents. The model decides when it needs them; tick **Ask for swarms** (or **agents**) to have each of your messages ask for them.
+- **The lead looks after them.** When agents work for long, the lead is called every 15 minutes: it gets what each of them said last and what is new on the boards, looks at the files, runs the tests, and steps in if they go round in circles. With another model than theirs, they wait meanwhile, as the card has to change models twice. Settings has the minutes; 0 switches it off. In [our test](../results-parallel-a770m.txt), Muse led two swarms that wrote two small Python libraries: the easy one came right by itself, the harder one only after Muse had found a wrong test and given the swarm the whole procedure. 65 of 65 tests passed at the end.
 - **They write to each other.** An agent can ask the lead, or ask the agent that owns a file for a change in it, and wait for the answer. A message arrives with the next step.
 - **Another model for an agent:** the lead can choose a faster one for simple work. That costs a change of models.
-- **The Agents tab** appears beside Chat when the first agent starts. It shows each agent's whole log, and you can write to each of them there.
+- **A swarm is four equal agents with the same task.** They talk on a message board of their own, try different ways and check each other; each gives its own final answer, and the lead gets all four. Two swarms do not see each other. The lead reads both boards and can write on them. In the Agents tab each swarm has a tab of its own, and in it one for the board and one for each member. You read along there; what you want to tell a swarm, you tell the lead. SmolSwarm-9B was [trained in teams of four like this](https://huggingface.co/HuggingFaceSwarms/SmolSwarm-9B), so a swarm uses it if it is there, without thinking, as its makers advise.
+- **Results show up on the board by themselves.** When a member is finished, the others read its result with their next step, so that they do not do it again.
+- **Nobody undoes another's work.** An agent cannot replace a file that somebody else has changed since it last read it: it is told who did, and has to read it first and change only what is wrong.
+- **The Agents tab** appears beside Chat when the first agent starts. It shows each agent's whole log, and you can write to each single agent there.
 - **The logs can be searched.** With `agent_log` the lead, or an agent it asks to, reads what another one thought, did and got back, to find the step at which something went wrong.
 
 Agents live in the page: it has to stay open while they work. They are saved with the chats, and deleted with the chat they belong to. An archived chat does not take its agents along; they then stand in the list as chats of their own.
+
+### Several conversations at once
+
+SmolSwarm-9B and the Qwen3.6 35B family (with its Qwen3.8 distills) can compute the next token of several conversations in one pass over the model. Each conversation alone is slower, all together are much faster.
+
+| Writing, tokens a second of all together | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| **SmolSwarm-9B**, 57,344 tokens of context each | 46 | 84 | 138 | **229** |
+| **Qwen3.6-35B-A3B**, 32,768 tokens each | 97 with drafting, 77 without | 113 | **150** | |
+
+Measured through the server on an A770M laptop chip, with 400 tokens for each conversation ([details](../results-parallel-a770m.txt)). 
+
+Agents do not only write. In a test that copies their work (a shared start of 11,000 tokens, then six steps, each with 200 tokens written and about 430 read):
+
+| Written in the whole time, tokens a second | In turns | Side by side | |
+|---|---|---|---|
+| **SmolSwarm-9B**, 4 agents | 36 | 79 | **2.2x** |
+| **SmolSwarm-9B**, 8 agents | 36 (measured with 4) | 100 | **2.8x** |
+| **Qwen3.6-35B-A3B**, 4 agents | 59, with drafting | 75 | **1.3x** |
+
+With four contexts of 131,072 tokens, more of Qwen's experts have to wait in system RAM, and four together reach 93: then one at a time with drafting is as good.
+
+- **Set it on the Model tab:** "Conversations answered at once", or `--seats N`, or `"seats"` in `models.json`. Up to 8 with SmolSwarm, where it is on, and up to 4 with the Qwen models, where it is off.
+- **The weights are loaded once.** Each conversation gets the whole context length, in video memory. If they do not fit together, the server loads the model for as many as do. A shorter context or a smaller cache format makes room for more: eight contexts of 131,072 tokens fit with tq3 or tq2, eight of 98,304 with tq4, all as fast as with int8.
+- **Any program can use it:** requests to the API that arrive at the same time are answered together. While the prompt of a new one is read, the others go on writing, more slowly.
+- **Nothing changes in the answers.** In our test, conversations computed together gave the same scores as each one alone.
+- **Limits:** a drafter (MTP) is not used then, and RotQuant caches stay with one conversation at a time.
 
 ### Repair a 3D model
 
@@ -1753,6 +1787,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - [FILM](https://github.com/google-research/frame-interpolation) by Google Research (code and model Apache-2.0): the model code that the frames in between follow. The reference for our checks is its [PyTorch version](https://github.com/dajes/frame-interpolation-pytorch) by dajes (Apache-2.0).
 - [MOSS AnyPaint](https://huggingface.co/yijunwang2/moss-anypaint) by yijunwang2 and RealRebelAI, after [krea2-anypaint](https://github.com/alexw5702-afk/krea2-anypaint) by alexw5702-afk (code MIT, LoRA Apache-2.0): how marked places are filled so that they fit the rest.
 - The [color and depth control LoRA](https://huggingface.co/Comfy-Org/MOSS-Image) for MOSS-Image by darask0 (Apache-2.0): how a color map and a depth map steer a picture.
+- [smol-swarm](https://github.com/huggingface/smol-swarm) by Hugging Face (Apache-2.0): the rules by which a swarm of four works together, put in our own words, and how its message board is used.
 - [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) by the ACE-Step team (code and models MIT): the model code, prompts and planner rules the songs follow. Its sound decoder has the Oobleck design by Stability AI, as Hugging Face diffusers describes it (Apache-2.0). Its text reader is Qwen3-Embedding-0.6B by Alibaba's Qwen team.
 - [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) by Alibaba's Qwen team (code and models Apache-2.0): the model code, prompts and rules the speech follows. Its encoder for recordings is [Mimi](https://huggingface.co/kyutai/mimi) by Kyutai, as Hugging Face transformers describes it (Apache-2.0).
 - [SeedVR2](https://github.com/ByteDance-Seed/SeedVR) by ByteDance Seed (Apache-2.0): the model code the upscaler follows. The int8 files are Comfy-Org's.

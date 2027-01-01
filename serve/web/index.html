@@ -53,7 +53,9 @@
     <p class="muted small" id="chats-note">Chats stay in this browser.</p>
   </aside>
   <section class="talk">
-    <div class="agents-bar" id="agents-bar" hidden><div id="agents-row" role="tablist" aria-label="Agents of this chat"></div><button class="btn small" id="agents-stop" type="button">Stop all</button><button class="btn small" id="agents-clear" type="button">Remove finished</button></div>
+    <div class="agents-bar" id="agents-bar" hidden><div id="agents-row" role="tablist" aria-label="Agents of this chat"></div><button class="btn small" id="agents-halt" type="button" hidden>Stop this member</button><button class="btn small" id="agents-stop" type="button">Stop all</button><button class="btn small" id="agents-clear" type="button">Remove finished</button></div>
+    <div class="swarm-row" id="swarm-row" role="tablist" aria-label="Board and members of this swarm" hidden></div>
+    <div class="scroll" id="agents-board" hidden><div class="col" id="agents-posts" tabindex="0" role="log" aria-label="Message board of this swarm"></div></div>
     <div class="scroll" id="scroll"><div class="col" id="log"></div></div>
     <form class="composer col" id="composer">
       <ul id="waiting" class="waiting" aria-label="Messages that wait" hidden></ul>
@@ -68,7 +70,9 @@
         <label class="check"><input type="checkbox" id="think"> Think first</label>
         <label class="check" id="loops-box" hidden>Loops <select class="btn small" id="loops"></select></label>
         <label class="check" id="ws-box" hidden><input type="checkbox" id="ws"> <span id="ws-name">Work in folder</span></label>
-        <label class="check" id="agents-box" title="The model may hand parts of the work to up to 4 agents, each with a context of its own. They show up in the tab Agents, where you can write to each of them." hidden><input type="checkbox" id="agents"> Use agents</label>
+        <label class="check" id="agents-box" title="The model may hand parts of the work to agents, each with a context of its own. They show up in the tab Agents, where you can read along, and write to single agents. Swarms hear from you through the model that leads." hidden><input type="checkbox" id="agents"> Use agents</label>
+        <label class="check" id="crew-box" title="How many may work at the same time. The four members of a swarm have the same task and talk on a message board; SmolSwarm was trained for that. With a swarm chosen, the model can start single agents, too. They work side by side if the model answers several conversations at once (Model tab), otherwise in turns." hidden>At most <select class="btn small" id="crew"><option value="swarms">2 swarms of 4</option><option value="swarm">1 swarm of 4</option><option value="1">1 agent</option><option value="2">2 agents</option><option value="3">3 agents</option><option value="4">4 agents</option><option value="5">5 agents</option><option value="6">6 agents</option><option value="7">7 agents</option><option value="8">8 agents</option></select></label>
+        <label class="check" id="hint-box" title="Adds a line to each message you send that asks the model to hand the work to them. Without it the model decides by itself." hidden><input type="checkbox" id="hint"> <span id="hint-name">Ask for swarms</span></label>
         <label class="check" id="draw-box" title="The model may make pictures with the image model and show them in its replies. It uses the model, VAE, speed and LoRAs chosen on the Pictures tab." hidden><input type="checkbox" id="draw"> Make pictures</label>
         <label class="check" id="sing-box" title="The model may make songs with the music model and put them in its replies, each with a player. It uses the song planner if that is ticked on the Audio tab." hidden><input type="checkbox" id="sing"> Make songs</label>
         <label class="check" id="speak-box" title="The model may speak texts aloud with the speech model and put them in its replies, each with a player. It can use your saved voices." hidden><input type="checkbox" id="speak"> Speak texts</label>
@@ -97,6 +101,7 @@
           <label>Temperature<input id="s-temp" type="number" min="0" max="5" step="0.1" placeholder="Model default"></label>
           <label>Longest reply, in tokens<input id="s-max" type="number" min="1" step="1" placeholder="No limit"></label>
           <label>Compact a chat when the context is this full, in % (0: never)<input id="s-compact" type="number" min="0" max="95" step="5"></label>
+          <label>Let the model look after its agents every so many minutes (0: never)<input id="s-look" type="number" min="0" max="600" step="5"></label>
           <label class="check" id="free-box" hidden><input type="checkbox" id="free"> Run commands and delete files without asking</label>
           <label>API key<input id="s-key" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="Only if the server has one"></label>
           <label class="check"><input id="s-key-show" type="checkbox">Show the key</label><p id="s-key-note" class="small muted" role="status"></p>

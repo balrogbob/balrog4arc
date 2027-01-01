@@ -37,7 +37,7 @@ def media_of(msgs):
 def agent_of(a):
     """Of a chat that is an agent's: whose, its name and model. None if it is not, or not in order."""
     if not isinstance(a, dict) or not all(isinstance(a.get(k), str) and len(a[k]) <= 200 for k in ("of", "name", "model")) or not CHAT.fullmatch(a["of"]): return None
-    return {k: a[k] for k in ("of", "name", "model")} | ({"by": a["by"][:200]} if isinstance(a.get("by"), str) else {}) | {"n": a["n"] if isinstance(a.get("n"), int) else 0, "told": a.get("told") is not False} | ({"state": a["state"][:60]} if isinstance(a.get("state"), str) else {})
+    return {k: a[k] for k in ("of", "name", "model")} | ({"by": a["by"][:200]} if isinstance(a.get("by"), str) else {}) | {"n": a["n"] if isinstance(a.get("n"), int) else 0, "told": a.get("told") is not False} | ({"swarm": a["swarm"][:30], "seen": a["seen"] if isinstance(a.get("seen"), int) else 0} if isinstance(a.get("swarm"), str) else {}) | ({"posts": [{k: p[k] for k in ("from", "text", "at") if k in p} for p in a["posts"][-400:] if isinstance(p, dict) and isinstance(p.get("text"), str) and len(p["text"]) <= 8000]} if isinstance(a.get("posts"), list) else {}) | ({"leadSeen": a["leadSeen"]} if isinstance(a.get("leadSeen"), int) else {}) | ({"state": a["state"][:60]} if isinstance(a.get("state"), str) else {})
 
 
 class Chats:

@@ -27,6 +27,7 @@
 #include <mutex>
 #include <numeric>
 #include <random>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -41,9 +42,10 @@ struct Thin { std::vector<int> w = std::vector<int>(7); bool any() const { retur
     static Thin of(const std::string& s) { Thin t; std::istringstream in(s); for (int i = 0; i < 6; i++) if (!(in >> t.w[size_t(i)])) throw std::runtime_error("six numbers are needed: " + s); for (int i : {0, 1, 5}) t.w[size_t(i)] = std::clamp(t.w[size_t(i)], i ? 0 : -1, 100); std::string l; if (in >> l && l != "-") t.layers(l); return t; } };
 inline int (*hint_module)(B4aEngine*, const int*, int) = nullptr;  // a module's b4a_hint, if it has one
 inline void (*cancel_module)(bool (*)()) = nullptr;  // a module's b4a_cancel, if it has one
+inline int (*sit_module)(B4aEngine*, int, char*, int) = nullptr; inline int (*crew_module)(B4aEngine*, const int*, const int*, int, int*, const float**, char*, int) = nullptr;  // a module's b4a_sit and b4a_crew
 inline void (*tell_ahead)(B4aEngine*, const int*, int) = nullptr;  // a module's b4a_ahead, if it has one
 inline int (*state_module)(B4aEngine*, int, const float*, float*, char*, int) = nullptr;  // a module's b4a_state, if it has one
-struct ServeOptions { const B4aSoundModule* sounds = nullptr; int draft = 1, batch = 1024, marks = 16; double park_gib = 8, keep_gib = 0, resume = 0; int keep_chats = 0; std::string keep_dir, key; Guide* guide = nullptr; /* a small model that drafts */ Thin thin; int guide_bar = 60, guide_most = 3; const B4aVisionModule* eyes = nullptr; B4aVision* vision = nullptr; int image_tokens = 0; Learned learned; bool circles = false; /* circles: let a reply repeat itself without end */ };
+struct ServeOptions { const B4aSoundModule* sounds = nullptr; int draft = 1, batch = 1024, marks = 16; double park_gib = 8, keep_gib = 0, resume = 0; int keep_chats = 0; std::string keep_dir, key; Guide* guide = nullptr; /* a small model that drafts */ Thin thin; int guide_bar = 60, guide_most = 3; const B4aVisionModule* eyes = nullptr; B4aVision* vision = nullptr; int image_tokens = 0; Learned learned; int seats = 1; /* conversations that are computed together */ bool circles = false; /* circles: let a reply repeat itself without end */ };
 
 class Server {
     struct Picture { std::string key; int w = 0, h = 0; std::vector<uint8_t> rgb; /* or, with h = 0, the w samples of a recording */ };
@@ -63,7 +65,7 @@ class Server {
     std::vector<Mark> marks;        // checkpoints along them, in order
     std::vector<Parked> parked;     // other conversations, put aside in system RAM, oldest first
     std::mutex mu; std::condition_variable cv; std::deque<Job> jobs; bool closed = false; std::atomic<long long> stopped{-1}, current{-1}, aside{-1}, aside_stopped{-1}; bool guest = false;  // aside: the reply that another one stands still for, or that came while none was at work
-    static inline Server* self = nullptr; std::atomic<bool> reading{false}; static bool cancelled() { if (!self || !self->reading) return false; const long long a = self->aside; return a >= 0 ? self->aside_stopped == a : self->stopped == self->current; }  // asked by the engine within a batch of the prompt
+    static inline Server* self = nullptr; std::atomic<bool> reading{false}; static bool cancelled() { if (!self || !self->reading) return false; if (self->many()) return self->is_stopped(self->reads); const long long a = self->aside; return a >= 0 ? self->aside_stopped == a : self->stopped == self->current; }  // asked by the engine within a batch of the prompt
 
     static double now() { using c = std::chrono::steady_clock; return std::chrono::duration<double>(c::now().time_since_epoch()).count(); }
     static void say(const char* f, ...) { va_list a; va_start(a, f); vprintf(f, a); va_end(a); fputc('\n', stdout); fflush(stdout); }
@@ -78,7 +80,7 @@ class Server {
         auto line = [&](std::string& s) { s.clear(); int c; while ((c = getchar()) != EOF && c != '\n') s += char(c); return c != EOF || !s.empty(); };
         for (std::string s; line(s);) {
             std::vector<std::string> w; for (size_t i = 0; i < s.size();) { size_t k = std::min(s.find(' ', i), s.size()); if (k > i) w.push_back(s.substr(i, k - i)); i = k + 1; } if (w.empty()) continue;
-            if (w[0] == "quit") break; if (w[0] == "stop" && w.size() == 2) { const long long id = std::atoll(w[1].c_str()); std::lock_guard<std::mutex> g(mu); bool waits = false; for (auto& x : jobs) if (x.id == id && x.kind == "aside") waits = x.dead = true; if (!waits) (id == aside ? aside_stopped : stopped) = id; continue; } if (w[0] == "thin" && w.size() == 8) { std::string l; for (size_t i = 1; i < 8; i++) l += w[i] + " "; try { const Thin t = Thin::of(l); std::lock_guard g(thin_mu); thin_to = t; thin_asked++; } catch (std::exception& x) { fprintf(stderr, "thin: %s\n", x.what()); } continue; } if (w[0] == "guide" && w.size() == 3) { guide_bar = std::clamp(std::atoi(w[1].c_str()), 1, 99); guide_most = std::clamp(std::atoi(w[2].c_str()), 0, 15); continue; } if (w[0] == "pace" && w.size() == 2) { pause_ms = std::clamp(std::atoi(w[1].c_str()), 0, 5000); continue; }
+            if (w[0] == "quit") break; if (w[0] == "stop" && w.size() == 2) { const long long id = std::atoll(w[1].c_str()); std::lock_guard<std::mutex> g(mu); if (many()) { stops.insert(id); continue; } bool waits = false; for (auto& x : jobs) if (x.id == id && x.kind == "aside") waits = x.dead = true; if (!waits) (id == aside ? aside_stopped : stopped) = id; continue; } if (w[0] == "thin" && w.size() == 8) { std::string l; for (size_t i = 1; i < 8; i++) l += w[i] + " "; try { const Thin t = Thin::of(l); std::lock_guard g(thin_mu); thin_to = t; thin_asked++; } catch (std::exception& x) { fprintf(stderr, "thin: %s\n", x.what()); } continue; } if (w[0] == "guide" && w.size() == 3) { guide_bar = std::clamp(std::atoi(w[1].c_str()), 1, 99); guide_most = std::clamp(std::atoi(w[2].c_str()), 0, 15); continue; } if (w[0] == "pace" && w.size() == 2) { pause_ms = std::clamp(std::atoi(w[1].c_str()), 0, 5000); continue; }
             Job j; j.kind = w[0]; size_t bytes = 0;
             if ((w[0] == "gen" || w[0] == "aside" || w[0] == "keep") && w.size() == 14) { j.id = std::atoll(w[1].c_str()); j.max = std::atoi(w[2].c_str()); j.temp = std::atof(w[3].c_str()); j.top_k = std::atoi(w[4].c_str()); j.top_p = std::atof(w[5].c_str()); j.min_p = std::atof(w[6].c_str()); j.presence = std::atof(w[7].c_str()); j.frequency = std::atof(w[8].c_str()); j.seed = std::strtoull(w[9].c_str(), nullptr, 10); j.cold = w[10] == "1"; bytes = std::strtoull(w[11].c_str(), nullptr, 10); j.pictures.resize(std::min(256ull, std::strtoull(w[12].c_str(), nullptr, 10))); j.raise = w[13] == "1"; }
             else if (w[0] == "speak" && w.size() == 6) { j.id = std::atoll(w[1].c_str()); j.max = std::atoi(w[2].c_str()); j.temp = std::atof(w[3].c_str()); j.seed = std::strtoull(w[4].c_str(), nullptr, 10); bytes = std::strtoull(w[5].c_str(), nullptr, 10); }
@@ -89,7 +91,55 @@ class Server {
             if (!ok) { fprintf(stderr, "bad image\n"); break; }
             { std::lock_guard<std::mutex> g(mu); jobs.push_back(std::move(j)); } cv.notify_one();
         }
-        { std::lock_guard<std::mutex> g(mu); if (current >= 0) stopped = current.load(); if (aside >= 0) aside_stopped = aside.load(); closed = true; } cv.notify_one();
+        { std::lock_guard<std::mutex> g(mu); if (current >= 0) stopped = current.load(); if (aside >= 0) aside_stopped = aside.load(); closed = true; } cv.notify_all();
+    }
+
+    // ---- Several conversations at once (--seats). Each request has a thread and a seat of the engine. A thread works on the card only while it holds `card`. While a prompt is read, the others
+    // wait, but get a few steps after every batch. A step that writes is made together: whoever comes last runs it for all.
+    enum class Does { Nothing, Reads, Writes }; struct Place { std::vector<int> have; std::vector<Mark> marks; Does does = Does::Nothing; double used = 0; Echo echo; int reply = 0; /* where its last reply began */ std::vector<int> wants; /* the prompt that is being read */ }; struct Row { int seat, token, next = 0; bool scores = false, done = false; std::vector<float> l; };
+    std::vector<Place> places; int here = 0, most_rows = 1, spare_steps = 0; std::mutex card; std::condition_variable turn; int starters = 0, calls = 0; /* those that wait for a start which another one reads, and how often they were called to look again */ std::atomic<int> comers{0}; /* requests that want to begin: a mutex is not fair, and those at work would hardly ever let them in */ std::vector<Row*> rows_due; std::set<long long> stops; std::atomic<long long> reads{-1}; static constexpr int STEPS_BETWEEN = 8; int owed = 0;  // steps after a full batch of a prompt; short pieces count by their length, or the many short prompts of agents would mostly wait
+    static inline thread_local std::unique_lock<std::mutex>* hold = nullptr; static inline thread_local int mine = 0;
+    bool many() const { return places.size() > 1; }
+    bool is_stopped(long long id) { std::lock_guard<std::mutex> g(mu); return closed || stops.count(id); }
+    void place(int s) { if (s == here) return; std::swap(have, places[size_t(here)].have); std::swap(marks, places[size_t(here)].marks); std::swap(have, places[size_t(s)].have); std::swap(marks, places[size_t(s)].marks); here = s; must(sit_module(e, s, err, sizeof err)); }
+    int count(Does d) const { int n = 0; for (auto& p : places) n += p.does == d; return n; }
+    void call() { if (starters) { calls++; comers += starters; turn.notify_all(); } }  // each of them counts as a comer until it has looked: otherwise one that writes alone would never let them in
+    void does(Does d) { if (places[size_t(mine)].does == Does::Reads && d != Does::Reads) call(); places[size_t(mine)].does = d; places[size_t(mine)].used = now(); turn.notify_all(); }
+    const std::vector<int>& have_of(int s) const { return s == here ? have : places[size_t(s)].have; } const std::vector<Mark>& marks_of(int s) const { return s == here ? marks : places[size_t(s)].marks; }
+    // Finds a seat for a prompt: the one whose conversation it continues, or else the one that has been idle longest. What another seat already holds of its start is copied from there.
+    void choose(const std::vector<int>& t, bool cold) {
+        // Agents often begin at the same moment with the same long start: one reads it, the others wait and take it over.
+        auto comes = [&] {
+            int ready = 0; for (int s = 0; s < int(places.size()); s++) ready = std::max(ready, usable(have_of(s), marks_of(s), t));
+            for (int s = 0; s < int(places.size()); s++) if (auto& p = places[size_t(s)]; p.does == Does::Reads) { const size_t m = std::min(p.wants.size(), t.size()); const int same = int(std::mismatch(t.begin(), t.begin() + m, p.wants.begin()).first - t.begin()); if (same > ready + 2048 && int(have_of(s).size()) < same) return true; }
+            return false; };
+        if (!cold && comes()) { int seen = calls; starters++; do { turn.wait(*hold, [&] { return calls != seen; }); comers -= calls - seen; seen = calls; turn.notify_all(); } while (comes()); starters--; }
+        int best = -1, kept = 0, old = -1; for (int s = 0; s < int(places.size()); s++) { if (places[size_t(s)].does != Does::Nothing) continue; const int u = cold ? 0 : usable(have_of(s), marks_of(s), t); if (u > kept && (u == int(have_of(s).size()) || (places[size_t(s)].reply > 64 && u + 64 >= places[size_t(s)].reply))) { kept = u; best = s; } if (old < 0 || places[size_t(s)].used < places[size_t(old)].used) old = s; }
+        if (old < 0) throw std::logic_error("no seat is free"); mine = best >= 0 ? best : old; places[size_t(mine)].wants = t; does(Does::Reads); place(mine); if (cold) return;
+        kept = usable(have, marks, t); for (auto& p : parked) kept = std::max(kept, usable(p.have, p.marks, t)); int from = -1; for (int s = 0; s < int(places.size()); s++) if (s != mine) if (const int u = usable(have_of(s), marks_of(s), t); u > kept + 2048) { kept = u; from = s; } if (from < 0) return;
+        const double t0 = now(); place(from); MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; const uint64_t need = M->bytes(e); if (need > (2ull << 30) || !GlobalMemoryStatusEx(&ms) || std::min(ms.ullAvailPhys, ms.ullAvailPageFile) < need + (4ull << 30)) return place(mine);
+        std::shared_ptr<B4aMark> all(M->mark(e, 1, err, sizeof err), [f = M->unmark](B4aMark* k) { if (k) f(k); }); if (!all) throw std::runtime_error(err); auto h = have; auto k = marks; place(mine); if (int(have.size()) >= Keeper::LEAST) park();
+        must(M->rewind(e, all.get(), err, sizeof err)); have = std::move(h); marks = std::move(k); if (kept < int(have.size())) { while (!marks.empty() && marks.back().pos > kept) marks.pop_back(); must(M->rewind(e, marks.back().m.get(), err, sizeof err)); have.resize(size_t(kept)); }
+        fprintf(stderr, "took the first %d tokens from another conversation in %.0f ms\n", kept, (now() - t0) * 1e3);
+    }
+    void let_in() { if (comers) turn.wait(*hold, [&] { return !comers; }); }
+    void let_others(int n) {  // after n tokens of a prompt
+        call(); let_in(); place(mine); if (!count(Does::Writes)) { owed = 0; return; } const int full = std::max(1, o.batch); owed = std::min(owed + n * STEPS_BETWEEN, full * STEPS_BETWEEN); const int steps = owed / full; if (!steps) return; owed -= steps * full; spare_steps = steps; turn.notify_all(); turn.wait(*hold, [&] { return spare_steps <= 0 || !count(Does::Writes); }); spare_steps = 0; place(mine);
+    }
+    // Feeds a token together with those of the other conversations. pick gets the scores (only if `scores`) and the likeliest token, and chooses while the others go on.
+    template <class Fn> int together(int token, bool scores, Fn&& pick) {
+        Row r{mine, token}; r.scores = scores; rows_due.push_back(&r);
+        auto due = [&] { return !rows_due.empty() && int(rows_due.size()) >= std::min(most_rows, count(Does::Writes)) && (spare_steps > 0 || !count(Does::Reads)); };
+        for (; !r.done; turn.wait(*hold, [&] { return r.done || due(); })) if (due()) {
+            std::vector<Row*> go(rows_due.begin(), rows_due.begin() + std::min<size_t>(rows_due.size(), size_t(most_rows))); rows_due.erase(rows_due.begin(), rows_due.begin() + go.size()); std::sort(go.begin(), go.end(), [](Row* a, Row* b) { return a->seat < b->seat; });
+            int who[16], tokens[16], next[16]; bool want = false; for (size_t i = 0; i < go.size(); i++) { who[i] = go[i]->seat; tokens[i] = go[i]->token; want |= go[i]->scores; } const float* l = nullptr; must(crew_module(e, who, tokens, int(go.size()), next, want ? &l : nullptr, err, sizeof err));
+            must(sit_module(e, here, err, sizeof err)); for (size_t i = 0; i < go.size(); i++) { (go[i]->seat == here ? have : places[size_t(go[i]->seat)].have).push_back(go[i]->token); if (go[i]->scores) go[i]->l.assign(l + i * size_t(vocab), l + (i + 1) * size_t(vocab)); go[i]->next = next[i]; go[i]->done = true; } if (spare_steps > 0) spare_steps--; breathe(); turn.notify_all(); if (r.done) break; }
+        hold->unlock(); const int x = pick(r.l.data(), r.next); hold->lock(); let_in(); place(mine); return x;
+    }
+    void work() {  // one of as many threads as there are seats
+        for (;;) { Job j; { std::unique_lock<std::mutex> l(mu); cv.wait(l, [&] { return closed || !jobs.empty(); }); if (closed) return; j = std::move(jobs.front()); jobs.pop_front(); }
+            comers++; std::unique_lock<std::mutex> l(card); comers--; turn.notify_all(); hold = &l; try { if (j.kind == "tok") say("{\"ev\":\"count\",\"id\":%lld,\"n\":%zu}", j.id, tok.encode(j.text).size()); else { mine = -1; generate(j); if (mine >= 0) { does(Does::Nothing); if (j.kind != "keep") learn(false); } } std::lock_guard<std::mutex> g(mu); stops.erase(j.id); }
+            catch (std::exception& x) { say("{\"ev\":\"fatal\",\"id\":%lld,\"hex\":\"%s\"}", j.id, hex(x.what()).c_str()); fprintf(stderr, "ERROR: %s\n", x.what()); fflush(nullptr); std::_Exit(4); } hold = nullptr; }
     }
 
     void save_mark() {
@@ -150,7 +200,7 @@ class Server {
     }
     // Writes the conversations in RAM and the one in the context to files. Called when the engine is about to close.
     void keep_all() {
-        if (!files.on()) return; const double t0 = now();
+        if (!files.on()) return; const double t0 = now(); for (int s = 1; s < int(places.size()); s++) { place(s); if (int(have.size()) >= Keeper::LEAST) park(); } if (many()) place(0);
         if (int(have.size()) >= Keeper::LEAST) { const uint64_t need = M->bytes(e); MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (GlobalMemoryStatusEx(&ms) && std::min(ms.ullAvailPhys, ms.ullAvailPageFile) > need + (4ull << 30)) if (std::shared_ptr<B4aMark> m(M->mark(e, 1, err, sizeof err), [f = M->unmark](B4aMark* k) { if (k) f(k); }); m) parked.push_back({have, marks, m, need}); else fprintf(stderr, "could not copy the last conversation from the GPU: %s\n", err), copied = false;
             else fprintf(stderr, "the last conversation is not saved: a copy needs %.1f GiB, and %.1f GiB of memory is free, of which 4 stay free\n", need / 1073741824.0, std::min(ms.ullAvailPhys, ms.ullAvailPageFile) / 1073741824.0); }
         // Each with its first checkpoint and its last three. The newest conversations that fit together are written, newest last.
@@ -225,7 +275,7 @@ class Server {
     }
 
     void generate(const Job& j) { apply();
-        auto gone = [&] { return (guest ? aside_stopped : stopped) == j.id; }; const double t0 = now(); std::vector<int> t = tok.encode(j.text); const double t1 = now(); B4aStatus st{}; M->status(e, &st);
+        auto gone = [&] { if (many()) return is_stopped(j.id); return (guest ? aside_stopped : stopped) == j.id; }; const double t0 = now(); std::vector<int> t = tok.encode(j.text); const double t1 = now(); B4aStatus st{}; M->status(e, &st);
         // Each image marker becomes one entry per row. at: every token's three positions. base: the position the text has reached there.
         struct Shown { int from, n; const Picture* p; std::shared_ptr<std::vector<float>> rows; }; std::vector<Shown> shown; std::vector<int> at, base;
         if (!j.pictures.empty()) {
@@ -238,7 +288,8 @@ class Server {
         }
         const int P = int(t.size());
         if (t.empty()) { say("{\"ev\":\"end\",\"id\":%lld,\"reason\":\"empty\"}", j.id); return; } if (P >= st.context) { say("{\"ev\":\"end\",\"id\":%lld,\"reason\":\"too_long\",\"prompt\":%d,\"context\":%d}", j.id, P, st.context); return; }
-        if (j.kind == "keep") return hand_over(j, t);
+        if (many() && j.kind == "keep") { int best = here; for (int s = 0; s < int(places.size()); s++) if (usable(have_of(s), marks_of(s), t) > usable(have_of(best), marks_of(best), t)) best = s; place(best); }
+        if (j.kind == "keep") return hand_over(j, t); if (many()) choose(t, j.cold);
         const int kept = rewind(t, j.cold); say("{\"ev\":\"start\",\"id\":%lld,\"prompt\":%d,\"cached\":%d,\"tokenize_ms\":%.1f}", j.id, P, kept, (t1 - t0) * 1e3);
         // Checkpoints belong where later prompts are likely to part from this one: where the first message after the system prompt starts,
         // and where the last message (the reply to come) starts, since the chat template rewrites the reply's thinking afterwards.
@@ -248,6 +299,7 @@ class Server {
         if (int user = tok.find("<|message_user|>"); turn < 0 && (user >= 0 || (user = tok.find("[INST]")) >= 0)) { const int first = int(std::find(t.begin(), t.end(), user) - t.begin()); if (first > 0 && first < P - 1) cuts.push_back(first); cuts.push_back(P - 1); }  // Inkling, Mistral: the reply starts after the prompt
         if (const int user = tok.find("<\xEF\xBD\x9CUser\xEF\xBD\x9C>"), reply = tok.find("<\xEF\xBD\x9C""Assistant\xEF\xBD\x9C>"); turn < 0 && cuts.empty() && user >= 0 && reply >= 0) {  // DeepSeek: the first question, and where the reply to come starts
             const int first = int(std::find(t.begin(), t.end(), user) - t.begin()); int end = -1; for (int i = 0; i < P - 1; i++) if (t[i] == reply) end = i; if (first > 0 && first < P - 1) cuts.push_back(first); if (end > first) cuts.push_back(end); }
+        if (many()) places[size_t(mine)].reply = cuts.empty() ? 0 : cuts.back();
         double see_ms = 0; for (auto& s : shown) if (s.from + s.n > kept && !gone()) { const double a = now(); s.rows = look(*s.p); see_ms += (now() - a) * 1e3; say("{\"ev\":\"see\",\"id\":%lld,\"tokens\":%d,\"ms\":%.1f}", j.id, s.n, (now() - a) * 1e3); }
         std::vector<float> rows; std::vector<int> mixed;
         auto images = [&](int a, int n) {  // feeds tokens a .. a + n - 1 if there are image rows among them
@@ -256,30 +308,33 @@ class Server {
         // A batch that was cut short leaves nothing to go on from: back to the last checkpoint.
         auto go_back = [&] { reading = false; if (marks.empty()) { M->reset(e); have.clear(); } else { must(M->rewind(e, marks.back().m.get(), err, sizeof err)); have.resize(size_t(marks.back().pos)); } };
         auto feed_all = [&](int n, bool whole) { if (!shown.empty() && images(int(have.size()), n)) {} else if (whole) must(M->read(e, t.data() + have.size(), n, err, sizeof err)); else { int nx; must(M->eval(e, t.data() + have.size(), n, &nx, nullptr, err, sizeof err)); } const size_t at = have.size(); have.insert(have.end(), t.begin() + at, t.begin() + at + n); };
-        auto feed = [&](int n, bool whole) { struct Reading { std::atomic<bool>& r; ~Reading() { r = false; } } now_reading{reading}; reading = true; try { feed_all(n, whole); } catch (std::exception& x) { if (!gone() || std::strcmp(x.what(), "cancelled")) throw; go_back(); } };
+        auto feed = [&](int n, bool whole) { struct Reading { std::atomic<bool>& r; ~Reading() { r = false; } } now_reading{reading}; reads = j.id; reading = true; try { feed_all(n, whole); } catch (std::exception& x) { if (!gone() || std::strcmp(x.what(), "cancelled")) throw; go_back(); } };
         const int big = o.batch; bool stop = gone();
-        double marked = now(); auto read_to = [&](int end) { while (big && !stop && end - int(have.size()) >= 32) { feed(std::min(big, (end - int(have.size())) / 32 * 32), true); if (gone()) { stop = true; break; } if (now() - marked > 15) { save_mark(); marked = now(); }  /* what a cancelled read may cost, at most */ breathe(); say("{\"ev\":\"read\",\"id\":%lld,\"pos\":%zu}", j.id, have.size()); if (!guest) answer_asides(); stop = gone(); } };
+        double marked = now(); auto read_to = [&](int end) { while (big && !stop && end - int(have.size()) >= 32) { const size_t from = have.size(); feed(std::min(big, (end - int(have.size())) / 32 * 32), true); if (gone()) { stop = true; break; } if (now() - marked > 15) { save_mark(); marked = now(); }  /* what a cancelled read may cost, at most */ breathe(); say("{\"ev\":\"read\",\"id\":%lld,\"pos\":%zu}", j.id, have.size()); if (many()) let_others(int(have.size() - std::min(from, have.size()))); else if (!guest) answer_asides(); stop = gone(); } };
         if (tell_ahead && !stop && P - 1 > int(have.size())) tell_ahead(e, t.data() + have.size(), P - 1 - int(have.size()));
         for (int c : cuts) if (c > int(have.size())) { read_to(c); if (!stop) save_mark(); } read_to(P - 1);
         while (!stop && int(have.size()) < P - 1) { feed(std::min(4, P - 1 - int(have.size())), false); stop = gone(); }
         // The prompt's last token is fed by the first step below, which also yields the first new one.
         const double t2 = now(); double t3 = t2; int made = 0; const char* why = "cancel"; Sampler<Job> s(j); std::vector<float> own; long long rounds = 0, right = 0; int next = t[P - 1]; const bool greedy = s.greedy(); bool go = !stop;
-        const int hints = echoes() ? std::min(hint_module(e, nullptr, 0), 15) : 0; if (hints > 0) { const int pays = hint_module(e, nullptr, -1); echo.bar = pays > 0 ? pays / 100.0 : 1.6; echo.begin(hints, o.guide ? 1 : std::min(drafts(), 15)); }
+        if (many()) does(Does::Writes); Echo& echo = many() ? places[size_t(mine)].echo : this->echo; const int hints = echoes() ? std::min(hint_module(e, nullptr, 0), 15) : 0; if (hints > 0) { const int pays = hint_module(e, nullptr, -1); echo.bar = pays > 0 ? pays / 100.0 : 1.6; echo.begin(hints, o.guide ? 1 : std::min(drafts(), 15)); }
         // A reply that goes in circles is stopped. If that happens while the model thinks, its thinking is closed first, once, so that it can still answer.
         static const int raise_after = [] { const char* s = std::getenv("B4A_RAISE_AFTER"); return s ? std::clamp(std::atoi(s), 50, int(Circles::THINKING)) : int(Circles::RAISE); }();
         Circles turns; int open = -1, close = -1, closed = 0; bool thinking = false; for (auto& [a, b] : {std::pair{"<think>", "</think>"}, {"<think:opensource>", "</think:opensource>"}, {"[THINK]", "[/THINK]"}}) if (open < 0 || close < 0) { open = tok.find(a); close = tok.find(b); }
         const int eom = tok.find("<|eom|>"), says = eom < 0 ? -1 : tok.find("<|message|>"); int before = t[P - 1];  // Muse-Glimmer: a message to itself is thinking
         if (open >= 0 && close >= 0) for (int i = P; i-- > 0;) if (t[i] == open || t[i] == close) { thinking = t[i] == open; break; }
         while (go) {
-            if (!guest && answer_asides()) { if (hints > 0) echo.begin(hints, o.guide ? 1 : std::min(drafts(), 15)); if (gone()) { why = "cancel"; break; } }
+            if (!many() && !guest && answer_asides()) { if (hints > 0) echo.begin(hints, o.guide ? 1 : std::min(drafts(), 15)); if (gone()) { why = "cancel"; break; } }
             apply(); int got[16], n = 0, k = 0, own_n = 0; const int size = std::min(drafts(), 15);
             if (int(have.size()) + 1 > st.context) { why = "length"; break; }
-            if (hints > 0) { int g[16], h = echo.guess(have, next, hints, g); for (int i = 0; i < h; i++) if (g[i] >= ROW) h = i;  /* what followed these words last time was a picture */ if (h > 0) echo.took(own_n = hint_module(e, g, h)); else echo.took(0); if (!own_n && o.guide && rounds > 0) { h = o.guide->guess(have, next, std::min<int>(hints, st.context - int(have.size()) - 2), g); for (int i = 0; i < h; i++) if (g[i] >= ROW) h = i; if (h > 0) own_n = hint_module(e, g, h); } }
-            if (greedy) { if (size > 0 || own_n) { must(M->draft(e, next, size, got, &n, err, sizeof err)); } else { must(M->eval(e, &next, 1, got, nullptr, err, sizeof err)); n = 1; } have.push_back(next); for (int i = 0; i + 1 < n; i++) have.push_back(got[i]); k = n - 1; }
+            const bool alone = !many() || (count(Does::Writes) == 1 && !count(Does::Reads) && !comers);  // with company, a pass is better filled with the others' tokens than with guesses
+            if (hints > 0 && !alone) echo.took(0);
+            if (hints > 0 && alone) { int g[16], h = echo.guess(have, next, hints, g); for (int i = 0; i < h; i++) if (g[i] >= ROW) h = i;  /* what followed these words last time was a picture */ if (h > 0) echo.took(own_n = hint_module(e, g, h)); else echo.took(0); if (!own_n && o.guide && !many() && rounds > 0) { h = o.guide->guess(have, next, std::min<int>(hints, st.context - int(have.size()) - 2), g); for (int i = 0; i < h; i++) if (g[i] >= ROW) h = i; if (h > 0) own_n = hint_module(e, g, h); } }
+            if (!alone) { got[0] = together(next, !greedy, [&](float* l, int likeliest) { if (greedy) return likeliest; const int x = s.pick(l, vocab, own); s.seen[x]++; return x; }); n = 1; }
+            else if (greedy) { if (size > 0 || own_n) { must(M->draft(e, next, size, got, &n, err, sizeof err)); } else { must(M->eval(e, &next, 1, got, nullptr, err, sizeof err)); n = 1; } have.push_back(next); for (int i = 0; i + 1 < n; i++) have.push_back(got[i]); k = n - 1; }
             else {
                 int g[16]; const float* l = nullptr; must(M->propose(e, next, size, g, &k, &l, err, sizeof err)); for (n = 0; n <= k; n++) { const int x = got[n] = s.pick(l + size_t(n) * vocab, vocab, own); s.seen[x]++; if (n == k || x != g[n + 1] || tok.is_end(x)) { n++; break; } }
                 must(M->accept(e, n, err, sizeof err)); have.push_back(next); for (int i = 0; i + 1 < n; i++) have.push_back(got[i]); k = n - 1; }
-            if (hints > 0) echo.learn(n); rounds++; right += k; if (!made) t3 = now(); breathe(); std::string out; int sent = 0;
+            if (hints > 0) echo.learn(n); rounds++; right += k; if (!made) t3 = now(); if (alone) { breathe(); if (many()) { let_in(); place(mine); } } std::string out; int sent = 0;
             for (int i = 0; i < n && go; i++) { if (tok.is_end(got[i])) { why = "stop"; go = false; break; } out += tok.decode_marked(got[i]); sent++; if (++made >= j.max) { why = "length"; go = false; } }
             if (sent) say("{\"ev\":\"text\",\"id\":%lld,\"n\":%d,\"hex\":\"%s\"}", j.id, sent, hex(out).c_str()); next = got[n - 1]; if (go && gone()) { why = "cancel"; go = false; }
             if (o.circles || !go) continue; for (int i = 0; i < n; i++) { if (got[i] == open || got[i] == close) { thinking = got[i] == open; turns.clear(); } if (eom >= 0) { if (got[i] == says) { const std::string to = tok.decode(before); thinking = to.size() >= 4 && to.compare(to.size() - 4, 4, "self") == 0; turns.clear(); } before = got[i]; } turns.add(got[i]); }
@@ -300,12 +355,13 @@ class Server {
     void learn(bool last) { try { o.learned.step(now(), last, [&](const std::string& p) { return !M->save_profile(e, p.c_str()); }); } catch (std::exception& x) { fprintf(stderr, "%s; the use of the experts is not kept\n", x.what()); o.learned.off(); } }
 
 public:
-    Server(const B4aModule* m, B4aEngine* en, const Tokenizer& t, int v, ServeOptions op) : M(m), e(en), tok(t), vocab(v), o(op) { files.open(o.keep_dir, o.key, o.keep_gib, o.keep_chats); if (o.vision) { int row, extra; uint64_t vram; o.eyes->about(o.vision, &row, &cell, &extra, &vram); } }
+    Server(const B4aModule* m, B4aEngine* en, const Tokenizer& t, int v, ServeOptions op) : M(m), e(en), tok(t), vocab(v), o(op) { files.open(o.keep_dir, o.key, o.keep_gib, o.keep_chats); if (o.seats > 1) { places.resize(size_t(o.seats)); most_rows = std::min(o.seats, crew_module(e, nullptr, nullptr, 0, nullptr, nullptr, nullptr, 0)); } if (o.vision) { int row, extra; uint64_t vram; o.eyes->about(o.vision, &row, &cell, &extra, &vram); } }
     int run(const Gguf& g, const char* name) {
         _setmode(_fileno(stdin), _O_BINARY); auto f = [&](const char* k, double d) { auto it = g.floats.find(k); return it == g.floats.end() ? d : double(it->second); }; auto title = g.strs.find("general.name"); auto k = g.ints.find("general.sampling.top_k"); const bool mistral = tok.find("[MODEL_SETTINGS]") >= 0;  // its card asks for temperature 1 and min_p 0.005, and nothing else; the file does not say so
         const auto b = g.ints.find("tokenizer.ggml.bos_token_id"); const int bos = b == g.ints.end() ? -1 : int(b->second); say("{\"ev\":\"ready\",\"module\":\"%s\",\"name\":\"%s\",\"trained_context\":%lld,\"draft\":%d,\"batch\":%d,\"image_tokens\":%d,\"cell\":%d,\"temperature\":%g,\"top_p\":%g,\"top_k\":%d,\"min_p\":%g,\"can\":%d,\"bos\":\"%s\",\"tts\":\"%s\",\"template\":\"%s\"}", name, hex(title == g.strs.end() ? name : title->second).c_str(), (long long)g.arch_int("context_length", 0), o.draft, o.batch, o.image_tokens, cell, f("general.sampling.temp", 1.0), f("general.sampling.top_p", mistral ? 1.0 : 0.95), k == g.ints.end() ? (mistral ? 0 : 20) : int(k->second), f("general.sampling.min_p", mistral ? 0.005 : 0.0), o.sounds ? o.sounds->can(o.vision) : o.vision ? 1 : 0, hex(bos >= 0 ? tok.written(bos) : "").c_str(), hex(g.strs.count("tokenizer.chat_template.tts") ? g.strs.at("tokenizer.chat_template.tts") : "").c_str(), hex(tok.chat_template).c_str()); resume(); status();
         self = this; if (cancel_module) cancel_module(cancelled); std::thread ear([&] { listen(); });
-        for (;;) { Job j; { std::unique_lock<std::mutex> l(mu); cv.wait(l, [&] { return closed || !jobs.empty(); }); if (closed) break; j = std::move(jobs.front()); jobs.pop_front(); if (j.kind == "aside") aside = j.id; }
+        if (many()) { std::vector<std::thread> t; for (size_t i = 0; i < places.size(); i++) t.emplace_back([&] { work(); }); for (auto& x : t) x.join(); }
+        else for (;;) { Job j; { std::unique_lock<std::mutex> l(mu); cv.wait(l, [&] { return closed || !jobs.empty(); }); if (closed) break; j = std::move(jobs.front()); jobs.pop_front(); if (j.kind == "aside") aside = j.id; }
             try { if (j.kind == "tok") say("{\"ev\":\"count\",\"id\":%lld,\"n\":%zu}", j.id, tok.encode(j.text).size()); else if (j.kind == "aside") { answer_aside(j); aside = -1; } else { current = j.id; j.kind == "speak" ? speak(j) : generate(j); current = -1; if (j.kind != "keep") learn(false); } }
             catch (std::exception& x) { say("{\"ev\":\"fatal\",\"id\":%lld,\"hex\":\"%s\"}", j.id, hex(x.what()).c_str()); fprintf(stderr, "ERROR: %s\n", x.what()); fflush(nullptr); std::_Exit(4); } }  // after a GPU error nothing in the engine can be trusted
         ear.join(); learn(true); try { keep_all(); } catch (std::exception& x) { fprintf(stderr, "could not save the conversations: %s\n", x.what()); } return copied ? 0 : 5;

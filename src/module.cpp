@@ -107,6 +107,13 @@ extern "C" B4A_EXPORT int b4a_thin(B4aEngine* e, const int* wish) { int r = -1; 
 extern "C" B4A_EXPORT int b4a_prune(B4aEngine* e, int percent) { int r = -1; guard(nullptr, 0, [&] { [&](auto& x) { if constexpr (requires { x.leave_out(percent); }) r = x.leave_out(percent); }(*e->e); }); return r; }
 // Goes back to the first n tokens of the conversation, for guide.hpp. 1 = done, 0 = this engine cannot.
 extern "C" B4A_EXPORT int b4a_back(B4aEngine* e, int n) { int r = 0; guard(nullptr, 0, [&] { [&](auto& x) { if constexpr (requires { x.back(n); }) r = x.back(n); }(*e->e); }); return r; }
+// Several conversations at once (B4A_SEATS). b4a_seats: how many there are; 1: this engine has one only. b4a_sit: all other calls then work on that one. b4a_crew: one token each for n of
+// them, in rising order and in one pass; next and logits get a row for each. At most b4a_crew(e, 0, ...) rows.
+extern "C" B4A_EXPORT int b4a_seats(B4aEngine* e) { int r = 1; guard(nullptr, 0, [&] { [&](auto& x) { if constexpr (requires { x.crew(nullptr, nullptr, 0, nullptr, nullptr); }) r = int(x.seats.size()); }(*e->e); }); return r; }
+extern "C" B4A_EXPORT int b4a_sit(B4aEngine* e, int s, char* err, int en) { return guard(err, en, [&] { [&](auto& x) { if constexpr (requires { x.sit(s); }) x.sit(s); else if (s) throw std::runtime_error("this model has one conversation at a time"); }(*e->e); }); }
+extern "C" B4A_EXPORT int b4a_crew(B4aEngine* e, const int* who, const int* tokens, int n, int* next, const float** logits, char* err, int en) {
+    if (!n) { int w = 1; [&]<class T>(T*) { if constexpr (requires { T::MOST_CREW; }) w = T::MOST_CREW; }(static_cast<EngineT*>(nullptr)); return w; }
+    return guard(err, en, [&] { [&](auto& x) { if constexpr (requires { x.crew(who, tokens, n, next, logits); }) x.crew(who, tokens, n, next, logits); else throw std::runtime_error("this model has one conversation at a time"); }(*e->e); }); }
 // How the experts that are not in VRAM are shared out, for tune.hpp. 0: this model has no such choice.
 extern "C" B4A_EXPORT int b4a_tune(B4aEngine* e, int split, int moves) { int r = 0; guard(nullptr, 0, [&] { [&](auto& x) { if constexpr (requires { x.tune(split, moves); }) r = x.tune(split, moves); }(*e->e); }); return r; }
 extern "C" B4A_EXPORT const B4aModule* b4a_module(void) { static const B4aModule m = {info, open, eval, reset, seek, draft, session, save, trace, stats, close, read, propose, accept, mark, bytes, rewind_to, unmark, status, pack, unpack, feed}; return &m; }

@@ -126,6 +126,8 @@ class Options:
             try: self.changes[k] = self.check(k, v)
             except ValueError: pass  # from another version, or edited by hand
 
+    SEATS = {"qwen35moe": (1, 2, 3, 4), "qwen35": (1, 2, 3, 4, 6, 8)}  # how many conversations these engines can compute together. qwen35: only the 9B, whose kernels take eight rows
+
     def facts(self):
         """Read once, when someone looks: the files can be on a slow drive."""
         if self.about is None:
@@ -133,7 +135,7 @@ class Options:
             arch = str(h.get("general.architecture", ""))
             fixed = formats(arch, h.get(arch + ".context_length"), f"{h.get('general.name')} {self.name}"); packed = rot(h)
             if fixed and packed: fixed = (fixed[0] | packed, fixed[1] + " " + (ROT if "rq025" in packed else ROT_INKLING))
-            self.about = {"arch": arch, "units": [k for k in UNITS if k != "cpu" or arch in CPU] if arch in BOTH else ["arc"], "trained": h.get(arch + ".context_length"), "spills": not self.base.guest and not fixed, "rot": packed, "fixed": fixed, "loops": int(h.get(arch + ".loop_conditioning.max_loops") or 0) if arch == "dory2" else 0, "steps": arch == "qwen4exp" or "dflash" in str(d.get("general.architecture", "")) or self.base.draft == 7}
+            self.about = {"arch": arch, "units": [k for k in UNITS if k != "cpu" or arch in CPU] if arch in BOTH else ["arc"], "trained": h.get(arch + ".context_length"), "seats": self.SEATS.get(arch, ()) if not self.base.guest and (arch != "qwen35" or h.get(arch + ".embedding_length") == 4096) else (), "spills": not self.base.guest and not fixed, "rot": packed, "fixed": fixed, "loops": int(h.get(arch + ".loop_conditioning.max_loops") or 0) if arch == "dory2" else 0, "steps": arch == "qwen4exp" or "dflash" in str(d.get("general.architecture", "")) or self.base.draft == 7}
         return self.about
 
     def fields(self):
@@ -143,6 +145,7 @@ class Options:
         own, merged = not b.guest, merges(self.args())
         if own: add("device", "Hardware", "Runs on", "choice", "On the card it is faster, and the other model there has to leave. On the processor's graphics unit it uses system RAM, and a large model can stay on the card." + (" The processor does so too, and leaves both graphics units free." if "cpu" in f["units"] else "") if len(f["units"]) > 1 else "This model needs the matrix units of the graphics card.", choices=[[k, UNITS[k]] for k in f["units"]])
         add("context", "Context", "Context length, in tokens", "number", min=256, max=1048576, step=1, whole=True)
+        if f.get("seats"): add("seats", "Context", "Conversations answered at once", "choice", "For agents, or several people. Each gets the whole context length, all in video memory, so the contexts take that many times the room. All of them together write much faster, each one alone more slowly, and without drafting. With a RotQuant cache it stays at one.", choices=[[n, str(n)] for n in f["seats"]])
         if own and f["spills"]:
             add("kv", "Context", "Cache format", "choice", "Smaller formats fit more context into video memory and are less exact." + (" " + ROT if f.get("rot") else ""), choices=[[k, v] for k, v in (KV | f.get("rot", {})).items()])
             add("kv_in_vram", "Context", "Tokens of cache in video memory", "number", "The rest goes to system RAM, which is slower to read.", min=256, max=1048576, step=1, whole=True, empty="As many as fit")
@@ -197,7 +200,7 @@ class Options:
         return None if key in ("kv_in_vram", "vram_gib") and not v else v
 
     LIMITS = {"prune": (0, 100, True), "merge": (0, 100, True), "thin_keep": (25, 100, True), "draft_most": (0, 7, True), "draft_sure": (1, 99, True), "context": (256, 1 << 20, True), "kv_in_vram": (256, 1 << 20, True), "image_tokens": (16, 4096, True), "checkpoints": (0, 256, True), "temp": (0, 5, False), "vram_gib": (1, 1024, False), "reserve_system_ram": (2, 1024, False), "reserve_vram": (512, 8192, False), "park_gib": (0, 1024, False), "load_timeout": (0, 1440, False)}
-    LISTS = {"thin_order": ("prune", "merge"), "thin_by": ("all", "recent"), "thin_spread": ("model", "layer"), "device": tuple(UNITS), "draft_device": ("auto", "cpu"), "kv": tuple(KV | rotquant.FORMATS), "batch": tuple(range(32, 8193, 32)), "draft": (1, 2, 3, 7, 15), "loop_passes": (1, 2, 3, 4)}
+    LISTS = {"thin_order": ("prune", "merge"), "thin_by": ("all", "recent"), "thin_spread": ("model", "layer"), "device": tuple(UNITS), "draft_device": ("auto", "cpu"), "kv": tuple(KV | rotquant.FORMATS), "batch": tuple(range(32, 8193, 32)), "draft": (1, 2, 3, 7, 15), "loop_passes": (1, 2, 3, 4), "seats": (1, 2, 3, 4, 6, 8)}
 
     def check(self, key, v):
         """The value to keep, or a ValueError that says what is wrong with it."""
@@ -224,6 +227,7 @@ class Options:
             if v is not None and (v := self.check(k, v)) != self.suggested(k): now[k] = v
             if k == "prune" and v is not None and v > there[k]["max"]: raise ValueError(f"at most {there[k]['max']}% of this model's experts can be left out")
             if k == "kv" and v is not None and v not in [c[0] for c in there[k]["choices"]]: raise ValueError(f"this model's cache cannot be {v}")
+            if k == "seats" and v is not None and v not in [c[0] for c in there[k]["choices"]]: raise ValueError(f"this model cannot answer {v} conversations at once")
             if k == "device" and v is not None and v not in [c[0] for c in there[k]["choices"]]: raise ValueError("this model does not run on the processor" if v == "cpu" else "this model only runs on the graphics card")
             if k == "loop_passes" and v is not None and v not in [c[0] for c in there[k]["choices"]]: raise ValueError(f"this model cannot run {v} loops")
         self.store.put(self.name, now)

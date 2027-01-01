@@ -66,7 +66,7 @@ two = [{"role": "system", "content": "Answer from this second list.\n" + doc.rep
 chat(other); a1 = chat(q1); b1 = chat(two); a2 = chat(q1 + [A(text(a1)), U("And record 12 again?")]); b2 = chat(two + [A(text(b1)), U("And record 31 again?")]); a3 = chat(q1)
 check("conversations can take turns", n(a2) > P - 120 and n(b2) > P - 120 and n(a3) > P - 120, f"kept {n(a2)}, {n(b2)}, {n(a3)}; back after {a2[1]['timings']['first_token_ms']:.0f} ms")
 check("and answer the same", text(a2) == text(coldf) and text(a3) == text(cold1) and "in hall" in text(b2), repr(text(b2)[:70]))
-r = chat([U("Say hi.")], model="any:no-think", chat_template_kwargs={}); check("the :no-think model does not think", not r[1]["choices"][0]["message"].get("reasoning_content"))
+r = chat([U("Say hi.")], model=st["model"] + ":no-think", chat_template_kwargs={}); check("the :no-think model does not think", not r[1]["choices"][0]["message"].get("reasoning_content"))
 
 TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "Weather for a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city", "days"]}}}]
 ask = [U("Use the tool to get the weather in Oslo for the next 3 days.")]

@@ -4,7 +4,7 @@ Each model runs as a separate process (balrog.exe --serve), so a GPU failure nev
 offers several. A request for one that is not loaded waits for the running reply, then the models swap. Conversations go to files meanwhile.
 Needs Python 3.10+ and jinja2, and Pillow to read images. Nothing here talks to any other machine.
 """
-import argparse, base64, codecs, collections, contextlib, ctypes, datetime, email.parser, email.policy, hashlib, hmac, html, http.client, json, os, pathlib, queue, random, re, select, shutil, signal, socket, subprocess, sys, threading, time, types, uuid, webbrowser
+import argparse, base64, codecs, collections, contextlib, ctypes, datetime, email.parser, email.policy, hashlib, hmac, html, http.client, itertools, json, os, pathlib, queue, random, re, select, shutil, signal, socket, subprocess, sys, threading, time, types, uuid, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -185,12 +185,19 @@ class Engine:
         self.json_calls, self.started, self.template, self.ink, self.efforts, self.mistral, self.tags, self.dsml, self.muse, self.lfm, self.tts, self.bos, self.marked = False, 0.0, None, False, False, False, None, False, False, False, None, "", False
         self.thinks = True
         self.resume = 0.0  # load the conversations saved since this time when it starts next
+        self.fits = None  # with these settings, so many conversations at once had room
         self.late = None  # a process that was stopped for loading too long
         self.over = 0.0  # when its last process ended
         self.paced = 0  # the pause it was told to make after every step, in ms
         self.takes = self.media()  # what it understands without the omni model's help
         self.prep = None  # what runs before the engine can start: RotQuant's table is learned at the first use
         self.on = None  # the graphics unit that omni.py chose for its helper: xe or arc. Other models: args.device
+
+    def places(self):
+        """How many requests it answers at once."""
+        if self.args.seats < 2 or self.args.kv.startswith("rq"): return 1
+        if self.fits and self.fits[0] == (self.args.seats, self.args.context, self.args.kv, self.margin()): return self.fits[1]
+        return min(self.args.seats, max(self.options.facts().get("seats") or (1,)))  # --seats is for those models that can
 
     def seat(self): return "cpu" if self.args.image_device == "cpu" or self.args.device == "cpu" else "igpu" if self.args.igpu else "card"  # models on different ones do not get in each other's way
 
@@ -199,9 +206,10 @@ class Engine:
     def command(self):
         a = self.args
         c = [str(ROOT / "bin" / "balrog.exe"), a.model, "--serve", "-c", str(a.context), "--batch", str(a.batch), "--kv", a.kv, "--checkpoints", str(a.checkpoints), "--park-gib", str(a.park_gib)]
+        if self.places() > 1: c += ["--seats", str(self.places())]
         if (r := a.reserve_system_ram if a.reserve_system_ram is not None else shared["reserve_ram"]) is not None: c += ["--reserve-system-ram", f"{r:g}"]
         if (r := self.margin()) is not None: c += ["--reserve-gib", f"{r / 1024:g}"]
-        if a.mtp: c += ["--mtp", a.mtp, "--draft", str(a.draft)]
+        if a.mtp and self.places() < 2: c += ["--mtp", a.mtp, "--draft", str(a.draft)]
         if a.draft_model: c += ["--draft-model", a.draft_model, "--draft-most", str(a.draft_most), "--draft-sure", str(a.draft_sure), "--draft-device", a.draft_device]
         if a.prune or a.autoprune or a.merge or a.thin_layers:
             c += ["--prune", "-1" if a.autoprune else str(a.prune), "--merge", str(a.merge), "--thin-keep", str(a.thin_keep), *(["--merge-first"] if a.thin_order == "merge" else []), *(["--thin-recent"] if a.thin_by == "recent" else []), *(["--thin-even"] if a.thin_spread == "layer" else [])]
@@ -209,7 +217,7 @@ class Engine:
         if a.loop: c += ["--loop", a.loop, "--loop-passes", str(a.loop_passes)]
         elif self.options.facts()["loops"]: c += ["--loop-passes", str(a.loop_passes)]
         if a.mmproj: c += ["--mmproj", a.mmproj, "--image-tokens", str(a.image_tokens)]
-        if a.kv_in_vram: c += ["--kv-in-vram", str(a.kv_in_vram)]
+        if a.kv_in_vram and self.places() < 2: c += ["--kv-in-vram", str(a.kv_in_vram)]
         if a.allow_repeats: c += ["--allow-repeats"]
         if a.no_save_profile: c += ["--no-save-profile"]
         if a.vram_gib: c += ["--vram-gib", str(a.vram_gib)]
@@ -396,6 +404,12 @@ class Engine:
         journal(self.name, "process", p.pid, "ended, exit code", code, "while", self.state)
         if p is not self.proc: return
         if self.state == "unloading" and code: time.sleep(1)  # a driver restart may reach the event log a moment later
+        if self.state == "loading" and (m := next((m for s in self.log if (m := re.search(r"^ERROR.* they do not fit together(?:, but (\d+) may)?", s))), None)) and (now := self.places()) > 1:
+            n = max(c for c in (1, 2, 3, 4, 6) if c < now and c <= int(m[1] or now))  # room for fewer conversations
+            journal(self.name, f"no room for {now} conversations at once, trying {n}")
+            self.fits = (self.args.seats, self.args.context, self.args.kv, self.margin()), n
+            self.log.clear()
+            return self.launch(self.environment())
         # A restart during the unload counts as a failure, too: the next model must not load onto a driver that has just broken down.
         if self.state not in ("stopped", "unloading") or (code and driver_resets(self.started)):
             time.sleep(0.2)
@@ -1595,7 +1609,7 @@ class MuseParser:
 
 class Tape:
     """A streamed reply that outlives its connection: what was sent, so that a page which lost the connection can hear the rest."""
-    AWAY, KEPT = 3600, 3600  # seconds: how long the model goes on with nobody listening, and how long a finished reply is kept
+    AWAY, KEPT, MOST = 3600, 3600, 40  # seconds: how long the model goes on with nobody listening, and how long a finished reply is kept; and how many finished ones
 
     def __init__(self): self.parts, self.turn, self.done, self.stopped, self.heard, self.left = [], threading.Condition(), False, False, 1, time.time()
 
@@ -1612,6 +1626,12 @@ class Tape:
         with self.turn:
             self.done, self.left = True, time.time()
             self.turn.notify_all()
+
+    @classmethod
+    def old(cls, tapes):
+        """The finished replies to let go. Those that ended or were heard last stay: a long one may have begun before all the others, and its page asks for the end of it only now."""
+        done = sorted((t.left, k) for k, t in list(tapes.items()) if t.done)
+        return [k for n, (left, k) in enumerate(done) if n < len(done) - cls.MOST or time.time() - left > cls.KEPT]
 
     def gone(self): return self.stopped or (self.heard < 1 and time.time() - self.left > self.AWAY)
 
@@ -1853,6 +1873,21 @@ class App:
 
     PATIENCE = 60  # seconds that a request may be passed by others whose model is already loaded
 
+    def may_start(self, me):
+        """Is it this request's turn? The first in line, and with it those for the same model as long as that has places free. Those at work stand in
+        front of the line. Call with self.turn held."""
+        if self.waiting[0] is me:
+            me.works = True
+            return True
+        busy = [w for w in self.waiting if w.works]
+        if not me.e or not busy or me.e.state != "ready" or len(busy) >= me.e.places() or any(w.e is not me.e for w in busy): return False
+        ahead = [w for w in itertools.takewhile(lambda w: w is not me, self.waiting) if not w.works]
+        if any(not w.e or w.e.state == "ready" or time.time() - w.t > self.PATIENCE for w in ahead): return False  # they would go first
+        self.waiting.remove(me)
+        self.waiting.insert(len(busy), me)
+        me.works = True
+        return True
+
     def leave(self, me):
         """Takes a request out of the line. If it had its turn, the next one is chosen: requests for the loaded model go first, in the order they
         came, so that a swap happens once and not for every request. Then the model asked for first. waiting[0] is always the one at work."""
@@ -1879,7 +1914,7 @@ class App:
     @contextlib.contextmanager
     def line(self):
         """Waits for a turn and keeps it: nothing else uses the engines meanwhile."""
-        me = types.SimpleNamespace(e=None, t=time.time())
+        me = types.SimpleNamespace(e=None, t=time.time(), works=False)
         with self.turn: self.waiting.append(me)
         try:
             with self.turn:
@@ -1945,14 +1980,14 @@ class App:
         says in which order. build() makes the prompt, once the model is there. Without it the model is only loaded. go_on: the text and the
         number of tokens of a reply that another computer began. prepare(): a generator of work to do before the prompt is made, with the model there."""
         beat = time.time()
-        me = types.SimpleNamespace(e=e, t=beat)
+        me = types.SimpleNamespace(e=e, t=beat, works=False)
         with self.turn: self.waiting.append(me)
         try:
             while True:
                 with self.turn:
-                    if self.waiting[0] is not me: self.turn.wait(0.5)
+                    if not self.may_start(me): self.turn.wait(0.5)
                     self.check_leaving()
-                    first = self.waiting[0] is me
+                    first = me.works or self.may_start(me)
                 if gone(): return
                 if first: break
                 if time.time() - beat > 8:
@@ -2006,8 +2041,23 @@ class App:
                             yield {"ev": "beat"}
                     if e.state == "failed": raise e.down()
                     e.resume = since
-                except ApiError:
-                    if again or gone() or (job and made >= job[1]["max"]) or not self.revive(): raise
+                except ApiError as x:
+                    if again or gone() or (job and made >= job[1]["max"]): raise
+                    with self.turn: beside = self.waiting[0] is not me
+                    if beside and x.status >= 500:  # several were at work: the first in line starts the model again, and the others join it
+                        me.works = False
+                        while not me.works:
+                            if gone(): return
+                            with self.turn:
+                                if not self.may_start(me): self.turn.wait(0.5)
+                                self.check_leaving()
+                            if time.time() - beat > 8:
+                                beat = time.time()
+                                yield {"ev": "beat"}
+                        if e.state == "ready":
+                            again, before = True, rec.get("prompt")
+                            continue
+                    if not self.revive(): raise
                     again, before = True, rec.get("prompt")
                     rec["state"], rec["restarted"] = "restarting", True
                     end = time.time() + self.SETTLE
@@ -2036,7 +2086,7 @@ class App:
     def beside(self, e, build, gone, rec):
         """The events of a reply that does not wait for the one at work: a copy of the model answers from the same context, while the reply at work
         stands still. Only for the chat page, and only while the model is loaded and nobody else has the turn. Keeps the model from being unloaded."""
-        me = types.SimpleNamespace(e=e, t=time.time())
+        me = types.SimpleNamespace(e=e, t=time.time(), works=True)
         with self.turn:
             self.check_leaving()
             if isinstance(e, (Guest, Maker)) or e.state != "ready" or self.waiting and self.waiting[0].e is not e: raise ApiError(409, "the model cannot answer beside its work just now", "not_beside")
@@ -2461,7 +2511,7 @@ class Handler(BaseHTTPRequestHandler):
             since = float(m[1]) if m and m[1].count(".") < 2 and m[1] != "." else 0
             rows = [{k: v for k, v in r.items() if k not in ("input", "output")} for r in reversed(list(app.records))]
             return self.reply(200, {"now": time.time(), "downloads": bool(app.downloads), "empty": not app.engines, "chats": app.chats.token if app.chats and self.may_switch() else None, "model": e.name, "talk": getattr(app.talker(), "name", None), "state": e.state, "error": e.error or next((o.error for o in app.engines if o.state == "failed"), ""), "loading_s": time.time() - e.started if e.state == "loading" else 0, "info": e.info, "status": e.status, "context": e.args.context,
-                                    "kv": "–" if isinstance(e, Maker) else "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp else 0, "models": [{"id": o.name, "state": o.state, "paints": isinstance(o, Painter), "makes": isinstance(o, Painter) and o.set_up, "enlarges": isinstance(o, Painter) and o.enlarges, "sings": isinstance(o, Musician), "composes": isinstance(o, Musician) and o.set_up, "speech": isinstance(o, Speaker), "speaks": list(o.has) if isinstance(o, Speaker) and o.set_up else [], "sculpts": isinstance(o, Sculptor), "models3d": isinstance(o, Sculptor) and o.set_up, "directs": isinstance(o, Director), "films": isinstance(o, Director) and o.set_up, "qualities": o.quality if isinstance(o, Musician) else (), "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.folders.space.root) if app.folders.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
+                                    "kv": "–" if isinstance(e, Maker) else "16-bit" if isinstance(e, Guest) else e.args.kv, "draft": e.args.draft if e.args.mtp and e.places() < 2 else 0, "models": [{"id": o.name, "state": o.state, "seats": o.places(), "paints": isinstance(o, Painter), "makes": isinstance(o, Painter) and o.set_up, "enlarges": isinstance(o, Painter) and o.enlarges, "sings": isinstance(o, Musician), "composes": isinstance(o, Musician) and o.set_up, "speech": isinstance(o, Speaker), "speaks": list(o.has) if isinstance(o, Speaker) and o.set_up else [], "sculpts": isinstance(o, Sculptor), "models3d": isinstance(o, Sculptor) and o.set_up, "directs": isinstance(o, Director), "films": isinstance(o, Director) and o.set_up, "qualities": o.quality if isinstance(o, Musician) else (), "vision": bool("image" in o.takes or app.omni)} for o in app.engines], "omni": None if not app.omni else app.omni.where if app.omni.running() else "idle", "workspace": str(app.folders.space.root) if app.folders.space and not self.outside else None, "queued": max(0, len(app.waiting) - 1), "auto_restart": app.auto_restart, "max_temp": app.max_temp, "reserve_ram": shared["reserve_ram"], "reserve_vram": shared["reserve_vram"], "leaving": bool(app.leaving), "tunnel": app.tunnel.about() if app.tunnel else None, "link": app.link.about() if app.link else None, "samples": [s for s in list(app.samples) if s["t"] > since], "requests": rows})
         if path.startswith("/api/replies/"): return self.replay(path)
         if path.startswith("/api/requests/"):
             for r in list(app.records):
@@ -2931,15 +2981,19 @@ class Handler(BaseHTTPRequestHandler):
             if not self.tape: raise
 
     def replay(self, path):
-        """The rest of a reply whose connection was lost, from the part ?from= on."""
+        """The rest of a reply whose connection was lost, from the part ?from= on. With now=1 only what is there already: a browser opens no more than six connections to a server, too few for eight agents."""
         tape = self.app.tapes.get(path.rsplit("/", 1)[1])
         if not tape: raise ApiError(404, "this reply is no longer here")
         m = re.search(r"(?:^|&)from=(\d{1,9})(?:&|$)", urlsplit(self.path).query)
-        at = int(m[1]) if m else 0
+        at, brief = int(m[1]) if m else 0, bool(re.search(r"(?:^|&)now=1(?:&|$)", urlsplit(self.path).query))
         tape.listen(1)
         try:
             self.begin_stream()
             while True:
+                if brief:
+                    with tape.turn: new = tape.parts[at:]
+                    self.put("".join(new) or ": nothing new\n\n")
+                    break
                 with tape.turn:
                     if at >= len(tape.parts) and not tape.done: tape.turn.wait(5)
                     new, done = tape.parts[at:], tape.done
@@ -3405,8 +3459,7 @@ class Handler(BaseHTTPRequestHandler):
         recall, whole = None, b.get("messages")
         if chat and not beside and app.memory and not guest and not go and not aloud and b.get("memory") is not False and not needs_helper(b.get("messages"), e): text, recall = None, lambda: app.remember(b, e, self.gone, rec)
         if stream and b.get("resumable") is True and not self.relayed:
-            for k in [k for k, t in list(app.tapes.items()) if t.done and time.time() - t.left > t.KEPT]: app.tapes.pop(k, None)
-            for k in [k for k, t in list(app.tapes.items()) if t.done][:-20]: app.tapes.pop(k, None)
+            for k in Tape.old(app.tapes): app.tapes.pop(k, None)
             self.tape = app.tapes[rid] = Tape()
         run = app.beside(e, build, self.gone, rec) if beside else app.generate(e, build, self.gone, rec, go, recall)
         try:
@@ -3509,7 +3562,7 @@ def read_models(a):
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
     small = os.path.expandvars(listed.get("small_drafter", ""))
-    known = {"id": "name", "was": "was", "prune": "prune", "autoprune": "autoprune", "merge": "merge", "thin_order": "thin_order", "thin_by": "thin_by", "thin_spread": "thin_spread", "thin_keep": "thin_keep", "thin_layers": "thin_layers", "draft_most": "draft_most", "draft_sure": "draft_sure", "draft_device": "draft_device", "file": "model", "drafter": "mtp", "draft": "draft", "draft_model": "draft_model", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "device": "device", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "raise_loops": "raise_loops", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "image_tokenizer2": "image_tokenizer2", "image_family": "image_family", "loras": "loras", "controls": "controls", "depth_model": "depth_model", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "control_lora": "control_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "video_model": "video_model", "video_encoder": "video_encoder", "video_vae": "video_vae", "video_sound_vae": "video_sound_vae", "video_upscaler": "video_upscaler", "video_filler": "video_filler", "solid_shape": "solid_shape", "solid_colour": "solid_colour", "solid_cutter": "solid_cutter"}
+    known = {"id": "name", "was": "was", "prune": "prune", "autoprune": "autoprune", "merge": "merge", "thin_order": "thin_order", "thin_by": "thin_by", "thin_spread": "thin_spread", "thin_keep": "thin_keep", "thin_layers": "thin_layers", "draft_most": "draft_most", "draft_sure": "draft_sure", "draft_device": "draft_device", "file": "model", "drafter": "mtp", "draft": "draft", "draft_model": "draft_model", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "device": "device", "context": "context", "seats": "seats", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "raise_loops": "raise_loops", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "image_tokenizer2": "image_tokenizer2", "image_family": "image_family", "loras": "loras", "controls": "controls", "depth_model": "depth_model", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "control_lora": "control_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "video_model": "video_model", "video_encoder": "video_encoder", "video_vae": "video_vae", "video_sound_vae": "video_sound_vae", "video_upscaler": "video_upscaler", "video_filler": "video_filler", "solid_shape": "solid_shape", "solid_colour": "solid_colour", "solid_cutter": "solid_cutter"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
@@ -3627,6 +3680,7 @@ def main():
     o("--reserve-vram", type=float, metavar="MIB", help="video memory to leave free for the desktop and other programs when a model is loaded, 512 to 8192 MiB (default: as last set on the monitor page, at first 1024). Less can help a model that only just does not fit, on a computer whose screen is hardly used")
     o("--load-timeout", type=float, default=10, help="minutes a model may take to load before it is stopped (default 10, 0: no limit). A large model on a slow drive can need more")
     o("--checkpoints", type=int, default=16, help="points a conversation can go back to without reading it again, in system RAM (default 16)")
+    o("--seats", type=int, default=1, choices=(1, 2, 3, 4, 6, 8), help="conversations answered at once, each with the whole context length in video memory (default 1). Only for SmolSwarm and the Qwen3.6 family, up to 4 there. Much faster for agents working side by side")
     o("--park-gib", type=float, default=8, help="system RAM for conversations put aside while another runs (default 8)")
     o("--keep-gib", type=float, help="disk space for conversations saved when a model is unloaded or the server closes (default 8, 0: none)")
     o("--keep-chats", type=int, help="but the newest conversations stay in any case, this many, as long as the drive has room: a chat that leads agents goes through several (default 7, or 0 with --keep-gib)")

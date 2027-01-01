@@ -57,12 +57,18 @@ button.link { background: none; border: 0; padding: 0; color: var(--accent, inhe
 .empty { margin: 18vh 0 0; text-align: center; }
 .msg { min-width: 0; overflow-wrap: anywhere; }
 .agents-bar { display: flex; align-items: center; gap: 8px; padding: 8px var(--st-s-4); border-bottom: 1px solid var(--st-line); }
-#agents-row { display: flex; gap: 4px; flex: 1; min-width: 0; overflow-x: auto; }
+#agents-row, #swarm-row { display: flex; gap: 4px; flex: 1; min-width: 0; overflow-x: auto; }
 .agent { display: flex; flex-direction: column; align-items: flex-start; background: none; border: 0; border-radius: var(--st-r-sm); padding: 4px 12px; cursor: pointer; white-space: nowrap; }
 .agent[aria-selected="true"] { background: var(--st-accent-tint); color: var(--st-accent-text); font-weight: 500; }
 .agent .state { font-size: var(--st-fs-sm, 12px); font-weight: 400; color: var(--st-ink-muted); }
+#swarm-row { flex: none; padding: 6px var(--st-s-4); border-bottom: 1px solid var(--st-line); }
+#swarm-row[hidden], #agents-board[hidden] { display: none; }
+#agents-posts { padding-top: var(--st-s-5); padding-bottom: var(--st-s-6); }
+.post { margin: 0 0 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.post b { display: block; font-weight: 600; }
 .agent .state.asks { color: var(--st-accent-text); font-weight: 600; }
-#chat.of-agent .side, #chat.of-agent #side-btn { display: none; }
+#chat.of-agent .side, #chat.of-agent #side-btn, #chat.of-swarm #composer, #chat.on-board #scroll { display: none; }
+.hinted { display: block; margin-top: 4px; font-size: var(--st-fs-sm, 12px); opacity: 0.7; }
 .msg.handoff { border-left: 3px solid var(--st-line); padding-left: 12px; }
 .msg.handoff summary { cursor: pointer; color: var(--st-ink-muted); }
 .msg.user.from-agent { background: var(--st-surface-2); }

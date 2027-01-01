@@ -16,3 +16,7 @@ process.exit(bad ? 1 : 0);
 """
 r = subprocess.run([NODE, "-e", JS, os.path.join(HERE, "web"), *names[:-1]], capture_output=True, text=True, encoding="utf8", timeout=60)
 print(r.stdout + r.stderr, end=""); assert r.returncode == 0, "a script of the page does not load"; print(f"all right: {len(names) - 1} scripts load without app.js")
+
+# The page starts: its last script has to ask the server for its state (2027-01-01: a comment had swallowed the end of that line, and the page waited for ever).
+last = [l for l in open(os.path.join(HERE, "web", "app.js"), encoding="utf8").read().splitlines() if l.strip()][-1]
+assert "poll(); tools();" in re.sub(r"(?<![:\"'])//.*", "", last), "app.js does not start the page"; print("all right: the page starts")

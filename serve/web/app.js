@@ -78,11 +78,12 @@ const save = () => Keep.save();  // finds by itself what changed (chats.js)
 function open(c) { chat = c; draw(); list(); Agents.draw(); setTimeout(() => { if (chat === c) Keep.open(c); }); }  // fetches its messages if need be; a reply that this page lost sight of goes on
 // Replies go on while another chat is open. One is at work at a time, with all its tools, as they share the workspace and the graphics card; the others wait in line.
 // A job is the AbortController that stops the reply, with its chat, the model it was sent to, and m: the message being written.
-const jobs = []; let working = null;
+const jobs = [], atWork = new Set();  // those whose turn it is: one, or several with a model that answers several at once
+const joins = j => !atWork.size || [...atWork].every(w => w.model === j.model) && atWork.size < (state?.models.find(m => m.id === j.model)?.seats || 1);
 const jobOf = c => jobs.find(j => j.chat === c);
-function moveUp() { if (!working && (working = Agents.next(jobs.filter(j => j.go)) || null)) { const go = working.go; delete working.go; go(); } jobsMoved(); }
-async function myTurn(j) {  // waits until the job is the one at work
-  if (working === j) return;
+function moveUp() { for (let j; (j = Agents.next(jobs.filter(j => j.go))) && joins(j);) { const go = j.go; delete j.go; atWork.add(j); go(); } jobsMoved(); }
+async function myTurn(j) {  // waits until it is the job's turn
+  if (atWork.has(j)) return;
   if (j.signal.aborted) throw new DOMException("", "AbortError");
   await new Promise((ok, no) => { j.go = ok; j.signal.addEventListener("abort", () => { delete j.go; no(new DOMException("", "AbortError")); }, { once: true }); moveUp(); });
 }
@@ -107,11 +108,11 @@ function showWaiting() {
     row.append(b("Edit", () => { if (!Waiting.of(chat).includes(x)) return; Waiting.drop(chat, x); input.value = [x.content, input.value].filter(Boolean).join("\n\n"); for (const i of x.images || []) files.push({ name: "picture", image: i }); showFiles(); grow(); input.focus(); }), b("Remove", () => Waiting.drop(chat, x))); return row;
   }));
 }
-function said(c, x, steer) { Beside.tell(c); c.at = Date.now(); const m = { role: "user", content: x.content, ...(x.from ? { from: x.from } : {}), ...(x.images?.length ? { images: x.images } : {}), ...(steer ? { steer: true } : {}) }; c.msgs.push(m); if (c === chat) { $("log").querySelector(".empty")?.remove(); $("log").append(message(m)); $("scroll").scrollTop = $("scroll").scrollHeight; } }
+function said(c, x, steer) { Beside.tell(c); c.at = Date.now(); const m = { role: "user", content: x.content, ...(x.from ? { from: x.from } : {}), ...(x.images?.length ? { images: x.images } : {}), ...(x.hint ? { hint: x.hint } : {}), ...(steer ? { steer: true } : {}) }; c.msgs.push(m); if (c === chat) { $("log").querySelector(".empty")?.remove(); $("log").append(message(m)); $("scroll").scrollTop = $("scroll").scrollHeight; } }
 function say(x) { said(chat, x); list(); save(); reply(); }  // sends a message in the chat that is open
 function inLine() {  // under the chat: what its last message waits for, or that nothing answers it
   $("log").querySelector(".in-line")?.remove(); const j = jobOf(chat), m = chat.msgs.at(-1), p = el("p", "in-line muted small");
-  if (j?.go) p.textContent = working ? `In line: the reply in “${working.chat.title}” comes first.` : "In line…";
+  if (j?.go) p.textContent = atWork.size ? `In line: the reply in “${[...atWork][0].chat.title}” comes first.` : "In line…";
   else if (!j && !chat.stub && m && m.role !== "assistant" && !m.beside) { const b = el("button", "btn small", "Get a reply"); b.type = "button"; b.onclick = () => reply(); p.append("This message has no reply yet. ", b); } else return;
   $("log").append(p);
 }
@@ -145,6 +146,7 @@ function message(m) {
   if (m.role === "user") {
     box.textContent = m.content; if (m.from) { box.classList.add("from-agent"); box.prepend(el("span", "from", m.from === "lead" ? "The lead" : m.from === "agents" ? "The agents" : "Agent " + m.from)); }
     if (m.images) { const p = el("div", "pictures"); p.append(...m.images.map(u => { const i = el("img"); i.src = u; i.alt = "Attached image"; return i; })); box.prepend(p); }
+    if (m.hint) { const h = el("span", "hinted", /start_swarm/.test(m.hint) ? "Asks for swarms" : "Asks for agents"); h.title = m.hint; box.append(h); }
     return box;
   }
   fill(m, jobOf(chat)?.m === m); return box;
@@ -162,7 +164,7 @@ function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a
     if (m.content && state?.omni) { const s = el("button", "", "Read aloud"); s.type = "button"; s.onclick = () => aloud(s, m.content); foot.append(s); }
     if (m.content) { const c = el("button", "", "Copy"); c.type = "button"; c.onclick = () => copy(c, m.content); foot.append(c); }
     if (Keep.elsewhere(m)) { const t = el("button", "", "Continue here"); t.type = "button"; t.onclick = () => { if (!jobOf(chat)) Keep.take(m); }; foot.append(el("span", "", "Another page is taking in this reply. It appears here when it is finished."), t); }
-    else if (chat && m === chat.msgs[chat.msgs.length - 1]) { const r = el("button", "", "Try again"); r.type = "button"; r.onclick = () => { if (jobOf(chat)) return; while (chat.msgs.length && chat.msgs[chat.msgs.length - 1].role !== "user") chat.msgs.pop(); draw(); reply(); }; foot.append(r); }
+    else if (chat && m === chat.msgs[chat.msgs.length - 1] && !(chat.agent?.swarm && Agents.hidden(chat))) { const r = el("button", "", "Try again"); r.type = "button"; r.onclick = () => { if (jobOf(chat)) return; while (chat.msgs.length && chat.msgs[chat.msgs.length - 1].role !== "user") chat.msgs.pop(); draw(); reply(); }; foot.append(r); }
   }
   box.append(foot);
 }
@@ -186,7 +188,7 @@ async function tools() { try { showSpace(await api("/api/tools")); } catch { sho
 const mcpTools = () => space?.mcp?.tools || [];
 const folderName = f => f.split(/[\\/]/).filter(Boolean).pop() || f;
 function showSpace(v) {
-  space = v; $("space-note").textContent = ""; const on = !!v?.folder; $("ws-box").hidden = $("free-box").hidden = $("agents-box").hidden = !on; if (on) { $("ws-name").textContent = "Work in " + folderName(v.folder); $("ws-box").title = v.folder; }
+  space = v; $("space-note").textContent = ""; const on = !!v?.folder; $("ws-box").hidden = $("free-box").hidden = $("agents-box").hidden = !on; Agents.crewBox(); if (on) { $("ws-name").textContent = "Work in " + folderName(v.folder); $("ws-box").title = v.folder; }
   $("space-btn").hidden = !v || !(v.may || on); if ($("space-btn").hidden) openSpace(false);
   $("space-about").textContent = !v ? "" : (on ? "The model can work in the marked folder while “Work in " + folderName(v.folder) + "” is ticked. " : "Choose a folder, and the model gets tools to read, change and search its files and to run commands there. ") + (v.here ? "" : v.may ? "New folders can only be chosen in a browser on the computer itself, at localhost. Here you can switch between those." : "The folder can only be changed in a browser on the computer itself, at localhost.");
   showPrograms(v); $("space-choose").hidden = !v?.here; $("space-close").hidden = !on || !v.may;
@@ -231,11 +233,13 @@ async function useTool(c, m, k, stop) {
   if (k.name === "cleanup_model") return Solids.tidy(c, m, k, stop);
   if (k.name === "save_file") return saveFile(c, m, k, stop);
   const folder = space?.folder, call = approved => api("/api/tools/call", { name: k.name, arguments: k.args, approved, folder }, stop.signal), redraw = () => { if (c === chat) fill(m); };
-  let r = await call(k.name.includes("__") ? trusted.has(k.name) : $("free").checked && k.name !== "list_windows" && (k.name !== "screenshot" || !!k.args?.command));  // the user's own windows are never shown without asking
+  // An agent never sees the user's own screen: nobody asked it to, and its question would hold up its whole team.
+  let r = c.agent && (k.name === "list_windows" || k.name === "screenshot" && !k.args?.command) ? { ok: false, refused: true, output: "Agents cannot look at the user's screen or windows. To look at a program that you wrote, give command, which opens its window and takes the picture. Everything else you can do without a picture." } : Agents.guard(c, k) ? { ok: false, refused: true, output: Agents.guard(c, k) } : await call(k.name.includes("__") ? trusted.has(k.name) : $("free").checked && k.name !== "list_windows" && (k.name !== "screenshot" || !!k.args?.command));  // the user's own windows are never shown without asking
   if (r.ask) {
     const yes = await new Promise((ok, no) => { k.asks = r.ask; k.mcp = r.mcp; k.decide = ok; stop.asks = true; list(); redraw(); if (c === chat) $("scroll").scrollTop = $("scroll").scrollHeight; else toast(`“${c.title}” asks for your permission.`); stop.signal.addEventListener("abort", () => no(new DOMException("", "AbortError")), { once: true }); }).finally(() => { delete k.decide; delete k.asks; delete k.mcp; delete stop.asks; list(); });
     redraw(); r = yes ? await call(true) : { ok: false, refused: true, output: "The user did not allow this. Do not try it again in another way; ask them or go on without it." };
   }
+  if (r.ok) Agents.touched(c, k);
   let seen = null; if (r.ok && r.image) { const v = await opened(c, r, stop.model); k.picture = v.picture; r.output = v.said; seen = v.picture.id; }
   k.output = r.output; k.state = r.refused ? "refused" : r.ok ? "done" : "failed"; c.msgs.push({ role: "tool", id: k.id, content: r.output, ...(seen ? { picture: seen } : {}) }); redraw(); if (chats.includes(c)) save();
 }
@@ -506,30 +510,33 @@ input.onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing)
 $("halt").onclick = () => jobOf(chat)?.abort();
 $("s-while").value = ["steer", "beside"].includes(settings.while) ? settings.while : "queue"; $("s-while").onchange = () => { settings.while = $("s-while").value; store.set("settings", settings); buttons(); };
 $("composer").onsubmit = e => {
+  if (chat?.agent?.swarm && Agents.hidden(chat)) return e.preventDefault();  // a swarm hears from the user through its lead
   e.preventDefault(); const busy = !!jobOf(chat);
   if (files.some(f => f.pending)) { notice("Wait until the attached files are read."); return; }
   const text = input.value.trim(); if (!text && !files.length || chat.stub) return;
   if (!busy && Keep.elsewhere(chat.msgs.at(-1))) { notice("Another page is still taking in the last reply. Wait until it is finished, or press Continue here."); return; }
   const images = files.flatMap(f => f.image ? [f.image] : f.images || []), content = [...files.filter(f => !f.image).map(f => f.media || "File: " + f.name + "\n" + fenceFor(f.text) + "\n" + f.text + "\n" + fenceFor(f.text)), text].filter(Boolean).join("\n\n");
-  const mine = { content, ...(images.length ? { images } : {}) }; if (busy) { files = []; showFiles(); input.value = ""; grow(); notice(""); if (settings.while === "beside") Beside.ask(chat, mine); else { Waiting.add(chat, { ...mine, now: settings.while === "steer" || !!chat.agent }); Agents.nudge(chat); } return; }
+  const hint = Agents.hint(chat), mine = { content, ...(images.length ? { images } : {}), ...(hint ? { hint } : {}) }; if (busy) { files = []; showFiles(); input.value = ""; grow(); notice(""); if (settings.while === "beside") Beside.ask(chat, mine); else { Waiting.add(chat, { ...mine, now: settings.while === "steer" || !!chat.agent }); Agents.nudge(chat); } return; }
   if (!chats.includes(chat)) { chat.title = (text || files[0].name).slice(0, 60); chats.unshift(chat); }
   chat.at = Date.now(); files = []; showFiles(); input.value = ""; grow(); notice(""); say(mine);
 };
 
 async function reply(back, c = chat) {
-  if (jobOf(c)) return; const own = Agents.modelOf(c), stop = Object.assign(new AbortController(), { chat: c, model: own && state?.models.some(m => m.id === own) ? own : wanted() }); jobs.push(stop); jobsMoved(); let last = "", same = 0;
+  if (jobOf(c)) return; const own = Agents.modelOf(c), stop = Object.assign(new AbortController(), { chat: c, model: own && state?.models.some(m => m.id === own) ? own : wanted() }); jobs.push(stop); jobsMoved(); let last = "", same = 0, cuts = 0;
   try {
     if (!back) await myTurn(stop);
     for (let i = 0, first = true; i < 100; i++, first = false) {
+      if (!(first && back) && Agents.yields(c, stop)) { atWork.delete(stop); await myTurn(stop); }
       if (!(first && back) && Compact.due(c, stop.model)) await Compact.write(c, stop);
       const m = await turn(c, stop, first ? back : null);
       if (m.handoff) { Compact.settle(c, m); if (stop.signal.aborted) break; await myTurn(stop); continue; }  // the page was loaded again while it was written
       if (!m.calls) {  // finished: what was written meanwhile comes next, after the other chats that wait
+        if (m.cut && !m.error && !stop.signal.aborted && cuts++ < 3) { said(c, { content: Compact.CUT }, true); if (chats.includes(c)) save(); continue; }  // the context is full: it is compacted now, and the work goes on
         Beside.tell(c); if (m.error || stop.signal.aborted) break; const due = Waiting.take(c, true); if (!due.length) break;
         for (const x of due) said(c, x); if (chats.includes(c)) save(); list(); i = -1; same = 0;
-        if (jobs.some(j => j.go)) { jobs.push(...jobs.splice(jobs.indexOf(stop), 1)); if (working === stop) working = null; await myTurn(stop); } continue;
+        if (jobs.some(j => j.go)) { jobs.push(...jobs.splice(jobs.indexOf(stop), 1)); atWork.delete(stop); await myTurn(stop); } continue;
       }
-      await myTurn(stop);  // a reply that is taken up again is being written already, so only its tools wait
+      cuts = 0; await myTurn(stop);  // a reply that is taken up again is being written already, so only its tools wait
       for (const k of m.calls) {
         const now = k.name + JSON.stringify(k.args); same = now === last ? same + 1 : 0; last = now;
         if (same >= 4) { m.error = "Stopped: the model keeps making the same call."; if (c === chat) fill(m); return; }
@@ -540,16 +547,18 @@ async function reply(back, c = chat) {
   } catch (e) { if (e.name !== "AbortError") { notice(e.message); if (settings.ws) tools(); } }
   finally {  // every call needs an answer, or the next message would not make sense to the model
     for (const m of c.msgs) for (const k of m.calls || []) if (k.output === undefined) { k.output = "Stopped by the user."; k.state = "failed"; c.msgs.splice(c.msgs.indexOf(m) + 1 + m.calls.indexOf(k), 0, { role: "tool", id: k.id, content: k.output }); if (c === chat && m.box) fill(m); }
-    jobs.splice(jobs.indexOf(stop), 1); if (working === stop) working = null; if (chats.includes(c)) save(); if (c === chat) for (const m of c.msgs) if (m.box && m.calls?.some(k => k.picture)) fill(m);
+    jobs.splice(jobs.indexOf(stop), 1); atWork.delete(stop); if (chats.includes(c)) save(); if (c === chat) for (const m of c.msgs) if (m.box && m.calls?.some(k => k.picture)) fill(m);
     Agents.over(c); moveUp();
   }
 }
 // What the model is sent: the chat so far and the tools it may use. msgs: other messages than the chat's own.
 async function request(c, model, msgs = c.msgs) {
+  // What lies in the folder goes into the chat's first message and stays there as it was: in the system prompt, every new file would make the model read all of it again.
+  const start = c.msgs[0]; if (settings.ws && space?.folder && start?.role === "user" && start.around === undefined && !c.msgs.some(x => x.role === "assistant" && (x.content || x.calls))) try { const r = await api("/api/tools/call", { name: "list_files", arguments: { depth: 1 }, folder: space.folder }); if (r.ok) start.around = `(The top of the workspace when this was written:\n${r.output.slice(0, 3000)})`; } catch { }
   msgs = Compact.view(msgs);
   const views = await Art.views(c), draws = canDraw(), sings = canSing(), speaks = canSpeak() ? await Speech.tool() : null, solid = canSculpt(), films = canFilm(), task = msgs.findLastIndex(x => x.role === "user" && !x.steer), steered = msgs.slice(task + 1).some(x => x.steer), work = settings.ws && space?.folder, system = [settings.system.trim(), work ? space.system : "", mcpTools().length ? space.mcp.system : "", work && mcpTools().length ? space.mcp.place : ""].filter(Boolean).join("\n\n");
-  const messages = [...(system ? [{ role: "system", content: system }] : []), ...msgs.filter(x => !x.error || x.content || x.calls).map(x => x.role === "tool" ? { role: "tool", tool_call_id: x.id, content: views.has(x.picture) ? [{ type: "text", text: x.content }, { type: "image_url", image_url: { url: views.get(x.picture) } }] : x.content } : ({ role: x.role, ...(x.calls ? { reasoning_content: steered && msgs.indexOf(x) < task ? "" : x.think || "", tool_calls: x.calls.map(k => ({ id: k.id, type: "function", function: { name: k.name, arguments: JSON.stringify(k.args) } })) } : {}), content: x.beside ? Beside.words(x, Beside.over(msgs, x)) : x.images ? [...x.images.map(url => ({ type: "image_url", image_url: { url } })), ...(x.content ? [{ type: "text", text: x.content }] : [])] : x.content }))];
-  const body = { model: model || wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think, ...(steered ? { preserve_thinking: true } : {}) } };  // a steering message is no new task: the thoughts so far still count
+  const messages = [...(system ? [{ role: "system", content: system }] : []), ...msgs.filter(x => !x.error || x.content || x.calls).map(x => (x.around || x.hint) && !x.beside ? { ...x, content: [x.content, x.around, x.hint].filter(Boolean).join("\n\n") } : x).map(x => x.role === "tool" ? { role: "tool", tool_call_id: x.id, content: views.has(x.picture) ? [{ type: "text", text: x.content }, { type: "image_url", image_url: { url: views.get(x.picture) } }] : x.content } : ({ role: x.role, ...(x.calls ? { reasoning_content: steered && msgs.indexOf(x) < task ? "" : x.think || "", tool_calls: x.calls.map(k => ({ id: k.id, type: "function", function: { name: k.name, arguments: JSON.stringify(k.args) } })) } : {}), content: x.beside ? Beside.words(x, Beside.over(msgs, x)) : x.images ? [...x.images.map(url => ({ type: "image_url", image_url: { url } })), ...(x.content ? [{ type: "text", text: x.content }] : [])] : x.content }))];
+  const body = { model: model || wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: c.agent?.swarm ? false : settings.think, ...(steered ? { preserve_thinking: true } : {}) } };  // a steering message is no new task: the thoughts so far still count
   if (settings.temp !== "") body.temperature = Number(settings.temp); if (settings.max !== "") body.max_tokens = Number(settings.max);
   if (draws && !paint) await painting();
   const mend = !state?.relay && (work || solid || Solids.made(c).length > 0), heard = Sounds.editor(c, sings || speaks); const helped = Agents.on(); if (work || draws || sings || speaks || solid || films || mend || heard || mcpTools().length) body.tools = [...(work ? space.tools : []), ...mcpTools(), ...(helped ? Agents.tools() : []), ...(draws ? [Choice.tool(DRAW), ...(paint?.edits === false ? [] : [...(solid && paint?.sheets !== false ? [Choice.tool(VIEWS)] : []), Choice.tool(EDIT)]), ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(speaks ? [speaks] : []), ...(heard ? [heard] : []), ...(Sounds.remaker(c, sings) ? [Sounds.remaker(c, sings)] : []), ...(solid ? [Solids.tool(draws && paint?.edits !== false)] : []), ...(films ? [Films.tool(draws)] : []), ...(mend ? [Solids.cleanup(work)] : []), ...(draws || sings || speaks || solid || films ? [SAVE(work, draws, sings || speaks, solid, films)] : [])];
@@ -557,21 +566,22 @@ async function request(c, model, msgs = c.msgs) {
 }
 // One reply of the model. It ends with text, or with calls of tools.
 async function turn(c, stop, back, other) {  // back: a message whose reply went on without this page. other: the model is asked something else than the chat (compact.js)
-  const m = back || { role: "assistant", content: "", think: "", ...(other ? { handoff: other.handoff } : {}) }, began = performance.now(), body = await request(c, stop.model, other?.msgs); let dirty = true, timer = 0;
+  const m = back || { role: "assistant", content: "", think: "", ...(other ? { handoff: other.handoff } : {}) }, began = performance.now(), body = await request(c, stop.model, other?.msgs), room = other ? 0 : Compact.left(c.msgs, stop.model), capped = room > 0 && !(body.max_tokens <= room); let dirty = true, timer = 0; if (capped) body.max_tokens = room;
   if (back) { m.content = m.think = ""; delete m.error; delete m.calls; } else { c.msgs.push(m); if (c === chat) $("log").append(message(m)); } stop.m = m; m.note = "Waiting…";
   const scroll = $("scroll"), show = () => { if (!dirty || c !== chat) return; dirty = false; const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m, true); if (end) scroll.scrollTop = scroll.scrollHeight; };
   timer = setInterval(show, 100); show(); if (c === chat) scroll.scrollTop = scroll.scrollHeight;
   try {
-    let done = false, at = -1, lost = 0;
+    let done = false, at = -1, lost = 0; const aside = () => m.rid && c !== chat && jobs.length > 3;  // a browser opens no more than six connections to a server: with many agents at work, only the reply on the screen keeps one, and the others are asked for now and then
     while (!done) {
       // A phone that slept can hold a dead connection without an error: after a while without a byte, take a new one.
-      const link = new AbortController(), end1 = () => link.abort(); let heard = Date.now(); stop.signal.addEventListener("abort", end1, { once: true }); if (stop.signal.aborted) end1();
+      const brief = aside(), link = new AbortController(), end1 = () => link.abort(); let heard = Date.now(); stop.signal.addEventListener("abort", end1, { once: true }); if (stop.signal.aborted) end1();
       const quiet = most => { if (m.rid && Date.now() - heard > most) end1(); }, seen1 = () => { if (!document.hidden) quiet(8000); }, watch = setInterval(quiet, 2000, m.rid ? 12000 : 30000)  /* a reply taken up again gives a sign every 5 seconds */; document.addEventListener("visibilitychange", seen1);
       try {
-        const r = await (m.rid ? fetch("/api/replies/" + m.rid + "?from=" + (at + 1), { headers: headers(), cache: "no-store", signal: link.signal }) : fetch("/v1/chat/completions", { method: "POST", headers: headers(), body: JSON.stringify(body), signal: link.signal }));
+        const r = await (m.rid ? fetch("/api/replies/" + m.rid + "?from=" + (at + 1) + (brief ? "&now=1" : ""), { headers: headers(), cache: "no-store", signal: link.signal }) : fetch("/v1/chat/completions", { method: "POST", headers: headers(), body: JSON.stringify(body), signal: link.signal }));
         if (!r.ok) { const v = await r.json().catch(() => ({})); throw new Error(r.status === 401 ? keyless() : r.status === 404 && m.rid ? "The connection was lost, and the server no longer has this reply." : v.error?.message || "HTTP " + r.status); }
         const reader = r.body.pipeThrough(new TextDecoderStream()).getReader(); let buf = "";
         while (!done) {
+          if (!brief && aside()) { reader.cancel().catch(() => {}); break; }
           const x = await reader.read(); if (x.done) break; buf += x.value; lost = 0; heard = Date.now();
           for (let k; (k = buf.indexOf("\n\n")) >= 0; buf = buf.slice(k + 2)) {
             let line = buf.slice(0, k); const id = /^id: (\d+)\n/.exec(line); if (id) { at = Number(id[1]); line = line.slice(id[0].length); }
@@ -584,14 +594,14 @@ async function turn(c, stop, back, other) {  // back: a message whose reply went
             if (v.relay_notice) { m.note = v.relay_notice; continue; } const ch = v.choices?.[0]; if (!ch) continue; const d = ch.delta;
             for (const t of d.tool_calls || []) { let args = {}; try { args = JSON.parse(t.function.arguments || "{}"); } catch { args = { arguments: t.function.arguments }; } (m.calls ||= []).push({ id: t.id, name: t.function.name, args }); m.note = "Using tools…"; }
             if (d.reasoning_content || d.content) { m.think += d.reasoning_content || ""; m.content += d.content || ""; m.note = "Writing…"; }
-            if (v.timings) { const t = v.timings; m.stats = num(t.predicted_n) + " tokens" + (t.predicted_per_second ? " at " + one(t.predicted_per_second) + " tok/s" : "") + ", first token after " + secs(t.first_token_ms / 1000) + (t.memory ? ", " + t.memory.recalled + (t.memory.recalled === 1 ? " piece" : " pieces") + " from memory" : ""); if (ch.finish_reason === "length") m.stats += ", cut at the length limit"; }
+            if (v.timings) { const t = v.timings; m.stats = num(t.predicted_n) + " tokens" + (t.predicted_per_second ? " at " + one(t.predicted_per_second) + " tok/s" : "") + ", first token after " + secs(t.first_token_ms / 1000) + (t.memory ? ", " + t.memory.recalled + (t.memory.recalled === 1 ? " piece" : " pieces") + " from memory" : ""); if (ch.finish_reason === "length") { m.stats += ", cut at the length limit"; if (capped) m.cut = true; } }
           }
         }
-        if (done || !m.rid) break;
+        if (done || !m.rid) break; if (brief || aside()) { lost = 0; await new Promise(ok => { const t = setTimeout(ok, 700); stop.signal.addEventListener("abort", () => { clearTimeout(t); ok(); }, { once: true }); }); continue; }
       } catch (e) { if (!m.rid || stop.signal.aborted || !(e instanceof TypeError || e.name === "NetworkError" || e.name === "AbortError")) throw e; }
       finally { clearInterval(watch); document.removeEventListener("visibilitychange", seen1); stop.signal.removeEventListener("abort", end1); }
       if ((lost ||= Date.now()) < Date.now() - 900000) break;  // 15 minutes without the server
-      m.note = "The connection was lost. The reply goes on; trying to get back to it…"; dirty = true;
+      if (!aside() || lost < Date.now() - 10000) m.note = "The connection was lost. The reply goes on; trying to get back to it…"; dirty = true;
       await new Promise((ok, no) => { const t = setTimeout(ok, 2000); stop.signal.addEventListener("abort", () => { clearTimeout(t); no(new DOMException("", "AbortError")); }, { once: true }); });
     }
     if (!done) throw new Error("The connection to the server was lost.");
@@ -951,5 +961,6 @@ async function poll() {
   polling = false; pollTimer = setTimeout(poll, document.hidden ? 5000 : 1000);
 }
 addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+// Below: replies that go on are taken up again, also those of agents that were not saved on the server yet.
 addEventListener("resize", () => { if (state && !$("monitor").hidden) CHARTS.forEach(plot); });
-{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/pictures") tab("images"); if (location.pathname === "/model") tab("options"); if (location.pathname === "/experimental") tab("lab"); if (location.pathname === "/image-model") tab("studio"); if (location.pathname === "/audio") tab("audio"); Solids.begin(); Films.begin(); Mix.begin(); if (location.pathname === "/utilities") tab("mixer"); if (location.pathname === "/video") tab("films"); if (location.pathname === "/video-model") tab("director"); if (location.pathname === "/3d") tab("solids"); if (location.pathname === "/3d-model") tab("sculptor"); if (location.pathname === "/audio-model") tab("sound"); if (location.pathname === "/speech-model") tab("utter"); if (location.pathname === "/downloads") tab("shelf"); poll(); tools(); setTimeout(() => Art.clean(), 5000); $("s-key").addEventListener("change", tools);
+{ const c = chats.find(c => c.msgs.at(-1)?.rid); if (c) open(c); else fresh(); for (const a of chats) if (a.agent && a !== chat && a.msgs.at(-1)?.rid) Keep.open(a); } if (location.pathname === "/monitor") tab("monitor"); if (location.pathname === "/pictures") tab("images"); if (location.pathname === "/model") tab("options"); if (location.pathname === "/experimental") tab("lab"); if (location.pathname === "/image-model") tab("studio"); if (location.pathname === "/audio") tab("audio"); Solids.begin(); Films.begin(); Mix.begin(); if (location.pathname === "/utilities") tab("mixer"); if (location.pathname === "/video") tab("films"); if (location.pathname === "/video-model") tab("director"); if (location.pathname === "/3d") tab("solids"); if (location.pathname === "/3d-model") tab("sculptor"); if (location.pathname === "/audio-model") tab("sound"); if (location.pathname === "/speech-model") tab("utter"); if (location.pathname === "/downloads") tab("shelf"); poll(); tools(); setTimeout(() => Art.clean(), 5000); $("s-key").addEventListener("change", tools);

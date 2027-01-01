@@ -244,6 +244,11 @@ IDEAS FROM PAPERS, WRITTEN HERE ANEW
                                paper, without use of the authors' code. That the stored length of a rounded row should make its product with
                                the true one right is the idea of RaBitQ, arXiv 2405.12497 (paper only, no code)
 
+RULES FOR THE MODELS, PUT IN OUR OWN WORDS
+
+  smol-swarm (Hugging Face)    https://github.com/huggingface/smol-swarm (Apache-2.0). serve/web/agents.js: the rules by which a swarm of four
+                               works together, and how its message board is used, follow its team.md. No code was taken
+
 SIMILAR WORK, NOT USED
 
   KVTC (NVIDIA)                "KV Cache Transform Coding for Compact Storage in LLM Inference", arXiv 2511.01815. Earlier than RotQuant, with a
