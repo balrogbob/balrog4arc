@@ -9,6 +9,7 @@ const Polish = (() => {
       return { maker: paint?.family === "anima" ? "the image model Anima" : "an image model of the MOSS-Image family", rules: "Write " + paintsFrom(), images: image ? [image] : [], facts: [
         at("p-model").value && `The model file is called "${plainName(at("p-model").value)}"` + (blend ? `, blended with "${plainName(blend)}"` : "") + (loras.length ? `, with the LoRAs ${loras.map(n => `"${n}"`).join(", ")}` : "") + ". If a name clearly says that it is made for one style, such as anime or photographs, use that style unless the user names another.",
         !image && size && `The picture will be ${size} pixels: choose a framing that suits this shape.`,
+        Boxes.count() && "The user has placed the parts of the picture in boxes, which the image model gets beside the prompt. Describe the picture as a whole, its style, light and background, and name the parts, but give no numbers for places.",
         image && "The user starts from a picture. The prompt describes the whole picture as it should look afterwards, not the change." + (marked ? " Only a place that the user has marked is painted anew: say most about what belongs there." : "")] }; } },
     f: { box: "f-prompt", form: "f-form", error: "f-error", empty: "Describe the video first.", about() {
       const s = Films.stills(), size = at("f-size").value, [w, h] = size.split("x").map(Number), place = p => p.at === "first" ? "the first frame" : p.at === "last" ? "the last frame" : `the frame at ${p.time} seconds`;
@@ -64,5 +65,5 @@ const Polish = (() => {
     };
   }
   for (const k in FORMS) attach(k);
-  return { messages, bare, FORMS };
+  return { messages, bare, ask, writer, FORMS };
 })();

@@ -3,14 +3,15 @@
 #pragma once
 #include <random>
 #include "cpu_video.hpp"
+#include "engine_film.hpp"
 #include "text_gemma.hpp"
 #include "vae_video.hpp"
 
 namespace b4a::video {
 struct Still { int at = 0; float strength = -1; int w = 0, h = 0; std::vector<uint8_t> rgb; };  // a picture of the video's size at frame `at`; strength: how firmly it is kept, below 0: as the model's authors have it
-struct VideoFiles { std::string model, encoder, vae, sound_vae, upscaler; };
-struct Request { std::string prompt, words, kept; int width = 1280, height = 704, frames = 121; float fps = 24; uint64_t seed = 0; bool twice = true, calm = false; std::vector<Still> stills; };  // words: a file that keeps the prompt as rows. kept: a file for the latents after each pass, from which a stopped video goes on. twice: half size first. calm: no fresh noise between steps
-struct VideoTimes { double load = 0, read = 0, move = 0, first = 0, grow = 0, second = 0, sound = 0, decode = 0; int stay = 0; double vram = 0; };
+struct VideoFiles { std::string model, encoder, vae, sound_vae, upscaler, filler; };  // filler: FILM, which fills in frames
+struct Request { std::string prompt, words, kept; int width = 1280, height = 704, frames = 121; float fps = 24; uint64_t seed = 0; bool twice = true, calm = false; std::vector<Still> stills; int fill = 1; };  // fill: 2, 4 or 8: FILM makes so many times as many frames of those of the video, (frames - 1) * fill + 1, to be shown at fps * fill. words: a file that keeps the prompt as rows. kept: a file for the latents after each pass, from which a stopped video goes on. twice: half size first. calm: no fresh noise between steps
+struct VideoTimes { double load = 0, read = 0, move = 0, first = 0, grow = 0, second = 0, sound = 0, decode = 0, fill = 0; int stay = 0; double vram = 0; };
 // Where the work is: what (prompt, load, first, larger, second, sound, frames), done, of. Returning false stops it.
 using Tell = std::function<bool(const char*, int, int)>;
 struct Stopped : std::runtime_error { Stopped() : std::runtime_error("stopped") {} };
@@ -52,12 +53,19 @@ public:
     VideoMaker(sycl::queue q, VideoFiles f) : q_(std::move(q)), f_(std::move(f)) {}
     const VideoFiles& files() const { return f_; }
     size_t ram() const { return model_ ? model_->ram() : 0; }
-    void forget() { model_.reset(); }  // gives the system RAM back
+    void forget() { model_.reset(); film_.reset(); }  // gives the system RAM back
+    // Fills in frames of any video, one after the other: the n - 1 between the frame before and this one. fresh: there is none before it.
+    void fill(const uint8_t* rgb, int h, int w, int n, bool fresh, const std::function<void(int, const uint8_t*)>& out) {
+        std::vector<uint8_t> p(rgb, rgb + size_t(h) * w * 3); const auto seen = glance(p, h, w); if (fresh) changed_ = 10; if (fresh || p.size() != before_.size()) { before_ = std::move(p); glance_ = seen; return; }
+        double d = 0; for (size_t i = 0; i < seen.size(); i++) d += std::abs(seen[i] - glance_[i]) / double(seen.size()); const bool cut = d > 30 && d > 3 * changed_; if (!cut) changed_ = d;
+        if (cut) for (int i = 1; i < n; i++) out(i, (i * 2 < n ? before_ : p).data()); else halve(before_, p, h, w, 0, n, out); before_ = std::move(p); glance_ = seen;
+    }
+    void filled() { if (film_) film_->release(); before_.clear(); }  // the video is over: the memory for its frames is free again
     // sound(samples of both sides [n][2], n) once, then frame(i, of, pixels [height][width][3]) for each; false stops.
     void make(const Request& r, const Tell& tell, const std::function<void(const std::vector<float>&, size_t)>& sound, const std::function<bool(int, int, const uint8_t*)>& frame, VideoTimes* times = nullptr) {
         const int unit = r.twice ? 64 : 32; if (r.width % unit || r.height % unit || r.width < 256 || r.height < 256 || r.frames % 8 != 1 || r.frames < 17 || !(r.fps >= 1 && r.fps <= 60)) throw std::runtime_error("the sides must be multiples of " + std::to_string(unit) + " and at least 256, the frames 17, 25, 33 and so on"); 
         for (auto& s : r.stills) if (s.w != r.width || s.h != r.height || s.at < 0 || s.at >= r.frames || s.rgb.size() != size_t(s.w) * s.h * 3 || s.strength > 1) throw std::runtime_error("a picture does not fit the video");
-        VideoTimes t; auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }; auto on = [&](const char* what, int i, int n) { if (!tell(what, i, n)) throw Stopped(); }; double at = now(); auto lap = [&](double& to) { const double n = now(); to += n - at; at = n; };
+        if (r.fill != 1 && ((r.fill != 2 && r.fill != 4 && r.fill != 8) || f_.filler.empty())) throw std::runtime_error("frames can be filled in 2, 4 or 8 times, with FILM's file"); film_.reset(); std::vector<std::vector<uint8_t>> few; VideoTimes t; auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }; auto on = [&](const char* what, int i, int n) { if (!tell(what, i, n)) throw Stopped(); }; double at = now(); auto lap = [&](double& to) { const double n = now(); to += n - at; at = n; };
         const int T = (r.frames - 1) / 8 + 1, H = r.height / 32, W = r.width / 32, L = sound_rows(r.frames, r.fps); std::vector<float> y, a, mean, deviation; const size_t all = size_t(T) * H * W * LAT; const int had = again(r.kept, y, a, all, size_t(L) * LAT);
         if (had < 2) { const Words words = read(r, on); lap(t.read); if (model_ && !model_->whole()) model_.reset(); if (!model_) model_ = std::make_unique<Model>(q_, f_.model, [&](int i, int n) { on("load", i, n); return true; }); lap(t.load);
         cpu::Threads threads; std::vector<std::vector<float>> full, small;
@@ -73,13 +81,20 @@ public:
             settle(last, y); keep(r.kept, 2, y, a); lap(t.second); } }
         on("sound", 0, 1); { cpu::Threads threads; cpu::SoundDecoder d(threads, f_.sound_vae); auto s = d.decode(a.data(), size_t(L)); const size_t most = size_t(std::llround(double(r.frames) / r.fps * 48000)); if (s.size() > most * 2) s.resize(most * 2); sound(s, s.size() / 2); } lap(t.sound);
         { const uint64_t need = 3584 * MiB + uint64_t(r.frames) * uint64_t(H * 8) * uint64_t(W * 8) * 1400; if (model_ && spare_commit() < need) { fprintf(stderr, "[video] little free memory: the video model makes room for the frames and is read again for the next video\n"); model_.reset(); }  // the decoder's memory on the card counts, too
-        if (!frames_) frames_ = std::make_unique<Frames>(q_, f_.vae); const size_t w = size_t(W) * 8, h = size_t(H) * 8; frames_->decode(y.data(), T, H, W, [&](int f, float* to) { const auto v = gauss(w * h * 48, r.seed, 1000 + uint64_t(f)); std::copy(v.begin(), v.end(), to); }, frame, [&](int i, int n) { on("frames", i, n); return true; }); frames_.reset(); } lap(t.decode); if (times) *times = t;
+        if (!frames_) frames_ = std::make_unique<Frames>(q_, f_.vae); const size_t w = size_t(W) * 8, h = size_t(H) * 8; frames_->decode(y.data(), T, H, W, [&](int f, float* to) { const auto v = gauss(w * h * 48, r.seed, 1000 + uint64_t(f)); std::copy(v.begin(), v.end(), to); }, r.fill > 1 ? [&](int, int, const uint8_t* d) { few.emplace_back(d, d + size_t(r.width) * r.height * 3); return true; } : frame, [&](int i, int n) { on("frames", i, n); return true; }); frames_.reset(); } lap(t.decode);
+        if (r.fill > 1) { const int all = (r.frames - 1) * r.fill + 1; struct Over { VideoMaker* m; ~Over() { m->filled(); } } over{this}; for (int i = 0; i < r.frames; i++) { on("fill", i, r.frames); const auto& p = few[size_t(i)]; fill(p.data(), r.height, r.width, r.fill, !i, [&](int k, const uint8_t* d) { if (!frame((i - 1) * r.fill + k, all, d)) throw Stopped(); }); if (!frame(i * r.fill, all, p.data())) throw Stopped(); } lap(t.fill); } if (times) *times = t;
     }
 private:
     // Windows may move some of what we claim to system RAM although it was free. Then less is claimed: a block more has to come over with every step, which costs far less.
     std::unique_ptr<Engine> open(int video, int sound) {
         for (int tries = 0;; tries++) { try { return std::make_unique<Engine>(*model_, video, sound, reserve_); } catch (SpillError& x) { if (tries == 8) throw; reserve_ += 384 * MiB; fprintf(stderr, "[video] %s; trying again with less\n", x.what()); } }
     }
+    // FILM was trained for the middle between two frames, so the gaps are halved until all frames are there. That leaves fewer waves and doubled edges than asking it for every moment at once.
+    void halve(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, int h, int w, int first, int n, const std::function<void(int, const uint8_t*)>& out) { if (n < 2) return; film::Film& f = film(); f.forget(); f.next(a.data(), h, w); f.next(b.data(), h, w); const auto m = f.between(0.5f); halve(a, m, h, w, first, n / 2, out); out(first + n / 2, m.data()); halve(m, b, h, w, first + n / 2, n / 2, out); }
+    // The colours of 16 x 9 places, to notice where a new scene begins: nothing can be filled in there.
+    static std::vector<float> glance(const std::vector<uint8_t>& p, int h, int w) { std::vector<float> s(16 * 9 * 3), n(16 * 9); for (int y = 0; y < h; y += 2) for (int x = 0; x < w; x += 2) { const int k = y * 9 / h * 16 + x * 16 / w; n[k]++; for (int c = 0; c < 3; c++) s[k * 3 + c] += p[(size_t(y) * w + x) * 3 + c]; } for (size_t i = 0; i < s.size(); i++) s[i] /= std::max(1.0f, n[i / 3]); return s; }
+    std::vector<uint8_t> before_; std::vector<float> glance_; double changed_ = 10;  // the frame before, its colours, and how much those changed last time
+    film::Film& film() { if (!film_) { if (f_.filler.empty()) throw std::runtime_error("filling in frames needs FILM's file"); film_ = std::make_unique<film::Film>(q_, f_.filler); } return *film_; }
     static std::filesystem::path place(const std::string& s) { return std::filesystem::path(reinterpret_cast<const char8_t*>(s.c_str())); }
     // The latents after pass `stage` (1: made larger already; 2: finished), beside what they are for, so that another size is not taken for them.
     static void keep(const std::string& path, uint64_t stage, const std::vector<float>& y, const std::vector<float>& a) {
@@ -97,6 +112,6 @@ private:
         auto part = path; part += ".part"; { std::ofstream f(part, std::ios::binary); f.write(reinterpret_cast<const char*>(h.data()), std::streamsize(h.size() * 2)); if (!f) return w; } std::error_code no; std::filesystem::rename(part, path, no); return w;
     }
     sycl::queue q_; uint64_t reserve_ = 768 * MiB;  // what was found to work also holds for the next video
-    VideoFiles f_; std::unique_ptr<Model> model_; std::unique_ptr<Frames> frames_;
+    VideoFiles f_; std::unique_ptr<Model> model_; std::unique_ptr<Frames> frames_; std::unique_ptr<film::Film> film_;
 };
 } // namespace b4a::video

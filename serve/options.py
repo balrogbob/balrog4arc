@@ -359,6 +359,11 @@ class VideoOptions(PictureOptions):
     DEVICES = {"arc": "Graphics card (Arc)"}
     FILES, DEVICE, ARCH, WORKS = video_files, "video_device", "ltx-2.5", "videos"
 
+    def fills(self):
+        """Whether frames can be filled in. That works without the rest of LTX-2.5, too."""
+        f = self.args().video_filler
+        return bool(f) and not video_files.wrong("video_filler", str(f))
+
 
 class Store:
     """The changes of all models, in one small file beside the saved conversations."""

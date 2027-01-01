@@ -113,6 +113,7 @@ Speeds are for writing code on [our test PC](docs/FULL_README.md#test-setup) wit
 | SeedVR2-7B | Larger, sharper pictures | with MOSS-Image | 26 s to 4096 x 4096 |
 | Pixal3D | Textured 3D models | 9 GB | 1.5 to 3 minutes |
 | LTX-2.5 | Videos with sound | 40 GB, after accepting its license | 3 minutes for 5 s at 1280 x 704 |
+| FILM | Smoother videos: frames in between | 69 MB | 0.3 s for a frame at 768 x 448 |
 | ACE-Step 1.5 | Songs | 15 GB | 26 s for a 3-minute song |
 | Qwen3-TTS | Speech | 14 GB for all voices | about twice as fast as speaking |
 

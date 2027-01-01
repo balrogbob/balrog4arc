@@ -1,6 +1,6 @@
 """Pictures made by MOSS-Image or Anima: what a request may ask for, and PNG files. The engine is bin/moss.exe, run by server.py's Painter."""
 import math, os, random, struct, zlib
-import controls, edits, pictures
+import controls, edits, layout, pictures
 
 SIZES = ((1024, 1024), (1152, 896), (896, 1152), (1216, 832), (832, 1216), (1344, 768), (768, 1344), (768, 768), (512, 512),
          (1984, 1024), (1024, 1984), (1408, 1408), (1664, 1216), (1216, 1664), (1856, 1088), (1088, 1856))  # two megapixels: only the graphics card, and about three times slower
@@ -75,6 +75,7 @@ def request(b, shelves, fast, fast4=None, device="arc", masks=None, family="moss
     checkpoint2: the name of a second image model to blend into the first; checkpoint2_share: how much of the result it is, 0 to 1 (0.5 without it). ComfyUI's ModelMergeSimple counts the other way: its ratio is the share of the first.
     control (Anima): {"name": a control file, "image": a data URL, "prepare": "none", "gray", "lines", "strokes" or "depth", "strength": 0 to 2}, or a list of up to 3. Without an image it goes by the picture to start from.
     Where a mask marks places and a control file for them is there, Anima uses it by itself, unless "anypaint" is false.
+    elements (MOSS-Image): places and what belongs there, see layout.read. The prompt then describes the whole picture.
     "ignored": the LoRAs that were left out because "fast" is the way to use them."""
     kind, text, no = KINDS[family], b.get("prompt"), b.get("negative_prompt")
     if no is None: no = kind["avoid"]
@@ -95,6 +96,10 @@ def request(b, shelves, fast, fast4=None, device="arc", masks=None, family="moss
     try: w, h = (int(x) for x in str(size).split("x"))
     except ValueError: raise BadRequest("size must be WIDTHxHEIGHT, such as 1024x1024")
     if not all(256 <= x <= 2048 and x % 64 == 0 for x in (w, h)) or w * h > most: raise BadRequest(f"both sides must be multiples of 64, at least 256, and together at most {most / 1e6:.2f} megapixels")
+    if b.get("elements"):
+        if family != "moss-image": raise BadRequest("only MOSS-Image can follow elements with boxes")
+        text = layout.prompt(text, layout.read(b["elements"], BadRequest), w, h)
+        if len(text) > 32000: raise BadRequest("prompt and elements are too long together")
     mode = b.get("quality")
     quick = b.get("fast")
     if quick is None: quick = bool(fast) and mode not in ("high", "hd", "full")

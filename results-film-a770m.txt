@@ -1,0 +1,44 @@
+FILM (frames between two frames of a video) on the Arc A770M, 2027-01-01
+film_net_fp16.safetensors, 16 bit, 768 x 448
+
+AGAINST THE REFERENCE
+  PyTorch version in 32 bit on the processor, one pair of frames: movement off by 0.44 % and 0.39 % (there and back), picture off by 0.14 %, at most 0.0029 of 1 (about the rounding to bytes).
+
+SPEED
+  Loading 0.47 s, reading a frame 0.04 s, movement and first picture of a gap 0.20 s, each further picture of the same gap 0.09 s. 1.05 GiB of video memory.
+
+HOW NEAR TO THE REAL FRAMES
+  Two clips made by LTX-2.5, 73 frames, 24 per second. Every 2nd, 4th or 8th frame was kept, FILM made the others, and these were compared with the real ones (PSNR, higher is nearer).
+  "Halved": first the middle of a gap, then the middles of both halves, and so on. "Repeated": the kept frame before, shown again instead. Seconds are for each frame made.
+
+                       calm: a sailing boat on a lake         fast: a spinning dancer, the camera follows
+                       mean     worst    repeated   time      mean     worst    repeated   time
+  2 times              35.1     33.8     26.7       0.25 s    28.0     25.0     19.5       0.25 s
+  4 times, at once     28.1     26.8     24.8       0.15 s    21.7     19.6     18.4       0.15 s
+  4 times, halved      30.0     27.1     24.8       0.29 s    22.4     19.6     18.4       0.29 s
+  8 times, at once     24.9     24.1     23.4       0.12 s    19.1     17.0     17.7       0.12 s
+  8 times, halved      25.8     24.1     23.4       0.29 s    19.4     16.9     17.7       0.29 s
+
+  Looked at, a few frames of each: calm: boat, trees and sky are clean even at 8 times; the water gets wavy lines at 8 times at once, not when halved. Fast: at 2 times hard to tell from the real
+  ones; at 4 times arms and legs smear; at 8 times the dancer falls apart. So the program halves, and the page offers 4 and 8 times for slow scenes only.
+
+MOVEMENT AS A GUIDE
+  Measured for every gap: how far the middle place moves, and the share of places where the way there and the way back do not fit together.
+  Neither is enough alone: water does not fit together either (0.4 to 0.8) and still looks right, and a camera that pans moves everything far (60 pixels) and is filled in well.
+  Both at once, far (over 10 pixels) and not fitting (over 0.6), marked the gaps of the dancer that went wrong. Two clips only: a hint, not a rule.
+
+LTX-2.5 WITH EVERY SECOND FRAME FILLED IN, 2027-01-01 (video.exe, --fill 2, the fast clip's description, seed 7; seconds after loading the model and reading the description)
+  768 x 448, 24 frames a second               passes  larger  sound  frames  filling in   together   per finished frame
+  LTX alone, 73 frames                          27.1    35.5   14.4    30.8         0.0      107.8                 1.48
+  LTX 41 frames + FILM 40 frames                23.3    29.6   13.2    24.1        12.5      102.7                 1.27
+  1280 x 704: 65 + 64 frames work, but other tests used the processor during that run, so there is no fair time yet.
+  FILM's frames look like LTX's own at this level. What is smeared in LTX's own frames (limbs, a turning face) stays smeared.
+
+LESS MOTION BLUR, TRIED AND NOT BUILT, 2027-01-01
+  Words in the description ("very fast shutter speed ... crisp", and a milder form), one seed each: the scene changes, the blur hardly does.
+  NAFNet (REDS, width 64) on LTX's frames before FILM, in PyTorch on the processor, 41 frames of the fast clip:
+                                                     without    with NAFNet
+    filled frames against the real ones, PSNR          27.9          27.1     (each against real frames treated the same way)
+    change from frame to frame where nothing moves     0.63          0.95     (of 255; lower is calmer)
+  Mixing each cleaned frame with FILM's guess from its neighbours did not calm it (1.01).
+  Of six 1x ESRGAN models on two frames, 1x_ReFocus_V3 sharpened best without damage; none brings back a limb that is smeared away.

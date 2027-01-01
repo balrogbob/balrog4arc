@@ -11,5 +11,7 @@ if not exist "%~dp0local-paths.bat" (
 )
 call "%~dp0local-paths.bat"
 if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
-python "%~dp0serve\server.py" --video-model "%LTX%" --video-encoder "%LTX_ENCODER%" --video-vae "%LTX_VAE%" --video-sound-vae "%LTX_SOUND_VAE%" --video-upscaler "%LTX_UPSCALER%" --open %*
+set "MORE="
+if defined FILM set MORE=--video-filler "%FILM%"
+python "%~dp0serve\server.py" --video-model "%LTX%" --video-encoder "%LTX_ENCODER%" --video-vae "%LTX_VAE%" --video-sound-vae "%LTX_SOUND_VAE%" --video-upscaler "%LTX_UPSCALER%" %MORE% --open %*
 if errorlevel 1 pause

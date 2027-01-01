@@ -104,6 +104,8 @@ set "LTX_ENCODER=C:\models\gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safet
 set "LTX_VAE=C:\models\ltx-2.5-video-vae-bf16.safetensors"
 set "LTX_SOUND_VAE=C:\models\ltx-2.5-audio-vae-bf16.safetensors"
 set "LTX_UPSCALER=C:\models\ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
+rem Optional: FILM fills in frames, for LTX-2.5 and for any other video (film_net_fp16 from Comfy-Org/frame_interpolation).
+set "FILM=C:\models\film_net_fp16.safetensors"
 rem Runs on the graphics unit inside the processor (Iris Xe):
 set "DORY2=C:\models\NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF\NVIDIA-Nemotron-Labs-Dory2.0-4B-Q5_K_M.gguf"
 rem The same model without refusals:

@@ -106,7 +106,7 @@ jobs:
         shell: cmd
         run: |
           cd serve
-          for %%t in (parser chats workspace edits blend mixer downloads page recordings polish rotquant) do (uv run --python 3.14 --no-project --with-requirements ../requirements.txt python -X utf8 test_%%t.py || exit /b 1)
+          for %%t in (parser chats workspace edits blend mixer downloads page recordings polish layout boxes rotquant) do (uv run --python 3.14 --no-project --with-requirements ../requirements.txt python -X utf8 test_%%t.py || exit /b 1)
       - name: Inno Setup 7  # the build computers have version 6, which makes 32-bit installers only
         shell: pwsh
         run: |

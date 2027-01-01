@@ -211,6 +211,19 @@ dt { color: var(--st-ink-muted); } dd { margin: 0; overflow-wrap: anywhere; }
 .stage { position: relative; width: 100%; border-radius: var(--st-r-sm); overflow: hidden; }
 .stage img, .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .stage canvas { opacity: 0.55; cursor: crosshair; touch-action: none; }
+.ask-picture .row > label { min-width: 0; max-width: 100%; } .ask-picture select { max-width: 100%; text-overflow: ellipsis; }
+.places { position: relative; width: 100%; margin: 8px 0; border: 1px solid var(--st-line); border-radius: var(--st-r-sm); overflow: hidden; background: var(--st-surface-2) center / 100% 100% no-repeat; cursor: crosshair; touch-action: none; user-select: none; }
+.place-box { position: absolute; border: 2px solid var(--st-info); background: color-mix(in srgb, var(--st-info) 14%, transparent); cursor: move; overflow: hidden; }
+.place-box.character { border-color: var(--st-accent); background: color-mix(in srgb, var(--st-accent) 14%, transparent); }
+.place-box.text { border-color: var(--st-warn); background: color-mix(in srgb, var(--st-warn) 14%, transparent); }
+.place-box.on { border-width: 3px; z-index: 2; overflow: visible; }
+.place-box:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 2px; }
+.place-box span { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: top; padding: 0 5px; font-size: var(--st-fs-xs); background: var(--st-surface); color: var(--st-ink); pointer-events: none; }
+.place-box i { position: absolute; width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--st-ink); background: var(--st-surface); }
+.place-box .lt { left: -9px; top: -9px; cursor: nwse-resize; } .place-box .rb { right: -9px; bottom: -9px; cursor: nwse-resize; } .place-box .rt { right: -9px; top: -9px; cursor: nesw-resize; } .place-box .lb { left: -9px; bottom: -9px; cursor: nesw-resize; }
+#p-place { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+#p-place[hidden] { display: none; }
+.swatch { display: inline-flex; align-items: center; gap: 2px; } .swatch input { width: 40px; height: 32px; padding: 2px; }
 #p-control-own img { height: 96px; max-width: 100%; border-radius: var(--st-r-sm); }
 .drawn { display: block; margin: 4px 0; }
 .drawn .shot-open { border-radius: var(--st-r-sm); overflow: hidden; background: var(--st-surface-2); }

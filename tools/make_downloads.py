@@ -80,6 +80,7 @@ FILES = {
     "LTX_VAE": ("Lightricks/LTX-2.5", "vae/ltx-2.5-video-vae-bf16.safetensors"),
     "LTX_SOUND_VAE": ("Lightricks/LTX-2.5", "vae/ltx-2.5-audio-vae-bf16.safetensors"),
     "LTX_UPSCALER": ("Lightricks/LTX-2.5", "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"),
+    "FILM": ("Comfy-Org/frame_interpolation", "frame_interpolation/film_net_fp16.safetensors"),
     "ACE": ("ACE-Music/Ace-Step1.5", "acestep-v15-turbo/"),
     "ACE_ENCODER": ("ACE-Music/Ace-Step1.5", "Qwen3-Embedding-0.6B/"),
     "ACE_VAE": ("ACE-Music/Ace-Step1.5", "vae/"),

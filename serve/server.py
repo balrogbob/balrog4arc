@@ -11,12 +11,12 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import anima_files, archive, chats, controls, cores, cutouts, depths, downloads, image_files, images, link, mcp_client, memory, mesh_clean, mixer, music, music_files, omni, options, pictures, relay, rotquant, solid_files, solids, speech, speech_files, tunnel, video_files, videos, workspace
+import anima_files, archive, chats, controls, cores, cutouts, depths, downloads, image_files, images, link, mcp_client, memory, mesh_clean, mixer, music, music_files, omni, options, pictures, relay, rotquant, smooth, solid_files, solids, speech, speech_files, tunnel, video_files, videos, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 JS, CSS, FONT = "text/javascript; charset=utf-8", "text/css; charset=utf-8", "font/woff2"
-WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/archive.js": ("archive.js", JS), "/web/mixer.js": ("mixer.js", JS), "/web/beside.js": ("beside.js", JS), "/web/polish.js": ("polish.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/mend.js": ("mend.js", JS), "/web/wave.js": ("wave.js", JS), "/web/speech.js": ("speech.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS), "/web/videos.js": ("videos.js", JS), "/web/videos.css": ("videos.css", CSS),
+WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/archive.js": ("archive.js", JS), "/web/mixer.js": ("mixer.js", JS), "/web/beside.js": ("beside.js", JS), "/web/polish.js": ("polish.js", JS), "/web/boxes.js": ("boxes.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/mend.js": ("mend.js", JS), "/web/wave.js": ("wave.js", JS), "/web/speech.js": ("speech.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS), "/web/videos.js": ("videos.js", JS), "/web/videos.css": ("videos.css", CSS),
        "/web/favicon.svg": ("favicon.svg", "image/svg+xml"), "/web/fonts/outfit-latin-wght.woff2": ("fonts/outfit-latin-wght.woff2", FONT), "/web/fonts/outfit-latin-ext-wght.woff2": ("fonts/outfit-latin-ext-wght.woff2", FONT)}
 BODY_LIMIT = 64 << 20
 QUIET = ":no-think"  # added to the model name: answer without thinking. Harnesses can use it for titles and summaries
@@ -639,7 +639,7 @@ class Guest(Engine):
 
 class Maker(Engine):
     """A model that makes something from words, in a program of its own. Same life as an Engine, but it does not chat."""
-    MAKES, AT, enlarges, deepens = "pictures", "/v1/images/generations", False, False  # deepens: it can make depth maps
+    MAKES, AT, enlarges, deepens, fills = "pictures", "/v1/images/generations", False, False, False  # deepens: it can make depth maps; fills: it can fill in a video's frames
 
     def seat(self): return {"cpu": "cpu", "xe": "igpu"}.get(getattr(self.args, self.OPTIONS.DEVICE), "card")
 
@@ -973,7 +973,7 @@ class Sculptor(Maker):
 class Director(Maker):
     """LTX-2.5, which makes videos with sound from words and pictures (bin/video.exe)."""
 
-    KEYS = ("video_model", "video_encoder", "video_vae", "video_sound_vae", "video_upscaler", "load_timeout")
+    KEYS = ("video_model", "video_encoder", "video_vae", "video_sound_vae", "video_upscaler", "video_filler", "load_timeout")
     OPTIONS, MAKES, AT = options.VideoOptions, "videos", "/v1/videos"
 
     def __init__(self, args):
@@ -981,10 +981,10 @@ class Director(Maker):
         self.on = None
         self.arrange()
 
-    def arrange(self): self.set_up = self.options.complete()
+    def arrange(self): self.set_up, self.fills = self.options.complete(), self.options.fills()
 
     def command(self):
-        return [str(ROOT / "bin" / "video.exe"), "--serve", *sum(([name, os.path.expandvars(str(getattr(self.args, key)))] for name, key in (("--model", "video_model"), ("--encoder", "video_encoder"), ("--vae", "video_vae"), ("--sound-vae", "video_sound_vae"), ("--upscaler", "video_upscaler"))), [])]
+        return [str(ROOT / "bin" / "video.exe"), "--serve", *(["--filler", os.path.expandvars(str(self.args.video_filler))] if self.fills else []), *([] if not self.set_up else sum(([name, os.path.expandvars(str(getattr(self.args, key)))] for name, key in (("--model", "video_model"), ("--encoder", "video_encoder"), ("--vae", "video_vae"), ("--sound-vae", "video_sound_vae"), ("--upscaler", "video_upscaler"))), []))]
 
     def readers(self):
         """What a prompt's rows depend on: the two files that read it."""
@@ -998,15 +998,37 @@ class Director(Maker):
             ev = m["ev"]
             if ev == "sound": m["pcm"] = p.stdout.read(m["samples"] * 4)
             elif ev == "frame": m["rgb"] = p.stdout.read(m["width"] * m["height"] * 3)
+            elif ev == "filled": m["rgb"] = p.stdout.read(m["bytes"])
             elif ev == "done": self.status = self.status | {"vram_gib": m["vram_gib"], "dense_gib": m["vram_gib"]}
-            if ev == "ready": self.begun("LTX-2.5", 0)
+            if ev == "ready": self.begun("LTX-2.5" if self.set_up else "FILM", 0)
             elif ev == "fatal": why = bytes.fromhex(m["hex"]).decode("utf8", "replace"); continue
             if q := self.live.get(m.get("id")): q.put(m)
         self.ended(p, too_slow(self.args) if self.late is p else why)
 
     def generate(self, r, p, more, gone, rec):
         """Yields {"ev": "step", "part", "at", "of"}, {"ev": "sound", "pcm"}, {"ev": "frame", "at", "rgb"} for each frame and at last {"ev": "done"}. r: (from videos.request(), file for the prompt's rows, file for unfinished work)."""
-        yield from self.ask(lambda i: videos.line(i, *r), "done", gone, rec)
+        if isinstance(r, dict): yield from self.smoother(r, gone, rec)
+        else: yield from self.ask(lambda i: videos.line(i, *r), "done", gone, rec)
+
+    def smoother(self, r, gone, rec):
+        """The same events for a video from smooth.film(): its frames, and those that are filled in between."""
+        begun, spent, size = time.time(), 0.0, r["width"] * r["height"] * 3
+        had = r | r["had"]
+        if pcm := depths.sound(had): yield {"ev": "sound", "pcm": pcm}
+        with contextlib.closing(depths.frames(had)) as all:
+            for k, rgb in enumerate(all):
+                got = None
+                with contextlib.closing(self.ask(lambda i: smooth.line(i, r, k, rgb), "filled", gone, rec)) as run:
+                    for m in run:
+                        if m["ev"] != "filled": yield m
+                        else: got = m
+                if not got: return
+                spent += got["seconds"]
+                yield {"ev": "step", "part": "smooth", "at": k + 1, "of": had["frames"]}
+                new = [got["rgb"][i:i + size] for i in range(0, len(got["rgb"]), size)]
+                first = (k - 1) * r["times"] + 1 if k else 0
+                for i, x in enumerate((*new, rgb)): yield {"ev": "frame", "at": first + i, "rgb": x}
+        yield {"ev": "done", "vram_gib": self.status["vram_gib"], "fill_s": round(spent, 2), "seconds": round(time.time() - begun, 1)}
 
 
 class Sorted:
@@ -1647,7 +1669,7 @@ class App:
     @property
     def engines(self):
         """The models that can be used. An image, music or 3D model whose files are not all there is left out, until they are set on the page."""
-        return [e for e in self.all if not isinstance(e, Maker) or e.set_up or e.enlarges or e.deepens or e.state in ("loading", "ready", "unloading")]
+        return [e for e in self.all if not isinstance(e, Maker) or e.set_up or e.enlarges or e.deepens or e.fills or e.state in ("loading", "ready", "unloading")]
 
     @property
     def engine(self): return self._engine
@@ -1721,11 +1743,16 @@ class App:
 
     def director(self, name):
         """The engine for a request for a video."""
-        found = [e for e in self.engines if isinstance(e, Director)]
+        found = [e for e in self.engines if isinstance(e, Director) and e.set_up]
         if not found: raise ApiError(501, "LTX-2.5 is not set up, so this server cannot make videos: name its files on the page, under Video model", "no_video_model")
         if not shutil.which("ffmpeg"): raise ApiError(501, "making videos needs ffmpeg in the PATH", "no_ffmpeg")
         if name and (e := next((e for e in self.engines if e.name == name), None)) and e not in found: raise ApiError(400, f"{name} does not make videos")
         return next((e for e in found if e.name == name), found[0])
+
+    def filler(self):
+        """The engine that fills in frames."""
+        if e := next((e for e in self.engines if isinstance(e, Director) and e.fills), None): return e
+        raise ApiError(501, "filling in frames needs FILM: name its file (film_net_fp16) on the page, under Video model", "no_filler")
 
     def film(self, e, number, r, order=None):
         """Makes a video in the background. Nobody has to wait for it: how far it is stands in self.videos."""
@@ -1735,11 +1762,11 @@ class App:
         self.records.append(rec)
 
         def work():
-            film, done = videos.Film(shelf.folder / number, r), None
+            film, done = videos.Film(shelf.folder / number, videos.shown(r)), None
             run = self.generate(e, lambda: (order or (r, shelf.words(r["prompt"], e.readers()), shelf.kept(number)), {"max": 1}, None), gone, rec)
             try:
                 for m in run:
-                    if m["ev"] == "step": shelf.note(number, progress=videos.progress(m), part=m["part"], **({} if shelf.about(number)["status"] == "in_progress" else {"status": "in_progress"}))
+                    if m["ev"] == "step": shelf.note(number, progress=videos.progress(m, r.get("fill", 1)), part=m["part"], **({} if shelf.about(number)["status"] == "in_progress" else {"status": "in_progress"}))
                     elif m["ev"] == "sound": film.hear(m["pcm"])
                     elif m["ev"] == "frame": film.add(m["at"], m["rgb"])
                     elif m["ev"] == "done": done = m
@@ -2395,7 +2422,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/video-model": return self.reply(200, self.about_studio(Director))
         if path == "/api/video":  # what the Video tab can offer, and what was made
             m = next((x for x in app.engines if isinstance(x, Director) and x.set_up), None)
-            return self.reply(200, {"maker": {"engine": m.name, "state": m.state} if m else None, "depths": any(isinstance(e, Painter) and e.deepens for e in app.engines), "ffmpeg": bool(shutil.which("ffmpeg")), "sizes": [{"size": f"{w}x{h}", "seconds": round(videos.longest(w, h), 1)} for w, h in videos.SIZES], "size": videos.USUAL, "fps": videos.FPS, "pictures": videos.PICTURES, "made": [videos.public(a) for a in app.videos.list()[:200]]})
+            return self.reply(200, {"maker": {"engine": m.name, "state": m.state} if m else None, "depths": any(isinstance(e, Painter) and e.deepens for e in app.engines), "fills": list(smooth.TIMES) if any(isinstance(e, Director) and e.fills for e in app.engines) else [], "ffmpeg": bool(shutil.which("ffmpeg")), "sizes": [{"size": f"{w}x{h}", "seconds": round(videos.longest(w, h), 1)} for w, h in videos.SIZES], "size": videos.USUAL, "fps": videos.FPS, "pictures": videos.PICTURES, "made": [videos.public(a) for a in app.videos.list()[:200]]})
         if path == "/v1/videos": return self.reply(200, {"object": "list", "data": [videos.public(a) for a in app.videos.list()]})
         if m := re.fullmatch(r"/v1/videos/(video-[0-9a-f]{24})(/content)?", path): return self.video(m[1], bool(m[2]))
         if path == "/api/3d":  # what the 3D tab can offer, and what was made
@@ -2686,7 +2713,7 @@ class Handler(BaseHTTPRequestHandler):
             e.settle()
         do = b.get("do")
         if do in ("load", "reload"):
-            if not e.set_up and not e.enlarges and not e.deepens: raise ApiError(400, "some of its files are still missing")
+            if not e.set_up and not e.enlarges and not e.deepens and not e.fills: raise ApiError(400, "some of its files are still missing")
             self.app.reload_engine(e)
         elif do == "unload": e.stop(hold=True)
         elif do is not None: raise ApiError(400, "do can be load, reload or unload")
@@ -2820,6 +2847,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/video-model/browse": return self.browse(b, Director)
         if path == "/v1/videos": return self.shoot(b)
         if path == "/v1/videos/depth": return self.fathom(b)
+        if path == "/v1/videos/smooth": return self.fathom(b, True)
         if m := re.fullmatch(r"/v1/videos/(video-[0-9a-f]{24})/(cancel|resume|delete)", path): return self.direct(b, *m.groups())
         if path == "/v1/3d/views": return self.cut_views(b)
         if m := re.fullmatch(r"/v1/3d/models/(3d-[0-9a-f]{24})/clean", path): return self.tidy(m[1], b)
@@ -3217,26 +3245,30 @@ class Handler(BaseHTTPRequestHandler):
         app.film(e, a["id"], r)
         self.reply(200, videos.public(a))
 
-    def fathom(self, b):
-        """Begins the depth map of a video, which then is a video like the others, and replies at once."""
+    def fathom(self, b, more=False):
+        """Begins the depth map of a video, or one with more frames, which then is a video like the others, and replies at once. video: a data URL, or id: a video made here."""
         app = self.app
-        e = app.surveyor()
+        e = app.filler() if more else app.surveyor()
         if not shutil.which("ffmpeg"): raise ApiError(501, "reading and writing videos needs ffmpeg in the PATH", "no_ffmpeg")
         app.check_leaving()
-        try: raw = omni.media(b.get("video"), "video")
-        except omni.OmniError as x: raise ApiError(400, str(x))
         shelf = app.videos
+        if b.get("id") is not None:
+            if not (f := shelf.file(str(b["id"]), "video")): raise ApiError(404, "there is no such video, or it is not finished")
+            raw = f[0].read_bytes()
+        else:
+            try: raw = omni.media(b.get("video"), "video")
+            except omni.OmniError as x: raise ApiError(400, str(x))
         part = (shelf.folder / f"new-{uuid.uuid4().hex}.part").resolve()
         try:
             shelf.folder.mkdir(parents=True, exist_ok=True)
             part.write_bytes(raw)
-            r = depths.film(b, part, images.number)
+            r = (smooth if more else depths).film(b, part, images.number)
             a = shelf.begin(r)
             r["film"] = str(part.replace((shelf.folder / a["id"] / videos.SOURCE).resolve()))
         except images.BadRequest as x: raise ApiError(400, str(x))
         except OSError as x: raise ApiError(507, f"the video could not be saved: {x.strerror or x}")
         finally: part.unlink(missing_ok=True)
-        app.film(e, a["id"], r, e.deeper(r))
+        app.film(e, a["id"], r, r if more else e.deeper(r))
         self.reply(200, videos.public(a))
 
     def direct(self, b, number, do):
@@ -3249,7 +3281,7 @@ class Handler(BaseHTTPRequestHandler):
             e = app.director(b.get("model"))
             app.check_leaving()
             if number in app.films: raise ApiError(409, "this video is being made already")
-            if not (r := app.videos.again(number)): raise ApiError(409, "this video is finished" if a["status"] == "completed" else "a depth map cannot go on: make it again" if a.get("kind") else "what this video was made from is no longer here")
+            if not (r := app.videos.again(number)): raise ApiError(409, "this video is finished" if a["status"] == "completed" else "this cannot go on: make it again" if a.get("kind") else "what this video was made from is no longer here")
             app.film(e, number, r)
         else:
             if number in app.films: raise ApiError(409, "this video is being made: stop it first")
@@ -3469,12 +3501,12 @@ def read_models(a):
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
     small = os.path.expandvars(listed.get("small_drafter", ""))
-    known = {"id": "name", "was": "was", "prune": "prune", "autoprune": "autoprune", "merge": "merge", "thin_order": "thin_order", "thin_by": "thin_by", "thin_spread": "thin_spread", "thin_keep": "thin_keep", "thin_layers": "thin_layers", "draft_most": "draft_most", "draft_sure": "draft_sure", "draft_device": "draft_device", "file": "model", "drafter": "mtp", "draft": "draft", "draft_model": "draft_model", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "device": "device", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "raise_loops": "raise_loops", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "image_tokenizer2": "image_tokenizer2", "image_family": "image_family", "loras": "loras", "controls": "controls", "depth_model": "depth_model", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "video_model": "video_model", "video_encoder": "video_encoder", "video_vae": "video_vae", "video_sound_vae": "video_sound_vae", "video_upscaler": "video_upscaler", "solid_shape": "solid_shape", "solid_colour": "solid_colour", "solid_cutter": "solid_cutter"}
+    known = {"id": "name", "was": "was", "prune": "prune", "autoprune": "autoprune", "merge": "merge", "thin_order": "thin_order", "thin_by": "thin_by", "thin_spread": "thin_spread", "thin_keep": "thin_keep", "thin_layers": "thin_layers", "draft_most": "draft_most", "draft_sure": "draft_sure", "draft_device": "draft_device", "file": "model", "drafter": "mtp", "draft": "draft", "draft_model": "draft_model", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "device": "device", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "raise_loops": "raise_loops", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "image_tokenizer2": "image_tokenizer2", "image_family": "image_family", "loras": "loras", "controls": "controls", "depth_model": "depth_model", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "video_model": "video_model", "video_encoder": "video_encoder", "video_vae": "video_vae", "video_sound_vae": "video_sound_vae", "video_upscaler": "video_upscaler", "video_filler": "video_filler", "solid_shape": "solid_shape", "solid_colour": "solid_colour", "solid_cutter": "solid_cutter"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
         m = argparse.Namespace(**vars(a))
-        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "draft_model", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "image_tokenizer2", "loras", "controls", "depth_model", "fast_lora", "fast4_lora", "mask_lora", "upscaler", "upscaler_vae", "music_full", "music_encoder", "music_vae", "music_planner", "speech_ready", "speech_design", "speech_clone", "solid_model", "solid_eyes", "solid_shape", "solid_colour", "solid_cutter", "video_model", "video_encoder", "video_vae", "video_sound_vae", "video_upscaler") else v)
+        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "draft_model", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "image_tokenizer2", "loras", "controls", "depth_model", "fast_lora", "fast4_lora", "mask_lora", "upscaler", "upscaler_vae", "music_full", "music_encoder", "music_vae", "music_planner", "speech_ready", "speech_design", "speech_clone", "solid_model", "solid_eyes", "solid_shape", "solid_colour", "solid_cutter", "video_model", "video_encoder", "video_vae", "video_sound_vae", "video_upscaler", "video_filler") else v)
         if "llama_server" in r:
             m.guest, m.vram_gib = m.guest or "llama-server.exe", m.vram_gib or 3  # beside another model only if there is room for it
             m.kv, m.mtp = "llama.cpp", None
@@ -3570,6 +3602,7 @@ def main():
     o("--video-vae", metavar="FILE", help="with --video-model: LTX-2.5's video VAE (.safetensors)")
     o("--video-sound-vae", metavar="FILE", help="with --video-model: its audio VAE (.safetensors)")
     o("--video-upscaler", metavar="FILE", help="with --video-model: its latent upscaler, x2 (.safetensors)")
+    o("--video-filler", metavar="FILE", help="FILM (film_net_fp16.safetensors), which fills in frames: for --video-model, and for any other video")
     o("--omni", help="GGUF of LFM3-Omni: describes images for models without a vision encoder, hears, speaks and watches videos")
     o("--omni-mmproj", help="its mmproj file")
     o("--in-llama", dest="guest", metavar="LLAMA_SERVER", help="run the model in this llama-server program of llama.cpp instead of balrog4arc's engine, for a model that has no module here")
@@ -3618,12 +3651,12 @@ def main():
     relay_key = os.environ.pop("BALROG_RELAY_KEY", "").strip()  # not handed on to the engines
     try: target = link.check(a.relay, relay_key, a.relay_ca) if a.relay else None
     except link.LinkError as x: sys.exit(str(x))
-    if bool(a.model) == bool(a.models) and not ((a.upscaler or a.solid_model or a.video_model or a.speech_ready or a.speech_design or a.speech_clone) and not a.model and not a.models): sys.exit("give one model file, or --models with a list")
+    if bool(a.model) == bool(a.models) and not ((a.upscaler or a.solid_model or a.video_model or a.video_filler or a.speech_ready or a.speech_design or a.speech_clone) and not a.model and not a.models): sys.exit("give one model file, or --models with a list")
     if a.keep_gib is None: a.keep_gib = 8
     a.paints, a.sings, a.solid_device, a.video_device = bool(a.image_encoder or a.upscaler), bool(a.music_encoder), None, None
     a.sculpts = bool(a.solid_model and not a.model and not a.models and not a.paints)
     if a.sculpts: a.name = a.name or "pixal3d"
-    a.films = bool(a.video_model and not a.model and not a.models and not a.paints and not a.sculpts)
+    a.films = bool((a.video_model or a.video_filler) and not a.model and not a.models and not a.paints and not a.sculpts)
     if a.films: a.name = a.name or "ltx-2.5"
     a.speaks = bool((a.speech_ready or a.speech_design or a.speech_clone) and not (a.model or a.models or a.paints or a.sculpts))
     if a.speaks: a.name = a.name or "qwen3-tts"
@@ -3641,6 +3674,10 @@ def main():
             if (f := getattr(m, k)) and not pathlib.Path(f).is_file():
                 print(f"{m.name}: cannot find {f}", file=sys.stderr, flush=True)
                 setattr(m, k, None)
+    for m in listed:
+        if m.films and m.video_filler and not pathlib.Path(m.video_filler).is_file():
+            print(f"{m.name}: cannot find {m.video_filler}", file=sys.stderr, flush=True)
+            m.video_filler = None
     for kind, name in (("paints", "moss-image"), ("paints", "anima"), ("sings", "ace-step"), ("speaks", "qwen3-tts"), ("sculpts", "pixal3d"), ("films", "ltx-2.5")):  # an image, a music, a 3D, a speech and a video model without files, to be set up on the page
         family = "anima" if name == "anima" else None
         if any(getattr(m, kind) and (kind != "paints" or m.image_family == family) for m in listed): continue

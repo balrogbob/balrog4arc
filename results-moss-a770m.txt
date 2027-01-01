@@ -68,3 +68,9 @@ EDITING PICTURES, 2026-12-25
 NOT TESTED YET
   A whole picture against a 32-bit one. Left for later: the same seed and the time in ComfyUI. Other LoRAs than the 8-step one; other sizes than
   1024 x 1024 and 512 x 512; the base model; long prompts.
+
+PLACES (BOXES), 2027-01-01
+  A poster with six boxes (title, figure, four pieces of writing), 1024 x 1024, 25 steps, er_sde, CFG 2.5, one seed: 104.5 s with SFT, loading the model and its text encoder included, 76.4 s with Base, loading that model
+  included (the card had reached 80 C and was slowed down). All writing is spelled right in both. Base: every piece in or at its box. SFT: title, figure and two pieces in their boxes, two small ones elsewhere.
+  Places set by a chat model (Muse-Glimmer-1.5-30B, asked as the page does, no thinking): a desk with five things and a label, 6 usable boxes in 21 s, all where the description wants them.
+  With thinking, a concert poster: 6 usable boxes in 90 s. Not painted from these boxes yet.
