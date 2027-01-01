@@ -936,6 +936,22 @@ It only runs when you ask, never by itself after a model is made. **If you are n
 
 It does not repair parts that pass through each other, or change the design. Compressed `.glb` files (Draco, meshopt) and models with morph targets are refused. A generated car had 0 open edges but 21 crowded ones with 5,000 triangles and 59 with 100,000; afterwards Blender found none, also when joining points at 0.00001. `python serve/test_mesh_clean.py [model.glb]` checks it.
 
+### Search and read the web
+
+Tick **Use the web** under the message box, and the model gets two tools. They need no account, no key and no workspace, and agents have them too.
+
+- **`web_search`** searches with DuckDuckGo and returns titles, addresses and short texts.
+- **`web_fetch`** reads a page as Markdown: the main part without menus, with its links, tables and code. Long pages come in parts of 12,000 characters. It also reads text and JSON files, but no PDFs, and it runs no scripts, so pages that only a script fills stay empty.
+
+Good to know:
+
+- **It is off until you tick it.** What the model searches for and the pages it opens leave your computer, without a question each time. With a workspace open as well, a malicious page could try to talk the model into sending parts of your files. So tick both only if you need both.
+- **Only the public internet.** Addresses of this computer and of your own network are refused, also when a public page redirects to them.
+- **DuckDuckGo sometimes asks whether a person is searching.** The tool does not work around that. It tells the model, which then goes on without a search.
+- The web tools work in the chat page, not through the API, a tunnel or a relay.
+
+Two projects with the same aim for other programs: [duckduckgo-mcp-server](https://github.com/nickclyde/duckduckgo-mcp-server) and [webfetch-mcp](https://github.com/manooll/webfetch-mcp) (both MIT). The tools here are written anew.
+
 ### Add tools of other programs (MCP)
 
 The model on the chat page can use the tools of any program that speaks the [Model Context Protocol](https://modelcontextprotocol.io), Blender for example. The programs are listed in `mcp.json`, in the same form as for Claude Desktop and other apps:

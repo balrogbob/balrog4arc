@@ -169,13 +169,13 @@ function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a
   box.append(foot);
 }
 // One use of a tool: what was asked for, what came back, and the question when it needs the user's consent.
-const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", view_image: "Looked at", screenshot: "Took a picture of", list_windows: "Listed the open windows", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", save_file: "Saved", cleanup_model: "Repaired", run: "Ran", git: "Ran git", skill: "Read the skill", start_agent: "Started the agent", message_agent: "Wrote to", agent_log: "Looked into the log of" };
+const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", view_image: "Looked at", screenshot: "Took a picture of", list_windows: "Listed the open windows", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", save_file: "Saved", cleanup_model: "Repaired", run: "Ran", git: "Ran git", skill: "Read the skill", start_agent: "Started the agent", message_agent: "Wrote to", agent_log: "Looked into the log of", web_search: "Searched the web for", web_fetch: "Read the page" };
 function callBox(k, m) {
   if (PAINTS.includes(k.name)) return drawBox(k, m);
   if (["make_song", "speak", "edit_song", "rework_song"].includes(k.name)) return Sounds.songBox(k, m);
   if (k.name === "make_3d_model" || k.name === "cleanup_model" && (k.solid || !k.args?.file)) return Solids.box(k, m);
   if (k.name === "make_video") return Films.box(k);
-  const box = el("div", "tool"), d = el("details"), a = k.args || {}, [program, tool] = k.name.includes("__") ? k.name.split(/__(.*)/s) : [], what = program ? tool : k.name === "message_agent" ? a.to : k.name === "agent_log" ? a.agent || "all agents" : k.name === "start_agent" ? a.name : a.command || a.arguments || a.path || a.file || a.pattern || a.name || a.what || a.window || (k.name === "screenshot" ? "the screen" : "");
+  const box = el("div", "tool"), d = el("details"), a = k.args || {}, [program, tool] = k.name.includes("__") ? k.name.split(/__(.*)/s) : [], what = program ? tool : k.name === "message_agent" ? a.to : k.name === "agent_log" ? a.agent || "all agents" : k.name === "start_agent" ? a.name : a.command || a.arguments || a.path || a.file || a.pattern || a.query || a.url || a.name || a.what || a.window || (k.name === "screenshot" ? "the screen" : "");
   d.append(el("summary", "", (k.state === "failed" ? "Failed: " : k.state === "refused" ? "Not allowed: " : k.output === undefined ? "Wants: " : "") + (program ? program + ":" : TELL[k.name] || k.name) + " " + String(what).split("\n")[0].slice(0, 160)));
   const more = Object.entries(a).filter(([n, v]) => v !== what || String(v).includes("\n")).map(([n, v]) => n + ": " + (typeof v === "string" ? v : JSON.stringify(v))).join("\n\n"); if (more) d.append(el("pre", "", more)); if (k.output !== undefined) d.append(el("pre", "", k.output));
   if (k.picture) { const i = pictureNode(m, "seen", k.picture, () => [k.picture]); i.classList.add("draft"); d.append(i); }
@@ -185,10 +185,10 @@ function callBox(k, m) {
 }
 let space = null; const trusted = new Set();  // trusted: tools of other programs that need no more questions until the page is closed
 async function tools() { try { showSpace(await api("/api/tools")); } catch { showSpace(null); } }
-const mcpTools = () => space?.mcp?.tools || [];
+const mcpTools = () => space?.mcp?.tools || [], webTools = () => settings.web && space?.web || [];  // the web: only if ticked, as words of the chat leave the computer then
 const folderName = f => f.split(/[\\/]/).filter(Boolean).pop() || f;
 function showSpace(v) {
-  space = v; $("space-note").textContent = ""; const on = !!v?.folder; $("ws-box").hidden = $("free-box").hidden = $("agents-box").hidden = !on; Agents.crewBox(); if (on) { $("ws-name").textContent = "Work in " + folderName(v.folder); $("ws-box").title = v.folder; }
+  space = v; $("space-note").textContent = ""; $("web-box").hidden = !v?.web?.length; const on = !!v?.folder; $("ws-box").hidden = $("free-box").hidden = $("agents-box").hidden = !on; Agents.crewBox(); if (on) { $("ws-name").textContent = "Work in " + folderName(v.folder); $("ws-box").title = v.folder; }
   $("space-btn").hidden = !v || !(v.may || on); if ($("space-btn").hidden) openSpace(false);
   $("space-about").textContent = !v ? "" : (on ? "The model can work in the marked folder while “Work in " + folderName(v.folder) + "” is ticked. " : "Choose a folder, and the model gets tools to read, change and search its files and to run commands there. ") + (v.here ? "" : v.may ? "New folders can only be chosen in a browser on the computer itself, at localhost. Here you can switch between those." : "The folder can only be changed in a browser on the computer itself, at localhost.");
   showPrograms(v); $("space-choose").hidden = !v?.here; $("space-close").hidden = !on || !v.may;
@@ -220,6 +220,7 @@ async function changeSpace(what) {
 }
 $("space-btn").onclick = () => { openSpace($("space").hidden); $("space-note").textContent = ""; if (!$("space").hidden && !jobs.length) tools(); };
 $("space-choose").onclick = () => changeSpace({ do: "choose" }); $("space-close").onclick = () => changeSpace({ do: "close" });
+$("web").checked = !!settings.web; $("web").onchange = () => { settings.web = $("web").checked; store.set("settings", settings); };
 $("ws").checked = !!settings.ws; $("ws").onchange = () => { settings.ws = $("ws").checked; store.set("settings", settings); };
 // "Run without asking" is deliberately not remembered: it holds until the page is closed.
 async function useTool(c, m, k, stop) {
@@ -561,7 +562,7 @@ async function request(c, model, msgs = c.msgs) {
   const body = { model: model || wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: c.agent?.swarm ? false : settings.think, ...(steered ? { preserve_thinking: true } : {}) } };  // a steering message is no new task: the thoughts so far still count
   if (settings.temp !== "") body.temperature = Number(settings.temp); if (settings.max !== "") body.max_tokens = Number(settings.max);
   if (draws && !paint) await painting();
-  const mend = !state?.relay && (work || solid || Solids.made(c).length > 0), heard = Sounds.editor(c, sings || speaks); const helped = Agents.on(); if (work || draws || sings || speaks || solid || films || mend || heard || mcpTools().length) body.tools = [...(work ? space.tools : []), ...mcpTools(), ...(helped ? Agents.tools() : []), ...(draws ? [Choice.tool(DRAW), ...(paint?.edits === false ? [] : [...(solid && paint?.sheets !== false ? [Choice.tool(VIEWS)] : []), Choice.tool(EDIT)]), ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(speaks ? [speaks] : []), ...(heard ? [heard] : []), ...(Sounds.remaker(c, sings) ? [Sounds.remaker(c, sings)] : []), ...(solid ? [Solids.tool(draws && paint?.edits !== false)] : []), ...(films ? [Films.tool(draws)] : []), ...(mend ? [Solids.cleanup(work)] : []), ...(draws || sings || speaks || solid || films ? [SAVE(work, draws, sings || speaks, solid, films)] : [])];
+  const mend = !state?.relay && (work || solid || Solids.made(c).length > 0), heard = Sounds.editor(c, sings || speaks); const helped = Agents.on(); if (work || draws || sings || speaks || solid || films || mend || heard || mcpTools().length || webTools().length) body.tools = [...(work ? space.tools : []), ...mcpTools(), ...webTools(), ...(helped ? Agents.tools() : []), ...(draws ? [Choice.tool(DRAW), ...(paint?.edits === false ? [] : [...(solid && paint?.sheets !== false ? [Choice.tool(VIEWS)] : []), Choice.tool(EDIT)]), ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(speaks ? [speaks] : []), ...(heard ? [heard] : []), ...(Sounds.remaker(c, sings) ? [Sounds.remaker(c, sings)] : []), ...(solid ? [Solids.tool(draws && paint?.edits !== false)] : []), ...(films ? [Films.tool(draws)] : []), ...(mend ? [Solids.cleanup(work)] : []), ...(draws || sings || speaks || solid || films ? [SAVE(work, draws, sings || speaks, solid, films)] : [])];
   return body;
 }
 // One reply of the model. It ends with text, or with calls of tools.

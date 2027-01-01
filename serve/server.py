@@ -11,11 +11,12 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import anima_files, archive, chats, controls, cores, cutouts, depths, downloads, image_files, images, link, mcp_client, memory, mesh_clean, mixer, music, music_files, omni, options, pictures, relay, rotquant, smooth, solid_files, solids, speech, speech_files, tunnel, video_files, videos, workspace
+import anima_files, archive, chats, controls, cores, cutouts, depths, downloads, image_files, images, link, mcp_client, memory, mesh_clean, mixer, music, music_files, omni, options, pictures, relay, rotquant, smooth, solid_files, solids, speech, speech_files, tunnel, video_files, videos, web_reach, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 JS, CSS, FONT = "text/javascript; charset=utf-8", "text/css; charset=utf-8", "font/woff2"
+WEB_REACH = web_reach.Web()
 WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/archive.js": ("archive.js", JS), "/web/mixer.js": ("mixer.js", JS), "/web/beside.js": ("beside.js", JS), "/web/agents.js": ("agents.js", JS), "/web/compact.js": ("compact.js", JS), "/web/polish.js": ("polish.js", JS), "/web/boxes.js": ("boxes.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/mend.js": ("mend.js", JS), "/web/wave.js": ("wave.js", JS), "/web/speech.js": ("speech.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS), "/web/videos.js": ("videos.js", JS), "/web/videos.css": ("videos.css", CSS),
        "/web/favicon.svg": ("favicon.svg", "image/svg+xml"), "/web/fonts/outfit-latin-wght.woff2": ("fonts/outfit-latin-wght.woff2", FONT), "/web/fonts/outfit-latin-ext-wght.woff2": ("fonts/outfit-latin-ext-wght.woff2", FONT)}
 BODY_LIMIT = 64 << 20
@@ -2671,7 +2672,7 @@ class Handler(BaseHTTPRequestHandler):
         space, may = self.app.folders.space, self.may_switch()
         try: now = space.about() if space and not self.outside else None
         except OSError: now = None  # the folder is gone
-        return (now or {"folder": None, "tools": [], "system": ""}) | {"here": self.at_home(), "may": may, "folders": self.app.folders.known if may else [], "mcp": self.app.programs.about(self.at_home(), now and now["folder"]) if may else None}
+        return (now or {"folder": None, "tools": [], "system": ""}) | {"here": self.at_home(), "may": may, "folders": self.app.folders.known if may else [], "mcp": self.app.programs.about(self.at_home(), now and now["folder"]) if may else None, "web": [] if self.outside else web_reach.TOOLS}
 
     def set_program(self, b):
         """Switches a program of mcp.json on or off, or opens that file, which is only done at this computer: it says what is started."""
@@ -2871,6 +2872,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/tools/call":
             if found := self.app.programs.find(b.get("name"), self.at_home()): return self.use_program(b, *found)
             if "__" in str(b.get("name")): return self.reply(200, {"ok": False, "output": "Error: there is no such tool now. The program it belongs to is off or has ended; the user can switch it on under Workspace"})
+            if b.get("name") in web_reach.NAMES:  # works without a workspace
+                if self.outside: raise ApiError(403, "the web tools cannot be used from here")
+                try:
+                    a = b.get("arguments"); a = json.loads(a or "{}") if isinstance(a, str) else a
+                    if not isinstance(a, dict): raise ValueError
+                    return self.reply(200, {"ok": True, "output": WEB_REACH.call(b["name"], a, self.gone)})
+                except workspace.ToolError as x: return self.reply(200, {"ok": False, "output": f"Error: {x}"})
+                except ValueError: return self.reply(200, {"ok": False, "output": "Error: the arguments are not right for this tool"})
             space = self.app.folders.space
             if not space: raise ApiError(404, "no workspace folder is open")
             if b.get("folder") not in (None, str(space.root)): raise ApiError(409, f"The workspace is now {space.root.name}, so nothing was done. Send a message to go on there.", "workspace_changed")

@@ -59,6 +59,7 @@ The small models also run on the processor's graphics unit (tested: Iris Xe), an
 | **Long context** | 131,072 tokens for most models, with cache formats down to 2 bits, and to half or a quarter bit on the Qwen 35B, 27B and Coder models and three quarters on Inkling | [Cache formats](docs/FULL_README.md#turboquant-and-the-other-cache-formats) · [RotQuant](docs/FULL_README.md#rotquant-1-a-half-or-a-quarter-bit) ([paper](docs/ROTQUANT.md)) · [Memory per token of each model](docs/FULL_README.md#how-much-memory-a-token-takes) |
 | **Drafting** | MTP, DFlash2 and DSpark drafters guess ahead, up to 3 times as fast | [Drafting](docs/FULL_README.md#mtp-drafting) |
 | **Workspace** | The model reads, edits and runs code in a folder you choose; commands run in a sandbox and ask first | [Workspace](docs/FULL_README.md#work-in-a-folder) |
+| **The web** | Search with DuckDuckGo and read pages, without a key | [Web](docs/FULL_README.md#search-and-read-the-web) |
 | **MCP tools** | Tools of other programs, such as Blender | [MCP](docs/FULL_README.md#add-tools-of-other-programs-mcp) |
 | **Pictures** | Make, edit and enlarge to 4096 x 4096, on a tab or in a chat | [Pictures](docs/FULL_README.md#make-pictures) |
 | **Mix LoRAs and models** | Several into one new file, or LoRAs built into a model | [Utilities](docs/FULL_README.md#mix-loras-and-image-models-into-one-file) |
