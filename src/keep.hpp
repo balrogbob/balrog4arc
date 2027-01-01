@@ -20,6 +20,13 @@ inline std::string file_mark(const std::string& path) {
     return std::to_string(n) + "@" + std::to_string(t.time_since_epoch().count());
 }
 
+// The same from all that a file holds, so that a copy of it counts as the same. For RotQuant's table: what was packed with one table is noise with another.
+inline std::string content_mark(const std::string& path) {
+    std::unique_ptr<FILE, int (*)(FILE*)> f(fopen(path.c_str(), "rb"), fclose); if (!f) return "-"; std::vector<uint64_t> b(1 << 17); uint64_t h = 14695981039346656037ull, n = 0;
+    for (size_t k; (k = fread(b.data(), 1, b.size() * 8, f.get()));) { n += k; if (k % 8) std::memset(reinterpret_cast<char*>(b.data()) + k, 0, 8 - k % 8); for (size_t i = 0; i < (k + 7) / 8; i++) { h = (h ^ b[i]) * 1099511628211ull; h ^= h >> 32; } }
+    char s[40]; snprintf(s, sizeof s, "%llu#%016llx", static_cast<unsigned long long>(n), static_cast<unsigned long long>(h)); return s;
+}
+
 class Keeper {
     static constexpr char MAGIC[9] = "B4AKEEP1";
     static constexpr uint64_t SPARE = 1ull << 30;  // disk space that is always left free

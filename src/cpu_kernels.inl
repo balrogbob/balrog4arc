@@ -270,6 +270,42 @@ B4A_CPU_FN void capped_square(const float* u, float* o, int n) {
 }
 B4A_CPU_FN void add_scaled(const float* x, float a, float* y, int n) { const __m256 v = _mm256_set1_ps(a); for (int i = 0; i < n; i += 8) _mm256_storeu_ps(y + i, _mm256_fmadd_ps(v, _mm256_loadu_ps(x + i), _mm256_loadu_ps(y + i))); }
 
+// Rows r0 .. r1 - 1 (multiples of 8) of a matrix as it lies for the card's experts of 2048 x 512 (dense_formats.hpp: one row after the other, its 16 lanes side by side), by T inputs
+// in the card's own order. So lane i of a register here is lane i there.
+template <DFmt F, int K, int T> B4A_CPU_FN void lane_rows(const uint8_t* w, int r0, int r1, const Lanes* x, float* const* y) {
+    constexpr int I = sub_per_lane(K), W = DTr<F>::words; constexpr size_t RB = unit_bytes<F>(K); static_assert(I == 1 || I == 4);
+    constexpr bool two = F == DFmt::Q6_K, mins = DTr<F>::mn != 0, grid = F == DFmt::IQ4_XS; const __m256i m4 = _mm256_set1_epi8(15), m2 = _mm256_set1_epi8(3), m1 = _mm256_set1_epi8(1);
+    const __m256i val = twice(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kIQ4))), size = _mm256_abs_epi8(val), wide = twice(_mm_setr_epi8(0, 0, 1, 1, 4, 4, 5, 5, 8, 8, 9, 9, 12, 12, 13, 13)), wide2 = twice(_mm_setr_epi8(2, 2, 3, 3, 6, 6, 7, 7, 10, 10, 11, 11, 14, 14, 15, 15));
+    for (int r = r0; r < r1; r += 8) { __m256 row[T][8];
+        for (int n = 0; n < 8; n++) { const uint8_t* p = w + size_t(r + n) * RB; for (int t = 0; t < T; t++) row[t][n] = _mm256_setzero_ps();
+            for (int h = 0; h < 2; h++) { __m256 acc[T], low[T]; for (int t = 0; t < T; t++) acc[t] = low[t] = _mm256_setzero_ps();
+                for (int i = 0; i < I; i++) { const uint8_t* b = p + size_t(i) * W * 64 + h * 32; auto word = [&](int k) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + k * 64)); };
+                    auto byte = [&](size_t off) { if constexpr (I == 1) return _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p + off + h * 8))); else return _mm256_and_si256(_mm256_srl_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + off + h * 32)), _mm_cvtsi32_si128(8 * i)), _mm256_set1_epi32(255)); };
+                    auto number = [&](__m256i v) { if constexpr (!mins) v = _mm256_srai_epi32(_mm256_slli_epi32(v, 24), 24); return _mm256_cvtepi32_ps(v); };
+                    __m256i u[8], v[8]; const __m256 f0 = number(byte(off_scale<F>(K))), f1 = two ? number(byte(off_scale<F>(K) + I * 16)) : f0, lo = mins ? number(byte(off_min<F>(K))) : f0;
+                    if constexpr (grid) for (int k = 0; k < 8; k++) { const __m256i z = _mm256_shuffle_epi8(word(k / 2), k & 1 ? wide2 : wide), c = _mm256_or_si256(_mm256_and_si256(z, _mm256_set1_epi16(15)), _mm256_and_si256(_mm256_srli_epi16(z, 4), _mm256_set1_epi16(0x0F00))); u[k] = _mm256_shuffle_epi8(size, c); v[k] = _mm256_shuffle_epi8(val, c); }
+                    else for (int k = 0; k < 4; k++) { const __m256i z = word(k); u[k] = _mm256_and_si256(z, m4); u[k + 4] = _mm256_and_si256(_mm256_srli_epi16(z, 4), m4); }
+                    if constexpr (F == DFmt::Q5_K) { const __m256i z = word(4); for (int k = 0; k < 8; k++) u[k] = _mm256_or_si256(u[k], _mm256_slli_epi16(_mm256_and_si256(_mm256_srl_epi16(z, _mm_cvtsi32_si128(k)), m1), 4)); }
+                    if constexpr (two) { const __m256i z[2] = {word(4), word(5)}; for (int k = 0; k < 8; k++) u[k] = _mm256_or_si256(u[k], _mm256_slli_epi16(_mm256_and_si256(_mm256_srl_epi16(z[k / 4], _mm_cvtsi32_si128(2 * (k & 3))), m2), 4)); }
+                    for (int t = 0; t < T; t++) { const uint8_t* q = x[t].q + size_t(i) * 512 + h * 32; __m256i a[2] = {_mm256_setzero_si256(), _mm256_setzero_si256()}; const __m256 d = _mm256_loadu_ps(x[t].d + i * 16 + h * 8);
+                        for (int k = 0; k < 8; k++) { __m256i z = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + k * 64)); if constexpr (grid) z = _mm256_sign_epi8(z, v[k]); a[k / 4] = dot4(a[k / 4], u[k], z); }
+                        const __m256i s = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[t].s + i * 16 + h * 8)), s0 = _mm256_srai_epi32(_mm256_slli_epi32(s, 16), 16), s1 = _mm256_srai_epi32(s, 16);
+                        if constexpr (two) acc[t] = _mm256_fmadd_ps(d, _mm256_fmadd_ps(f0, _mm256_cvtepi32_ps(_mm256_sub_epi32(a[0], _mm256_slli_epi32(s0, 5))), _mm256_mul_ps(f1, _mm256_cvtepi32_ps(_mm256_sub_epi32(a[1], _mm256_slli_epi32(s1, 5))))), acc[t]);
+                        else acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(d, f0), _mm256_cvtepi32_ps(_mm256_add_epi32(a[0], a[1])), acc[t]);
+                        if constexpr (mins) low[t] = _mm256_fmadd_ps(_mm256_mul_ps(d, lo), _mm256_cvtepi32_ps(_mm256_add_epi32(s0, s1)), low[t]); } }
+                // The scale of 256 columns: 8 of these to a row of 2048, one for two lanes; 2 to a row of 512, one for 8 lanes.
+                const uint8_t* dd = p + off_dd<F>(K); __m256 d, m = _mm256_setzero_ps(); auto one = [&](int i) { uint16_t z; std::memcpy(&z, dd + i * 2, 2); return _mm256_set1_ps(_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(z)))); };
+                if constexpr (I == 1) { d = one(mins ? 2 * h : h); if constexpr (mins) m = one(2 * h + 1); }
+                else if constexpr (mins) { const __m256 z = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dd + h * 16))); d = _mm256_moveldup_ps(z); m = _mm256_movehdup_ps(z); }
+                else { const __m128 z = _mm_cvtph_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(dd + h * 8))); d = _mm256_set_m128(_mm_unpackhi_ps(z, z), _mm_unpacklo_ps(z, z)); }
+                for (int t = 0; t < T; t++) { row[t][n] = _mm256_fmadd_ps(acc[t], d, row[t][n]); if constexpr (mins) row[t][n] = _mm256_fnmadd_ps(low[t], m, row[t][n]); } } }
+        for (int t = 0; t < T; t++) { const __m256* z = row[t]; const __m256 a = _mm256_hadd_ps(_mm256_hadd_ps(z[0], z[1]), _mm256_hadd_ps(z[2], z[3])), b = _mm256_hadd_ps(_mm256_hadd_ps(z[4], z[5]), _mm256_hadd_ps(z[6], z[7])); _mm256_storeu_ps(y[t] + r, _mm256_add_ps(_mm256_permute2f128_ps(a, b, 0x20), _mm256_permute2f128_ps(a, b, 0x31))); } }
+}
+template <int K, int T> B4A_CPU_FN bool lane_rows(uint32_t type, const uint8_t* w, int r0, int r1, const Lanes* x, float* const* y) {
+    switch (type) { case 12: lane_rows<DFmt::Q4_K, K, T>(w, r0, r1, x, y); return true; case 13: lane_rows<DFmt::Q5_K, K, T>(w, r0, r1, x, y); return true; case 14: lane_rows<DFmt::Q6_K, K, T>(w, r0, r1, x, y); return true; case 23: lane_rows<DFmt::IQ4_XS, K, T>(w, r0, r1, x, y); return true; default: return false; }
+}
+template <int K> B4A_CPU_FN bool lane_rows_n(uint32_t type, const uint8_t* w, int r0, int r1, const Lanes* x, int T, float* const* y) { bool ok = true; while (T > 0 && ok) { const int n = T >= 2 ? 2 : 1; ok = n == 2 ? lane_rows<K, 2>(type, w, r0, r1, x, y) : lane_rows<K, 1>(type, w, r0, r1, x, y); x += n; y += n; T -= n; } return ok; }
+
 template <int T> B4A_CPU_FN bool some(uint32_t type, const uint8_t* w, size_t rb, int K, int r0, int r1, const Act* x, float* const* y) {
     float* at[T]; const int G = rows_together(type); for (int r = r0; r < r1; r += G) { for (int t = 0; t < T; t++) at[t] = y[t] + r; const uint8_t* p = w + size_t(r) * rb;
         switch (type) { case 18: iq3_xxs<T>(p, K, x, at); break; case 21: iq3_s<T>(p, K, x, at); break; case 22: iq2_s<T>(p, K, x, at); break; case 23: iq4_xs<T>(p, K, x, at); break; case 20: iq4_nl<T>(p, K, x, at); break; case 42: q2_0<T>(p, K, x, at); break; case 8: q8_0<T>(p, K, x, at); break; case 2: q4_0<T>(p, K, x, at); break; case 12: q45_k<T, false>(p, K, x, at); break; case 13: q45_k<T, true>(p, K, x, at); break; case 14: q6_k<T>(p, K, x, at); break; default: return false; } } return true;

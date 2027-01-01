@@ -95,5 +95,51 @@ with tempfile.TemporaryDirectory() as t:
     os.environ.pop("T_SMALL"); (t / "models/repo/small.json").unlink()
     try: d.start("one"); check("a full drive", False)
     except DownloadError as x: check("a full drive is refused", "GB free" in str(x), str(x))
+with tempfile.TemporaryDirectory() as t:  # files that are here already
+    t = pathlib.Path(t)
+    def put(name, size=None, data=None): p = t / name; p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(data if data is not None else b"x" * size); return p
+    F = lambda *files, **k: {"to": "Repo-GGUF", "files": [{"repo": "org/Repo-GGUF", "version": "v", "path": n, "size": z, "sha256": ""} for n, z in files]} | k
+    downloads.SMALL = 100
+    (t / "models.json").write_text(json.dumps({"models": [{"id": "llm", "file": "%H_M%", "drafter": "%H_D%", "vision": "%H_V%"}, {"id": "split", "file": "%H_S%"}, {"id": "joined", "file": "%H_J%"}, {"id": "songs", "file": "%H_A%", "music_encoder": "%H_E%"}, {"id": "own", "file": "%H_OWN%"}]}))
+    bat = t / "local-paths.bat"
+    d = Downloads(t / "models.json", t / "models", bat)
+    d.names["H_OWN"] = "C:\\models\\own-file.strata"
+    d.files = {"H_M": F(("m.gguf", 1000)), "H_D": F(("MTP/d.gguf", 500)), "H_V": F(("mmproj.gguf", 300)), "H_S": F(("Q/s-00001-of-00002.gguf", 700), ("Q/s-00002-of-00002.gguf", 400)), "H_J": F(("j.strata.part-aa", 600), ("j.strata.part-ab", 200), join="j.strata"),
+               "H_A": F(("turbo/config.json", 20), ("turbo/model.safetensors", 900), folder="turbo"), "H_E": F(("enc/model.safetensors", 800), folder="enc")}
+    row = lambda m: next(r for r in d.about()["models"] if r["id"] == m)
+    def no(name, words, *a):
+        try: d.use(*a); check(name, False, "taken")
+        except DownloadError as x: check(name, words in str(x), str(x))
+    check("the page gets names and sizes", [(f["name"], f["size"], f["folder"]) for f in row("llm")["files"]] == [("m.gguf", 1000, False), ("d.gguf", 500, False), ("mmproj.gguf", 300, False)] and row("songs")["files"][0]["folder"] and row("own")["files"][0]["name"] == "own-file.strata", row("own"))
+    m = put("lm/org/Repo-GGUF/renamed.gguf", 1000); put("lm/org/Repo-GGUF/MTP/d.gguf", 500); put("lm/org/Repo-GGUF/mmproj.gguf", 299)
+    no("a file of another size", "another file", "llm", "H_M", put("other.gguf", 999))
+    no("a file that is not there", "exists", "llm", "H_M", t / "none.gguf")
+    no("a folder in place of a file", "exists", "llm", "H_M", t)
+    no("a file of another model", "no such file", "llm", "H_S", m)
+    no("a path local-paths.bat cannot hold", "characters", "llm", "H_M", put("a%b/m.gguf", 1000))
+    check("nothing was written", not bat.exists())
+    check("a renamed file is taken, and its drafter beside it", d.use("llm", "H_M", str(m)) == ["H_M", "H_D"], read_paths(bat))
+    check("only what fits is found", read_paths(bat)["H_D"] == str(t / "lm/org/Repo-GGUF/MTP/d.gguf") and "H_V" not in read_paths(bat) and [f["var"] for f in row("llm")["files"]] == ["H_V"] and d.fresh, read_paths(bat))
+    d.use("llm", "H_V", str(put("pics/mmproj.gguf", 300)))
+    check("then it is here", row("llm")["state"] == "there" and row("llm")["files"] == [], row("llm"))
+    s = put("s/s-00001-of-00002.gguf", 700)
+    no("the second half is missing", "s-00002-of-00002.gguf is missing", "split", "H_S", s)
+    put("s/s-00002-of-00002.gguf", 400)
+    no("halves keep their names", "called s-00001", "split", "H_S", put("s/first.gguf", 700))
+    check("both halves", d.use("split", "H_S", str(s)) == ["H_S"])
+    no("one part of a joined file", "another file", "joined", "H_J", put("j.strata.part-aa", 600))
+    check("a joined file", d.use("joined", "H_J", str(put("j.strata", 800))) == ["H_J"])
+    no("an empty folder", "missing", "songs", "H_A", (t / "s"))
+    put("ace/turbo/config.json", 25); a = put("ace/turbo/model.safetensors", 900).parent; put("ace/enc/model.safetensors", 800)
+    seen = []
+    def place(key, p):
+        if "other" in p: raise ValueError("this file is a text encoder")
+        seen.append((key, p))
+    no("the page's own check", "text encoder", "songs", "H_A", str(t / "other.gguf"), place)
+    check("into the page's settings", d.use("songs", "H_A", str(a), place) == ["H_A", "H_E"] and seen == [("file", str(a)), ("music_encoder", str(t / "ace/enc"))] and "H_A" not in read_paths(bat), seen)
+    d.elsewhere = lambda v: str(a) if v in ("H_A", "H_E") else ""
+    check("files set on the page count", row("songs")["state"] == "there", row("songs"))
+    no("another kind of file", "not a model file", "own", "H_OWN", put("notes.txt", 10))
+    check("one that is not on the list", d.use("own", "H_OWN", str(put("mine.strata", 10))) == ["H_OWN"] and row("own")["state"] == "there")
 print("all passed" if not bad else f"{bad} failed")
 sys.exit(bool(bad))

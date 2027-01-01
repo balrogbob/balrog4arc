@@ -381,6 +381,8 @@ Tested with the relay on Linux (Ubuntu in WSL), and two servers with SmolSwarm-9
 
 `start-all-models.bat` starts without any model, too. The tab **Downloads** lists the models of this README, with their size and where they come from on Hugging Face. **Download** fetches everything a model needs, the drafter and the vision encoder included. You see how far it is, how fast and how long it still takes. **Pause** stops it, and **Resume** goes on at the same byte, even after a restart of the server or the computer. Every large file is checked against its checksum before it is used.
 
+**You have the files already?** Press **I already have these files** beside the model and choose one in the window that opens. It works only in a browser on the computer that runs the server, as the window opens there. The model's other files are found by themselves if they lie near the one you chose: in the same folder, or where LM Studio and our own downloads put them. The server compares sizes with its list, so another version of the model, or a download that is not finished, is refused with the reason. It does not compute checksums here, as that takes minutes for large files. Files keep their place, and only their paths are saved.
+
 The paths are written into `local-paths.bat` for you. Then **Restart the server to use the new models**, and they are in the list. The files go into the folder `models`, or into another one that you choose on the tab or in the installer.
 
 - One model is fetched at a time, and the others wait in line. 5 GB of the drive always stay free.
@@ -915,7 +917,7 @@ All runs are in [results-margin-a770m.txt](../results-margin-a770m.txt).
 
 ## TurboQuant and the other cache formats
 
-The KV cache precision is set with `--kv keys/values`, or in the Model tab. These formats are available: `int8` (default), `int8/int4`, `int4`, `tq4`, `tq4/tq3`, `tq3`, `tq4/tq2`, `tq3/tq2` and `tq2`, and for some models [RotQuant](#rotquant-1-a-half-or-a-quarter-bit) (`rq1`, `rq05`, `rq025`).
+The KV cache precision is set with `--kv keys/values`, or in the Model tab. These formats are available: `int8` (default), `int8/int4`, `int4`, `tq4`, `tq4/tq3`, `tq3`, `tq4/tq2`, `tq3/tq2` and `tq2`, and for some models [RotQuant](#rotquant-1-a-half-or-a-quarter-bit) (`rq1`, `rq05`, `rq025`, for Inkling also `rq075`).
 
 The TurboQuant formats (tq4, tq3, tq2) use the design of the [llama-cpp-turboquant-SYCL](https://github.com/balrogbob/llama-cpp-turboquant-SYCL) fork by balrogbob, which follows [TurboQuant (arXiv 2504.19874)](https://arxiv.org/abs/2504.19874). See [third_party/NOTICE.txt](../third_party/NOTICE.txt).
 
@@ -945,7 +947,7 @@ int8 is the default. It has the lowest mean KL of the nine formats (0.0092) and 
 
 ### RotQuant: 1, a half or a quarter bit
 
-`--kv rq05` (**Cache format** on the Model page) stores the context at half a bit a number, `rq1` at 1 bit and `rq025` at a quarter. RotQuant stores the context far smaller than TurboQuant does. It exists for the four Qwen3.6 and Qwen3.8 35B models with experts and, since 2026-12-30, for three 27B models: Qwen3.8 ASCII-Condensed, Swift 1.5 and Bonsai Swift. Loop4 does not have it yet. The other formats stay the better choice while the context fits: RotQuant reads and writes more slowly. It is for very long contexts, or for giving the space to more experts.
+`--kv rq05` (**Cache format** on the Model page) stores the context at half a bit a number, `rq1` at 1 bit and `rq025` at a quarter. RotQuant stores the context far smaller than TurboQuant does. It exists for the four Qwen3.6 and Qwen3.8 35B models with experts and, since 2026-12-30, for three 27B models: Qwen3.8 ASCII-Condensed, Swift 1.5 and Bonsai Swift. Since 2026-12-31, Inkling-2-Mini, Qwen3-Coder-Next and the Qwen3.8 Coder have it too. Loop4 does not have it yet. The other formats stay the better choice while the context fits: RotQuant reads and writes more slowly. It is for very long contexts, or for giving the space to more experts.
 
 Qwen3.6-35B on an A770M, 20 numbers hidden in a text and asked for one by one ([all results](../results-rotquant-a770m.txt)). The first text is this README and other files of the project, the second is made-up prose in German, French and English:
 
@@ -958,23 +960,39 @@ Qwen3.6-35B on an A770M, 20 numbers hidden in a text and asked for one by one ([
 
 About 0.1 GiB comes on top for the newest tokens, which stay in int8, and for the table.
 
+These results are from 2026-12-30, with a table learned from one text of documentation and code. Since 2026-12-31 the server learns from a more varied text, and that helps a quarter bit: with the same prompts of made-up prose, `rq025` found 20 of 20 numbers instead of 18 after 88,693 tokens, and 20 instead of 17 after 103,067, at the same speed.
+
 The 27B models gain the most, as they have the largest caches here. Qwen3.8-27B ASCII-Condensed, second text, without a drafter:
 
 | Format | Cache at 131K / 262K | Found after 9,768 tokens | Writes | Found after 103,485 tokens | Reads / writes |
 |---|---|---|---|---|---|
 | tq4 | 2.06 / 4.12 GiB | 20 | 15.7 / 14.4 tok/s | 20 | 202 / 9 tok/s |
 | rq05 | 0.27 / 0.53 GiB | 20 | 14.5 / 13.5 tok/s | 20 | 102 / 9 tok/s |
-| rq025 | 0.14 / 0.28 GiB | 18 | 14.6 / 14.0 tok/s | not tested | |
+| rq025 | 0.14 / 0.28 GiB | 20 | 15.4 / 13.9 tok/s | 20 | 137 / 9.7 tok/s (code) |
 
 Writes: code / prose; in the long text both are about 9. So half a bit writes as fast as tq4 behind a long text, but takes twice as long to read it. With the DFlash2 drafter it wrote code at 33 tok/s in the short text and prose at 15. Swift 1.5 and Bonsai Swift found 20 of 20 at half a bit in the short text. `rq1` runs on the 27B models too, but is untested there. The table and the working memory of these models take some more room than on the 35B.
 
-**Which size?** `rq05` found as much as `rq1` in every test here, at half the size, and is faster. `rq025` is lossy: some numbers and names of a long text come back wrong or not at all.
+The Coder models and Inkling, second text again, with 131,072 tokens of context:
+
+| Model | Format | Found after a short text (8,000 to 9,000 tokens) | Found after a long text (89,000 to 97,000) | Reads / writes behind the long text |
+|---|---|---|---|---|
+| Qwen3-Coder-Next | int8 | 20 | 20 | 419 / 20 to 26 tok/s |
+| | rq05 | 20 | 20 | 305 / 19 to 25 tok/s |
+| Qwen3.8 Coder | int8 | 20 | 20 | 373 / 16 to 18 tok/s |
+| | rq05 | 20 | 20 | 257 / 16 tok/s |
+| Inkling-2-Mini | int8 | 20 | 20 | - / 17 to 19 tok/s |
+| | rq075 | 20 | 20 | 158 / 22 to 23 tok/s |
+| | rq05 | 20 | 15 | 218 / 24 to 26 tok/s |
+
+With the Qwen3.8 Coder, `rq05` leaves 8.94 GiB of video memory for experts instead of 7.83. Inkling as a whole takes 10.5 GiB instead of 12.5.
+
+**Which size?** For Inkling take `rq075` (three quarters of a bit, which only this model has), because `rq05` forgets facts of a long text there, and `rq025` nearly all of them; it is only offered with `--allow-tq2-all`. For all others, `rq05` is the one to take: half the size of `rq1`, faster, and it found all 20 facts in nearly every test. With one of the Qwen3.8 distills it missed 1 of 100. Inkling with `rq075` once gave a wrong number in a text full of figures, so use `int8` where every figure counts. `rq025` is lossy: some numbers and names of a long text come back wrong or not at all.
 
 How it works:
 - **One code for all layers.** The keys that all layers keep of one token have much in common, and so have the values. A rotation, found once for each model, gathers what matters in few numbers. Those get up to 8 bits each, the weak ones 1 or none. The 27B models have 16 such layers and one code for every four of them: each layer has to read its whole code, and a shorter one is faster.
 - **Every token keeps its weight.** Rounding makes keys shorter, by about a tenth at 1 bit and a third at a quarter. A rounded token would then lose against the newest ones, which are not rounded. So each layer stores the length at which a token gets the score it should have. Without this, half a bit found none of the 12 packed numbers in a short text of the second kind.
 - **The newest 1,024 to 4,096 tokens stay in int8.** A token can only be packed when all layers are done with it.
-- **The first time, the server learns the rotation** for your model file. It lets the model read a sample text and works for one to four minutes. The table (64 MB, 155 MB for a 27B) is kept in the folder `learned`.
+- **The first time, the server learns the rotation** for your model file. It lets the model read a sample text in a dozen languages with tables and code, and works for one to four minutes, longer if the model loads from a slow drive. The table (45 to 155 MB) is kept in the folder `learned`. A saved conversation remembers which table packed it. If the table has changed since, the conversation is read again instead of being unpacked wrongly.
 - **The wording of replies differs** a little from int8, at 1 bit too.
 
 The [paper on RotQuant](ROTQUANT.md) tells the whole story, with all results and limits.
@@ -990,7 +1008,7 @@ Mistral 5, Inkling, Muse-Glimmer, Ling 3.2 Air, Hy4 Flash and DeepSeek V4 Flash 
 | Ling 3.2 Air | 16-bit, tq4, tq3, tq2 | 64K: 504 MiB in 16-bit. 128K: 294 MiB in tq4 |
 | Hy4 Flash | 16-bit, tq4, tq3, tq2 | 32K: 456 MiB in 16-bit. 64K: 300 MiB in tq4. 128K: 600 in tq4, 504 in tq3. 120K: 382 in tq2 |
 | Mistral 5 Nano | int8, tq4, tq3, tq2 | tq4 holds twice the context of int8 in the same space |
-| Inkling 2 Mini | int8, tq4, tq3, tq2 (the layers without a window) | 88K: about 1.6 GiB in int8, 0.8 in tq4. 262K: the whole model takes 13.2 GiB with tq4 and 12.1 with tq2 |
+| Inkling 2 Mini | int8, tq4, tq3, tq2, rq1, rq075, rq05 (the layers without a window) | 88K: about 1.6 GiB in int8, 0.8 in tq4. 262K: the whole model takes 13.2 GiB with tq4 and 12.1 with tq2 |
 | Muse-Glimmer 1.5 | int8, tq4, tq3, tq2 (the layers without a window) | 128K: 0.42 GiB in tq4. 256K: 0.84 in tq4, 0.63 in tq3, 0.43 in tq2. 1M: 3.35 in tq4, 1.73 in tq2. With the drafter, 128K in int8 does not fit |
 | Dory2.0-4B (also on the Iris Xe) | int8, tq4, tq3, tq2 | 64K at 4 loops: 2.1 GiB in int8, 1.0 in tq4, 0.76 in tq3, 0.53 in tq2 |
 | DeepSeek V4 Flash | int8, tq4, tq3, tq2 | its cache is already compressed 4 to 128 times, so tq3 and tq2 save little more. With tq2 a context of 1M fits into VRAM ([results](../results-tq-large-models-a770m.txt)) |

@@ -111,13 +111,13 @@ inline void turn(const sycl::sub_group& sg, float* v, const float* w, const floa
 inline void pool(sycl::queue& q, int n, const Step<ROT>* st, RawRows from, const float* w, float eps, half* keys) {
     q.parallel_for(sycl::nd_range<1>(size_t(n) * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] { auto sg = it.get_sub_group(); const int p = st[it.get_group_linear_id()].pos; if ((p & 3) != 3) return; const float* first = from.at(p - 3); float v[8]; _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] = 0;
         for (int i = 0; i < 4; i++) { const float* k = from.at(p - 3 + i); _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] += 0.25f * blk1(sg, k + r * 16); } turn(sg, v, w, first + ID, first + ID + 32, eps);
-        _Pragma("unroll") for (int r = 0; r < 8; r++) put(sg, keys + size_t(p >> 2) * ID + r * 16, half(v[r])); });
+        _Pragma("unroll") for (int r = 0; r < 8; r++) put(sg, keys + size_t((p + st[it.get_group_linear_id()].first) >> 2) * ID + r * 16, half(v[r])); });
 }
 inline void queries(sycl::queue& q, int n, const Step<ROT>* st, const float* in, const float* w, float eps, float* out) {
     q.parallel_for(sycl::nd_range<1>(size_t(n) * IH * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] { auto sg = it.get_sub_group(); const size_t g = it.get_group_linear_id(); const auto* me = st + g / IH; float v[8]; _Pragma("unroll") for (int r = 0; r < 8; r++) v[r] = blk1(sg, in + g * ID + r * 16);
         turn(sg, v, w, me->c, me->s, eps); _Pragma("unroll") for (int r = 0; r < 8; r++) put(sg, out + g * ID + r * 16, v[r]); });
 }
-inline int whole_blocks(const Step<ROT>* st, size_t t) { return (st[t].pos + 1) >> 2; }
+inline int whole_blocks(const Step<ROT>* st, size_t t) { return (st[t].first + st[t].pos + 1) >> 2; }  // counted from the first token of the conversation
 // score[t][block]. Nothing to do for a token with no more blocks than it may keep.
 inline void score(sycl::queue& q, int n, const Step<ROT>* st, const float* qs, const half* keys, int blocks, float* out) {
     const int G = (blocks + 15) / 16; q.parallel_for(sycl::nd_range<1>(size_t(n) * G * 16, 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] { auto sg = it.get_sub_group(); const size_t id = it.get_group_linear_id(), t = id / G; const int b0 = int(id % G) * 16, N = whole_blocks(st, t); if (N <= TOP || b0 >= N) return;
@@ -126,7 +126,7 @@ inline void score(sycl::queue& q, int n, const Step<ROT>* st, const float* qs, c
         if (b0 + int(sg.get_local_linear_id()) < N) out[t * blocks + b0 + sg.get_local_linear_id()] = mine; });
 }
 // The blocks each token attends to: its best TOP whole ones (the earlier one first where two are equal), and the unfinished one it stands in.
-// Either as a list in order of position, or as bits: bits[block / 32 * stride + t].
+// As a list in order of position, or as bits, or both: bits[block / 32 * stride + t]. Where older tokens are packed, the list has only the blocks that are rows, counted from row 0; the bits have all.
 inline void select(sycl::queue& q, int n, const Step<ROT>* st, const float* sc, int blocks, int* list, int* count, uint32_t* bits, int stride) {
     constexpr int WG = 256; q.submit([&](sycl::handler& cg) { sycl::local_accessor<uint32_t, 1> hist(256, cg); cg.parallel_for(sycl::nd_range<1>(size_t(n) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
         const auto wg = it.get_group(); const size_t t = it.get_group_linear_id(); const int me = int(it.get_local_linear_id()), N = whole_blocks(st, t), M = N + (((st[t].pos + 1) & 3) != 0), c = ((M + WG - 1) / WG + 31) & ~31, a = sycl::min(M, me * c), b = sycl::min(M, a + c); const float* s = sc + t * blocks;
@@ -136,8 +136,10 @@ inline void select(sycl::queue& q, int n, const Step<ROT>* st, const float* sc, 
                 for (int i = a; i < sycl::min(b, N); i++) { const uint32_t k = key(i); if ((uint64_t(k) >> (sh + 8)) == edge) sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(hist[(k >> sh) & 255])++; }
                 sycl::group_barrier(wg); int bin = 0; if (me == 0) { bin = 255; while (bin > 0 && int(hist[bin]) < need) need -= int(hist[bin--]); } bin = sycl::group_broadcast(wg, bin); need = sycl::group_broadcast(wg, need); edge = edge << 8 | uint32_t(bin); sycl::group_barrier(wg); } }
         int eq = 0, up = 0; if (!all) for (int i = a; i < sycl::min(b, N); i++) { const uint32_t k = key(i); eq += k == edge; up += k > edge; }
-        const int before = sycl::exclusive_scan_over_group(wg, eq, sycl::plus<int>()), mine = all ? b - a : up + sycl::clamp(need - before, 0, eq) + (N >= a && N < b ? 1 : 0); int at = sycl::exclusive_scan_over_group(wg, mine, sycl::plus<int>()), left = sycl::clamp(need - before, 0, eq); const int total = sycl::reduce_over_group(wg, mine, sycl::plus<int>());
-        uint32_t word = 0; for (int i = a; i < b; i++) { bool on = all || i == N; if (!on) { const uint32_t k = key(i); on = k > edge || (k == edge && left-- > 0); } if (list && on) list[t * LIST + at++] = i; if (bits) { word |= uint32_t(on) << (i & 31); if ((i & 31) == 31 || i == b - 1) { bits[size_t(i >> 5) * stride + t] = word; word = 0; } } }
+        const int before = sycl::exclusive_scan_over_group(wg, eq, sycl::plus<int>()), skip = st[t].first >> 2; int mine = all ? b - a : up + sycl::clamp(need - before, 0, eq) + (N >= a && N < b ? 1 : 0); const auto chosen = [&](int i, int& ties) { if (all || i == N) return true; const uint32_t k = key(i); return k > edge || (k == edge && ties-- > 0); };
+        if (skip) { int ties = sycl::clamp(need - before, 0, eq); mine = 0; for (int i = a; i < b; i++) mine += int(chosen(i, ties) && i >= skip); }
+        int at = sycl::exclusive_scan_over_group(wg, mine, sycl::plus<int>()), left = sycl::clamp(need - before, 0, eq); const int total = sycl::reduce_over_group(wg, mine, sycl::plus<int>());
+        uint32_t word = 0; for (int i = a; i < b; i++) { const bool on = chosen(i, left); if (list && on && i >= skip) list[t * LIST + at++] = i - skip; if (bits) { word |= uint32_t(on) << (i & 31); if ((i & 31) == 31 || i == b - 1) { bits[size_t(i >> 5) * stride + t] = word; word = 0; } } }
         if (me == 0 && count) count[t] = total; }); });
 }
 // attn_score() of kernels_hybrid.hpp over the listed blocks. Each sub-group handles one head and 4 of them.

@@ -48,12 +48,15 @@ FIXED = {
 }
 SMALL = ({"int8": KV["int8"], "tq4": KV["tq4"], "tq3": KV["tq3"], "tq2": KV["tq2"]}, "Smaller formats take less memory (tq4 less than half of int8, tq2 a quarter) and are less exact. On the processor itself the cache is always int8.")
 ONE = ({"int8": KV["int8"]}, "")  # nothing to choose
-ROT = "RotQuant is far smaller still (an eighth of int8 at 1 bit), so that very long contexts fit, but it reads and writes more slowly." + " Half a bit found as much as 1 bit in our tests, and is faster. A quarter bit is lossy: up to a fifth of the numbers in a text of 100,000 tokens got lost. The newest tokens always stay in int8. The first time, the server learns a table for this model, which takes one to four minutes."
+ROT = "RotQuant is far smaller still (an eighth of int8 at 1 bit), so that very long contexts fit, but it reads and writes more slowly." + " Half a bit found as much as 1 bit in our tests, and is faster. A quarter bit is lossy: in our last tests it found every number in texts of 100,000 tokens, but an earlier version lost up to a fifth of them. The newest tokens always stay in int8. The first time, the server learns a table for this model, which takes one to four minutes."
+ROT_INKLING = "RotQuant (rq1, rq075, rq05) is far smaller still, but it reads prompts more slowly. In our tests this model found everything at 1 bit and at three quarters of a bit, also in a text of 90,000 tokens. Half a bit is lossy here: a quarter of the numbers in that text got lost. A quarter bit is left out, because it forgot too much; the server's option --allow-tq2-all brings it back. The newest tokens always stay in int8. The first time, the server learns a table for this model, which takes some minutes."
 TQ2_ALL = False  # --allow-tq2-all
 WEAK = {("qwen2", "vibethinker"): ("tq3", "tq2")}  # architecture and part of the name: with these formats the model found less than 60% of the numbers hidden in a long text (results-tq-large-models-a770m.txt)
 
 
-def rot(h): return dict(rotquant.FORMATS) if rotquant.family(h) else {}
+ROT_WEAK = {"inkling2_loop": ("rq025",)}  # found 5 of 20 numbers in a short text and none in a long one
+ROT_ONLY = {"rq075": ("inkling2_loop",)}  # sizes that only these engines have
+def rot(h): f = rotquant.family(h); return {k: v for k, v in rotquant.FORMATS.items() if f[0] in ROT_ONLY.get(k, (f[0],)) and (TQ2_ALL or k not in ROT_WEAK.get(f[0], ()))} if f else {}
 
 
 def weak(arch, name): return () if TQ2_ALL else next((v for (a, n), v in WEAK.items() if arch == a and n in name.lower()), ())
@@ -128,8 +131,9 @@ class Options:
         if self.about is None:
             h, d = head(self.base.model), head(self.base.mtp) if self.base.mtp else {}
             arch = str(h.get("general.architecture", ""))
-            fixed = formats(arch, h.get(arch + ".context_length"), f"{h.get('general.name')} {self.name}")
-            self.about = {"arch": arch, "units": [k for k in UNITS if k != "cpu" or arch in CPU] if arch in BOTH else ["arc"], "trained": h.get(arch + ".context_length"), "spills": not self.base.guest and not fixed, "rot": rot(h), "fixed": fixed, "loops": int(h.get(arch + ".loop_conditioning.max_loops") or 0) if arch == "dory2" else 0, "steps": arch == "qwen4exp" or "dflash" in str(d.get("general.architecture", "")) or self.base.draft == 7}
+            fixed = formats(arch, h.get(arch + ".context_length"), f"{h.get('general.name')} {self.name}"); packed = rot(h)
+            if fixed and packed: fixed = (fixed[0] | packed, fixed[1] + " " + (ROT if "rq025" in packed else ROT_INKLING))
+            self.about = {"arch": arch, "units": [k for k in UNITS if k != "cpu" or arch in CPU] if arch in BOTH else ["arc"], "trained": h.get(arch + ".context_length"), "spills": not self.base.guest and not fixed, "rot": packed, "fixed": fixed, "loops": int(h.get(arch + ".loop_conditioning.max_loops") or 0) if arch == "dory2" else 0, "steps": arch == "qwen4exp" or "dflash" in str(d.get("general.architecture", "")) or self.base.draft == 7}
         return self.about
 
     def fields(self):

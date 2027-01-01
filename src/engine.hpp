@@ -146,23 +146,28 @@ template <class C> class Engine {
     float* ROOM = nullptr; size_t ROOM_N = 0;  // for attention over a long cache while writing: the memory of `b`, which is only in use while a prompt is read. B4A_TEAM=0: do without
     // RotQuant (rotquant.hpp): the cache holds only the newest tokens, `cells` rows of which row 0 is token `base`; all before it are packed. How many are packed when a conversation is
     // put aside or saved depends on its length alone (packed_at), so that such a copy has a known size.
-    static constexpr bool ROTS = !HYPER && !TWIN && C::LAYERS <= 64 && C::HEAD_DIM == rot::D && ((C::EXPERTS > 0 && C::KV_HEADS == 2 && C::HEADS == 16) || (C::EXPERTS == 0 && C::KV_HEADS == 4 && C::HEADS == 24)); static constexpr int NEWEST = 1024;  // not yet: Loop4 (68 layers), whose loops keep caches of their own
+    static constexpr bool ROTS = !TWIN && C::LAYERS <= 64 && C::HEAD_DIM == rot::D && ((C::EXPERTS > 0 && C::KV_HEADS == 2 && (C::HEADS == 16 || (HYPER && C::HEADS == 24))) || (C::EXPERTS == 0 && C::KV_HEADS == 4 && C::HEADS == 24)); static constexpr int NEWEST = 1024, PACK = HYPER ? 128 : rot::BLOCK;  // PACK: tokens are packed in multiples of this. Sparse attention has 128 to a word of its choices
+     // not yet: Loop4 (68 layers), whose loops keep caches of their own
     using Rot = rot::Cache<ROTS ? C::KV_HEADS : 2, ROTS ? C::HEADS : 16>;
     std::unique_ptr<Rot> rq; int base = 0; bool far_on = false; std::vector<int> rq_of; std::vector<KvHalf> rq_k, rq_v;
     static std::unique_ptr<Rot> make_rot(sycl::queue& q, const KvPair& kv, int ctx) {
-        if (!kv.rot) return nullptr; if constexpr (ROTS) { const char* p = std::getenv("B4A_ROT_TABLE"); if (!p || !*p) throw std::runtime_error("RotQuant needs a table of this model (B4A_ROT_TABLE)"); auto t = rot::Table::open(p); int n = 0; for (int l = 0; l < C::LAYERS; l++) n += !recurrent(l); for (auto& x : t) { n -= x.layers; if (x.rot != C::ROPE_DIM || x.heads != C::KV_HEADS) n = -1; } if (n) throw std::runtime_error("this RotQuant table is for another model"); return std::make_unique<Rot>(q, t, kv.rot, ctx, W); }
+        if (!kv.rot) return nullptr; if constexpr (ROTS) { if (!loop_file().empty()) throw std::runtime_error("RotQuant does not work together with a loop adapter"); const char* p = std::getenv("B4A_ROT_TABLE"); if (!p || !*p) throw std::runtime_error("RotQuant needs a table of this model (B4A_ROT_TABLE)"); auto t = rot::Table::open(p); int n = 0; for (int l = 0; l < C::LAYERS; l++) n += !recurrent(l); for (auto& x : t) { n -= x.layers; if (x.rot != C::ROPE_DIM || x.heads != C::KV_HEADS) n = -1; } if (n) throw std::runtime_error("this RotQuant table is for another model"); return std::make_unique<Rot>(q, t, kv.rot, ctx, W); }
         else throw std::runtime_error("this model cannot use RotQuant yet"); }
     static int cells_for(const KvPair& kv, int ctx, int batch) { static const int asked = [] { const char* p = std::getenv("B4A_ROT_WINDOW"); return p ? std::atoi(p) : 4096; }(); return kv.rot ? std::min(ctx, (std::max(asked, batch + 2 * NEWEST) + 15) / 16 * 16) : ctx; }  // B4A_ROT_WINDOW: tokens in int8 before the oldest are packed
-    int packed_at(int p) const { return rq ? std::max(0, (p - NEWEST) / rq->unit * rq->unit) : 0; }
+    int packed_at(int p) const { return rq ? std::max(0, (p - NEWEST) / PACK * PACK) : 0; }
     void rooms(int end) { m.make_room(rq ? cells : end); }
-    void set_far(bool on) { if (on == far_on) return; far_on = on; const int r = bucket; bucket = 0; if (r) prepare(r); }  // the recorded passes are others with packed tokens and without
+    void set_far(bool on) { if (on == far_on) return; far_on = on; again(); }  // the recorded passes are others with packed tokens and without
     template <class Fn> void rq_rows(Fn&& f) { for (int l = 0; l < m.blocks; l++) if (!recurrent(l)) for (KvHalf* h : {&kcs[l], &vcs[l]}) { f(reinterpret_cast<uint8_t*>(h->d[0]), size_t(C::KV_HEADS) * kv_bytes(h->fmt)); f(reinterpret_cast<uint8_t*>(h->s[0]), size_t(C::KV_HEADS) * kv_scales(h->fmt) * 2); } }
     void rebase(int to) {  // packs the tokens before `to`, or unpacks those from `to` on
-        if (!rq || to == base) return; q.wait_and_throw(); const int by = std::abs(to - base), have = std::max(0, pos - base);
+        if (!rq || to == base) return; q.wait_and_throw();
+        if (to < base && pos < base) { base = std::max(to, (pos + PACK - 1) / PACK * PACK); if (to == base) { rq->use(to); set_far(base > 0); return; } }  // packed tokens after `pos` were taken back: unpacking them too could need more rows than there are
+        const int by = std::abs(to - base), have = std::max(0, pos - base);
         if (to > base) { rq->encode(rq_k, rq_v, 0, by); rq_rows([&](uint8_t* p, size_t w) { for (int r = by; r < have; r += by) q.memcpy(p + (r - by) * w, p + r * w, std::min(by, have - r) * w); }); }  // by steps, so that no copy overlaps itself
         else { if (have + by > cells) throw std::logic_error("RotQuant: no room to unpack"); rq_rows([&](uint8_t* p, size_t w) { for (int r = have; r > 0; r -= by) { const int k = std::min(by, r); q.memcpy(p + (r - k + by) * w, p + (r - k) * w, k * w); } q.memset(p, 0, by * w); }); rq->decode(rq_k, rq_v, to, by, 0); rq->use(to); }  // a drafting layer's rows are not in the code: they stay blank
-        q.wait_and_throw(); base = to; set_far(base > 0);
+        q.wait_and_throw(); base = to; set_far(base > 0); if constexpr (HYPER) if (base + cells > span) { span = std::min((base + cells + 16383) / 16384 * 16384, (ctx + cells + 3) / 4 * 4); again(); }
     }
+    int span = 0;  // Qwen4: how many tokens the recorded passes score the blocks of, where older ones are packed
+    void again() { const int r = bucket; bucket = 0; if (r) prepare(r); }
     void ready(int end) { if (rq && end - base > cells) rebase(packed_at(pos)); prepare(end - base); }
     int ctx, cells, resident; Model m; int pos = 0, rope_pos = 0, bucket = 0; double rope_scale = 1, rope_mix[C::ROPE_DIM / 2], rope_gain = 1; std::vector<int> part_of; std::string kv_text; std::vector<KvHalf> kcs, vcs; int8_t* QI; b4a::wide::Mid MID{}; b4a::wide::Few FEW{}; ActM CX{}, CH{};  /* Compact: the experts' input, and what is between their matrices */ std::unique_ptr<Graph> graphs[KINDS][W + 1]; double record_s = 0;
     int accepted = 0, flip = 0, slot = 0, last_next = 0;                  // what the next pass must know about the last one
@@ -202,8 +207,8 @@ template <class C> class Engine {
         rope_gain = scale > 1 ? 1 + 0.1 * std::log(scale) : 1;
     }
     // Text counts up the same on all three axes. An image's rows share one time, and differ in row and column; each frequency follows one axis.
-    void fill_step(Step<C::ROPE_DIM>& s, int pos, const int* at) const { for (int i = 0; i < C::ROPE_DIM / 2; i++) { const double a = double(at[axis[i]]) * rope_mix[i]; s.c[i] = float(std::cos(a) * rope_gain); s.s[i] = float(std::sin(a) * rope_gain); } s.pos = pos; }
-    void fill_step(Step<C::ROPE_DIM>& s, int pos, int rope_pos) const { for (int i = 0; i < C::ROPE_DIM / 2; i++) { const double a = double(rope_pos) * rope_mix[i]; s.c[i] = float(std::cos(a) * rope_gain); s.s[i] = float(std::sin(a) * rope_gain); } s.pos = pos; }
+    void fill_step(Step<C::ROPE_DIM>& s, int pos, const int* at) const { for (int i = 0; i < C::ROPE_DIM / 2; i++) { const double a = double(at[axis[i]]) * rope_mix[i]; s.c[i] = float(std::cos(a) * rope_gain); s.s[i] = float(std::sin(a) * rope_gain); } s.pos = pos; s.first = base; }
+    void fill_step(Step<C::ROPE_DIM>& s, int pos, int rope_pos) const { for (int i = 0; i < C::ROPE_DIM / 2; i++) { const double a = double(rope_pos) * rope_mix[i]; s.c[i] = float(std::cos(a) * rope_gain); s.s[i] = float(std::sin(a) * rope_gain); } s.pos = pos; s.first = base; }
 
     template <int T> void dense(const std::string& n, ActK x, float* y) {
         auto& d = m.dense.at(n); const bool ok = pick(typename C::Dense{}, [&](auto k) { using D = decltype(k); return ggml_type(D::F) == d.type && uint64_t(D::K) == d.dims[0] && uint64_t(D::N) == d.dims[1]; },
@@ -211,7 +216,7 @@ template <class C> class Engine {
         if (!ok) throw std::runtime_error(n + ": this module was not built with a kernel for it");
     }
     template <int T> void experts(int l) {
-        auto& L = m.moe[l]; auto* P = m.expert_table + size_t(l) * C::EXPERTS; auto is = [](uint32_t t) { return [t](auto f) { return ggml_type(decltype(f)::F) == t; }; };
+        auto& L = m.moe[l]; auto* P = (gaps ? GAPS : m.expert_table) + size_t(l) * C::EXPERTS; auto is = [](uint32_t t) { return [t](auto f) { return ggml_type(decltype(f)::F) == t; }; };
         if constexpr (WIDE && T > 1) { constexpr int U = C::EXPERTS_USED; b4a::wide::plan<U>(q, T, IDS, FEW.who, FEW.slot);
             const bool a = pick(typename C::WideGateUp{}, [&](auto f) { return uint32_t(MTr<decltype(f)::F>::type) == L.gu_type; }, [&](auto f) { b4a::wide::gate_up_few<decltype(f)::F, E, C::FF, U>(q, T, P, FEW.who, L.up_off, TA, FEW.hf, grids.at(L.gu_type)); });
             b4a::wide::quant_batch<C::FF>(q, FEW.hf, 0, T * U * 8, FEW.hq);
@@ -402,10 +407,12 @@ template <class C> class Engine {
             tern_gdn_out<C::STATE, C::K_HEADS, C::V_HEADS, false, true>(q, O, Z, w("ssm_norm.weight"), C::EPS, GO, T);
         } else {
             mats<T, 4>({blk_(l, "attn_q.weight"), blk_(l, "attn_k.weight"), blk_(l, "attn_v.weight"), blk_(l, "indexer.k_proj.weight")}, TA, {QG, KI, VI, RK}); q4::raw_store(q, T, RK, st, raws[l]); q4::pool(q, T, st, raws[l], w("indexer.k_norm.weight"), C::EPS, keys[l]);
-            const bool some = bucket > DENSE_CTX; if (some) { float* qs = KQ + size_t(T) * q4::IH * q4::ID; const int blocks = (bucket + 3) / 4; mat<T>(blk_(l, "indexer.q_proj.weight"), TA, KQ); q4::queries(q, T, st, KQ, w("indexer.q_norm.weight"), C::EPS, qs); q4::score(q, T, st, qs, keys[l], blocks, SC); q4::select(q, T, st, SC, blocks, PICK, PICKS, nullptr, 0); parts = (q4::LIST + 3) / 4; }
+            const bool packed = rq && far_on, far_too = packed && rq_of[l] >= 0, some = packed ? far_too : bucket > DENSE_CTX;  // the drafting layer looks at all rows, as its older tokens are not packed
+            if (some) { float* qs = KQ + size_t(T) * q4::IH * q4::ID; const int blocks = ((packed ? span : bucket) + 3) / 4; mat<T>(blk_(l, "indexer.q_proj.weight"), TA, KQ); q4::queries(q, T, st, KQ, w("indexer.q_norm.weight"), C::EPS, qs); q4::score(q, T, st, qs, keys[l], blocks, SC); q4::select(q, T, st, SC, blocks, PICK, PICKS, far_too ? BITS : nullptr, T); parts = (q4::LIST + 3) / 4; }
             with_kv(l, [&]<KvQ K, KvQ V> { attn_prepare<C::HEAD_DIM, C::HEADS, C::KV_HEADS, C::ROPE_DIM, K, V, T>(q, QG, KI, VI, w("attn_q_norm.weight"), w("attn_k_norm.weight"), C::EPS, st, QI, QS, kcs[l], vcs[l]);
+                FarPart older{}; if constexpr (ROTS && K == KvQ::Int8 && V == KvQ::Int8) if (far_too) { rq->ask(rq_of[l], QI, QS, T, BITS, T); older = {rq->top, rq->sum, rq->val, 1.0f}; }
                 if (some) q4::attn_listed<C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, T>(q, QI, QS, kcs[l], vcs[l], st, PICK, PICKS, parts, PM, PS, PV); else attn_score<C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, T>(q, QI, QS, kcs[l], vcs[l], st, parts, runs, PM, PS, PV);
-                attn_out<C::HEAD_DIM, C::HEADS, V, T, float*>(q, QG, st, parts, runs, PM, PS, PV, GO, some ? PICKS : nullptr); });
+                attn_out<C::HEAD_DIM, C::HEADS, V, T, float*>(q, QG, st, parts, runs, PM, PS, PV, GO, some ? PICKS : nullptr, older); });
         }
         plain(q, T, GO, nullptr, TO); mat<T>(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), TO, Y1); if (lora) loop->lora(0, loop_pass, l, NF, Y1, T, FLAG); mix<T>(blk_(l, "hc_ffn"), *this, T, X, Y1, nullptr, LO, {TA, plain_k(l), {}, NF});
         const float* router = w("ffn_gate_inp.weight"); with_count(l, [&]<int X_> { if constexpr (WIDE) b4a::wide::route_mv<E, T>(q, router, X_, NF, LG); else if constexpr (T == 1) float_mv<float, E, 16>(q, router, X_, NF, LG); else float_mv_n<E, 16, T>(q, router, X_, NF, LG); unwant<X_>(l, LG, T); route<X_, C::EXPERTS_USED, T>(q, LG, IDS, WT, USES + l * C::EXPERTS); }); if (cut) { cut(l, T, false); if (experts_now == l) experts<T>(l); } else experts<T>(l);
@@ -446,10 +453,51 @@ template <class C> class Engine {
     uint64_t cpu_n = 0; cpu::Arrivals arrivals; std::unique_ptr<cpu::Pool> cpu_pool; cpu::Experts<WIDE ? E : 2560, WIDE ? C::FF : 640> cpu_run; std::vector<cpu::Expert> cpu_ex; std::vector<cpu::Use> cpu_uses; std::vector<int8_t> cpu_q; std::vector<float> cpu_s; cpu::Act cpu_act[W]; int8_t* cpu_x = nullptr; float *cpu_d = nullptr, *cpu_w = nullptr, *cpu_y = nullptr, *CPU_Y = nullptr;
     bool on_cpu() const { return cpu_pool != nullptr; }
     void hire() { const char *s = std::getenv("B4A_CPU_EXPERTS"), *n = std::getenv("B4A_CPU_THREADS"); if ((s && *s == '0') || cpu::isa() == cpu::Isa::None) return; cpu_x = m.template pin<int8_t>(size_t(E) * 8); cpu_d = m.template pin<float>(E / 16); cpu_w = m.template pin<float>(W * C::EXPERTS_USED); cpu_y = m.template pin<float>(size_t(W) * E); CPU_Y = take<float>(size_t(W) * E); cpu_q.resize(size_t(W) * E); cpu_s.resize(size_t(W) * E / 32); cpu_pool = std::make_unique<cpu::Pool>(std::clamp(n ? std::atoi(n) : cpu::fast_cores().empty() ? std::min(12, int(std::thread::hardware_concurrency())) : int(cpu::fast_cores().size()), 1, 64)); cpu::use_fast_cores(); std::fprintf(stderr, "[experts] the CPU computes those not in VRAM with %d threads%s\n", cpu_pool->size(), cpu::fast_cores().empty() ? "" : " on its fast cores"); }
+    // ---- The same for experts of 2048 x 512 in K-quants, which trade places between VRAM and RAM. A pass is launched kernel by kernel. In each layer the card copies the router's choice and
+    // the experts' input to RAM and goes on with the experts it has: in GAPS, its table for such a pass, the others all point to one expert of zeros, which adds nothing. Meanwhile the
+    // CPU computes those, and the card adds the result before the next layer. B4A_CPU_EXPERTS=1 turns it on.
+    static constexpr bool LANES = MOE && !HYPER && !WIDE && E == 2048 && C::FF == 512;
+    bool gaps = false; uint8_t **GAPS = nullptr, **gap_host = nullptr, *ZERO = nullptr; std::vector<uint8_t> gap_at; std::vector<int> gap_n; uint8_t* sh_q = nullptr; float *sh_d = nullptr, *sh_w = nullptr; uint32_t* sh_s = nullptr; int* sh_id = nullptr; cpu::LaneExperts lane_run;
+    double sh_t = 0, sh_launch = 0, sh_wait = 0, sh_cpu = 0; uint64_t sh_passes = 0, sh_n = 0, sh_layers = 0, sh_late = 0;
+    bool laned(int l) const { const auto& L = m.moe[l]; return L.kind == ExpertLayer::KQuant && cpu::lane_type(L.gu_type) && cpu::lane_type(L.dn_type); }
+    void hire_lanes() {
+        const char *s = std::getenv("B4A_CPU_EXPERTS"), *n = std::getenv("B4A_CPU_THREADS"); if (!s || *s != '1' || cpu::isa() == cpu::Isa::None || !m.trade) return; const size_t N = size_t(C::LAYERS) * C::EXPERTS; uint64_t blob = 0; int can = 0; for (int l = 0; l < C::LAYERS; l++) if (laned(l)) { blob = std::max(blob, m.moe[l].blob); can++; } if (!can) return;
+        ZERO = take<uint8_t>(blob); GAPS = take<uint8_t*>(N); q.memset(ZERO, 0, blob).wait_and_throw(); gap_host = m.template pin<uint8_t*>(N); std::fill(gap_host, gap_host + N, nullptr); gap_at.assign(N, 0); gap_n.assign(C::LAYERS, 0);
+        sh_q = m.template pin<uint8_t>(size_t(W) * E); sh_d = m.template pin<float>(size_t(W) * E / 32); sh_s = m.template pin<uint32_t>(size_t(W) * E / 32); sh_w = m.template pin<float>(W * C::EXPERTS_USED); sh_id = m.template pin<int>(W * C::EXPERTS_USED); cpu_y = m.template pin<float>(size_t(W) * E); CPU_Y = take<float>(size_t(W) * E);
+        cpu_pool = std::make_unique<cpu::Pool>(std::clamp(n ? std::atoi(n) : cpu::fast_cores().empty() ? std::min(12, int(std::thread::hardware_concurrency())) : int(cpu::fast_cores().size()), 1, 64)); cpu::use_fast_cores(); std::fprintf(stderr, "[experts] the CPU computes those not in VRAM in %d of %d layers, with %d threads\n", can, C::LAYERS, cpu_pool->size());
+    }
+    bool find_gaps() {  // the queue has nothing left that reads GAPS. False: every expert is in VRAM
+        const int N = C::LAYERS * C::EXPERTS; bool any = false, changed = false; std::vector<uint8_t*> at(N); for (int l = 0; l < C::LAYERS; l++) { gap_n[l] = 0; for (int e = 0; e < C::EXPERTS; e++) { const int id = l * C::EXPERTS + e; at[id] = m.moe[l].ptr[e]; gap_at[id] = laned(l) && !m.moe[l].vram[e]; } }
+        for (size_t i = 0; i < m.lodging; i++) { const auto& g = m.lodgers[i]; if (g.id < N) { at[g.id] = g.at; gap_at[g.id] = 0; } }
+        for (int id = 0; id < N; id++) { if (gap_at[id]) { at[id] = ZERO; gap_n[id / C::EXPERTS]++; any = true; } if (gap_host[id] != at[id]) changed = true; }
+        if (changed) { q.wait_and_throw(); std::copy(at.begin(), at.end(), gap_host); q.memcpy(GAPS, gap_host, size_t(N) * sizeof(uint8_t*)); } return any;
+    }
+    void sh_lap(double& to) { const double t = Model::secs(); to += t - sh_t; sh_t = t; }
+    void share_out(int l, int T) {
+        if (!gap_n[l]) return; const size_t n = size_t(T) * E; const int ids = T * C::EXPERTS_USED; std::memset(sh_q, 0x80, n); std::memset(sh_d, 0xFF, n / 8); std::memset(sh_s, 0x80, n / 8); std::memset(sh_w, 0xFF, size_t(ids) * 4); std::fill(sh_id, sh_id + ids, -7); std::atomic_thread_fence(std::memory_order_seq_cst);
+        q.memcpy(sh_q, A.q, n); q.memcpy(sh_d, A.d, n / 8); q.memcpy(sh_s, A.s, n / 8); q.memcpy(sh_w, WT, size_t(ids) * 4); q.memcpy(sh_id, IDS, size_t(ids) * 4); q.ext_oneapi_prod();
+    }
+    // None of the marks above is a value that the card writes: inputs are -127 .. 127, scales and shares are numbers, a sum of 16 inputs is above -2048.
+    bool arrived(int T) const {
+        std::atomic_thread_fence(std::memory_order_seq_cst); auto word = [](const void* p) { return *static_cast<const volatile uint32_t*>(p); }; const int n = T * E, ids = T * C::EXPERTS_USED; for (int i = 0; i < ids; i++) if (word(sh_id + i) == uint32_t(-7) || word(sh_w + i) == 0xFFFFFFFFu) return false;
+        for (int i = 0; i < n / 32; i++) if (word(sh_d + i) == 0xFFFFFFFFu || word(sh_s + i) == 0x80808080u) return false; const auto* p = reinterpret_cast<const volatile uint64_t*>(sh_q); uint64_t bad = 0; for (int i = 0; i < n / 8; i++) { const uint64_t v = p[i] ^ 0x8080808080808080ull; bad |= (v - 0x0101010101010101ull) & ~v & 0x8080808080808080ull; } return !bad;
+    }
+    void share_in(int l, int T) {
+        if (!gap_n[l]) return; constexpr int U = C::EXPERTS_USED; q.ext_oneapi_prod(); sh_lap(sh_launch); { const double end = sh_t + 0.5; int k = 0; while (!arrived(T)) { _mm_pause(); if (!(++k & 63) && Model::secs() > end) { q.wait_and_throw(); sh_late++; break; } } } sh_lap(sh_wait); sh_layers++;
+        cpu_ex.clear(); cpu_uses.clear(); auto& L = m.moe[l]; int list[W * U], k = 0; for (int i = 0; i < T * U; i++) { const int e = sh_id[i]; if (e < 0 || e >= L.count) throw std::runtime_error("the router chose expert " + std::to_string(e)); if (gap_at[size_t(l) * C::EXPERTS + e] && std::find(list, list + k, e) == list + k) list[k++] = e; } if (!k) return;
+        for (int j = 0; j < k; j++) { const uint8_t* p = L.ptr[list[j]]; cpu_ex.push_back({p, p + L.up_off, p + L.dn_off, 0, 0, L.gu_type, L.dn_type}); for (int i = 0; i < T * U; i++) if (sh_id[i] == list[j]) cpu_uses.push_back({j, i / U, sh_w[i]}); }
+        cpu::Lanes x[W]; for (int t = 0; t < T; t++) x[t] = {sh_q + size_t(t) * E, sh_d + size_t(t) * (E / 32), sh_s + size_t(t) * (E / 32)}; std::memset(cpu_y, 0, size_t(T) * E * 4); if (!lane_run.run(*cpu_pool, cpu_ex, cpu_uses, x, T, cpu_y)) throw std::runtime_error("no CPU kernel for the experts of layer " + std::to_string(l)); sh_n += k; sh_lap(sh_cpu);
+        q.memcpy(CPU_Y, cpu_y, size_t(T) * E * 4); const float* a = CPU_Y; float* y = Y1; q.parallel_for(sycl::range<1>(size_t(T) * E / 16), [=](sycl::id<1> i) SYCL_ESIMD_KERNEL { namespace es = sycl::ext::intel::esimd; const es::properties p{es::alignment<4>}; const size_t o = i[0] * 16; es::block_store<float, 16>(y + o, es::simd<float, 16>(es::block_load<float, 16>(y + o, p) + es::block_load<float, 16>(a + o, p)), p); });
+    }
+    bool play_share(int T) {
+        if (!find_gaps()) return false; static const int every = [] { const char* s = std::getenv("B4A_STATS"); return s ? std::atoi(s) : 0; }(); int parts, runs; shape(bucket, parts, runs); struct Rest { Engine& e; ~Rest() { e.gaps = false; e.cpu_pool->awake(false); } } rest{*this}; cpu_pool->awake(true); gaps = true; sh_t = Model::secs();
+        kernels(Body, T, parts, runs); q.ext_oneapi_prod(); sh_lap(sh_launch); sh_passes++;
+        if (every && sh_passes % every == 0) { const double d = 1e3 / every; std::fprintf(stderr, "[shared passes] launching %.1f ms, waiting for the card %.1f, CPU's experts %.1f | %.1f experts a pass, in %.1f layers | %d waits too long\n", sh_launch * d, sh_wait * d, sh_cpu * d, double(sh_n) / every, double(sh_layers) / every, int(sh_late)); sh_launch = sh_wait = sh_cpu = 0; sh_n = sh_layers = 0; } return true;
+    }
     double split_s = 0, cut_launch = 0, cut_wait = 0, cut_bring = 0; uint64_t cut_n = 0;
     void layer_hb(int l, int n, bool keys_only) {
         auto w = [&](const char* s) { return f32(blk_(l, s)); }; const bool rec = recurrent(l), pre = std::exchange(pre_folded, false), lora = loop && loop->has(loop_pass, l);
-        for (int s = 0; s < n; s += SLICE) { const int k = std::min(SLICE, n - s), p0 = pos + s; float *px = b.PX + size_t(s) * q4::R, *y = b.Y1 + size_t(s) * E, *y2 = b.Y2 + size_t(s) * E, *lo = b.LO + size_t(s) * q4::LO; const auto* st = b.ST + s;
+        for (int s = 0; s < n; s += SLICE) { const int k = std::min(SLICE, n - s), p0 = pos - base + s; float *px = b.PX + size_t(s) * q4::R, *y = b.Y1 + size_t(s) * E, *y2 = b.Y2 + size_t(s) * E, *lo = b.LO + size_t(s) * q4::LO; const auto* st = b.ST + s;
             const bool folded = before<0>(l, b, k, s, px, y, y2, lo, b.GR + size_t(s) * E, st, p0, pre) || pre || l == 0 || l == C::LAYERS; float* nf = b.NF + size_t(s) * E; lap("2 streams"); mix<0>(blk_(l, "hc_attn"), b, k, px, folded ? nullptr : y, y2, lo, {b.TA, {}, {}, rec || lora ? nf : nullptr}); lap("2 streams");
             if (rec) {
                 mat_b(blk_(l, "attn_qkv.weight"), b.TA, k, b.QK); mat_b(blk_(l, "attn_gate.weight"), b.TA, k, b.Z); lap("1 dense"); float_batch<E>(q, w("ssm_alpha.weight"), C::V_HEADS, nf, k, b.AL); float_batch<E>(q, w("ssm_beta.weight"), C::V_HEADS, nf, k, b.BE);
@@ -458,10 +506,12 @@ template <class C> class Engine {
             } else {
                 float *ki = b.Z, *vi = b.Z + size_t(k) * KV; if (!keys_only) mat_b(blk_(l, "attn_q.weight"), b.TA, k, b.QK); mat_b(blk_(l, "attn_k.weight"), b.TA, k, ki); mat_b(blk_(l, "attn_v.weight"), b.TA, k, vi); mat_b(blk_(l, "indexer.k_proj.weight"), b.TA, k, b.KQ); lap("1 dense");
                 const q4::RawRows rows{b.RB, p0 - 3, -1}; q4::copy_rows(q, raws[l], rows, p0 - 3, 3); q4::raw_store(q, k, b.KQ, st, rows); q4::pool(q, k, st, rows, w("indexer.k_norm.weight"), C::EPS, keys[l]); q4::copy_rows(q, rows, raws[l], p0 + k - 3, 3);
-                const bool some = p0 + k >= DENSE_CTX && !keys_only; if (some) { float* qs = b.KQ + size_t(k) * q4::IH * q4::ID; mat_b(blk_(l, "indexer.q_proj.weight"), b.TA, k, b.KQ); lap("1 dense"); q4::queries(q, k, st, b.KQ, w("indexer.q_norm.weight"), C::EPS, qs); const int B = (p0 + k + 3) / 4, U = sub(ctx);
+                const bool some = base + p0 + k >= DENSE_CTX && !keys_only; if (some) { float* qs = b.KQ + size_t(k) * q4::IH * q4::ID; mat_b(blk_(l, "indexer.q_proj.weight"), b.TA, k, b.KQ); lap("1 dense"); q4::queries(q, k, st, b.KQ, w("indexer.q_norm.weight"), C::EPS, qs); const int B = (base + p0 + k + 3) / 4, U = sub(ctx);
                     for (int i = 0; i < k; i += U) { const int c = std::min(U, k - i); q4::score(q, c, st + i, qs + size_t(i) * q4::IH * q4::ID, keys[l], B, SC); lap("4 score"); q4::select(q, c, st + i, SC, B, nullptr, nullptr, BITS + i, k); lap("4 select"); } }
                 with_kv(l, [&]<KvQ K, KvQ V> { attn_prepare_batch<C::HEAD_DIM, C::HEADS, C::KV_HEADS, C::ROPE_DIM, K, V>(q, b.QK, ki, vi, w("attn_q_norm.weight"), w("attn_k_norm.weight"), C::EPS, st, b.QI, b.QS, kcs[l], vcs[l], k, keys_only); if (keys_only) return;
-                    attn_batch<half, C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V>(q, b.QI, b.QS, kcs[l], vcs[l], p0, k, b.O, some ? BITS : nullptr); attn_out_batch<C::HEAD_DIM, C::HEADS, V, float*>(q, b.QK, b.O, k, b.GO); }); lap("4 attention"); if (keys_only) continue;
+                    const int fi = ROTS && rq && base ? rq_of[l] : -1; if (rq && p0 + k > cells) throw std::logic_error("RotQuant: a prompt runs past the rows of the newest tokens"); const uint32_t* see = some ? BITS + size_t(base / 128) * k : nullptr;
+                    if constexpr (ROTS && K == KvQ::Int8 && V == KvQ::Int8) if (fi >= 0) { attn_batch<half, C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V, true>(q, b.QI, b.QS, kcs[l], vcs[l], p0, k, b.O, see, rq->near_top, rq->near_sum); rq->join_batch(fi, b.QI, b.QS, k, b.O, some ? BITS : nullptr); }
+                    if (fi < 0) attn_batch<half, C::HEAD_DIM, C::HEADS, C::KV_HEADS, K, V>(q, b.QI, b.QS, kcs[l], vcs[l], p0, k, b.O, see); attn_out_batch<C::HEAD_DIM, C::HEADS, V, float*>(q, b.QK, b.O, k, b.GO); }); lap("4 attention"); if (keys_only) continue;
             }
             plain(q, k, b.GO, nullptr, b.TO); mat_b(blk_(l, rec ? "ssm_out.weight" : "attn_output.weight"), b.TO, k, y); if (lora) loop->lora(0, loop_pass, l, nf, y, k, FLAG + s); lap("1 dense"); const ActD in = [&]() -> ActD { if constexpr (WIDE) return {b.WA.q + size_t(s) * E, b.WA.d + size_t(s) * (E / 128), b.WA.s + size_t(s) * (E / 16)}; else return b.TA; }(); ActB plain_b{}; if (!WIDE && !COMPACT && !(FOLDS && m.moe[l].folded)) plain_b = b.A.at(s, E); mix<0>(blk_(l, "hc_ffn"), b, k, px, y, nullptr, lo, {in, {}, plain_b, nf}); lap("2 streams");
             mat_b(blk_(l, "ffn_gate_shexp.weight"), in, k, b.G5); mat_b(blk_(l, "ffn_up_shexp.weight"), in, k, b.U5); q4::shared_act(q, k, b.G5, b.U5, w("ffn_gate_inp_shexp.weight"), nf, b.TD); mat_b(blk_(l, "ffn_down_shexp.weight"), b.TD, k, y2); if (lora) loop->lora(1, loop_pass, l, nf, y2, k, FLAG + s); lap("1 dense"); }
@@ -524,8 +574,8 @@ template <class C> class Engine {
             dense<T>(blk_(l, "attn_output.weight"), AO, Y1);
         }
         add_norm_quant<E, T>(q, x, Y1, nullptr, f32(blk_(l, "post_attention_norm.weight")), C::EPS, A, NF); const float* router = f32(blk_(l, "ffn_gate_inp.weight"));
-        with_count(l, [&]<int X_> { if constexpr (T == 1) float_mv<float, E, 16>(q, router, X_, NF, LG); else float_mv_n<E, 16, T>(q, router, X_, NF, LG); unwant<X_>(l, LG, T); route<X_, C::EXPERTS_USED, T>(q, LG, IDS, WT, USES + l * C::EXPERTS); }); experts<T>(l);
-        dense<T>(blk_(l, "ffn_gate_shexp.weight"), A, G5); dense<T>(blk_(l, "ffn_up_shexp.weight"), A, U5); gated_act<C::FF, E, T>(q, G5, U5, f32(blk_(l, "ffn_gate_inp_shexp.weight")), NF, AS); dense<T>(blk_(l, "ffn_down_shexp.weight"), AS, Y2);
+        with_count(l, [&]<int X_> { if constexpr (T == 1) float_mv<float, E, 16>(q, router, X_, NF, LG); else float_mv_n<E, 16, T>(q, router, X_, NF, LG); unwant<X_>(l, LG, T); route<X_, C::EXPERTS_USED, T>(q, LG, IDS, WT, USES + l * C::EXPERTS); }); if (gaps) share_out(l, T); experts<T>(l);
+        dense<T>(blk_(l, "ffn_gate_shexp.weight"), A, G5); dense<T>(blk_(l, "ffn_up_shexp.weight"), A, U5); gated_act<C::FF, E, T>(q, G5, U5, f32(blk_(l, "ffn_gate_inp_shexp.weight")), NF, AS); dense<T>(blk_(l, "ffn_down_shexp.weight"), AS, Y2); if (gaps) share_in(l, T);
     }
     std::string mtp(const char* n) const { return blk_(C::LAYERS, n); }
     // Qwen4's MTP layer for T tokens: each token's embedding (EMB) with the streams h of the token before it, through blk.<LAYERS> and
@@ -567,7 +617,7 @@ template <class C> class Engine {
     void mtp_fill(const int* t, int n) {
         constexpr int R = q4::R; for (int s = 0; s < n; s += SLICE) { const int k = std::min(SLICE, n - s); q4::fold_norm(q, k, b.PX + size_t(s) * R, b.Y1 + size_t(s) * E, b.Y2 + size_t(s) * E, b.LO + size_t(s) * q4::LO, nullptr, C::EPS, {}, nullptr); }
         q.memcpy(X, b.PX + size_t(n - 1) * R, R * 4); if (n > 1) q.memcpy(b.Y1, host_px + E, size_t(n - 1) * E * 4); q.wait_and_throw();
-        for (int i = 0; i < n; i++) if (where) fill_step(host_st[i], pos + i, where + std::min(i + 1, n - 1) * 3); else fill_step(host_st[i], pos + i, rope_pos + i + 1);
+        for (int i = 0; i < n; i++) if (where) fill_step(host_st[i], pos - base + i, where + std::min(i + 1, n - 1) * 3); else fill_step(host_st[i], pos - base + i, rope_pos + i + 1);
         q.memcpy(b.ST, host_st, size_t(n) * sizeof(*host_st)); const std::string eh = mtp("nextn.eh_proj.weight");
         for (int s = 0; s < n; s += SLICE) { const int k = std::min(SLICE, n - s); q4::mtp_in(q, k, b.Y1 + size_t(s) * E, b.PX + size_t(s) * R, f32(mtp("nextn.enorm.weight")), f32(mtp("nextn.hnorm.weight")), hnorm_each(), C::EPS, b.HE); mat_b(eh, b.HE, k * q4::S, b.PX + size_t(s) * R); }
         layer_hb(C::LAYERS, n, true); prev.n = 1; prev.pos = pos + n - 1; prev.rope = rope_pos + n - 1; prev.t[0] = t[n - 1];
@@ -714,6 +764,7 @@ template <class C> class Engine {
             if (prof) { launch_s[k] += Model::secs() - s; launches[k]++; } return; }
         if constexpr (SPILLS) if (k == Body && !spill.v.empty()) { run_split(T); return; }
         if constexpr (!HYPER && C::HEAD_DIM == 256) if (k == Body && on_far()) { run_far(T); return; }
+        if constexpr (LANES) if (k == Body && on_cpu() && play_share(T)) return;
         auto& g = graphs[k][T]; if (g && renew() && age[k][T] >= renew()) { q.wait_and_throw(); g.reset(); renewed++; } if (!g) age[k][T] = 0; age[k][T]++; if (!g) { const double t = Model::secs(); q.wait_and_throw(); int parts, runs; shape(bucket, parts, runs); g = record([&] { kernels(k, T, parts, runs); }); record_s += Model::secs() - t; }
         if (!prof) { ex::execute_graph(q, *g); return; } const double s = Model::secs(); ex::execute_graph(q, *g); launch_s[k] += Model::secs() - s; launches[k]++;
     }
@@ -824,7 +875,7 @@ template <class C> class Engine {
 
 public:
     bool tune(int split, int moves) { if (!m.fetching || !on_cpu()) return false; m.send = std::clamp(split, 0, 100); m.moves_most = std::clamp(moves, 0, 80); return true; }  // see tune.hpp
-    Engine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int keep, double scale, const KvPair& kv, bool share, int batch_) : q(qq), fl(STEPS && !o.mtp.empty() && !(HYPER && is_gguf(o.mtp)) ? new Flash(qq, o.mtp) : nullptr), rq(make_rot(q, kv, (context + 15) / 16 * 16)), ctx((context + 15) / 16 * 16), cells(cells_for(kv, ctx, batch_)), resident(kv.rot ? cells : std::min(ctx, (keep + 15) / 16 * 16)), m(qq, path, with_parts(o, cells, resident, kv, share, batch_, fl.get())), batch(batch_) {
+    Engine(sycl::queue qq, const std::string& path, const LoadOptions& o, int context, int keep, double scale, const KvPair& kv, bool share, int batch_) : q(qq), fl(STEPS && !o.mtp.empty() && !(HYPER && is_gguf(o.mtp)) ? new Flash(qq, o.mtp) : nullptr), rq(make_rot(q, kv, (context + 15) / 16 * 16)), ctx((context + 15) / 16 * 16), cells(cells_for(kv, ctx, batch_)), resident(kv.rot ? cells : std::min(ctx, (keep + 15) / 16 * 16)), m(qq, path, with_parts(o, HYPER ? ctx : cells, resident, kv, share, batch_, fl.get())), batch(batch_) {
         if (m.file.signature() != C::signature) throw std::runtime_error(path + ": this module was built for a different file"); make_sub_head(path);
         set_rope(scale); kcs.resize(m.blocks); vcs.resize(m.blocks); part_of.resize(m.blocks); int part = 0; const size_t in_ram = size_t(cells - resident);
         for (int l = 0; l < m.blocks; l++) { part_of[l] = part; if (recurrent(l)) { part++; continue; } for (int i = 0; i < 2; i++) { KvHalf& k = i ? vcs[l] : kcs[l]; k.fmt = i ? kv.v : kv.k; k.split = resident; const size_t w = size_t(C::KV_HEADS) * kv_bytes(k.fmt);
@@ -850,7 +901,7 @@ public:
         if (fl && E != 2048 && E != 5120 && !TWIN) throw std::runtime_error("the DFlash2 drafter does not fit this model");
         if (fl) { fl->load(&m.runtime_ptrs[m.runtime_ptrs.size() - Flash::PARTS], batch, m.file.str_arrays.at("tokenizer.ggml.tokens"), [&](int id, float* o) { embed(id, o); });
             for (int l : fl->layers()) taps.push_back(std::getenv("B4A_TAPS_PLAIN") ? l : l < 32 || C::LAYERS < 64 ? l : l + C::LAYERS - 64); }  // Loop4 has 4 more layers than the model the drafter was made for, between its layers 20 and 34
-        if (rq) { rq_of.assign(m.blocks, -1); for (int l = 0; l < C::LAYERS; l++) if (!recurrent(l)) { rq_of[l] = int(rq_k.size()); rq_k.push_back(kcs[l]); rq_v.push_back(vcs[l]); } } counts = o.profile; start_spill(); start_loop(kv); reset(); prepare(1); if constexpr (HYPER) grams->warm(); if constexpr (WIDE) if (m.fetching) { host_chosen = m.template pin<int>(W * C::EXPERTS_USED); hire(); } if constexpr (WIDE || TRADES) { heat_file = o.profile; if (swapping()) warm_start(); }
+        if (rq) { rq_of.assign(m.blocks, -1); for (int l = 0; l < C::LAYERS; l++) if (!recurrent(l)) { rq_of[l] = int(rq_k.size()); rq_k.push_back(kcs[l]); rq_v.push_back(vcs[l]); } } counts = o.profile; start_spill(); start_loop(kv); reset(); prepare(1); if constexpr (HYPER) grams->warm(); if constexpr (WIDE) if (m.fetching) { host_chosen = m.template pin<int>(W * C::EXPERTS_USED); hire(); } if constexpr (WIDE || TRADES) { heat_file = o.profile; if (swapping()) warm_start(); } if constexpr (LANES) hire_lanes();
     }
     ~Engine() { try { q.wait(); } catch (...) {} spill.end(); if (sub_head) sycl::free(sub_head, q); if (sub_map) sycl::free(sub_map, q); }
     void reset() { q.wait_and_throw(); if (rq) { rq->use(0); base = 0; set_far(false); } away.age = 0; pos = rope_pos = accepted = flip = prev.n = 0; earning = 2; resting = 0; if (fl) fl->clear(); auto clear = [&](int l) { if (recurrent(l)) q.memset(state(l), 0, REC); }; for (int l = 0; l < C::LAYERS; l++) clear(l); loop_layers(clear); think_end = INT64_MAX; if constexpr (HYPER) { past[0] = past[1] = -1; hyper_state(0, false, [&](void* p, size_t n) { q.memset(p, 0, n); }); } m.settle(); q.wait_and_throw(); }
@@ -933,7 +984,8 @@ public:
         std::fprintf(stderr, "[experts] %d tokens: %.1f from RAM in a pass of one, %.2f moved in per token; %d outside VRAM, %d lodge, %d of them twice; heat %.1f; recordings: %d renewed, %.0f ms making them\n", int(n), one ? double(missed - told[2]) / one : 0.0, double(moved - told[3]) / n, out, int(m.lodging), twice, told_heat(), int(renewed), record_s * 1e3); told[0] = moved_n; told[1] = moves_n; told[2] = missed; told[3] = moved;
     }
     Status status() { tell_moves(); Status s = status0(); expert_use(s.uses, s.uses_ram); s.copied = double(copied_n); return s; }
-    Status status0() { return {pos, ctx, rq ? ctx : resident, int(m.hot + m.cold), int(m.cold) - int(m.lodging), int(m.lodging), gib(m.vram.planned()), gib(m.runtime_bytes), gib(m.dense_bytes), gib(m.hot_bytes), gib(free_vram(q))}; }
+    uint64_t rot_bytes() const { return rq ? rq->bytes() : 0; }  // RotQuant takes its memory by itself
+    Status status0() { return {pos, ctx, rq ? ctx : resident, int(m.hot + m.cold), int(m.cold) - int(m.lodging), int(m.lodging), gib(m.vram.planned() + rot_bytes()), gib(m.runtime_bytes + rot_bytes()), gib(m.dense_bytes), gib(m.hot_bytes), gib(free_vram(q))}; }
     // Saves or restores the whole conversation. The file does not depend on how the cache is split between VRAM and RAM.
     int session(const std::string& path, bool save) {
         flush(); q.wait_and_throw(); std::unique_ptr<FILE, int (*)(FILE*)> f(fopen(path.c_str(), save ? "wb" : "rb"), fclose); if (!f) throw std::runtime_error("cannot open " + path);
@@ -973,7 +1025,7 @@ public:
     }
     std::string stats() {
         double all, cold; expert_use(all, cold);
-        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (" << resident << " in VRAM, KV " << kv_text << (rope_scale > 1 ? ", positions scaled " + std::to_string(rope_scale).substr(0, 4) + "x" : "") << ") | VRAM " << gib(m.vram.planned()) << " GiB (runtime " << gib(m.runtime_bytes) << ", dense " << gib(m.dense_bytes); if constexpr (MOE) s << ", experts " << gib(m.hot_bytes); s << "), free " << gib(free_vram(q)) << " GiB" << m.vram.moved() << spill.about() << " | "; if constexpr (MOE) s << m.cold - int(m.lodging) << " of " << m.hot + m.cold << " experts in RAM (" << m.lodging << " more lodge in unused cache), used " << (moves_n ? double(missed) / moves_n : all ? cold / all * C::LAYERS * C::EXPERTS_USED : 0) << " times per token"; if (m.asked) s << ", " << 100 - 100.0 * m.fetched / m.asked << "% of choices found in VRAM, " << m.fetch_s * 1e3 / std::max<uint64_t>(m.fetched, 1) << " ms for each other (" << m.from_plain << " from ordinary RAM, " << m.from_file << " from the file, of " << m.fetched << "; from the file: reading " << m.lift_read * 1e3 / std::max(1, int(m.lift_n)) << " ms, packing " << m.lift_pack * 1e3 / std::max(1, int(m.lift_n)) << " ms)"; if (cut_n) s << "; a pass: launching " << cut_launch * 1e3 / cut_n << " ms, waiting for the routers " << cut_wait * 1e3 / cut_n << ", fetching " << cut_bring * 1e3 / cut_n; if (moves_n) s << " when writing, " << double(moved) / moved_n << " moved in per token, " << move_s * 1e3 / moved_n << " ms choosing"; if constexpr (MOE) s << " | "; s << "recording " << record_s << " s"; if (arrivals.looks && std::getenv("B4A_STATS")) s << " | activations came after the choice " << arrivals.late << " of " << arrivals.looks << " times";
+        std::ostringstream s; s.precision(2); s << std::fixed << "context " << ctx << " (" << (rq ? ctx : resident) << " in VRAM, KV " << kv_text << (rope_scale > 1 ? ", positions scaled " + std::to_string(rope_scale).substr(0, 4) + "x" : "") << ") | VRAM " << gib(m.vram.planned() + rot_bytes()) << " GiB (runtime " << gib(m.runtime_bytes + rot_bytes()) << ", dense " << gib(m.dense_bytes); if constexpr (MOE) s << ", experts " << gib(m.hot_bytes); s << "), free " << gib(free_vram(q)) << " GiB" << m.vram.moved() << spill.about() << " | "; if constexpr (MOE) s << m.cold - int(m.lodging) << " of " << m.hot + m.cold << " experts in RAM (" << m.lodging << " more lodge in unused cache), used " << (moves_n ? double(missed) / moves_n : all ? cold / all * C::LAYERS * C::EXPERTS_USED : 0) << " times per token"; if (m.asked) s << ", " << 100 - 100.0 * m.fetched / m.asked << "% of choices found in VRAM, " << m.fetch_s * 1e3 / std::max<uint64_t>(m.fetched, 1) << " ms for each other (" << m.from_plain << " from ordinary RAM, " << m.from_file << " from the file, of " << m.fetched << "; from the file: reading " << m.lift_read * 1e3 / std::max(1, int(m.lift_n)) << " ms, packing " << m.lift_pack * 1e3 / std::max(1, int(m.lift_n)) << " ms)"; if (cut_n) s << "; a pass: launching " << cut_launch * 1e3 / cut_n << " ms, waiting for the routers " << cut_wait * 1e3 / cut_n << ", fetching " << cut_bring * 1e3 / cut_n; if (moves_n) s << " when writing, " << double(moved) / moved_n << " moved in per token, " << move_s * 1e3 / moved_n << " ms choosing"; if constexpr (MOE) s << " | "; s << "recording " << record_s << " s"; if (arrivals.looks && std::getenv("B4A_STATS")) s << " | activations came after the choice " << arrivals.late << " of " << arrivals.looks << " times";
         if (bulk_n) { s << " | " << bulk_n << " prompt tokens in batches of " << batch << " at " << double(bulk_n) / bulk_s << " tok/s"; for (auto& [k, t] : laps) s << "\n    " << k << ": " << t * 1e6 / double(bulk_n) << " us per token"; }
         if constexpr (HYPER) if (prof) { q.wait_and_throw(); for (int k = 0; k < 2; k++) if (launches[k]) s << "\n    launching a " << (k ? "head" : "body") << " takes the CPU " << launch_s[k] * 1e3 / launches[k] << " ms"; s << time_hyper<1>(); if constexpr (!WIDE) s << time_hyper<4>() << time_hyper<8>(); }  // wide: passes of 4 and 8 reset the driver
         if constexpr (!MOE) if (prof) { q.wait_and_throw(); s << time_parts<1>() << time_parts<2>() << time_parts<4>() << time_parts<8>(); }

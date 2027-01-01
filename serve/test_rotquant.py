@@ -25,7 +25,7 @@ with open(out, "wb") as f:
 '''
 with tempfile.TemporaryDirectory() as d:
     d = pathlib.Path(d); R.ROOT, root = d, R.ROOT; (d / "docs").mkdir(); (d / "serve").mkdir()
-    for p in ("docs/FULL_README.md", "serve/server.py"): (d / p).write_bytes((root / p).read_bytes())
+    for p in ("serve/rotquant_sample.txt", "docs/MODULE_GUIDE.md", "serve/web/app.js"): (d / p).parent.mkdir(parents=True, exist_ok=True); (d / p).write_bytes((root / p).read_bytes())
     said, seen = [], []; model = d / "fake.py"; model.write_text(FAKE, "utf8"); out = R.prepare(sys.executable, str(model), dict(os.environ), said.append, seen.append)
     check("the table is learned", out == R.table(str(model)) and out.exists() and len(said) == len(seen) == 2); check("nothing else is left", sorted(p.name for p in out.parent.iterdir()) == [out.name])
     f = open(out, "rb"); check("its head", f.read(4) == b"RQT1" and list(np.frombuffer(f.read(16), "<i4")) == [10, 2, 256, 64]); sizes = []
@@ -49,7 +49,9 @@ with tempfile.TemporaryDirectory() as d:
 R.family = family; about = lambda a, layers, heads, draft=0: {"general.architecture": a, a + ".block_count": layers, a + ".attention.head_count_kv": heads, a + ".nextn_predict_layers": draft}
 check("a 35B and a 27B have it, with a drafting layer too", [R.family(about(*x)) for x in (("qwen35moe", 40, 2), ("qwen35moe", 41, 2, 1), ("qwen35", 64, 4), ("qwen35", 65, 4, 1))] == [("qwen35moe", 40, 2)] * 2 + [("qwen35", 64, 4)] * 2)
 check("others do not", not any(R.family(h) for h in (about("qwen35", 68, 4), about("qwen35", 32, 4), about("lfm3", 24, 8), {})))
-check("every family has its shape", all(f[1:] in R.SHAPES for f in R.FAMILIES))
+check("the Coders and Inkling have it", [R.family(about(*x)) for x in (("qwen3next", 48, 2), ("qwen4exp", 48, 2), ("inkling2_loop", 24, None))] == [("qwen3next", 48, 2), ("qwen4exp", 48, 2), ("inkling2_loop", 24, None)])
 check("the settings know the formats", set(R.FORMATS) <= set(O.Options.LISTS["kv"]) and not set(R.FORMATS) & set(O.KV))
-check("all three sizes are offered, where the engine has them", list(O.rot(about("qwen35", 64, 4))) == list(R.FORMATS) and O.rot(about("lfm3", 24, 8)) == {})
+check("all three sizes are offered, where the engine has them", list(O.rot(about("qwen35", 64, 4))) == ["rq1", "rq05", "rq025"] and O.rot(about("lfm3", 24, 8)) == {})
+check("Inkling's own list gets them too", list(O.formats("inkling2_loop", 1 << 20, "x")[0] | O.rot(about("inkling2_loop", 24, None))) == ["int8", "tq4", "tq3", "tq2", "rq1", "rq075", "rq05"])
+O.TQ2_ALL = True; check("and --allow-tq2-all brings its quarter bit back", list(O.rot(about("inkling2_loop", 24, None))) == list(R.FORMATS)); O.TQ2_ALL = False
 print("all right" if not bad else f"{bad} failed"); sys.exit(bool(bad))

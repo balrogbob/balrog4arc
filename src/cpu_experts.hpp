@@ -1,6 +1,7 @@
 // Computes experts that are not in VRAM on the CPU, from where they lie in RAM. Their results are small (10 KB a token), the experts are not (2 MB).
 #pragma once
 #include "cpu_kernels.hpp"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -95,6 +96,26 @@ public:
             for (int i = 0; i < n; i++) { const size_t o = size_t(first[e] + i) * FF + a; capped_square(&u[o], &h[o], PART); to_int8(&h[o], PART, 128, &q[o], &d[o / 32], &s[o / 32]); } });
         pool.run(N * D, [&](int j) { const int i = j / D, a = j % D * ROWS; const size_t o = size_t(i) * FF; const Expert& e = ex[uses[i].expert]; if (!down_rows(e.dn, e.down, e.card_dn, FF, a, a + ROWS, Act{&q[o], &d[o / 32], &s[o / 32]}, &part[size_t(i) * K])) ok = false; });
         for (int i = 0; i < N; i++) add_scaled(&part[size_t(i) * K], uses[i].share, y + size_t(uses[i].token) * K, K); (void)T; return ok;
+    }
+};
+// The same for experts of 2048 x 512 in the card's own layout for K-quants (dense_formats.hpp). x: the card's int8 input, as it is.
+inline bool lane_type(uint32_t t) { return (t >= 12 && t <= 14) || t == 23; }
+class LaneExperts {
+    static constexpr int K = 2048, FF = 512; std::vector<float> g, u, h, d, s, ld; std::vector<int8_t> q; std::vector<uint32_t> lq, ls;
+public:
+    // K values quantized with a scale for every 32 (q, d) into the order of the card's lanes.
+    template <int N> static void to_lanes(const int8_t* q, const float* d, uint32_t* oq, float* od, uint32_t* os) {
+        constexpr int I = N / 512; for (int b = 0; b < N / 32; b++) { const int lane = b / I, i = b % I; const int8_t* p = q + b * 32; for (int k = 0; k < 8; k++) std::memcpy(oq + (i * 8 + k) * 16 + lane, p + k * 4, 4); od[i * 16 + lane] = d[b];
+            int a = 0, z = 0; for (int k = 0; k < 16; k++) { a += p[k]; z += p[16 + k]; } os[i * 16 + lane] = uint32_t(a & 0xFFFF) | uint32_t(z) << 16; }
+    }
+    bool run(Pool& pool, const std::vector<Expert>& ex, const std::vector<Use>& uses, const Lanes* x, int T, float* y) {
+        const int N = int(uses.size()), M = int(ex.size()); if (!N) return true; constexpr int PART = 128, P = FF / PART, ROWS = 128, D = K / ROWS; std::atomic<bool> ok{true};
+        g.resize(size_t(N) * FF); u.resize(g.size()); h.resize(g.size()); q.resize(g.size()); d.resize(g.size() / 32); s.resize(d.size()); lq.resize(g.size() / 4); ld.resize(d.size()); ls.resize(d.size());
+        std::vector<int> first(M + 1, N); for (int i = N - 1; i >= 0; i--) first[uses[i].expert] = i; for (int e = M - 1; e >= 0; e--) if (first[e] == N) first[e] = first[e + 1];
+        pool.run(M * 2 * P, [&](int j) { const int e = j / (2 * P), side = j / P % 2, a = j % P * PART, n = std::min(first[e + 1] - first[e], 8); if (n <= 0) return; Lanes in[8]; float* to[8]; for (int i = 0; i < n; i++) { in[i] = x[uses[first[e] + i].token]; to[i] = (side ? &u[0] : &g[0]) + size_t(first[e] + i) * FF; } if (!lane_rows<K>(ex[e].gu, side ? ex[e].up : ex[e].gate, a, a + PART, in, n, to)) ok = false; });
+        for (int i = 0; i < N; i++) { const size_t o = size_t(i) * FF; silu_mul(&g[o], &u[o], &h[o], FF); to_int8(&h[o], FF, 32, &q[o], &d[o / 32], &s[o / 32]); to_lanes<FF>(&q[o], &d[o / 32], &lq[o / 4], &ld[o / 32], &ls[o / 32]); }
+        pool.run(T * D, [&](int j) { const int t = j / D, a = j % D * ROWS; alignas(32) float out[K]; float* to = out; for (int i = 0; i < N; i++) if (uses[i].token == t) { const size_t o = size_t(i) * FF; const Lanes in{reinterpret_cast<const uint8_t*>(&lq[o / 4]), &ld[o / 32], &ls[o / 32]}; const Expert& e = ex[uses[i].expert]; if (!lane_rows<FF>(e.dn, e.down, a, a + ROWS, &in, 1, &to)) { ok = false; return; } add_scaled(out + a, uses[i].share, y + size_t(t) * K + a, ROWS); } });
+        return ok;
     }
 };
 } // namespace b4a::cpu

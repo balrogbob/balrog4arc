@@ -1,6 +1,6 @@
 // RotQuant on the card against plain arithmetic: packing, reading for one and several tokens, going back, and the time a layer takes.
 // test_rotquant TABLE.rot CONVERSATION.ses [bits] [tokens for the timing] [table]     (a conversation with an int8 cache, not the one that the table was learned from; table: which one of the file)
-// Built for the Qwen3.6 35B models, or with -DSHAPE27 for the Qwen3.8 27B ones.
+// Built for the Qwen3.6 35B models and Qwen3-Coder-Next, with -DSHAPE27 for the Qwen3.8 27B ones and Inkling, or with -DSHAPE12 for Qwen3.8 Coder and Flash Next (12 heads ask each key head).
 #include "rotquant.hpp"
 #include <chrono>
 #include <cstdio>
@@ -8,6 +8,8 @@
 using namespace b4a; using rot::D;
 #ifdef SHAPE27
 constexpr int KVH = 4, H = 24, WIDE = 5120, PASS = 8;
+#elif defined(SHAPE12)
+constexpr int KVH = 2, H = 24, WIDE = 2560, PASS = 8;
 #else
 constexpr int KVH = 2, H = 16, WIDE = 2048, PASS = 4;
 #endif
@@ -48,12 +50,15 @@ int main(int argc, char** argv) try {
     auto questions = [&](int l, float sharp) { for (int r = 0; r < MOST * H; r++) { const int p = int(rng() % N), kh = r % H / PER; const float* a = &back[0][(size_t(p) * L + l) * ROW + kh * D]; float m = 0; for (int i = 0; i < D; i++) m += a[i] * a[i]; float v[D]; for (int i = 0; i < D; i++) v[i] = (a[i] + nd(rng) * .5f * std::sqrt(m / D)) * sharp / m;
         for (int g = 0; g < 4; g++) { float b = 1e-20f; for (int i = 0; i < 64; i++) b = std::max(b, std::fabs(v[g * 64 + i])); b /= 127; qs[r * 4 + g] = b * 16; for (int i = 0; i < 64; i++) { qv[size_t(r) * D + g * 64 + i] = int8_t(std::rint(v[g * 64 + i] / b)); ask[size_t(r) * D + g * 64 + i] = float(qv[size_t(r) * D + g * 64 + i]) * b; } } } };
     auto* Qv = sycl::malloc_device<int8_t>(qv.size(), q); auto* Qs = sycl::malloc_device<float>(qs.size(), q); mine.push_back(Qv); mine.push_back(Qs);
-    auto compare = [&](int l, int T, int n, float sharp, const char* what) { questions(l, sharp); q.memcpy(Qv, qv.data(), qv.size()).wait(); q.memcpy(Qs, qs.data(), qs.size() * 4).wait(); c.ask(l, Qv, Qs, T); std::vector<float> top(T * H), sum(T * H), val(size_t(T) * H * D); q.memcpy(top.data(), c.top, top.size() * 4); q.memcpy(sum.data(), c.sum, sum.size() * 4); q.memcpy(val.data(), c.val, val.size() * 4).wait(); double e = 0, a = 0; float dt = 0;
+    std::vector<uint32_t> seen; auto* Seen = sycl::malloc_device<uint32_t>(size_t(N / 128 + 1) * MOST, q); mine.push_back(Seen);  // seen: which blocks of 4 tokens each question may see, or empty
+    auto compare = [&](int l, int T, int n, float sharp, const char* what) { questions(l, sharp); if (!seen.empty()) q.memcpy(Seen, seen.data(), seen.size() * 4).wait(); q.memcpy(Qv, qv.data(), qv.size()).wait(); q.memcpy(Qs, qs.data(), qs.size() * 4).wait(); c.ask(l, Qv, Qs, T, seen.empty() ? nullptr : Seen, MOST); std::vector<float> top(T * H), sum(T * H), val(size_t(T) * H * D); q.memcpy(top.data(), c.top, top.size() * 4); q.memcpy(sum.data(), c.sum, sum.size() * 4); q.memcpy(val.data(), c.val, val.size() * 4).wait(); double e = 0, a = 0; float dt = 0;
 #pragma omp parallel for reduction(+ : e, a) reduction(max : dt)
-        for (int r = 0; r < T * H; r++) { const int kh = r % H / PER; std::vector<double> s(n); double m = -1e30, z = 0; for (int p = 0; p < n; p++) { const float* k = &back[0][(size_t(p) * L + l) * ROW + kh * D]; for (int i = 0; i < D; i++) s[p] += double(ask[size_t(r) * D + i]) * k[i]; m = std::max(m, s[p]); } for (auto& x : s) z += x = std::exp(x - m); dt = std::max(dt, float(std::fabs(m - top[r])));
+        for (int r = 0; r < T * H; r++) { const int kh = r % H / PER; std::vector<double> s(n); double m = -1e30, z = 0; for (int p = 0; p < n; p++) { const float* k = &back[0][(size_t(p) * L + l) * ROW + kh * D]; for (int i = 0; i < D; i++) s[p] += double(ask[size_t(r) * D + i]) * k[i]; if (!seen.empty() && !(seen[size_t(p / 128) * MOST + r / H] >> (p / 4 % 32) & 1)) s[p] = -1e30; m = std::max(m, s[p]); } for (auto& x : s) z += x = std::exp(x - m); dt = std::max(dt, float(std::fabs(m - top[r])));
             for (int i = 0; i < D; i++) { double x = 0; for (int p = 0; p < n; p++) x += s[p] * back[1][(size_t(p) * L + l) * ROW + kh * D + i]; x /= z; const double y = val[size_t(r) * D + i] / sum[r]; e += (x - y) * (x - y); a += x * x; } }
         const double off = std::sqrt(e / a); char b[200]; snprintf(b, sizeof b, "layer %d, %d token%s ask %d, %s: answers differ by %.2f%%, largest score by %.3f", l, T, T > 1 ? "s" : "", n, what, off * 100, dt); check(off < .1 && std::isfinite(off), b); };
     for (int l : {0, L / 2, L - 1}) { compare(l, 1, N, 25, "one token stands out"); compare(l, 1, N, .01f, "all alike"); } compare(1, 4, N, 25, "one token stands out"); compare(L - 1, 3, N, 8, "a few stand out"); compare(2, MOST, N, 25, "one token stands out"); compare(L - 1, MOST - 9, N, 8, "a few stand out");
+    for (double share : {.02, .5}) { seen.assign(size_t(N / 128 + 1) * MOST, 0); for (size_t i = 0; i < seen.size(); i++) for (int b = 0; b < 32; b++) seen[i] |= uint32_t(rng() % 1000 < share * 1000) << b; const char* w = share < .1 ? "few blocks may be seen" : "half of the blocks may be seen"; for (int T : {1, 8, MOST}) compare(L - 1, T, N, 8, w); compare(0, 3, N, .01f, w); }
+    std::fill(seen.begin(), seen.end(), 0u); q.memcpy(Seen, seen.data(), seen.size() * 4).wait(); c.ask(0, Qv, Qs, 2, Seen, MOST); { std::vector<float> w(2 * H); q.memcpy(w.data(), c.sum, w.size() * 4).wait(); bool ok = true; for (float x : w) ok &= x == 0; check(ok, "no block may be seen: no weight"); } seen.clear();
     c.use(N / 64 * 32); compare(L - 1, 2, N / 64 * 32, 25, "after going back"); c.use(0); c.ask(0, Qv, Qs, 1); float s0[H]; q.memcpy(s0, c.sum, sizeof s0).wait(); bool none = true; for (float x : s0) none &= x == 0; check(none, "nothing packed: no weight");
     // The whole cache: what it reads must be what it unpacks. A second set of rows takes the unpacked tokens.
     {   rot::Cache<KVH, H> m(q, alone, bits, N, 4); const int n = N / m.unit * m.unit, half_n = n / m.unit / 2 * m.unit; const double a = secs(); m.encode(rows[0], rows[1], 0, half_n); m.encode(rows[0], rows[1], half_n, n - half_n); q.wait(); printf("the whole cache: %d of %d tokens packed in units of %d, %.3f ms for 32\n", n, N, m.unit, (secs() - a) * 1e3 / (n / 32));

@@ -1,4 +1,4 @@
-"""python serve/choose.py folder|file TITLE START   Opens the system's own window to choose a folder or a .safetensors file, above the others, and prints the path as JSON; null if it was closed.
+"""python serve/choose.py folder|file TITLE START   Opens the system's own window to choose a folder or a model file, above the others, and prints the path as JSON; null if it was closed.
 A process of its own, because such windows want the main thread. server.py starts it for the Browse buttons of the page."""
 import ctypes, json, pathlib, sys
 
@@ -24,7 +24,7 @@ def main(kind, title, value):
     folder, name = start(value)
     at = {"parent": root, "title": title} | ({"initialdir": folder} if folder else {})
     if kind == "folder": got = filedialog.askdirectory(mustexist=True, **at)
-    else: got = filedialog.askopenfilename(filetypes=[("Model files", "*.safetensors"), ("All files", "*.*")], **at, **({"initialfile": name} if name else {}))
+    else: got = filedialog.askopenfilename(filetypes=[("Model files", "*.safetensors *.gguf *.strata"), ("All files", "*.*")], **at, **({"initialfile": name} if name else {}))
     print(json.dumps(str(pathlib.Path(got)) if got else None))
 
 

@@ -2,6 +2,7 @@
 
 Only the files in downloads.json can be fetched, each in one exact version with its checksum, and only into the models folder. So whoever may use the page over the network
 can start or pause a download, but cannot choose what is fetched or where it goes. When all files of a model are there, their paths go into local-paths.bat.
+The person at the computer itself can also point to files they already have: use().
 
 Usage: python serve/downloads.py                 lists the models, and what is missing
        python serve/downloads.py MODEL...        fetches their files (Ctrl+C pauses, the same command goes on)
@@ -10,6 +11,8 @@ import json, os, pathlib, re, shutil, subprocess, sys, threading, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SPARE = 5 << 30  # bytes to leave free on the drive
+SMALL = 50_000_000  # files below this may differ a little from the list: settings and word lists
+ENDINGS = (".gguf", ".safetensors", ".strata")
 
 
 class DownloadError(Exception): pass
@@ -58,6 +61,9 @@ class Downloads:
         self.folder = pathlib.Path(folder or read_paths(paths).get("B4A_MODELS") or ROOT / "models")
         try: listed = json.loads(pathlib.Path(models).read_text("utf8"))
         except (OSError, ValueError, TypeError): listed = {}
+        self.keys = {r["id"]: {v[1:-1]: k for k, v in r.items() if isinstance(v, str) and re.fullmatch(r"%\w+%", v)} for r in listed.get("models", []) if isinstance(r, dict) and "id" in r}  # which setting of a model a variable fills
+        self.elsewhere = lambda var: ""  # server.py: the path that the page's settings give for a variable
+        self.names = read_paths(ROOT / "local-paths.example.bat")
         self.needs = {r["id"]: re.findall(r"%(\w+)%", " ".join(str(v) for v in r.values())) for r in listed.get("models", []) if isinstance(r, dict) and "id" in r}
         self.optional = {r["id"] for r in listed.get("models", []) if isinstance(r, dict) and ("image_encoder" in r or "music_encoder" in r or "solid_eyes" in r or "speech_ready" in r)}  # these work without some of their files
         self.proc, self.now, self.queue, self.errors, self.note, self.fresh, self.rate, self.seen = None, None, [], {}, "", False, 0.0, None
@@ -72,7 +78,8 @@ class Downloads:
         return str(base / whole if whole else base / e["folder"] if "folder" in e else base / e["files"][0]["path"]), files, bool(whole)
 
     def has(self, var):
-        """The variable is set, and to something that exists."""
+        """The variable is set, here or on the page, and to something that exists."""
+        if (p := self.elsewhere(var)) and os.path.exists(p): return True
         p = os.environ.get(var) or read_paths(self.paths).get(var, "")
         return bool(p) and os.path.exists(p)
 
@@ -90,6 +97,83 @@ class Downloads:
                 for f in parts: files[f["to"]] = f["size"], f["size"] if joined and os.path.isfile(to) else min(f["size"], max(self.size(f["to"]), self.size(f["to"] + ".part")))
         return wants, lost, sum(s for s, _ in files.values()), sum(h for _, h in files.values())
 
+    # Files that are on this computer already.
+    def title(self, var):
+        """What the file or folder is called, for the page and the window."""
+        e = self.files.get(var)
+        if e: return e.get("join") or (e["folder"] or e["to"] if "folder" in e else e["files"][0]["path"].rsplit("/", 1)[-1])
+        return re.split(r"[\\/]", self.names.get(var, "").rstrip("\\/"))[-1] or var
+
+    def whole(self, var):
+        """Whether the variable names a folder."""
+        return "folder" in self.files[var] if var in self.files else bool(self.names.get(var)) and not re.search(r"\.\w+$", self.names[var])
+
+    def wrong(self, var, path):
+        """Why this file or folder is not the one on the list, or None. By size: a checksum of 30 GB takes minutes."""
+        p, e, name = pathlib.Path(path), self.files.get(var), self.title(var)
+        if not p.is_absolute() or re.search(r'[%"!^&|<>]', str(p)): return "its path has one of the characters % \" ! ^ & | < >, which local-paths.bat cannot hold: move or rename it"
+        if self.whole(var) != p.is_dir() or not p.exists(): return f"{p} is not a {'folder' if self.whole(var) else 'file'} that exists"
+        if not e:
+            if p.is_dir(): return None
+            if p.suffix.lower() not in ENDINGS and p.suffix.lower() != pathlib.Path(self.names.get(var, "")).suffix.lower(): return f"{p.name} is not a model file ({', '.join(ENDINGS)})"
+            return None if self.size(p) else f"{p.name} is empty"
+        def differs(at, size, named):
+            have = self.size(at)
+            if have == size or size < SMALL and have: return None
+            if not have: return f"{named} is missing in {at.parent}"
+            a, b = (f"{have / 1e9:.2f} GB", f"{size / 1e9:.2f} GB")
+            if a == b: a, b = f"{have:,} bytes", f"{size:,} bytes"
+            return f"{at.name} has {a}, but {named} has {b}. It is another file, or its download is not finished"
+        files = e["files"]
+        if "join" in e: return differs(p, sum(f["size"] for f in files), name)
+        if "folder" in e: beside, base = files, pathlib.PurePosixPath(e["folder"])
+        else:
+            if why := differs(p, files[0]["size"], name): return why
+            beside, base = files[1:], pathlib.PurePosixPath(files[0]["path"]).parent
+            if beside and p.name.lower() != name.lower(): return f"it comes in several files that find each other by name, so it has to be called {name}"
+        for f in beside:
+            rel = os.path.relpath(f["path"], str(base))
+            if why := differs((p if p.is_dir() else p.parent) / rel, f["size"], pathlib.PurePosixPath(f["path"]).name): return why
+        return None
+
+    def near(self, var, path):
+        """The same model's other file, if it lies near one that was chosen: in the same folder, or where LM Studio and our own downloads put it."""
+        e = self.files.get(var)
+        if not e: return None
+        first, name, p = e["files"][0], self.title(var), pathlib.Path(path)
+        ways = [name, e["to"], f"{e['to']}/{e.get('folder') or first['path']}", first["path"], first["repo"], f"{first['repo']}/{e.get('folder') or first['path']}"]
+        for root in list(p.parents)[:3]:
+            for w in ways:
+                at = root / w
+                if at.exists() and at != p and not self.wrong(var, at): return str(at)
+        return None
+
+    def use(self, model, var, path, place=None):
+        """Takes a file or folder that is here already, and the model's other missing files if they lie near it. place(key, path) puts it into the page's settings, for models that have
+        them there; it raises ValueError if the file is of another kind. Returns the variables that are set now."""
+        with self.lock:
+            if model not in self.needs or var not in self.needs[model]: raise DownloadError("this model has no such file")
+            if model == self.now or model in self.queue: raise DownloadError("pause its download first")
+            done = []
+            def take(v, p):
+                key = self.keys[model].get(v)
+                if place and key: place(key, p)
+                else:
+                    write_paths({v: p}, self.paths)
+                    os.environ[v] = p
+                    self.fresh = True
+                done.append(v)
+            path = str(pathlib.Path(path))
+            if not (place and self.keys[model].get(var)) and (why := self.wrong(var, path)): raise DownloadError(why)
+            try: take(var, path)
+            except ValueError as x: raise DownloadError(str(x))
+            for v in dict.fromkeys(self.needs[model]):
+                if v != var and not self.has(v) and (p := self.near(v, path)):
+                    try: take(v, p)
+                    except ValueError: pass  # not what it seemed
+            self.errors.pop(model, None)
+            return done
+
     def about(self):
         with self.lock:
             rows = []
@@ -100,7 +184,7 @@ class Downloads:
                 gated = [f for v in wants if self.files.get(v, {}).get("gated") for f in self.files[v]["files"]]  # only a browser that is signed in there gets these
                 state = "gated" if gated else "running" if busy else "waiting" if m in self.queue else "failed" if m in self.errors else "there" if not wants or m in self.optional and not size else "cannot" if not able else "paused" if have else "missing"
                 sources = sorted({f["repo"] for v in wants if v in self.files for f in self.files[v]["files"]})
-                rows.append({"id": m, "state": state, "size": size, "have": have, "sources": sources, "error": self.errors.get(m), **({"links": [{"name": f["path"].rsplit("/", 1)[-1], "size": f["size"], "url": f"https://huggingface.co/{f['repo']}/resolve/{f['version']}/{f['path']}?download=true"} for f in gated]} if gated else {}), **({"rate": self.rate, "note": self.note} if busy else {})})
+                rows.append({"id": m, "state": state, "size": size, "have": have, "sources": sources, "error": self.errors.get(m), "files": [] if state in ("there", "gated", "running", "waiting") else [{"var": v, "name": self.title(v), "size": sum(f["size"] for f in self.files[v]["files"]) if v in self.files else 0, "folder": self.whole(v)} for v in wants], **({"links": [{"name": f["path"].rsplit("/", 1)[-1], "size": f["size"], "url": f"https://huggingface.co/{f['repo']}/resolve/{f['version']}/{f['path']}?download=true"} for f in gated]} if gated else {}), **({"rate": self.rate, "note": self.note} if busy else {})})
             return {"models": rows, "folder": str(self.folder), "free": self.free(), "restart": self.fresh}
 
     def free(self):

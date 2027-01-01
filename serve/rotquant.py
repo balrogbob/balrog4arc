@@ -1,6 +1,6 @@
 """Learns RotQuant's rotation for a model from a conversation saved with an int8 cache (about 20,000 tokens of mixed text), and writes the table that the engine loads.
 
-    python serve/rotquant.py CONVERSATION.ses OUT.rot [--test OTHER.ses]      (for the Qwen3.5 / Qwen3.6 family: every 4th layer attends; --layers 64 --heads 4 for its 27B models)
+    python serve/rotquant.py CONVERSATION.ses [MORE.ses ...] OUT.rot [--test OTHER.ses]      (for the Qwen3.6 35B models; --family for others)
 
 The server does all this by itself, once per model file, when a cache format of RotQuant is chosen for the first time: see prepare().
 
@@ -25,17 +25,40 @@ def widths(lam, bits):
     return f(hi)
 
 
-def rows(path, layers=40, heads=2, dim=256, every=4, width=2048, window=4):
-    """The keys (turned by position) and values of a saved conversation's attending layers, as float32 [tokens, heads * dim]."""
-    size = os.path.getsize(path); row = heads * dim + heads * 8; at = 96 + 4 * window + window * width * 4; n = layers // every
+def rows(path, family):
+    """The keys (turned by position) and values of a saved conversation's attending layers, as float32 [tokens, heads * dim]. Of Inkling: of the visits to the layers without a window."""
+    return inkling(path) if family[0] == "inkling2_loop" else qwen(path, *family)
+
+
+def wrong(): raise SystemExit("not a conversation of this model with an int8 cache")
+
+
+def qwen(path, arch, layers, heads, dim=256, every=4):
+    width, window = SHAPES[arch, layers, heads]["pass"]; size = os.path.getsize(path); row = heads * dim + heads * 8; at = 96 + 4 * window + window * width * 4; n = layers // every; K, V = [], []
     with open(path, "rb") as f:
-        f.seek(48); pos = int(np.frombuffer(f.read(4), "<i4")[0]); state, rest = divmod(size - at - n * pos * 2 * row, layers - n)
-        if rest or state <= 0: raise SystemExit("not a conversation of this family with an int8 cache")
-        f.seek(at); K, V = [], []
+        f.seek(48); pos = int(np.frombuffer(f.read(4), "<i4")[0]); tail = 8 + 32 * 4 * width * 4 + n * (16 * 192 * 4 + pos // 4 * 256) if arch == "qwen4exp" else 0  # sparse attention: the keys of its blocks, and the n-grams
+        state, rest = divmod(size - at - n * pos * 2 * row - tail, layers - n)  # what a recurrent layer remembers
+        if pos < 1 or state <= 0 or rest: wrong()
+        f.seek(at)
         for l in range(layers):
             if (l + 1) % every: f.seek(state, 1); continue
             for B in (K, V):
                 d = np.frombuffer(f.read(pos * heads * dim), "i1").reshape(pos, heads, 4, dim // 4); s = np.frombuffer(f.read(pos * heads * 8), "<f2").reshape(pos, heads, 4, 1).astype("f4"); B.append((d * s).reshape(pos, -1))
+    return K, V
+
+
+def inkling(path):
+    """24 layers, of which 6 to 17 run three times: 48 visits, and every 6th sees all tokens. Keys lie as [8 tokens][head][32][token][4], values as [16 tokens][head][128][token]."""
+    size = os.path.getsize(path); past = 3 * 6656 * 4; K, V = [], []
+    with open(path, "rb") as f:
+        if f.read(8) != b"B4AINK1 ": wrong()
+        f.seek(32); pos = int(np.frombuffer(f.read(4), "<i4")[0]); n = (pos + 15) // 16 * 16; at = f.seek(32 + 12 + 8)
+        if size != at + 48 * past + 40 * 1040 * 2080 + 8 * n * 2080: wrong()
+        for v in range(48):
+            f.seek(past, 1)
+            if (v + 1) % 6: f.seek(1040 * 2080, 1); continue
+            k = np.frombuffer(f.read(n * 1024), "i1").reshape(n // 8, 8, 32, 8, 4).transpose(0, 3, 1, 2, 4).reshape(n, 8, 128); x = np.frombuffer(f.read(n * 1024), "i1").reshape(n // 16, 8, 128, 16).transpose(0, 3, 1, 2).reshape(n, 8, 128)
+            for B, d in ((K, k), (V, x)): B.append((d * np.frombuffer(f.read(n * 16), "<f2").reshape(n, 8, 1).astype("f4")).reshape(n, -1)[:pos])
     return K, V
 
 
@@ -69,11 +92,18 @@ def error(X, P, dev, mean, bits):
     e = ((np.clip(np.floor(z / s), -h, h - 1) + .5) * s).astype("f4") @ P[:, on].T + mean - Y; return float(np.mean([(e[:, l * n:(l + 1) * n] ** 2).sum() / (Y[:, l * n:(l + 1) * n] ** 2).sum() for l in range(len(X))]))
 
 
-SHAPES = {(40, 2): dict(width=2048, window=4, group=10), (64, 4): dict(width=5120, window=8, group=4)}  # (layers, key heads): the model's width and tokens a pass, and how many attending layers share a code. Shorter codes are faster: each layer reads a whole one
+# What a model says of itself (architecture, layers, key heads): group: how many attending layers share a code. Shorter codes are faster, as each layer reads a whole one. pass: the model's width and tokens a pass, for reading its conversations
+SHAPES = {("qwen35moe", 40, 2): {"group": 10, "pass": (2048, 4)}, ("qwen35", 64, 4): {"group": 4, "pass": (5120, 8)}, ("qwen3next", 48, 2): {"group": 6, "pass": (2048, 4)}, ("qwen4exp", 48, 2): {"group": 6, "pass": (2560, 8)},
+          ("inkling2_loop", 24, None): {"group": 4, "order": [0, 1, 3, 5, 2, 4, 6, 7], "heads": 4, "rot": 0}}  # order: a layer's three passes share a code. Two of its key heads of 128 make one of 256
 
 
-def write(conversation, out, test=None, layers=40, heads=2, dim=256, rot=64):
-    s = SHAPES[layers, heads]; get = lambda p: rows(p, layers, heads, dim, width=s["width"], window=s["window"]); K, V = get(conversation); test = get(test) if test else None; print(f"{len(K[0])} tokens, {len(K)} attending layers", flush=True); part = pathlib.Path(str(out) + ".part")
+def joined(got):
+    """Several conversations as one, each without its first tokens: those are unlike all others."""
+    return got[0] if len(got) == 1 else [[np.concatenate([g[k][l][4 * (i > 0):] for i, g in enumerate(got)]) for l in range(len(got[0][k]))] for k in (0, 1)]
+
+
+def write(conversations, out, test=None, family=("qwen35moe", 40, 2), dim=256):
+    s = SHAPES[family]; heads, rot = s.get("heads", family[2]), s.get("rot", 64); get = lambda p: [[x[l] for l in s.get("order", range(len(x)))] for x in rows(p, family)]; K, V = joined([get(c) for c in conversations]); test = get(test) if test else None; print(f"{len(K[0])} tokens, {len(K)} attending layers", flush=True); part = pathlib.Path(str(out) + ".part")
     with open(part, "wb") as f:
       for a in range(0, len(K), s["group"]):
         some = slice(a, a + s["group"]); f.write(b"RQT1" + np.array([len(K[some]), heads, dim, rot], "<i4").tobytes())
@@ -85,8 +115,8 @@ def write(conversation, out, test=None, layers=40, heads=2, dim=256, rot=64):
 
 # ---- For the server
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-FORMATS = {"rq1": "rq1 (RotQuant, 1 bit)", "rq05": "rq05 (RotQuant, half a bit)", "rq025": "rq025 (RotQuant, a quarter bit)"}
-FAMILIES = {("qwen35moe", 40, 2), ("qwen35", 64, 4)}  # the models whose engine has it: architecture, layers, key heads. Loop4 (68 layers) not yet
+FORMATS = {"rq1": "rq1 (RotQuant, 1 bit)", "rq075": "rq075 (RotQuant, three quarters of a bit)", "rq05": "rq05 (RotQuant, half a bit)", "rq025": "rq025 (RotQuant, a quarter bit)"}
+FAMILIES = set(SHAPES)  # the models whose engine has it. Loop4 (68 layers) not yet
 
 
 def family(h):
@@ -99,9 +129,9 @@ def table(model):
     p = pathlib.Path(model); return ROOT / "learned" / f"{p.stem[:60]}-{hashlib.sha256(f'{p.name} {p.stat().st_size}'.encode()).hexdigest()[:10]}.rot"
 
 
-def sample(chars=45000):
-    """A text to learn from: prose with tables, then program code. Both are our own, and every copy of the program has them."""
-    get = lambda p: (ROOT / p).read_text("utf8", "replace")[:chars]; return get("docs/FULL_README.md") + "\n\n" + get("serve/server.py")
+def sample():
+    """A text to learn from: news, stories, tables, letters and more in a dozen languages (written by Qwen3.6 for this purpose), then our own documentation and program code. Variety helps more than length. Every copy of the program has these files."""
+    get = lambda p, a=0, b=None: (ROOT / p).read_text("utf8", "replace")[a:b]; return "\n\n".join((get("serve/rotquant_sample.txt"), get("docs/MODULE_GUIDE.md", 0, 30000), get("serve/web/app.js", 20000, 42000)))
 
 
 def prepare(engine, model, env, say, started):
@@ -109,17 +139,17 @@ def prepare(engine, model, env, say, started):
     import options; f = family(options.head(model))
     if not f: raise RuntimeError("this model cannot use RotQuant yet")
     out = table(model); out.parent.mkdir(exist_ok=True); text, ses = out.with_suffix(".txt"), out.with_suffix(".ses"); quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "env": env, "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
-    def run(what, c):
-        say(what); p = subprocess.Popen(c, **quiet); started(p); last = ""
+    def run(what, c, **more):
+        say(what); p = subprocess.Popen(c, **quiet | {"env": {**env, **more}}); started(p); last = ""
         for raw in p.stdout: last = raw.decode("utf8", "replace").strip() or last
         if p.wait(): raise RuntimeError(f"{what} failed: {last[:300]}")
     try:
-        text.write_text(sample(), "utf8"); run("RotQuant: learning this model's table, once (one to four minutes). Reading a sample", [engine, model, "--file", str(text), "-c", "32768", "--kv", "int8", "-n", "1", "--save-session", str(ses)])
-        run("RotQuant: working out the rotation", [sys.executable, "-X", "utf8", str(pathlib.Path(__file__).resolve()), str(ses), str(out), "--layers", str(f[1]), "--heads", str(f[2])])
+        text.write_text(sample(), "utf8"); run("RotQuant: learning this model's table, once (one to four minutes). Reading a sample", [engine, model, "--file", str(text), "-c", "49152", "--kv", "int8", "-n", "1", "--save-session", str(ses)])
+        run("RotQuant: working out the rotation", [sys.executable, "-X", "utf8", str(pathlib.Path(__file__).resolve()), str(ses), str(out), "--family", "/".join(str(x or "") for x in f)], OPENBLAS_NUM_THREADS=str(min(8, max(1, (os.cpu_count() or 8) // 2))))  # with a thread for every core they mostly wait for each other: 20 took over three times as long as 8
     finally:
         for f in (text, ses): f.unlink(missing_ok=True)
     return out
 
 
 if __name__ == "__main__":
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument("conversation"); p.add_argument("out"); p.add_argument("--test", help="another conversation, to see how much is lost there"); p.add_argument("--layers", type=int, default=40); p.add_argument("--heads", type=int, default=2, help="key heads"); a = p.parse_args(); write(a.conversation, a.out, a.test, a.layers, a.heads)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); p.add_argument("conversation", nargs="+"); p.add_argument("out"); p.add_argument("--test", help="another conversation, to see how much is lost there"); p.add_argument("--family", default="qwen35moe/40/2", help="architecture/layers/key heads, as the model file has them: " + ", ".join("/".join(str(x or "") for x in f) for f in SHAPES)); a = p.parse_args(); f = a.family.split("/"); write(a.conversation, a.out, a.test, (f[0], int(f[1]), int(f[2]) if f[2] else None))

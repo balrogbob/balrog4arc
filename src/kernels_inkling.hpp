@@ -12,7 +12,7 @@ constexpr int EDGE = 16, BIAS_ROW = 1088;               // a row of the position
 constexpr float CLIP = 22.627416610717773f, REL_CLIP = 8.0f, SITU = 4.0f, SITU_LINEAR = 25.0f, EXPERT_SCALE = 8.0f, SOFTCAP = 30.0f, EPS = 1e-6f;
 template <class T> inline void put(const sycl::sub_group& sg, T* p, T v) { sg.store(sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::yes>(p), v); }
 // What changes from pass to pass. Recorded kernels read it from memory.
-struct Win { int pos, pad[15]; };
+struct Win { int pos, pad[14], base; };  // base: the first position that the layers without a window find in their rows, a multiple of 64 (0, unless older ones are packed: far_inkling.hpp)
 
 // ---- Matrices of 16-bit floats, for the small ones that steer a layer. Weights: [8 rows][16 columns][pair of columns][row][2].
 struct HJob { const half* w; const half* x; float* y; };
@@ -182,10 +182,10 @@ B4A_ESIMD es::simd<float, 16> bias_at(const half* row, int e) {  // entries e ..
 // One head for 8 tokens through the whole history, or the last 1024 positions. P teams share the positions. A team is 4 threads: each scores 16
 // of the round's 64 positions and leaves their weights in local memory, then sums 32 of the 128 value channels over all 64.
 // Every token may also look at nothing: that choice has its own score, sink, and adds zeros. The softmax runs against the largest score so far.
-template <int P, int BITS = 8> void attend(sycl::queue& q, int n, bool window, const int8_t* qi, const float* qs, const half* bias, const float* sink, int sink_row, Cache c, float* out, const Win* win) {
+template <int P, int BITS = 8> void attend(sycl::queue& q, int n, bool window, const int8_t* qi, const float* qs, const half* bias, const float* sink, int sink_row, Cache c, float* out, const Win* win, float* tops = nullptr, float* sums = nullptr) {  // tops, sums: each token's and head's largest score and sum of weights, for joining this with packed tokens
     constexpr int WG = 4 * P, TEAM = 4 * 256 + 4 * 32 + 4 * 32, SLM = P * TEAM + WG * (1024 + 64); const int G = (n + 7) / 8;
     launch_esimd<WG, SLM>(q, size_t(G) * H, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-        es::slm_init<SLM>(); const int g = int(it.get_group_linear_id()), id = int(it.get_local_linear_id()), me = id & 3, team = id >> 2, h = g % H, tg = g / H, kvh = h / (H / KVH), p0 = win->pos + tg * 8, first = window ? (p0 > 1023 ? p0 - 1023 : 0) : 0, last = win->pos + (n < tg * 8 + 8 ? n : tg * 8 + 8) - 1;
+        es::slm_init<SLM>(); const int g = int(it.get_group_linear_id()), id = int(it.get_local_linear_id()), me = id & 3, team = id >> 2, h = g % H, tg = g / H, kvh = h / (H / KVH), p0 = win->pos + tg * 8, first = window ? (p0 > 1023 ? p0 - 1023 : 0) : win->base, last = win->pos + (n < tg * 8 + 8 ? n : tg * 8 + 8) - 1;
         const int r0 = first >> 6, rounds = (last >> 6) - r0 + 1, turns = (rounds + P - 1) / P, WT = team * TEAM, MX = WT + 1024, SM = MX + 128; const int8_t* Q = qi + size_t(g) * 1024; es::simd<int8_t, BITS < 8 ? 1 : 1024> query;  // less than 8 bits needs the registers for other things, and reads the questions again each time
         if constexpr (BITS == 8)
 #pragma unroll
@@ -245,7 +245,7 @@ template <int P, int BITS = 8> void attend(sycl::queue& q, int n, bool window, c
                     for (int j = 0; j < 8; j++) acc.template select<8, 1>(i * 64 + j * 8) += a.template select<8, 1>(j * 8) * z; } }
             M = top; }
 #pragma unroll
-        for (int t = 0; t < 8; t++) if (tg * 8 + t < n) { es::simd<float, 1> zs = es::exp(es::min(es::max(es::simd<float, 1>(sink[size_t(tg * 8 + t) * sink_row + h] - float(M[t])), -80.0f), 80.0f)); const float zero = zs[0]; es::simd<float, 32> v = acc.template select<32, 8>(t) * (1.0f / (float(S[t]) + zero)); es::block_store<float, 32>(out + (size_t(tg * 8 + t) * H + h) * D + me * 32, v, es::properties{es::alignment<4>}); }
+        for (int t = 0; t < 8; t++) if (tg * 8 + t < n) { es::simd<float, 1> zs = es::exp(es::min(es::max(es::simd<float, 1>(sink[size_t(tg * 8 + t) * sink_row + h] - float(M[t])), -80.0f), 80.0f)); const float zero = zs[0]; if (tops && me == 0) { const size_t at = size_t(tg * 8 + t) * H + h; es::block_store<float, 1>(tops + at, es::simd<float, 1>(float(M[t]))); es::block_store<float, 1>(sums + at, es::simd<float, 1>(float(S[t]) + zero)); } es::simd<float, 32> v = acc.template select<32, 8>(t) * (1.0f / (float(S[t]) + zero)); es::block_store<float, 32>(out + (size_t(tg * 8 + t) * H + h) * D + me * 32, v, es::properties{es::alignment<4>}); }
     });
 }
 

@@ -3,7 +3,8 @@
 // its pass is done: the newest tokens stay in an int8 window, and older ones are packed 32 at a time (encode). ask() reads the packed ones for one layer and leaves the
 // largest score, the sum of the weights and the weighted values of every head, which attn_out joins with the window's (FarPart).
 // A model with many attending layers has several codes, each for a few layers that follow each other (a Table and a Part each): a layer reads its whole code, so shorter ones are faster.
-// Shapes: KVH key heads, HEADS that ask, so HEADS / KVH for each key head. The kernels always take 8 of them together; where there are fewer, the rest are zeros.
+// Shapes: KVH key heads, HEADS that ask, so HEADS / KVH for each key head. The kernels always take 8 of them together, a unit; where there are fewer, the rest are zeros, and where there are more, a key head has several units.
+// A model with sparse attention (kernels_qwen4.hpp) says which blocks of 4 tokens each question may see (sel); only packed blocks with one of those are read, so its time hardly grows with the context.
 // That layers can share one code, and that attention can read it packed, is from arXiv 2612.40502, written here from the paper alone. A similar, earlier project is KVTC (arXiv 2511.01815), for stored caches.
 #pragma once
 #include "kernels_team.hpp"
@@ -41,7 +42,7 @@ struct Table {
             }
     }
     // bits a number on average. The keys get 62% of them: with half, the model finds the wrong place in the text long before the values are too coarse. B4A_ROT_KEYS: another share, for tests.
-    void set(double bits) { static const double keys = [] { const char* e = std::getenv("B4A_ROT_KEYS"); return e ? std::clamp(std::atof(e), .1, .9) : .62; }(); for (int k = 0; k < 2; k++) h[k] = Half(), build(h[k], raw[k], bits * double(size_t(layers) * row) * 2 * (k ? 1 - keys : keys)); }
+    void set(double bits, double keys = .62) { static const double asked = [] { const char* e = std::getenv("B4A_ROT_KEYS"); return e ? std::clamp(std::atof(e), .1, .9) : 0.0; }(); static const double size = [] { const char* e = std::getenv("B4A_ROT_BITS"); return e ? std::clamp(std::atof(e), .1, 1.) : 0.0; }(); if (asked) keys = asked; if (size) bits = size;  /* both for tests */ for (int k = 0; k < 2; k++) h[k] = Half(), build(h[k], raw[k], bits * double(size_t(layers) * row) * 2 * (k ? 1 - keys : keys)); }
     void build(Half& o, const Raw& r, double bits) {
         static const float STEP[9] = {0, 1.596f, .9957f, .586f, .3352f, .1881f, .1041f, .0569f, .0308f}; const auto w = widths(r.dev, bits); const size_t R = size_t(layers) * row, C = r.dev.size();
         for (size_t c = 0; c < C; c++) if (w[c]) { o.from.push_back(int(c)); o.width.push_back(w[c]); o.step.push_back(STEP[w[c]] * r.dev[c]); } o.comps = int(o.from.size());
@@ -63,7 +64,7 @@ struct Scratch {
     void drop(sycl::queue& q) { for (void*& x : p) if (x) sycl::free(x, q), x = nullptr; }
 };
 template <int KVH, int HEADS> class Part {
-    static_assert(KVH % 2 == 0 && HEADS % KVH == 0 && HEADS / KVH <= 8); static constexpr int ROW = KVH * D, PER = HEADS / KVH, H = KVH * 8;  // H: rows of scores in the scratch, 8 for each key head
+    static constexpr int ROW = KVH * D, PER = HEADS / KVH, GROUPS = (PER + 7) / 8, UN = KVH * GROUPS, H = UN * 8; static_assert(UN % 2 == 0 && HEADS % KVH == 0);  // UN: units, each 8 rows of scores in the scratch (H in all) for one key head
     struct Side { int comps, n2, n1, n; float *turn, *bias, *off, *mid, *mean; int *top, *comp, *shift, *digit; int8_t* table; float *cs, *rs; uint32_t* code; half* length; size_t words; } s[2]{};
     sycl::queue& q; std::vector<void*> mine; int L, rows, most, vspan, vspans, groups16[2]; float *gs, *go, *gf, *part, *sums, *wsc, *Zp, *X, *best; int8_t *gi, *wb; uint8_t* C; int* n_dev; uint64_t total = 0; int scales; float *steps, *dots;
     template <class T> T* dev(size_t n) { T* p = sycl::malloc_device<T>(n, q); if (!p) throw std::runtime_error("no video memory left for RotQuant"); mine.push_back(p); total += n * sizeof(T); return p; }
@@ -86,7 +87,7 @@ public:
             x.off = send(off); x.table = send(tab[k]); std::vector<float> mid(G * 32, 0.0f); std::vector<int> digit(G * 32, 0);  // for unpacking: [middle of the code, step squared], and [first digit of 2 bits, digit of 1 bit or -1]
             for (int c = 0, two = 0, one = o.n2; c < o.comps; c++) { mid[c * 2] = float(1 << (o.width[c] - 1)) - 0.5f; mid[c * 2 + 1] = o.step[c] * o.step[c]; digit[c * 2] = two; two += o.width[c] / 2; digit[c * 2 + 1] = o.width[c] % 2 ? one++ : -1; } x.mid = send(mid); x.digit = send(digit); x.mean = send(raw.mean); x.cs = send(cs[k]); x.rs = send(rs[k]); x.words = k == 0 ? o.bytes() / 4 * 8 : o.bytes() / 4 * BLOCK; x.code = dev<uint32_t>(x.words * (k == 0 ? rows / 8 : rows / BLOCK)); x.length = dev<half>(size_t(L) * rows); }
         const size_t M = most, B = rows / BLOCK, MV = 4 * size_t(vspans) + 2 * M, F = 4; scales = (s[0].n2 / 32 + 3) / 4 + (s[0].n1 / 32 + 3) / 4;
-        const size_t want[16] = {M * H * scales * F, M * H * F, M * (s[0].n / 32) * KVH * 256, M * (s[0].n / 32) * KVH * 256 * F, M * B * H * 32 * F, M * H * F, MV * 4 * KVH * 16 * F, M * B * H * F, M * B * H * 32, MV * KVH * 128 * (s[1].n / 16) * F,
+        const size_t want[16] = {M * H * scales * F, M * H * F, M * (s[0].n / 32) * UN * 256, M * (s[0].n / 32) * UN * 256 * F, M * B * H * 32 * F, M * H * F, MV * 4 * UN * 16 * F, M * B * H * F, M * B * H * 32, MV * UN * 128 * (s[1].n / 16) * F,
             M * HEADS * F, M * HEADS * F, M * HEADS * D * F, size_t(LOT) * R * BLOCK * F, size_t(LOT) * groups16[0] * L * (512 + BLOCK) * F, size_t(LOT) * std::max(groups16[0], groups16[1]) * 16 * BLOCK}; for (int i = 0; i < 16; i++) w.need(i, want[i]);
         n_dev = dev<int>(1); q.fill(n_dev, 0, 1).wait();
     }
@@ -171,13 +172,14 @@ private:
     }
 public:
     // Layer l (counted among the attending ones) asks for T tokens: qv, qs as attn_prepare leaves them for an int8 cache. Can be recorded: how many tokens are packed is read when it runs.
-    void ask(int l, const int8_t* qv, const float* qs, int T) {
+    // sel: null, or which blocks of 4 tokens token t of these may see, bit by bit: sel[128 tokens][stride], its own word at t. The bits must stand when it runs.
+    void ask(int l, const int8_t* qv, const float* qs, int T, const uint32_t* sel = nullptr, int stride = 0) {
         const Side &K = s[0], &V = s[1]; const int Kn = K.n, Vn = V.n, kd = K.n / 32, n2 = K.n2, v32 = V.n2 / 32, k2 = K.n2 / 32, k1 = K.n1 / 64, k2g = (k2 + 3) / 4, sn = scales, v2 = V.n2 / 16, vs = V.n / 16, more = (T + 3) / 4, vb = vspan / BLOCK * more, vsp = (rows / BLOCK + vb - 1) / vb, cap = rows / BLOCK, span = std::max(1, (cap + 1023) / 1024) * more, spans = (cap + span - 1) / span; const size_t kw = K.words, vw = V.words;
         const int8_t *kt = K.table + size_t(l) * ROW * Kn, *vt = V.table + size_t(l) * ROW * Vn; const float *kcs = K.cs + size_t(l) * KVH * Kn, *vcs = V.cs + size_t(l) * KVH * Vn, *vrs = V.rs + size_t(l) * ROW, *kof = K.off + size_t(l) * ROW, *vof = V.off + size_t(l) * ROW; const half *kl = K.length + size_t(l) * rows, *vl = V.length + size_t(l) * rows;
         const uint32_t *kcode = K.code, *vcode = V.code; const int* used = n_dev; float *gs = this->gs, *go = this->go, *gf = this->gf, *part = this->part, *sums = this->sums, *wsc = this->wsc, *Zp = this->Zp, *best = this->best, *Top = top, *Sum = sum, *Val = val; int8_t *gi = this->gi, *wb = this->wb; constexpr float none = -std::numeric_limits<float>::max();
-        launch_esimd<64, 16384>(q, size_t(T) * KVH, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {  // the questions in the code's terms
-            es::slm_init<16384>(); const int gr = int(it.get_group_linear_id()), tk = gr / KVH, kh = gr % KVH, id = int(it.get_local_linear_id()); constexpr int BIG = 8192, SC = 4096, OF = 4160, REST = 6144;
-            if (id < PER) { const size_t row = size_t(tk) * HEADS + kh * PER + id; es::simd<uint32_t, 64> w = ld<64>(qv + row * D); es::simd<int8_t, 256> b = w.template bit_cast_view<int8_t>(); es::simd<float, 4> a = es::block_load<float, 4>(qs + row * 4, any); es::simd<float, 256> v = es::convert<float>(b);
+        launch_esimd<64, 16384>(q, size_t(T) * UN, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {  // the questions in the code's terms
+            es::slm_init<16384>(); const int gr = int(it.get_group_linear_id()), tk = gr / UN, un = gr % UN, kh = un / GROUPS, low = un % GROUPS * 8, id = int(it.get_local_linear_id()); constexpr int BIG = 8192, SC = 4096, OF = 4160, REST = 6144;
+            if (id < 8 && low + id < PER) { const size_t row = size_t(tk) * HEADS + kh * PER + low + id; es::simd<uint32_t, 64> w = ld<64>(qv + row * D); es::simd<int8_t, 256> b = w.template bit_cast_view<int8_t>(); es::simd<float, 4> a = es::block_load<float, 4>(qs + row * 4, any); es::simd<float, 256> v = es::convert<float>(b);
 #pragma unroll
                 for (int g = 0; g < 4; g++) v.template select<64, 1>(g * 64) *= float(a[g]) * (1.0f / 16.0f);
                 es::simd<float, 256> f = v * es::block_load<float, 256>(kof + kh * D, any); const float m = es::hmax<float>(es::simd<float, 256>(es::abs(v))) * (1.0f / 127.0f); es::slm_block_store<float, 1>(OF + id * 4, es::simd<float, 1>(es::reduce<float>(f, std::plus<>()))); es::slm_block_store<float, 1>(SC + id * 4, es::simd<float, 1>(m));
@@ -195,20 +197,20 @@ public:
                     for (int k = 0; k < 8; k++) { es::simd<int8_t, 256> t = es::block_load<int8_t, 256>(w + k * 256, any); es::simd<uint32_t, 64> x = es::slm_block_load<uint32_t, 64>(k * 256); S = mul8(S, t, es::simd<int8_t, 256>(x.template bit_cast_view<int8_t>())); }
                     es::simd<float, 64> f = es::convert<float>(S); F8 cs = es::block_load<float, 8>(kcs + size_t(kh) * Kn + cb * 32 + g4 * 8, any);
 #pragma unroll
-                    for (int h = 0; h < 8; h++) { F8 r = f.template select<8, 1>(h * 8) * cs * float(sc[h]); es::block_store<float, 8>(gf + (size_t(tk) * kd + cb) * (KVH * 256) + kh * 256 + h * 32 + g4 * 8, r, any); big[h] = std::max(float(big[h]), es::hmax<float>(F8(es::abs(r)))); } } es::slm_block_store<float, 8>(BIG + cb * 32, big); }
+                    for (int h = 0; h < 8; h++) { F8 r = f.template select<8, 1>(h * 8) * cs * float(sc[h]); es::block_store<float, 8>(gf + (size_t(tk) * kd + cb) * (UN * 256) + un * 256 + h * 32 + g4 * 8, r, any); big[h] = std::max(float(big[h]), es::hmax<float>(F8(es::abs(r)))); } } es::slm_block_store<float, 8>(BIG + cb * 32, big); }
             es::fence<es::memory_kind::global, es::fence_flush_op::none, es::fence_scope::group>(); es::barrier(); F8 rest = 0.0f;
             for (int u = 0; u < 2; u++) { const int cb = id + u * 64; if (cb >= kd) break; es::simd<int8_t, 256> o; const int lo = cb < k2 ? 0 : k2, first = lo + (cb - lo) / 4 * 4, last = std::min(first + 4, cb < k2 ? k2 : kd); F8 m8 = 0.0f; for (int t = first; t < last; t++) m8 = es::max(m8, es::slm_block_load<float, 8>(BIG + t * 32));
-                m8 *= 1.0f / 127.0f; if (cb == first) es::block_store<float, 8>(gs + (size_t(tk) * sn + (cb < k2 ? cb / 4 : k2g + (cb - k2) / 4)) * H + kh * 8, m8, any);
+                m8 *= 1.0f / 127.0f; if (cb == first) es::block_store<float, 8>(gs + (size_t(tk) * sn + (cb < k2 ? cb / 4 : k2g + (cb - k2) / 4)) * H + un * 8, m8, any);
 #pragma unroll
-                for (int h = 0; h < 8; h++) { es::simd<float, 32> g = es::block_load<float, 32>(gf + (size_t(tk) * kd + cb) * (KVH * 256) + kh * 256 + h * 32, any); es::simd<int8_t, 32> r = to_bytes<32>(g * (m8[h] > 0 ? 1.0f / float(m8[h]) : 0.0f)); o.template select<32, 1>(h * 32) = r; es::simd<float, 32> f = es::convert<float>(r); f = g - f * float(m8[h]); rest[h] += es::reduce<float>(f, std::plus<>()) * (cb * 32 < n2 ? 1.5f : 0.5f); }
-                es::block_store<int8_t, 256>(gi + (size_t(tk) * kd + cb) * (KVH * 256) + kh * 256, o, any); }
-            es::slm_block_store<float, 8>(REST + id * 32, rest); es::barrier(); if (id == 0) { for (int t = 0; t < 64; t++) of += es::slm_block_load<float, 8>(REST + t * 32); es::block_store<float, 8>(go + tk * H + kh * 8, of, any); F8 lo = none; es::block_store<float, 8>(best + tk * H + kh * 8, lo, any); } });
+                for (int h = 0; h < 8; h++) { es::simd<float, 32> g = es::block_load<float, 32>(gf + (size_t(tk) * kd + cb) * (UN * 256) + un * 256 + h * 32, any); es::simd<int8_t, 32> r = to_bytes<32>(g * (m8[h] > 0 ? 1.0f / float(m8[h]) : 0.0f)); o.template select<32, 1>(h * 32) = r; es::simd<float, 32> f = es::convert<float>(r); f = g - f * float(m8[h]); rest[h] += es::reduce<float>(f, std::plus<>()) * (cb * 32 < n2 ? 1.5f : 0.5f); }
+                es::block_store<int8_t, 256>(gi + (size_t(tk) * kd + cb) * (UN * 256) + un * 256, o, any); }
+            es::slm_block_store<float, 8>(REST + id * 32, rest); es::barrier(); if (id == 0) { for (int t = 0; t < 64; t++) of += es::slm_block_load<float, 8>(REST + t * 32); es::block_store<float, 8>(go + tk * H + un * 8, of, any); F8 lo = none; es::block_store<float, 8>(best + tk * H + un * 8, lo, any); } });
         const int runs = (spans + 63) / 64;
-        launch_esimd<64, 65536>(q, size_t(T) * runs * (KVH / 2), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {  // the scores of all packed tokens, and each head's largest
-            es::slm_init<65536>(); const int all = int(it.get_group_linear_id()), kp = all % (KVH / 2), gr = all / (KVH / 2), tk = gr / runs, lid = int(it.get_local_linear_id()), s_ = lid * runs + gr % runs; const int8_t* g = gi + size_t(tk) * kd * (KVH * 256) + kp * 512; /* a group takes two key heads */ const int blocks = es::block_load<int, 1>(used, any)[0]; if (gr % runs >= blocks) return;  // each thread takes every (runs * 64)th block, so that few tokens keep the whole card busy too
-            for (int j = lid; j < kd; j += 64) { es::slm_block_store<uint32_t, 64>(j * 512, ld<64>(g + size_t(j) * (KVH * 256))); es::slm_block_store<uint32_t, 64>(j * 512 + 256, ld<64>(g + size_t(j) * (KVH * 256) + 256)); } es::barrier();
+        launch_esimd<64, 65536>(q, size_t(T) * runs * (UN / 2), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {  // the scores of all packed tokens, and each head's largest
+            es::slm_init<65536>(); const int all = int(it.get_group_linear_id()), kp = all % (UN / 2), gr = all / (UN / 2), tk = gr / runs, lid = int(it.get_local_linear_id()), s_ = lid * runs + gr % runs; const int8_t* g = gi + size_t(tk) * kd * (UN * 256) + kp * 512; /* a group takes two units */ const int blocks = es::block_load<int, 1>(used, any)[0]; if (gr % runs >= blocks) return;  // each thread takes every (runs * 64)th block, so that few tokens keep the whole card busy too
+            for (int j = lid; j < kd; j += 64) { es::slm_block_store<uint32_t, 64>(j * 512, ld<64>(g + size_t(j) * (UN * 256))); es::slm_block_store<uint32_t, 64>(j * 512 + 256, ld<64>(g + size_t(j) * (UN * 256) + 256)); } es::barrier();
             const float* scale = gs + size_t(tk) * sn * H; const es::simd<float, 16> of = es::block_load<float, 16>(go + tk * H + kp * 16, any); es::simd<float, 16> hi = none;
-            for (int b = s_; b < blocks; b += runs * 64) {
+            for (int b = s_; b < blocks; b += runs * 64) { uint32_t seen = 255; if (sel) { const uint32_t word = es::block_load<uint32_t, 1>(sel + size_t(b / 4) * stride + tk, any)[0]; seen = word >> (b % 4 * 8) & 255u; } if (!seen) continue;
                 for (int o = 0; o < 4; o++) { const int e = o / 2, kh = o % 2, sl = kh * 256; I64 S0 = 0, S1 = 0; es::simd<float, 64> F0 = 0.0f, F1 = 0.0f; const uint32_t* code = kcode + (size_t(b) * 4 + e * 2) * kw;  // 8 heads and 16 tokens at a time: with 16 heads the registers run out
                     auto add = [&](int g) SYCL_ESIMD_FUNCTION { const F8 sc = es::block_load<float, 8>(scale + g * H + kp * 16 + kh * 8, any); es::simd<float, 64> x;  // 128 digits are summed: into scores, at their own scale
 #pragma unroll
@@ -218,21 +220,22 @@ public:
                     for (int j = 0; j < k1; j++) { const uint32_t* w = code + (k2 + j) * 16; W16 a = ld<16>(w), c = ld<16>(w + kw); const int at = (k2 + 2 * j) * 512 + sl;
                         es::simd<uint32_t, 64> x = es::slm_block_load<uint32_t, 64>(at); S0 = mul2(S0, W16(a & 0x55555555u), x); S1 = mul2(S1, W16(c & 0x55555555u), x);
                         x = es::slm_block_load<uint32_t, 64>(at + 512); S0 = mul2(S0, W16((a >> 1) & 0x55555555u), x); S1 = mul2(S1, W16((c >> 1) & 0x55555555u), x); if (j % 2 || j == k1 - 1) add(k2g + j / 2); }
-                    es::simd<uint32_t, 8> lw = ld<8>(kl + b * 32 + e * 16); es::simd<half, 16> lh = lw.template bit_cast_view<half>(); es::simd<float, 16> nm = es::convert<float>(lh);
+                    es::simd<uint32_t, 8> lw = ld<8>(kl + b * 32 + e * 16); es::simd<half, 16> lh = lw.template bit_cast_view<half>(); es::simd<float, 16> nm = es::convert<float>(lh); es::simd<uint32_t, 16> place(0u, 1u); place = seen >> (place / 4 + e * 4) & 1u; const es::simd_mask<16> hidden = place == 0u;
 #pragma unroll
                     for (int h = 0; h < 8; h++) { const int r = kh * 8 + h; es::simd<float, 16> f; f.template select<8, 1>(0) = F0.template select<8, 1>(h * 8); f.template select<8, 1>(8) = F1.template select<8, 1>(h * 8);
-                        f = (f + float(of[r])) * nm; es::block_store<float, 16>(part + (size_t(tk) * cap + b) * (H * 32) + (kp * 16 + r) * 32 + e * 16, f, any); hi[r] = std::max(float(hi[r]), es::hmax<float>(f)); } } }
+                        f = (f + float(of[r])) * nm; f.merge(none, hidden); es::block_store<float, 16>(part + (size_t(tk) * cap + b) * (H * 32) + (kp * 16 + r) * 32 + e * 16, f, any); hi[r] = std::max(float(hi[r]), es::hmax<float>(f)); } } }
             es::atomic_update<es::atomic_op::fmax, float, 16>(best + tk * H + kp * 16, es::simd<uint32_t, 16>(0, 4), hi); });
-        launch_esimd<1, 64>(q, size_t(T) * vsp * 4 * KVH, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {  // weights as bytes, with a scale for each head and 32 tokens
-            const int all = int(it.get_global_linear_id()), tk = all / (vsp * 4 * KVH), id = all % (vsp * 4 * KVH), s_ = id / KVH, kh = id % KVH, blocks = es::block_load<int, 1>(used, any)[0]; F8 M = es::block_load<float, 8>(best + tk * H + kh * 8, any), A = 0.0f, B = 0.0f;
-            for (int b = s_ * vb / 4; b < std::min(blocks, (s_ + 1) * vb / 4); b++) { es::simd<uint32_t, 16> lw = ld<16>(vl + b * 32); es::simd<half, 32> lh = lw.template bit_cast_view<half>(); es::simd<float, 32> nm = es::convert<float>(lh); F8 sc = 0.0f; es::simd<int8_t, 256> w = 0; const size_t at = size_t(tk) * cap + b;
+        launch_esimd<1, 64>(q, size_t(T) * vsp * 4 * UN, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {  // weights as bytes, with a scale for each head and 32 tokens
+            const int all = int(it.get_global_linear_id()), tk = all / (vsp * 4 * UN), id = all % (vsp * 4 * UN), s_ = id / UN, kh = id % UN, blocks = es::block_load<int, 1>(used, any)[0]; F8 M = es::block_load<float, 8>(best + tk * H + kh * 8, any), A = 0.0f, B = 0.0f;
+            for (int b = s_ * vb / 4; b < std::min(blocks, (s_ + 1) * vb / 4); b++) { if (sel) { uint32_t seen = 0; { const uint32_t word = es::block_load<uint32_t, 1>(sel + size_t(b / 4) * stride + tk, any)[0]; seen = word >> (b % 4 * 8) & 255u; } if (!seen) { F8 zero = 0.0f; es::block_store<float, 8>(wsc + (size_t(tk) * cap + b) * H + kh * 8, zero, any); continue; } }
+                es::simd<uint32_t, 16> lw = ld<16>(vl + b * 32); es::simd<half, 32> lh = lw.template bit_cast_view<half>(); es::simd<float, 32> nm = es::convert<float>(lh); F8 sc = 0.0f; es::simd<int8_t, 256> w = 0; const size_t at = size_t(tk) * cap + b;
 #pragma unroll
                 for (int h = 0; h < 8; h++) { es::simd<float, 32> a = es::block_load<float, 32>(part + at * (H * 32) + (kh * 8 + h) * 32, any) - float(M[h]); es::simd_mask<32> on = a >= -20.7f; if (!on.any()) continue; a = es::exp(es::max(a, -24.0f)); a.merge(0.0f, !on); A[h] += es::reduce<float>(a, std::plus<>()); a *= nm; B[h] += es::reduce<float>(a, std::plus<>()); const float m = es::hmax<float>(a) * (1.0f / 127.0f); sc[h] = m; if (m > 0) w.template select<32, 1>(h * 32) = to_bytes<32>(a * (1.0f / m)); }
                 es::block_store<int8_t, 256>(wb + at * (H * 32) + kh * 256, w, any); es::block_store<float, 8>(wsc + at * H + kh * 8, sc, any); }
             es::block_store<float, 8>(sums + (size_t(tk) * vsp * 4 + s_) * H * 2 + kh * 16, A, any); es::block_store<float, 8>(sums + (size_t(tk) * vsp * 4 + s_) * H * 2 + kh * 16 + 8, B, any); });
         const int per = (vs + 15) / 16 * 16;
-        launch_esimd<16, 64>(q, size_t(T) * (per / 16) * vsp * (KVH / 2), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {  // the weighted sums of the codes: a thread takes 16 digits
-            const int whole = int(it.get_global_linear_id()), kp = whole / 16 % (KVH / 2), all = whole / 16 / (KVH / 2) * 16 + whole % 16, tk = all / (per * vsp), id = all % (per * vsp), s_ = id / per, c = id % per; if (c >= vs) return; const int blocks = es::block_load<int, 1>(used, any)[0]; es::simd<float, 256> a = 0.0f; const bool two = c < v2; const size_t at = two ? size_t(c) * 32 : size_t(v2) * 32 + size_t(c - v2) * 16;
+        launch_esimd<16, 64>(q, size_t(T) * (per / 16) * vsp * (UN / 2), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {  // the weighted sums of the codes: a thread takes 16 digits
+            const int whole = int(it.get_global_linear_id()), kp = whole / 16 % (UN / 2), all = whole / 16 / (UN / 2) * 16 + whole % 16, tk = all / (per * vsp), id = all % (per * vsp), s_ = id / per, c = id % per; if (c >= vs) return; const int blocks = es::block_load<int, 1>(used, any)[0]; es::simd<float, 256> a = 0.0f; const bool two = c < v2; const size_t at = two ? size_t(c) * 32 : size_t(v2) * 32 + size_t(c - v2) * 16;
             for (int b = s_ * vb; b < std::min(blocks, (s_ + 1) * vb); b++) { const size_t row = size_t(tk) * cap + b; es::simd<float, 16> sc = es::block_load<float, 16>(wsc + row * H + kp * 16, any); if (!(sc > 0.0f).any()) continue; const uint32_t* code = vcode + size_t(b) * vw + at; es::simd<uint32_t, 32> u; if (two) u = ld<32>(code); else { W16 w = ld<16>(code); u.template select<16, 1>(0) = w & 0x55555555u; u.template select<16, 1>(16) = (w >> 1) & 0x55555555u; }
                 es::simd<uint32_t, 128> x = ld<128>(wb + row * (H * 32) + kp * 512);
 #pragma unroll
@@ -242,43 +245,44 @@ public:
 #pragma unroll
                         for (int h = 0; h < 8; h++) a.template select<8, 1>(kh * 128 + h * 16 + f * 8) += v.template select<8, 1>(h * 8) * float(sc[kh * 8 + h]); } }
 #pragma unroll
-            for (int i = 0; i < 4; i++) es::block_store<float, 64>(Zp + ((size_t(tk) * vs + c) * vsp + s_) * (KVH * 128) + kp * 256 + i * 64, a.template select<64, 1>(i * 64), any); });
-        launch_esimd<64, 65536>(q, size_t(T) * KVH, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {  // and back from the code's terms into values
-            es::slm_init<65536>(); const int gr = int(it.get_group_linear_id()), tk = gr / KVH, kh = gr % KVH, id = int(it.get_local_linear_id()), b32 = Vn / 32; constexpr int TOP = 40960; es::simd<float, 512> Zs = 0.0f; es::simd<float, 24> own = 0.0f;
-            for (int s_ = id; s_ < vsp * 4; s_ += 64) own.template select<16, 1>(8) += es::block_load<float, 16>(sums + (size_t(tk) * vsp * 4 + s_) * H * 2 + kh * 16, any);
+            for (int i = 0; i < 4; i++) es::block_store<float, 64>(Zp + ((size_t(tk) * vs + c) * vsp + s_) * (UN * 128) + kp * 256 + i * 64, a.template select<64, 1>(i * 64), any); });
+        launch_esimd<64, 65536>(q, size_t(T) * UN, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {  // and back from the code's terms into values
+            es::slm_init<65536>(); const int gr = int(it.get_group_linear_id()), tk = gr / UN, un = gr % UN, kh = un / GROUPS, low = un % GROUPS * 8, id = int(it.get_local_linear_id()), b32 = Vn / 32; constexpr int TOP = 40960; es::simd<float, 512> Zs = 0.0f; es::simd<float, 24> own = 0.0f;
+            for (int s_ = id; s_ < vsp * 4; s_ += 64) own.template select<16, 1>(8) += es::block_load<float, 16>(sums + (size_t(tk) * vsp * 4 + s_) * H * 2 + un * 16, any);
             es::slm_block_store<float, 8>(TOP + id * 128 + 96, own.template select<8, 1>(16)); es::barrier(); F8 mid = 0.0f; for (int t = 0; t < 64; t++) mid += es::slm_block_load<float, 8>(TOP + t * 128 + 96);
             for (int u = 0; u < 2; u++) { const int cb = id + u * 64; if (cb >= b32) break; es::simd<float, 32> cs = es::block_load<float, 32>(vcs + size_t(kh) * Vn + cb * 32, any);
 #pragma unroll
-                for (int c = 0; c < 2; c++) { es::simd<float, 128> a = 0.0f; for (int s_ = 0; s_ < vsp; s_++) a += es::block_load<float, 128>(Zp + ((size_t(tk) * vs + cb * 2 + c) * vsp + s_) * (KVH * 128) + kh * 128, any);
+                for (int c = 0; c < 2; c++) { es::simd<float, 128> a = 0.0f; for (int s_ = 0; s_ < vsp; s_++) a += es::block_load<float, 128>(Zp + ((size_t(tk) * vs + cb * 2 + c) * vsp + s_) * (UN * 128) + un * 128, any);
 #pragma unroll
                     for (int h = 0; h < 8; h++) { es::simd<float, 16> z = (a.template select<16, 1>(h * 16) - float(mid[h]) * (cb < v32 ? 1.5f : 0.5f)) * cs.template select<16, 1>(c * 16); Zs.template select<16, 1>(u * 256 + h * 32 + c * 16) = z; own[h] = std::max(float(own[h]), es::hmax<float>(es::simd<float, 16>(es::abs(z)))); } } }
             es::slm_block_store<float, 16>(TOP + id * 128, own.template select<16, 1>(0)); es::slm_block_store<float, 8>(TOP + id * 128 + 64, own.template select<8, 1>(16)); es::barrier(); F8 m8 = 0.0f, A = 0.0f, B = 0.0f; for (int t = 0; t < 64; t++) { es::simd<float, 16> o = es::slm_block_load<float, 16>(TOP + t * 128); m8 = es::max(m8, F8(o.template select<8, 1>(0))); A += o.template select<8, 1>(8); B += es::slm_block_load<float, 8>(TOP + t * 128 + 64); } m8 *= 1.0f / 127.0f;
             for (int u = 0; u < 2; u++) { const int cb = id + u * 64; if (cb >= b32) break; es::simd<int8_t, 256> o;
 #pragma unroll
                 for (int h = 0; h < 8; h++) o.template select<32, 1>(h * 32) = to_bytes<32>(Zs.template select<32, 1>(u * 256 + h * 32) * (m8[h] > 0 ? 1.0f / float(m8[h]) : 0.0f)); es::slm_block_store<uint32_t, 64>(cb * 256, o.template bit_cast_view<uint32_t>()); }
-            es::barrier(); if (id == 0) { const F8 hi = es::block_load<float, 8>(best + tk * H + kh * 8, any);
+            es::barrier(); if (id == 0) { const F8 hi = es::block_load<float, 8>(best + tk * H + un * 8, any);
 #pragma unroll
-                for (int h = 0; h < PER; h++) { es::block_store<float, 1>(Top + tk * HEADS + kh * PER + h, es::simd<float, 1>(float(hi[h])), any); es::block_store<float, 1>(Sum + tk * HEADS + kh * PER + h, es::simd<float, 1>(float(A[h])), any); } } if (id >= 32) return;
+                for (int h = 0; h < std::min(8, PER); h++) if (low + h < PER) { es::block_store<float, 1>(Top + tk * HEADS + kh * PER + low + h, es::simd<float, 1>(float(hi[h])), any); es::block_store<float, 1>(Sum + tk * HEADS + kh * PER + low + h, es::simd<float, 1>(float(A[h])), any); } } if (id >= 32) return;
             I64 S = 0; const int8_t* w = vt + size_t(kh) * D * Vn + size_t(id) * Vn * 8; for (int c = 0; c < b32; c++) { es::simd<uint32_t, 64> x = es::slm_block_load<uint32_t, 64>(c * 256); es::simd<int8_t, 256> t = es::block_load<int8_t, 256>(w + size_t(c) * 256, any); S = mul8(S, t, es::simd<int8_t, 256>(x.template bit_cast_view<int8_t>())); }
             es::simd<float, 64> f = es::convert<float>(S); F8 rs = es::block_load<float, 8>(vrs + kh * D + id * 8, any), off = es::block_load<float, 8>(vof + kh * D + id * 8, any);
 #pragma unroll
-            for (int h = 0; h < PER; h++) { F8 o = f.template select<8, 1>(h * 8) * rs * float(m8[h]) + off * float(B[h]); es::block_store<float, 8>(Val + (size_t(tk) * HEADS + kh * PER + h) * D + id * 8, o, any); } });
+            for (int h = 0; h < std::min(8, PER); h++) if (low + h < PER) { F8 o = f.template select<8, 1>(h * 8) * rs * float(m8[h]) + off * float(B[h]); es::block_store<float, 8>(Val + (size_t(tk) * HEADS + kh * PER + low + h) * D + id * 8, o, any); } });
     }
     std::vector<uint32_t> codes(int k) const { std::vector<uint32_t> v(s[k].words * (k == 0 ? packed / 8 : packed / BLOCK)); q.memcpy(v.data(), s[k].code, v.size() * 4).wait(); return v; }  // for tests and saved conversations
 };
 
 // What the engine uses: the packed tokens of all layers, and what joins them with a slice of a prompt.
 template <int KVH, int HEADS> class Cache {
-    using P = Part<KVH, HEADS>; sycl::queue& q; std::vector<void*> mine; Scratch w; std::vector<std::unique_ptr<P>> all; std::vector<int> part_of, first; int most, *idx = nullptr; int8_t* row_q = nullptr; float* row_s = nullptr;
+    using P = Part<KVH, HEADS>; sycl::queue& q; std::vector<void*> mine; Scratch w; std::vector<std::unique_ptr<P>> all; std::vector<int> part_of, first; int most, *idx = nullptr;
     template <class T> T* get(size_t n, bool host = false) { T* p = host ? sycl::malloc_host<T>(n, q) : sycl::malloc_device<T>(n, q); if (!p) throw std::runtime_error("no memory left for RotQuant"); mine.push_back(p); return p; }
     static std::vector<KvHalf> some(const std::vector<KvHalf>& v, int from, int n) { return {v.begin() + from, v.begin() + from + n}; }
     template <class Fn> void each(const std::vector<KvHalf>& k, const std::vector<KvHalf>& v, Fn&& f) { for (size_t i = 0; i < all.size(); i++) f(*all[i], some(k, first[i], first[i + 1] - first[i]), some(v, first[i], first[i + 1] - first[i])); }
     void drop() { q.wait(); all.clear(); w.drop(q); for (void* p : mine) sycl::free(p, q); mine.clear(); }
 public:
     static constexpr int SLICE_MOST = 2048, unit = BLOCK; int packed = 0; float *near_top = nullptr, *near_sum = nullptr, *top = nullptr, *sum = nullptr, *val = nullptr;  // near_*: what attn_batch leaves; top, sum, val: what ask() leaves
-    Cache(sycl::queue& q_, std::vector<Table>& t, double bits, int tokens, int most_) : q(q_) {
+    int8_t* row_q = nullptr; float* row_s = nullptr;  // room for the questions of at_once() tokens
+    Cache(sycl::queue& q_, std::vector<Table>& t, double bits, int tokens, int most_, double keys = .62) : q(q_) {
         const int rows = (tokens + BLOCK - 1) / BLOCK * BLOCK; most = P::at_once(rows, most_); try {
-            for (size_t i = 0; i < t.size(); i++) { t[i].set(bits); first.push_back(int(part_of.size())); part_of.resize(part_of.size() + t[i].layers, int(i)); all.push_back(std::make_unique<P>(q, t[i], rows, most_, w)); } first.push_back(int(part_of.size()));
+            for (size_t i = 0; i < t.size(); i++) { t[i].set(bits, keys); first.push_back(int(part_of.size())); part_of.resize(part_of.size() + t[i].layers, int(i)); all.push_back(std::make_unique<P>(q, t[i], rows, most_, w)); } first.push_back(int(part_of.size()));
             w.take(q); for (auto& a : all) a->take(w); idx = get<int>(rows, true); row_q = get<int8_t>(size_t(most) * HEADS * D); row_s = get<float>(size_t(most) * HEADS * 4); near_top = get<float>(size_t(SLICE_MOST) * HEADS); near_sum = get<float>(size_t(SLICE_MOST) * HEADS);
         } catch (...) { drop(); throw; } top = all[0]->top; sum = all[0]->sum; val = all[0]->val; }
     ~Cache() { drop(); } Cache(const Cache&) = delete;
@@ -290,14 +294,14 @@ public:
     void decode(const std::vector<KvHalf>& keys, const std::vector<KvHalf>& values, int at, int count, int row) { q.wait(); for (int i = 0; i < count; i++) idx[i] = row + i; each(keys, values, [&](P& a, auto k, auto v) { a.decode(k, v, at, count, idx); }); }
     // f(pointer, bytes) for all that n packed tokens consist of (n: a multiple of `unit`): for checkpoints and saved conversations.
     template <class Fn> void raw(int n, Fn&& f) { for (auto& a : all) a->raw(n, f); } size_t raw_bytes(int n) const { size_t b = 0; for (auto& a : all) b += a->raw_bytes(n); return b; }
-    void ask(int l, const int8_t* qv, const float* qs, int T) { const int i = part_of[l]; all[i]->ask(l - first[i], qv, qs, T); }  // as Part::ask; can be recorded
+    void ask(int l, const int8_t* qv, const float* qs, int T, const uint32_t* sel = nullptr, int stride = 0) { const int i = part_of[l]; all[i]->ask(l - first[i], qv, qs, T, sel, stride); }  // as Part::ask; can be recorded
     // A slice of a prompt: qi, qf as attn_prepare_batch leaves them, out as attn_batch does, with near_top and near_sum. Adds what the packed tokens contribute.
-    void join_batch(int l, const uint32_t* qi, const float* qf, int n, float* out) {
+    void join_batch(int l, const uint32_t* qi, const float* qf, int n, float* out, const uint32_t* sel = nullptr) {  // sel: as for ask, n words apart
         if (!packed) return; if (n > SLICE_MOST) throw std::logic_error("RotQuant: too long a slice");
         for (int t0 = 0; t0 < n; t0 += most) { const int T = std::min(most, n - t0); int8_t* qv = row_q; float* qs = row_s; const float *nt = near_top + size_t(t0) * HEADS, *ns = near_sum + size_t(t0) * HEADS, *ft = top, *fs = sum, *fv = val; float* o = out + size_t(t0) * HEADS * D;
             q.parallel_for(sycl::range<1>(size_t(T) * HEADS * 64), [=](sycl::id<1> id) { const int w = int(id[0] % 64), row = int(id[0] / 64), tok = t0 + row / HEADS, h = row % HEADS; const size_t b = size_t(h) * (n / 8) + tok / 8; reinterpret_cast<uint32_t*>(qv)[id[0]] = qi[b * 512 + w * 8 + tok % 8]; if (w < 4) qs[row * 4 + w] = qf[b * 32 + w * 8 + tok % 8] * 16.0f; });
-            ask(l, qv, qs, T);
-            q.parallel_for(sycl::range<1>(size_t(T) * HEADS * D), [=](sycl::id<1> id) { const size_t i = id[0], r = i / D; const float m = sycl::fmax(nt[r], ft[r]), a = sycl::exp(nt[r] - m) * ns[r], b = sycl::exp(ft[r] - m); o[i] = (a * o[i] + b * fv[i]) / (a + b * fs[r]); }); }
+            ask(l, qv, qs, T, sel ? sel + t0 : nullptr, n);
+            q.parallel_for(sycl::range<1>(size_t(T) * HEADS * D), [=](sycl::id<1> id) { const size_t i = id[0], r = i / D; const float m = sycl::fmax(nt[r], ft[r]), a = sycl::exp(nt[r] - m) * ns[r], b = sycl::exp(ft[r] - m); o[i] = ((a > 0 ? a * o[i] : 0.0f) + b * fv[i]) / (a + b * fs[r]); }); }
     }
 };
 } // namespace b4a::rot

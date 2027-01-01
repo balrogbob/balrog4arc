@@ -59,3 +59,63 @@ The 27B models, the same evening. 16 attending layers with 4 key/value heads; on
 
 Autoprune with Ling 3.2 Air, tq4, context 131,072, the same day: 13,978 experts left out by itself (68.3% of all), 323 of the rest only on the drive.
   17,981 tokens: 20 of 20 found, writes code at 13.4 and prose at 22.0 tok/s; read at 37 tok/s, but its experts were still being loaded for 423 of those 481 seconds, so this says nothing about its reading speed.
+
+
+Inkling-2-Mini and Qwen3-Coder-Next, 2026-12-30 and 31. Context 131,072, temperature 0, no thinking, made-up prose in German, French and English (as text 2), 20 hidden numbers. Writing: code / prose behind the text.
+  Kernels: 0 wrong at 1, 0.5 and 0.25 bit for both models.
+  Inkling-2-Mini (batch 1,024). 8 of its 48 attention steps look at the whole text and are packed; the others see the last 1,024 tokens and stay in int8. Video memory in all: int8 12.48 GiB, RotQuant 10.53 at every size.
+                8,644 tokens: found   reads   writes          91,094 tokens: found   reads   writes
+    int8        20 of 20              -       31.1 / 29.7     20 of 20               -       18.5 / 17.3
+    rq1     a   20 of 20              -       27.6 / 26.2     20 of 20               -       21.1 / 21.6
+    rq075   b   20 of 20              427     27.8 / 26.3     20 of 20               158     23.4 / 22.3
+    rq05    a   19 of 20              -       28.0 / 27.4     13 of 20               -       24.3 / 24.4
+    rq05    b   20 of 20              -       -               15 of 20               218     26.0 / 24.1
+    rq025   a    5 of 20              -       29.7 / 28.4      0 of 20               -       28.6 / 26.5
+    a: table learned from one text (our documentation and code). b: from that and a more varied one (12 languages, letters, tables, documentation, code).
+    Parts of the energy lost at half a bit in another text, for the two groups of layers: a keys .164/.109, values .359/.335; b keys .135/.091, values .329/.315. The varied text alone: .140/.096, .333/.318.
+    Other splits between keys and values, with table a, 91,094 tokens: 0.75 bit with half a bit for keys and 1 for values 17 of 20 (62% for the keys: 20); half a bit with 50% for the keys 13, with 38% 9.
+    Through the server, rq075 and rq05: a number from the packed part, the same question again, switching conversations, going back, an earlier point, after a restart: 0 wrong.
+  Qwen3-Coder-Next REAM (batch 2,048). 12 attending layers, one code for every 6. Bytes a token at half a bit: about 860 with the lengths, int8 about 12,670.
+                9,176 tokens: found   reads   writes          96,755 tokens: found   reads   writes
+    int8        20 of 20              619     22.7 / 32.1     20 of 20               419     20.3 / 25.9
+    rq1         20 of 20              444     18.8 / 24.3     20 of 20               208 *   15.5 / 19.8
+    rq05        20 of 20              500     20.5 / 29.5     20 of 20               305     18.6 / 25.0
+    * another program was compiling for a part of this run.
+    RotQuant's own tables and working memory take about 0.6 GiB here (calculated), so at 131,072 tokens it frees less than the size of the cache suggests: 1.5 GiB of int8 rows become 0.1 GiB of codes.
+  Qwen3.8 Coder (batch 4,096, a profile of its experts, most of them in system RAM). 12 attending layers, one code for every 6. The table is from the varied text alone.
+                8,465 tokens: found   reads   writes          88,693 tokens: found         reads   writes
+    int8        20 of 20              180     12.4 / 12.5     20 of 20               373     15.8 / 17.9
+    rq1         20 of 20              152     11.4 / 11.1     20 of 20               198     14.4 / 15.9
+    rq05        20 of 20              159     11.3 / 11.5     20 of 20               257     15.5 / 16.5
+    Experts in video memory: int8 7.83 GiB, rq1 8.75, rq05 8.94. The short text came first after loading, when many experts still had to be fetched for the first time.
+
+The table from the varied text with the 35B and 27B models, 2026-12-31. Context 131,072, temperature 0, made-up prose, 20 hidden numbers.
+  Qwen3.6-35B, a quarter bit, the same prompts with both tables    first table    varied text
+     88,693 tokens (hiding places 8)                                18 of 20       20 of 20
+    103,067 tokens (hiding places 7)                                17 of 20       20 of 20      writes 47.7 / 46.6, the same with both
+  Qwen3.8-27B ASCII-Condensed, varied text                          found          reads         writes code / prose
+    rq05      9,768 tokens                                          20 of 20       -             14.4 / 13.5
+    rq05    103,485 tokens                                          20 of 20       101 *         9.0 / 10.3
+    rq025     9,768 tokens                                          20 of 20       267           15.4 / 13.9
+    rq025   103,485 tokens                                          20 of 20       137 *         9.7 / -
+    * the card was at 80 degrees and slowed down for a part of this.
+  Found on the way: going back more than about 3,000 packed tokens in a conversation failed ("no room to unpack"), in Inkling it could have overwritten rows without a word. Only the tokens before the point are unpacked now.
+
+All models again with tables learned by the server from the varied text, 2026-12-31. Temperature 0, no thinking, made-up prose (hiding places 8 unless noted), 20 hidden numbers.
+                                 tokens    found      reads   writes code / prose
+  Qwen3.6-35B              rq05    8,465   20 of 20   1,027   54.5 / 54.3
+  Qwen3.6-35B REAP50       rq05    8,465   20 of 20   1,083   56.5 / 55.8
+  Qwen3.8 distill Mini     int8    8,465   20 of 20   1,546   77.5 / 76.3
+                           rq05    8,465   19 of 20   1,065   55.5 / 55.8
+    hiding places 7, 9, 10, 11     8,465   20 of 20   1,079   56.3 / 55.7 (mean), each of the four
+  Qwen3.8 distill Quality  tq4    88,693   -            578   42.8 / 40.4
+                           rq05   88,693   20 of 20     339   30.6 / 33.5
+  Qwen3.8-27B ASCII-Cond.  rq05    9,768   20 of 20     246   15.0 / 13.6
+  Swift 1.5                rq05    8,465   20 of 20     236   14.0 / 13.4
+  Bonsai Swift             rq05    8,465   20 of 20     324   24.9 / 24.7
+  Inkling-2-Mini           rq075   8,644   20 of 20     435   28.1 / 26.5
+  Qwen3-Coder-Next         rq05    9,176   20 of 20     505   21.4 / 30.4
+  Loops: three answers of up to 3,000 tokens each with Qwen3.6-35B, ASCII-Condensed, Inkling and Coder-Next: no repeated run of 8 words at the end.
+  Going back more than 8,700 tokens, after the fix: Qwen3.6-35B, ASCII-Condensed and Coder-Next at rq05: 0 wrong. Inkling at rq075: 8 of 8 facts before and after; in another text, full of figures, one answer was wrong ("12%" instead of 6305) with and without going back. int8 and rq1 gave the right number there.
+  Through the server, context 65,536, about 9,000 tokens, the same evening: a fact from the packed part, the same question again, another conversation, back to the first, an earlier point, a saved conversation after a restart.
+    Qwen3-Coder-Next rq05: all right. Inkling rq075: all right but for one unclear question ("Which name has a locker code in the text? One word."), which it answers with "balrog4arc" after going back. int8 gives this answer straight away, too; rq1 behaves as rq075. Two clear questions came out the same before and after going back, in all three formats.

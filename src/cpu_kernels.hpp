@@ -3,6 +3,7 @@
 // Adapted from ik_llama.cpp, Copyright (C) 2024-2025 Iwan Kawrakow, MIT licence: see third_party/NOTICE.txt.
 #pragma once
 #include "iq_formats.hpp"
+#include "dense_formats.hpp"
 #include <cstdint>
 #include <cstring>
 #include <immintrin.h>
@@ -13,6 +14,8 @@
 namespace b4a::cpu {
 // One input as int8: a scale for every 32 columns, and that scale times the sum of their values. Some formats need the same scale for 256: scale_span().
 struct Act { const int8_t* q; const float *d, *s; };
+// The same in the order of the card's narrow experts (ActK in kernels_dense.hpp). s: two sums of 16 values each, as 16-bit numbers.
+struct Lanes { const uint8_t* q; const float* d; const uint32_t* s; };
 inline int rows_together(uint32_t type) { return type == 18 || type == 21 || type == 22 || type == 20 ? 4 : 8; }
 inline int scale_span(uint32_t type) { return type == 20 || type == 42 || type == 2 || type == 8 || (type >= 12 && type <= 14) ? 32 : 256; }
 inline size_t row_size(uint32_t type, int K) { switch (type) { case 10: return size_t(K) / 256 * 84; case 16: return size_t(K) / 256 * 66; case 18: return size_t(K) / 256 * 98; case 20: return size_t(K) / 32 * 18; case 21: return size_t(K) / 256 * 110; case 22: return size_t(K) / 256 * 82; case 23: return size_t(K) / 256 * 136; case 42: return size_t(K) / 64 * 18; case 39: return size_t(K) / 32 * 17; case 2: return size_t(K) / 32 * 18; case 8: return size_t(K) / 32 * 34; case 12: return size_t(K) / 256 * 144; case 13: return size_t(K) / 256 * 176; case 14: return size_t(K) / 256 * 210; } return 0; }
@@ -89,6 +92,8 @@ inline bool mul(uint32_t type, const uint8_t* w, int K, int r0, int r1, const Ac
 // Rows r0 .. r1 - 1 (multiples of 16) of an expert's matrices, as they lie in RAM for the card (card: bytes of 16 rows) or as in the file (card = 0). Any scale for 128 columns of x will do.
 inline bool gate_rows(uint32_t type, const uint8_t* w, size_t card, int K, int r0, int r1, const Act* x, int T, float* const* y, Isa on = isa()) { const size_t rb = row_size(type, K); return on == Isa::Vnni ? vnni::gate_rows_n(type, w, card, rb, K, r0, r1, x, T, y) : on == Isa::Avx2 && avx2::gate_rows_n(type, w, card, rb, K, r0, r1, x, T, y); }
 inline bool down_rows(uint32_t type, const uint8_t* w, size_t card, int K, int r0, int r1, const Act& x, float* y, Isa on = isa()) { const size_t rb = row_size(type, K); return on == Isa::Vnni ? vnni::down_rows(type, w, card, rb, K, r0, r1, x, y) : on == Isa::Avx2 && avx2::down_rows(type, w, card, rb, K, r0, r1, x, y); }
+// Rows r0 .. r1 - 1 (multiples of 8) of an expert's matrix of K = 2048 or 512 columns, packed by pack_matrix (dense_formats.hpp).
+template <int K> bool lane_rows(uint32_t type, const uint8_t* w, int r0, int r1, const Lanes* x, int T, float* const* y, Isa on = isa()) { return on == Isa::Vnni ? vnni::lane_rows_n<K>(type, w, r0, r1, x, T, y) : on == Isa::Avx2 && avx2::lane_rows_n<K>(type, w, r0, r1, x, T, y); }
 inline void to_int8(const float* x, int K, int span, int8_t* q, float* d, float* s) { avx2::to_int8(x, K, span, q, d, s); }
 inline void silu_mul(const float* g, const float* u, float* o, int n) { avx2::silu_mul(g, u, o, n); }
 inline void capped_square(const float* u, float* o, int n) { avx2::capped_square(u, o, n); }

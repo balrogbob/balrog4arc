@@ -65,6 +65,15 @@ Qwen3.6-35B-A3B on an Arc A770M with 16 GB, a context of 131,072 tokens and no t
 
 \* Measured before the lengths were corrected.
 
+All of these are with the first table, learned from our documentation and code. Since 2026-12-31 the server learns from a more varied text: a dozen languages, letters, tables, documentation and code. The same prompts at a quarter bit with both tables, on made-up prose:
+
+| A quarter bit, found of 20 | First table | Varied text |
+|---|---|---|
+| 88,693 tokens | 18 | **20** |
+| 103,067 tokens | 17 | **20** |
+
+The speed is the same with both.
+
 The bytes a token include the lengths, so the real sizes are 1.04, 0.55 and 0.29 bits a number. The int8 window for the newest tokens and the table add about 0.1 GiB.
 
 Half a bit found as much as 1 bit in these long texts, at half the size, and it is faster because there is less to read. Three other models of the same family found 20 of 20 at half and at a quarter bit after 8,465 tokens. Six answers of 3,000 tokens each showed no loops. [All measurements](../results-rotquant-a770m.txt).
@@ -89,21 +98,47 @@ Results with Qwen3.8-27B ASCII-Condensed and text 2, a context of 131,072 tokens
 |---|---|---|---|
 | Bytes a token | 16,896 | 2,184 | 1,152 |
 | Cache at 262,144 tokens | 4.12 GiB | 0.53 GiB | 0.28 GiB |
-| **9,768 tokens:** found, of 20 | 20 | 20 | 18 |
+| **9,768 tokens:** found, of 20 | 20 | 20 | 18, with the table from the varied text 20 |
 | writes code / prose, tokens a second | 15.7 / 14.4 | 14.5 / 13.5 | 14.6 / 14.0 |
-| **103,485 tokens:** found, of 20 | 20 | 20 | not tested |
-| reads, tokens a second | 202 | 102 | |
-| writes code / prose, tokens a second | 8.8 / 9.1 | 9.1 / 9.1 | |
+| **103,485 tokens:** found, of 20 | 20 | 20 | 20, with the table from the varied text |
+| reads, tokens a second | 202 | 102 | 137 * |
+| writes code / prose, tokens a second | 8.8 / 9.1 | 9.1 / 9.1 | 9.7 / not measured |
+
+\* The card was at its limit of 80 °C and slowed down for a part of this.
 
 Behind the long text, half a bit writes as fast as TurboQuant at 4 bits. Reading takes twice as long. Swift 1.5 and Bonsai Swift, two models of the same shape, found 20 of 20 at half a bit after 8,465 tokens. Three answers of 3,000 tokens with ASCII-Condensed showed no loops.
 
+## Inkling and the Coder models
+
+The next three models were measured the same way with made-up prose as text 2, on 2026-12-30 and 31. All ran with 131,072 tokens of context:
+
+| | Format | Found of 20, short text | Found of 20, long text | Reads the long text, tokens a second | Writes behind it, code / prose |
+|---|---|---|---|---|---|
+| **Inkling-2-Mini** (8,644 and 91,094 tokens) | int8 | 20 | 20 | not noted | 18.5 / 17.3 |
+| | 1 bit | 20 | 20 | not noted | 21.1 / 21.6 |
+| | 0.75 bit | 20 | 20 | 158 | 23.4 / 22.3 |
+| | half a bit | 20 | **15** | 218 | 26.0 / 24.1 |
+| **Qwen3-Coder-Next** REAM (9,176 and 96,755) | int8 | 20 | 20 | 419 | 20.3 / 25.9 |
+| | 1 bit | 20 | 20 | 208 | 15.5 / 19.8 |
+| | half a bit | 20 | 20 | 305 | 18.6 / 25.0 |
+| **Qwen3.8 Coder** (8,465 and 88,693) | int8 | 20 | 20 | 373 | 15.8 / 17.9 |
+| | 1 bit | 20 | 20 | 198 | 14.4 / 15.9 |
+| | half a bit | 20 | 20 | 257 | 15.5 / 16.5 |
+
+- **Inkling needs more bits.** It runs a part of its layers three times, and 8 of its 48 attention steps look at the whole text. Half a bit loses facts in a long text, and a quarter bit found 5 of 20 in the short one and none in the long one. So Inkling has a size of its own, 0.75 bit, and the quarter is hidden. Behind the long text it writes faster than with int8.
+- **A varied text gives a better table.** The first Inkling table was learned from our documentation and code. A text of the same length with a dozen languages, letters, tables and code lost less: 14.0% instead of 16.4% of the keys' energy in one group of layers and 9.6% instead of 10.9% in the other. With both texts together (13.5% and 9.1%), half a bit found 15 of 20 in the long text instead of 13. The server now learns from the varied text. The rows for 0.75 and half a bit above are with the table from both.
+- **All ten models with the new table.** Each found 20 of 20 in a short text at half a bit (Inkling at 0.75), except for one miss with a distill, see Limits. Three answers of up to 3,000 tokens each showed no loops with Qwen3.6-35B, ASCII-Condensed, Inkling and Qwen3-Coder-Next.
+- **The saving is smaller than the cache.** RotQuant needs tables and working memory of its own, about 0.6 GiB for Qwen3-Coder-Next by our calculation. With the Qwen3.8 Coder, half a bit left 8.94 GiB for experts instead of 7.83.
+
 ## Limits
 
-- **It is slower than int8** in every case we measured on the 35B, and reads prompts at half the speed of tq4 on the 27B. It pays when the context would not fit otherwise, or when the memory it frees is worth more elsewhere.
-- **A quarter bit is lossy.** Some names and numbers of a long text come back wrong or not at all.
+- **It is slower than int8** in every case we measured on the 35B and the Coder models, and reads prompts at half the speed of tq4 on the 27B. It pays when the context would not fit otherwise, or when the memory it frees is worth more elsewhere.
+- **A quarter bit is lossy.** It loses 28% to 40% of the energy of the values. With the first table, up to a fifth of the numbers in a long text came back wrong or not at all. With the table from the varied text all of them were found in the four texts we tried with the 35B and the 27B, but a loss this large can still show elsewhere.
+- **Half a bit can lose a fact, too.** With one of the Qwen3.8 distills it found 99 of 100 numbers over five runs of the short text; int8 found the missing one. Inkling at 0.75 bit gave one wrong number in a text full of figures, where int8 and 1 bit were right.
 - **The wording of replies differs** a little from int8, at every size.
-- **Only seven models so far**, with two shapes of cache: Qwen3.6-35B, its REAP50 version and two Qwen3.8 35B distills, and the three 27B models above.
+- **Only ten models so far**: Qwen3.6-35B, its REAP50 version and two Qwen3.8 35B distills, the three 27B models, Inkling-2-Mini and the two Coder models above.
 - **Our test is narrow.** It asks for facts that stand in the text word for word. We did not run public benchmarks, and we did not measure reasoning over long texts.
+- **A saved conversation needs its table.** The packed code means nothing without the rotation that made it. The file remembers its table by a fingerprint, and with another table the conversation is read again.
 - **One card, one PC.** Nothing here was measured on other hardware.
 
 ## Where the ideas come from
@@ -115,4 +150,4 @@ Behind the long text, half a bit writes as fast as TurboQuant at 4 bits. Reading
 
 ## Try it
 
-Choose `rq1`, `rq05` or `rq025` as **Cache format** on the Model page, or start the server with `--kv rq05`. The code is in [src/rotquant.hpp](../src/rotquant.hpp) (packing and reading) and [serve/rotquant.py](../serve/rotquant.py) (the rotation). [src/test_rotquant.cpp](../src/test_rotquant.cpp) compares the kernels with plain arithmetic. How to use it from day to day is in the [full README](FULL_README.md#rotquant-1-a-half-or-a-quarter-bit).
+Choose `rq1`, `rq05` or `rq025` (Inkling: `rq1`, `rq075` or `rq05`) as **Cache format** on the Model page, or start the server with `--kv rq05`. The code is in [src/rotquant.hpp](../src/rotquant.hpp) (packing and reading) and [serve/rotquant.py](../serve/rotquant.py) (the rotation). [src/test_rotquant.cpp](../src/test_rotquant.cpp) compares the kernels with plain arithmetic. How to use it from day to day is in the [full README](FULL_README.md#rotquant-1-a-half-or-a-quarter-bit).

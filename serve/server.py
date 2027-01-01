@@ -1572,9 +1572,16 @@ class App:
         self.voices, self.speeches = speech.Voices(keep / "voices"), speech.Shelf(keep / "speech")
         self.mixer = mixer.Mixer()
         self.downloads = downloads.Downloads(args.models) if args.models else None
+        if self.downloads: self.downloads.elsewhere = self.set_on_page
         self.memory = memory.Memory(str(pathlib.Path(args.keep_dir) / "memory"), args.memory_kb) if args.memory else None
         self.omni = omni.Omni(Engine(helper_args(args)), args.omni_device, self.sensors.free_gib, plain) if args.omni else None
         threading.Thread(target=self.sample, daemon=True).start()
+
+    def set_on_page(self, var):
+        """The path of a variable's file as the page's settings for pictures, songs, speech, 3D or video have it, or ''."""
+        for e in self.engines:
+            if isinstance(e, Maker) and (key := self.downloads.keys.get(e.name, {}).get(var)): return os.path.expandvars(str(getattr(e.options.args(), "model" if key == "file" else key, None) or ""))
+        return ""
 
     @property
     def engines(self):
@@ -2437,11 +2444,31 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.at_home(): raise ApiError(403, "the models folder can only be chosen at the computer itself", "only_at_the_computer")
                 if (got := self.window("folder", "Folder for downloaded models", str(d.folder))) is None: return  # the page is gone
                 if got[0]: d.move(got[0])
+            elif do == "have":
+                if not self.at_home(): raise ApiError(403, "where the files are can only be chosen at the computer itself", "only_at_the_computer")
+                model, var = b.get("model"), b.get("var")
+                if not isinstance(model, str) or not isinstance(var, str) or var not in d.needs.get(model, []): raise ApiError(400, "model and var must name a file on the list")
+                if (got := self.window("folder" if d.whole(var) else "file", f"{model}: choose {d.title(var)}", str(d.folder))) is None: return  # the page is gone
+                if got[0]:
+                    found = [d.title(v) for v in self.have_file(model, var, got[0])]
+                    return self.reply(200, self.about_shelf() | {"found": found})
             elif do in ("start", "pause") and isinstance(b.get("model"), str): (d.start if do == "start" else d.pause)(b["model"])
             else: raise ApiError(400, "do must be start or pause, with a model, or folder")
         except downloads.DownloadError as x: raise ApiError(400, str(x))
         except OSError as x: raise ApiError(500, f"the download could not be started: {x.strerror or x}")
         return self.reply(200, self.about_shelf())
+
+    def have_file(self, model, var, path):
+        """Points a model of the list to a file that is on this computer."""
+        d, e = self.app.downloads, next((e for e in self.app.engines if isinstance(e, Maker) and e.name == model), None)
+        def place(key, p):
+            with e.lock: e.options.place({"model" if key == "file" else key: p})
+        done = d.use(model, var, path, place if e else None)
+        journal(model, "files chosen on this computer:", ", ".join(done))
+        if e:
+            e.arrange()
+            e.settle()
+        return done
 
     def about_space(self):
         """The workspace's tools, and which folders this browser may switch to."""

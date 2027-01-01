@@ -16,7 +16,7 @@ inline float sigmoid(float x) { return 1.0f / (1.0f + sycl::exp(-x)); }
 #endif
 constexpr int WINDOW = B4A_WINDOW;
 // What changes with each token: the rotation for its position, and its place in the cache.
-template <int ROT> struct Step { float c[ROT / 2], s[ROT / 2]; int pos, pad[15]; };
+template <int ROT> struct Step { float c[ROT / 2], s[ROT / 2]; int pos, first, pad[14]; };  // pos: the token's row in the cache. first: which token row 0 is (0, unless older ones are packed: rotquant.hpp); only kernels_qwen4.hpp needs it
 template <int ROT> struct Window { int accepted, flip, pad[14]; Step<ROT> s[WINDOW]; };
 
 // Writes one sub-block of 32 activations as int8: lane ln holds values ln (a) and 16 + ln (b). gain scales the result.

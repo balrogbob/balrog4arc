@@ -380,7 +380,7 @@ Either wait for the submission's event (`run_far()` in `engine.hpp`), or fill th
 
 ### 4.8b2 What RotQuant needs from an engine
 
-`src/rotquant.hpp` packs the keys and values of all attending layers of a token into one code. An engine that offers it (so far `src/engine.hpp`, for the models with 2 key/value heads of 256 and 16 that ask, or 4 and 24: see `ROTS`) must do this:
+`src/rotquant.hpp` packs the keys and values of all attending layers of a token into one code. An engine that offers it (so far `src/engine.hpp`, for the shapes that `ROTS` lists, and `src/engine_inkling.hpp`) must do this:
 
 - **Keep the newest tokens in another format.** A token can be packed only when every layer has written its row. `engine.hpp` keeps a window of 4,096 tokens in int8 and packs the older ones in units of 32.
 - **Say which keys count.** The attention over the window tells its best score and its sum, and `Cache::ask` merges the answer from the packed part with it. This has a template flag of its own, so that the other formats do not pay for it.
@@ -388,6 +388,11 @@ Either wait for the submission's event (`run_far()` in `engine.hpp`), or fill th
 
 - **Count rows from the oldest token in the window, not from the start.** Every pass that writes or reads rows must use `pos - base`. The models without experts read prompts through a function of their own (`layer_tb`), which used `pos`. It wrote behind the end of the cache as soon as the first tokens were packed, and the driver reset three times. Both ways now go through `attend_b`, which refuses such a row.
 - **Split the code when many layers attend.** Each layer reads its whole code, so the time for one layer grows with the number of layers that share it. For the 27B, one code for 4 layers instead of 16 loses 18% instead of 16% of the keys' energy at half a bit, and a layer has a quarter to read. How many share one stands in `SHAPES` in `serve/rotquant.py`; the kernels take at most 4,096 digits a code.
+
+- **Unpack only what is still true.** When a conversation goes back to an earlier point, forget the packed tokens after that point first, and unpack only the ones before it that the window needs. `rebase` once unpacked everything up to the newest packed token. Going back more than about 3,000 packed tokens then failed in `engine.hpp`; in Inkling's ring of rows it could overwrite the right ones without a word. Test it with a question that takes back 8,000 tokens at once.
+- **Count its memory.** RotQuant takes its tables and working memory by itself, outside the arena. `rot_bytes()` adds them to what the engine reports.
+- **Layers that run more than once share a code.** Inkling's looped layers have three rows for each token, one for each pass, and these have much in common. `DEEP` in `src/engine_inkling.hpp` gives the order in which its 8 steps stand in the table. Its other steps see 1,024 tokens and stay in int8.
+- **Offer only the sizes that hold.** A size with which the model found less than 60% belongs in `ROT_WEAK` in `serve/options.py`, and a size that only one engine has in `ROT_ONLY`.
 
 The table belongs to one model file. `serve/rotquant.py` learns it from an int8 conversation, so the model also needs int8. Then add the model's shape to `SHAPES` and `FAMILIES` there, run `src/test_rotquant.cpp` on the card, and the recall test (5.5), also on a text of another kind than the sample and at full depth.
 
