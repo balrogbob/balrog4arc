@@ -133,6 +133,11 @@ jobs:
       - name: Package
         shell: pwsh
         run: ./setup/package.ps1 -Version "$(if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.Substring(1) } else { '0.0.' + $env:GITHUB_RUN_NUMBER })"
+      - name: Try to break out of the cage for internet clients
+        shell: pwsh
+        run: |
+          uv run --python 3.14 --no-project --with-requirements requirements.txt python -X utf8 serve/test_cage.py "$pwd\setup\stage\balrog4arc\python"
+          if ($LASTEXITCODE) { exit 1 }
       - uses: actions/upload-artifact@v7
         with:
           name: installer

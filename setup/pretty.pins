@@ -1,3 +1,3 @@
 # The exact commits that the release builds its tools from (setup/build_pretty.sh).
 andoc        https://github.com/balrogbob/andoc        58939c81ed93b0ed00245cafb8c6a505f519dd6f
-prettysuite  https://github.com/balrogbob/prettysuite  8d2ffb7db1a28f664081eeda0d7602385f8d8971
+prettysuite  https://github.com/balrogbob/prettysuite  14c64be22f9d1023ed8dce03ea644d15ed6003f4

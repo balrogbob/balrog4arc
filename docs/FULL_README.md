@@ -329,7 +329,7 @@ start-all-models.bat --tunnel
 - The address is printed in the server's window and shown on the monitor page, under "Connect a harness".
 - For your own tunnel, set its service to `http://localhost:8484` in Cloudflare's dashboard.
 - **Whoever has the address and the key can use the server**, read recent requests on the monitor page, and shut it down. Cloudflare can see what passes through.
-- Workspace tools do not work through the tunnel, so nobody can change files or run commands from outside.
+- Nobody can reach your workspace or PowerShell through the tunnel. Chats there get [a closed-off folder of their own](#files-and-programs-through-the-tunnel) instead.
 - **Let your program stream its replies.** Cloudflare gives up when nothing arrives for about two minutes (error 524). With streaming the server keeps the connection alive while it reads a long prompt or waits its turn: a reply of 143 s came through whole. Without streaming, one that took longer failed after 125 s. Tested with a quick tunnel.
 - **No typing on a phone:** open the address with `#key=YOUR-KEY` at its end once. The browser keeps that part to itself, and the page saves the key and removes it from the address bar.
 - After ten different wrong keys an address has to wait a minute.
@@ -857,9 +857,9 @@ Press **Workspace** under the message box and choose a folder. The model then ha
 
 - **New folders are chosen at the computer itself,** in a browser there at `localhost`. From a phone or another computer you can switch between the folders chosen before, and close the workspace, if the server has an API key.
 - **It is one folder for the whole server,** and it is remembered across restarts (`workspaces.json` in `--keep-dir`). If someone switches while a reply is running, its next tool call does nothing and the reply stops.
-- `--workspace C:\path\to\project` opens a folder at the start instead. Through the tunnel or a relay there is no workspace.
+- `--workspace C:\path\to\project` opens a folder at the start instead. Through the tunnel or a relay there is no workspace; for the tunnel see [below](#files-and-programs-through-the-tunnel).
 
-**The model can give you a file.** Ask for a download link, and it writes one into its reply; a click saves the file from the workspace on the device you are using. Not through the tunnel or a relay, where the workspace cannot be reached.
+**The model can give you a file.** Ask for a download link, and it writes one into its reply; a click saves the file from the workspace on the device you are using. Through the tunnel it can give you files from the folder of the chat. Not through a relay.
 
 **The model can look at images.** `view_image` opens a PNG, JPEG, WebP, GIF or BMP file of the workspace: a cover you ask about, or a screenshot or chart that the model has just made and wants to check. You see the picture in the chat, too. It gets a number there, so the tools that change pictures or make 3D models from them can take it.
 
@@ -944,6 +944,20 @@ The releases include two of balrogbob's other projects, each built from its own 
 - **[AndoC](https://github.com/balrogbob/andoc)**, a C compiler for native Windows programs and for POSIX programs on Windows. The skill `andoc` tells the model how to use it. If you publish a program compiled with it, its license asks for the words "Compiled with AndoC" in the documentation.
 
 Working from the source instead: `bash setup/build_pretty.sh`, on Linux or in WSL, builds both into `bin`. `setup/pretty.pins` names the exact commits. prettysuite's programs are compiled with AndoC.
+
+### Files and programs through the tunnel
+
+When you open the chat page over the internet, tick **Work with files**, and the model gets an empty folder on the server for this chat, and programs to work in it: the tools above, Python with numpy and Pillow (in the releases) and the C compiler. Ask for a Word file, a table or a picture, and it gives you a link to download it. The agents of a chat share its folder. Deleting the chat deletes the folder.
+
+Somebody far away must not get what you allow yourself at home, so these programs run in an AppContainer, the cage that Windows uses for store apps:
+
+- **Files:** they see the folder of their chat, the tools and Windows' own files. Your files, the server's files and other chats are closed to them.
+- **Network:** none, neither the internet nor your home network nor this computer.
+- **Your session:** their windows open on a desktop that nobody sees, and the clipboard is closed.
+- **No PowerShell:** the server starts the programs directly. `|`, `>`, `>>`, `&&`, `||`, `;` and quotes work; variables, loops and wildcards do not.
+- **Limits:** 2 GB of memory and 32 processes for each program started, four commands at a time on the server, ten minutes for one command, 512 MB for each chat and 10 GB for all. The disk is looked at five times a second, so a program can write a few hundred MB more before it is stopped. Nothing new is written when the drive has less than 5 GB free.
+
+The folders are in `cages` in `--keep-dir`. They are not deleted by themselves when a browser forgets its chats. Windows keeps a small entry named `balrog4arc.cage` for your user, and the tools' folders get a read permission for it. `--no-internet-tools` turns all of this off. `python serve/test_cage.py` tries to break out.
 
 ### Search and read the web
 

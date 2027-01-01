@@ -152,7 +152,7 @@ Triangles: 1,000-3,000 for small or distant things in real time, 5,000-10,000 fo
     try {
       if (a.file) {
         if (!settings.ws || !space?.folder) throw new Error("no workspace is in use, so files cannot be reached. Name a model of this chat.");
-        const r = await api("/api/tools/call", { name: "cleanup_model", arguments: { path: a.file, ...(a.save_as ? { save_as: a.save_as } : {}), ...how }, folder: space.folder }, stop.signal); return end(r.ok ? "done" : "failed", r.output);
+        const r = await api("/api/tools/call", { name: "cleanup_model", arguments: { path: a.file, ...(a.save_as ? { save_as: a.save_as } : {}), ...how }, folder: space.folder, chat: home(c) }, stop.signal); return end(r.ok ? "done" : "failed", r.output);
       }
       const all = mine(c), n = Number(String(a.model ?? "").match(/\d+/)?.[0]), s = a.model == null && all.length === 1 ? all[0] : all.find(s => s.n === n); if (!s) throw new Error(`${a.model == null ? "name the model" : `there is no 3D model "${a.model}"`}. Made in this chat: ${all.map(s => "model " + s.n).join(", ") || "none"}.`);
       let v; try { v = await mend(s.id, s.triangles, s.texture, how, stop.signal); } catch (e) { if (e.name === "AbortError") throw e; await get(s.id, s.triangles, s.texture, "glb", stop.signal); v = await mend(s.id, s.triangles, s.texture, how, stop.signal); }  // it may have to be made again first

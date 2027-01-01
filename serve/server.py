@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import anima_files, archive, chats, controls, cores, cutouts, depths, downloads, image_files, images, link, mcp_client, memory, mesh_clean, mixer, music, music_files, omni, options, pictures, relay, rotquant, smooth, solid_files, solids, speech, speech_files, tunnel, video_files, videos, web_reach, workspace
+import anima_files, archive, cage, chats, controls, cores, cutouts, depths, downloads, image_files, images, link, mcp_client, memory, mesh_clean, mixer, music, music_files, omni, options, pictures, relay, rotquant, smooth, solid_files, solids, speech, speech_files, tunnel, video_files, videos, web_reach, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -1674,6 +1674,9 @@ class App:
             shared[key] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and low <= v <= high else None
         keep = pathlib.Path(args.keep_dir or HERE.parent / "cache")
         self.folders = workspace.Folders(keep / "workspaces.json", keep / "undo", args.skills, args.workspace)
+        own = HERE.parent / "python"  # the Python of a release
+        self.cages = cage.Cages(keep / "cages", str(own) if (own / "python.exe").is_file() else None) if cage and not args.no_internet_tools else None
+        if self.cages and not self.cages.ready(): self.cages = None
         self.programs = mcp_client.Programs(args.mcp or HERE.parent / "mcp.json", keep / "mcp-on.json")
         self.chats = None if args.no_save_chats else chats.Chats(keep / "chats")
         self.archive = archive.ChatArchive(args.archive_dir or keep / "archive", self.chats, keep, args.archive_pack_mib) if self.chats else None
@@ -2409,7 +2412,7 @@ class Handler(BaseHTTPRequestHandler):
             if not right:
                 if self.outside and given: self.app.guard.miss(who, given)
                 raise ApiError(401, "wrong or missing API key", "invalid_api_key")
-        if self.outside and path.startswith("/api/tools/"): raise ApiError(403, "the workspace cannot be used through the tunnel")
+        if self.outside and path.startswith("/api/tools/") and not self.app.cages: raise ApiError(403, "the workspace cannot be used through the tunnel")
 
     def gone(self):
         if self.tape:
@@ -2667,8 +2670,31 @@ class Handler(BaseHTTPRequestHandler):
             e.settle()
         return done
 
+    def caged(self, what, b):
+        """The tools for a client from the internet."""
+        try:
+            if what == "drop": return self.reply(200, {"deleted": self.app.cages.drop(b.get("chat"))})
+            c = self.app.cages.of(b.get("chat"))
+            if what == "file":
+                with c.lock: data = c.file(b.get("path")).read_bytes()  # while no program of the chat runs
+                return self.reply(200, data, "application/octet-stream", (("Content-Disposition", "attachment"),))
+            if what != "call": raise ApiError(404, "there is no such address")
+            a = b.get("arguments"); a = json.loads(a or "{}") if isinstance(a, str) else a
+            if not isinstance(a, dict): raise ValueError
+            if b.get("name") == "view_image":
+                said, url, name = c.look("view_image", a, self.gone)
+                return self.reply(200, {"ok": True, "output": said, "image": url, "name": name})
+            return self.reply(200, {"ok": True, "output": c.call(b.get("name"), a, self.gone)})
+        except (workspace.ToolError, cage.SandboxError, OSError) as x:
+            if what == "file": raise ApiError(404, str(x))
+            return self.reply(200, {"ok": False, "output": f"Error: {x}"})
+        except ValueError: return self.reply(200, {"ok": False, "output": "Error: the arguments are not right for this tool"})
+
     def about_space(self):
         """The workspace's tools, and which folders this browser may switch to."""
+        if self.outside and not self.relayed and self.app.cages:  # from the internet: a folder of the chat's own, and programs that reach nothing else (cage.py)
+            try: return self.app.cages.about() | {"here": False, "may": False, "folders": [], "mcp": None, "web": []}
+            except (workspace.ToolError, cage.SandboxError, OSError) as x: journal("no folders for clients from the internet:", str(x))
         space, may = self.app.folders.space, self.may_switch()
         try: now = space.about() if space and not self.outside else None
         except OSError: now = None  # the folder is gone
@@ -2864,6 +2890,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/beside": return self.complete(path, b, True, beside=True)  # the chat page only: not part of the API
         if path == "/api/memory/forget": return self.reply(200, {"forgotten": self.app.memory.forget() if self.app.memory else 0})
         if path == "/api/mcp": return self.set_program(b)
+        if path.startswith("/api/tools/") and self.outside: return self.caged(path[11:], b)
         if path == "/api/tools/file":
             if not (space := self.app.folders.space): raise ApiError(404, "no workspace folder is open")
             try: f = space.file(b.get("path"))
@@ -3703,6 +3730,7 @@ def main():
     o("--igpu", action="store_true", help="the same as --device xe")
     o("--archive-dir", default=None, help="where archived chats go, with the model's context, deduplicated and compressed (default: the folder archive inside --keep-dir)")
     o("--archive-pack-mib", type=int, default=512, help="the largest size of one file of the archive, in MiB")
+    o("--no-internet-tools", action="store_true", help="no tools for the chat page when it is opened through the tunnel. Otherwise each chat there gets a folder of its own and programs that can reach nothing else")
     o("--no-save-chats", action="store_true", help="leave the chats of the chat page in each browser. Otherwise they are saved in the folder chats of --keep-dir, one JSON file each, for all your browsers")
     o("--no-save-profile", action="store_true", help="do not keep which experts are used. Otherwise that is counted, and the next load places the experts by it")
     o("--no-raise-loops", dest="raise_loops", action="store_false", help="do not go on with more loops when a reply repeats itself (models that can loop)")

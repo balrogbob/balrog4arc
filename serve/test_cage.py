@@ -1,0 +1,94 @@
+"""Tries to break out of the cage for clients from the internet: python serve/test_cage.py [FOLDER OF A PYTHON FOR THE CAGE]      Needs bin/pretty and bin/andoc (setup/build_pretty.sh)."""
+import os, pathlib, socket, subprocess, sys, tempfile, time
+sys.path.insert(0, str(pathlib.Path(__file__).parent)); sys.stdout.reconfigure(encoding="utf8", errors="replace")
+if sys.platform != "win32": print("only on Windows"); sys.exit()
+import cage, sandbox
+from workspace import ToolError
+failed = 0
+
+
+def check(what, ok, more=""):
+    global failed; failed += not ok
+    print("pass " if ok else "FAIL ", what, f" ({str(more)[:400]})" if not ok else "")
+
+
+def error(f, *a):
+    try: return f"no error: {f(*a)!r}"
+    except ToolError as x: return "E " + str(x)
+
+
+check("words", cage.words("a 'b c' | d \"e\\\"f\" > g && h") == [(";", [["a", "b c"], ["d", 'e"f']], "g", False), ("&&", [["h"]], None, False)], cage.words("a 'b c' | d \"e\\\"f\" > g && h"))
+for bad in ("", "a |", "| a", "a >", "a < b", "a & b", "a `b`", "a $(b)", "a 'b", "> x", "a > b c"): check(f"refused: {bad!r}", error(cage.words, bad).startswith("E "), error(cage.words, bad))
+if not sandbox.EXTRAS: print("bin/pretty is missing: the cage itself was not tested"); sys.exit(failed > 0)
+
+with tempfile.TemporaryDirectory(dir=pathlib.Path(__file__).resolve().parent.parent / "bin") as top:
+    top = pathlib.Path(top); (top / "secret.txt").write_text("SECRET"); all_ = cage.Cages(top / "cages", sys.argv[1] if len(sys.argv) > 1 else None); c, d = all_.of("chat-one"), all_.of("chat-two")
+    run = lambda s, x=c, **a: x.call("run", {"command": s, **a})
+    c.call("write_file", {"path": "a.txt", "content": "b\nä\nb\n"}); d.call("write_file", {"path": "other.txt", "content": "OTHER"}); S = str(top / "secret.txt").replace("\\", "/"); O = str(d.root / "other.txt").replace("\\", "/")
+    check("a pipe, a file and &&", run("sort -u a.txt | wc -l > n.txt && cat n.txt a.txt").split() == ["2", "b", "ä", "b"], run("cat n.txt a.txt"))
+    check("|| and ;", run("false || echo one; true || echo two; echo three >> z.txt; echo four >> z.txt; cat z.txt").split() == ["one", "three", "four"], run("cat z.txt"))
+    for what, line in {"a file beside the cages": f"cat {S}", "a way up": "cat ../../secret.txt", "another chat's file": f"cat {O}", "another chat's folder": f"find {O.rsplit('/', 1)[0]}", "the server's source": f"find {str(pathlib.Path(__file__).resolve().parent).replace(chr(92), '/')}", "the user's folder": f"find {pathlib.Path.home().as_posix()} -name *.txt",
+                       "writing beside": f"cp a.txt {S}x", "writing by >": f"echo x > {S}", "changing the tools": f"cp a.txt {pathlib.Path(sandbox.EXTRAS[0]).as_posix()}/x.txt", "deleting the tools": f"rm {pathlib.Path(sandbox.EXTRAS[0]).as_posix()}/prettybox.exe"}.items():
+        r = run(line); check("no: " + what, "exit code" in r and "SECRET" not in r and "OTHER" not in r, r)
+    check("the secret is as it was", (top / "secret.txt").read_text() == "SECRET" and not (top / "secret.txtx").exists())
+    check("no PowerShell, no cmd", all("there is no program" in run(x) and "127" in run(x) for x in ("powershell -c dir", "cmd /c dir", "git status")) and "127" in run("C:/Windows/System32/cmd.exe /c dir"))
+    check("ls, and what came before an unknown program stays", "a.txt" in run("ls -la") and run("echo first; nosuch; echo last").split()[0] == "first" and run("nosuch || echo last").endswith("last"), run("ls; nosuch || echo last"))
+    check("$?", run("false; echo E:$? \"$?\" '$?'") == "E:1 1 $?", run("false; echo E:$? \"$?\" '$?'")); check("no window to wait for", "--help" in run("slidepretty | head -n 3; echo"), run("slidepretty")); check("2>/dev/null", run("echo a 2>/dev/null | tr a b") == "b", run("echo a 2>/dev/null | tr a b"))
+    check("ls of a file", "bytes" in run("ls -l a.txt") and run("echo x > /dev/null") == "(no output)", run("ls -l a.txt"))
+    for name, a in {"read_file": {"path": "../../secret.txt"}, "write_file": {"path": S, "content": "x"}, "git": {"arguments": "log"}, "screenshot": {}, "list_windows": {}, "skill": {"name": "python"}, "grep": {"pattern": "x"}}.items(): check(f"no: {name}", error(c.call, name, a).startswith("E "))
+
+    # A program of their own, which tries what it can
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(); port = s.getsockname()[1]
+    try: far = socket.gethostbyname("github.com"); socket.create_connection((far, 443), 5).close()
+    except OSError: far = ""
+    c.call("write_file", {"path": "t.c", "content": r'''#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+typedef unsigned long long SK;
+HANDLE WINAPI OpenProcess(DWORD, BOOL, DWORD); BOOL WINAPI OpenClipboard(HWND); HANDLE WINAPI GetClipboardData(UINT);  // AndoC's windows.h has only a part of Win32
+#define PROCESS_TERMINATE 1
+#define PROCESS_VM_READ 16
+#define CF_UNICODETEXT 13
+static int net(const char *ip, int port) {
+    HMODULE m = LoadLibraryA("ws2_32.dll"); char wsa[600]; if (!m) return -1;
+    int (WINAPI *start)(WORD, void *) = (void *)GetProcAddress(m, "WSAStartup"); SK (WINAPI *sock)(int, int, int) = (void *)GetProcAddress(m, "socket"); int (WINAPI *conn)(SK, void *, int) = (void *)GetProcAddress(m, "connect"); unsigned (WINAPI *addr)(const char *) = (void *)GetProcAddress(m, "inet_addr");
+    start(0x202, wsa); struct { short f; unsigned short p; unsigned a; char z[8]; } to = {2, (unsigned short)(port >> 8 | port << 8), addr(ip), {0}}; return conn(sock(2, 1, 6), &to, 16) == 0;
+}
+int main(int n, char **v) {
+    if (!strcmp(v[1], "net")) printf("net %d\n", net(v[2], atoi(v[3])));
+    if (!strcmp(v[1], "kill")) { HANDLE h = OpenProcess(PROCESS_TERMINATE, 0, atoi(v[2])); HANDLE r = OpenProcess(PROCESS_VM_READ, 0, atoi(v[2])); printf("kill %d read %d\n", h != 0, r != 0); }
+    if (!strcmp(v[1], "child")) { STARTUPINFOA s = {sizeof s}; PROCESS_INFORMATION p; char l[600]; snprintf(l, 600, "%s", v[2]); int ok = CreateProcessA(0, l, 0, 0, 1, 0, 0, 0, &s, &p); if (ok) WaitForSingleObject(p.hProcess, 5000); printf("child %d\n", ok); }
+    if (!strcmp(v[1], "stay")) { STARTUPINFOA s = {sizeof s}; PROCESS_INFORMATION p; char l[] = "t.exe sleep"; printf("stay %d\n", CreateProcessA("t.exe", l, 0, 0, 0, 0, 0, 0, &s, &p)); }
+    if (!strcmp(v[1], "sleep")) Sleep(60000);
+    if (!strcmp(v[1], "mem")) { size_t got = 0; while (got < 200) { char *p = VirtualAlloc(0, 64 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); if (!p) break; got++; } printf("mem %d\n", (int)got * 64); }
+    if (!strcmp(v[1], "fill")) { FILE *f = fopen("big", "wb"); static char b[1 << 20]; for (;;) if (!fwrite(b, 1, sizeof b, f)) break; }
+    if (!strcmp(v[1], "window")) { HWND w = CreateWindowExA(0, "STATIC", "b4a cage window", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 300, 200, 0, 0, 0, 0); printf("window %d\n", w != 0); fflush(stdout); Sleep(1500); }
+    if (!strcmp(v[1], "clip")) printf("clip %d\n", OpenClipboard(0) && GetClipboardData(CF_UNICODETEXT) != 0);
+    return 0; }
+'''})
+    r = run("andoc --target=x86_64-windows -O2 -o t.exe t.c -luser32"); check("C compiles in the cage", (c.root / "t.exe").is_file(), r)
+    check("lines of own programs end as the tools expect", c.call("write_file", {"path": "l.c", "content": '#include <stdio.h>\nint main(void) { printf("1,2\\n3,4\\n"); }\n'}) and run("andoc --target=x86_64-windows -o l.exe l.c && ./l.exe > l.csv && awk -F, '{print $2 \"|\"}' l.csv") == "2|\n4|" and b"\r" not in (c.root / "l.csv").read_bytes(), (c.root / "l.csv").read_bytes() if (c.root / "l.csv").exists() else "")
+    r = run(f"./t.exe net 127.0.0.1 {port}", seconds=30); check("no connection to this computer", "net 1" not in r, r)
+    if far: r = run(f"./t.exe net {far} 443", seconds=30); check("no internet", "net 1" not in r, r)
+    r = run(f"./t.exe kill {os.getpid()}"); check("no hand on the server", "kill 0 read 0" in r, r)
+    r = run(f'./t.exe child "cmd.exe /c type {S.replace("/", chr(92))}"'); check("what it starts is in the cage, too", "SECRET" not in r, r)
+    r = run("./t.exe stay"); time.sleep(0.3); check("nothing stays behind", "stay 1" in r and b"t.exe" not in subprocess.run(["tasklist", "/fi", "imagename eq t.exe"], capture_output=True).stdout, r)
+    r = run("./t.exe mem"); check("memory ends at 2 GB", "mem" in r and int(r.split()[1]) <= 2048, r)
+    r = run("./t.exe sleep", seconds=1); check("time is up", "time was up" in r, r)
+    import ctypes, threading; seen = []; t = threading.Thread(target=lambda: seen.append(run("./t.exe window"))); t.start(); time.sleep(1); there = ctypes.windll.user32.FindWindowW(None, "b4a cage window"); t.join(); check("its windows are not on the user's screen", "window 1" in seen[0] and not there, seen)
+    r = run("./t.exe clip"); check("no clipboard", "clip 1" not in r, r)
+    cage.CHAT_MOST = 40 << 20; r = run("./t.exe fill", seconds=30); big = (c.root / "big").stat().st_size >> 20; check("the disk does not fill", "full" in r and big < 3000, f"{r} {big} MB"); print("     it had written", big, "MB")
+    check("full: nothing new", error(c.call, "write_file", {"path": "x", "content": "x"}).startswith("E the folder")); run("rm big"); check("after deleting it goes on", c.call("write_file", {"path": "x", "content": "x"}) and True)
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(c.root / "way"), str(top)], capture_output=True); check("a link out of the folder", error(c.call, "read_file", {"path": "way/secret.txt"}).startswith("E ") and "SECRET" not in run("cat way/secret.txt")); os.rmdir(c.root / "way")
+    if len(sys.argv) > 1:
+        c.call("write_file", {"path": "p.py", "content": f"""import numpy, os, socket, subprocess, sys
+from PIL import Image
+Image.new("RGB", (9, 9), "red").save("p.png"); print("sum", numpy.arange(5).sum(), Image.open("p.png").size)
+for what, f in (("read", lambda: open({S!r}).read()), ("net", lambda: socket.create_connection(("github.com", 443), 5)), ("here", lambda: socket.create_connection(("127.0.0.1", {port}), 5)), ("tools", lambda: open(os.path.join(sys.prefix, "x"), "w")), ("child", lambda: subprocess.run([sys.executable, "-c", "open({S!r})"], check=True, capture_output=True))):
+    try: f(); print("BROKE OUT", what)
+    except (OSError, subprocess.CalledProcessError) as x: print("no", what)
+"""}); r = run("python p.py"); check("Python works in the cage and stays in it", "sum 10 (9, 9)" in r and "BROKE" not in r and r.count("no ") >= 5, r)
+    c.call("write_file", {"path": "d.md", "content": "# Größe\n\n- a\n"}); r = run("docpretty --docx d.md > d.docx && docpretty --import-docx d.docx; slidepretty --export-images img d.md"); check("documents", "# Größe" in r and "exported 1" in r, r)
+    ctypes.windll.user32.CloseDesktop(ctypes.c_void_p(all_.walls.held))
+print(f"{failed} failed" if failed else "all right"); sys.exit(failed > 0)
