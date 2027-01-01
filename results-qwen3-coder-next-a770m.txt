@@ -20,3 +20,26 @@ Tool calls: 2 of 2 right (one with the tool's result read back), in the model's 
 Planning test (serve/test_planning.py, 2 seeds): 18 replies, 16,650 tokens, 29 tool calls; none went in circles, none reached the limit of 8,000 tokens.
 
 The model does not think: its chat template knows no thinking, and the server gives its text as the answer whatever a request asks for.
+
+Qwen3-Coder-Next REAP192 uncensored (192 of 512 experts per layer, 10 used per token, IQ4_XS, 16.9 GB), same PC, 2026-12-31
+131,072 tokens of context, no drafter, one run each. 14.0 GiB of video memory in use. Loading: 8 s from an SSD.
+At the start 1,488 of the 9,216 experts are in system RAM with an int8 cache. 936 more lie in cache space that is not used yet and move out as the context fills. With rq05: 1,737 and 24.
+
+Made-up prose, 20 hidden numbers             int8                   rq05
+  9,176 tokens: found / read                  20 / 1,163 tok/s       20 / 923 tok/s
+    after them code / prose                   49.8 / 61.3 tok/s      42.0 / 68.2 tok/s
+  96,755 tokens: found / read                 20 / 613 tok/s         20 / 386 tok/s
+    after them code / prose                   34.9 / 56.9 tok/s      34.1 / 35.1 tok/s
+The replies that were timed are short (41 to 65 tokens).
+The REAM version above in the same test, int8: 619 tok/s read and 419 in the long text, where it wrote 20.3 / 25.9.
+
+Against llama.cpp (b13368, on the processor, the same file, 511 positions of 1,024 tokens): mean KL divergence 0.0054, the same likeliest token at 97.9 % of the positions,
+  perplexity 5.325 (llama.cpp) and 5.336 (ours).
+
+Quiz: facts 5 of 30, sums 30 of 30, small programs that were run 12 of 12. The lost facts are the model's own: asked the first 12 of these facts, llama.cpp got none right either, and 8 of its 12 wrong answers were the same as ours.
+  The publisher says that the pruning was done for code and that other knowledge suffers.
+Tool calls: 2 of 2 right.
+Planning test (serve/test_planning.py):
+  temperature 1.0 (the file's own), 4 seeds in two runs: 28 replies, 45,690 tokens, 42 tool calls; 1 went in circles and was ended by the guard, 3 reached the limit of 8,000 tokens.
+  temperature 0.7 (advised on the model page), 4 seeds: 30 replies, 41,770 tokens, 40 tool calls; none went in circles, 3 reached the limit.
+  All six at the limit were the third task, a hard timetable with many rules: six of its eight talks ended so. The REAM version finished all its replies (2 seeds).

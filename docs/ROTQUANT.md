@@ -1,6 +1,6 @@
 # RotQuant: a context cache at half a bit a number that the model reads while it is packed
 
-*balrog4arc, 30 December 2026. Describes RotQuant as released in version 0.2.1, and the 27B models, which came after it.*
+*balrog4arc, 31 December 2026. Describes RotQuant as of version 0.2.2. Version 0.2.1 had it for the four 35B models only.*
 
 ## Summary
 
@@ -110,7 +110,7 @@ Behind the long text, half a bit writes as fast as TurboQuant at 4 bits. Reading
 
 ## Inkling and the Coder models
 
-The next three models were measured the same way with made-up prose as text 2, on 2026-12-30 and 31. All ran with 131,072 tokens of context:
+The next models were measured the same way with made-up prose as text 2, on 2026-12-30 and 31. All ran with 131,072 tokens of context:
 
 | | Format | Found of 20, short text | Found of 20, long text | Reads the long text, tokens a second | Writes behind it, code / prose |
 |---|---|---|---|---|---|
@@ -121,6 +121,8 @@ The next three models were measured the same way with made-up prose as text 2, o
 | **Qwen3-Coder-Next** REAM (9,176 and 96,755) | int8 | 20 | 20 | 419 | 20.3 / 25.9 |
 | | 1 bit | 20 | 20 | 208 | 15.5 / 19.8 |
 | | half a bit | 20 | 20 | 305 | 18.6 / 25.0 |
+| **Qwen3-Coder-Next** REAP192 (9,176 and 96,755) | int8 | 20 | 20 | 613 | 34.9 / 56.9 |
+| | half a bit | 20 | 20 | 386 | 34.1 / 35.1 |
 | **Qwen3.8 Coder** (8,465 and 88,693) | int8 | 20 | 20 | 373 | 15.8 / 17.9 |
 | | 1 bit | 20 | 20 | 198 | 14.4 / 15.9 |
 | | half a bit | 20 | 20 | 257 | 15.5 / 16.5 |

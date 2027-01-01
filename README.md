@@ -78,6 +78,7 @@ Speeds are for writing code on [our test PC](docs/FULL_README.md#test-setup) wit
 | Pack-of-Pups V | ternary experts | 55 GB with Qwen4 | 76 tok/s | |
 | Inkling-2-Mini V | experts | 13 GB | 71 tok/s | Runs in 6.2 GiB of video memory at 32 tok/s. A [context of 262K](results-tq-large-models-a770m.txt) fits into 16 GB |
 | Qwen3-Coder-Next REAM | experts | 35 GB | 25 tok/s | About 27 GB of free RAM |
+| Qwen3-Coder-Next REAP192 | experts | 17 GB | 50 tok/s | Uncensored. For programming only: it knew 5 of 30 facts in our quiz |
 | Qwen3.8 Coder | experts | 58 GB | 16-20 tok/s | About 30 GB of free RAM |
 | Qwen3.8 Flash Next, Swift Flash Next | experts | 84 GB | 20-25 tok/s | About 50 GB of free RAM. Swift, and the drafter for both, [are not on the Downloads tab](docs/FULL_README.md#models) |
 | Mistral 5 Nano Concise | experts | 53 GB | 18-24 tok/s, code 30-35 | About 48 GB of free RAM |
@@ -95,6 +96,7 @@ Speeds are for writing code on [our test PC](docs/FULL_README.md#test-setup) wit
 | Model | Download | On the Arc | On the Iris Xe | Good to know |
 |---|---|---|---|---|
 | Dory2.0-4B (looped) | 3.0 GB | 33-56 tok/s | 5-9 | Uses tools. 1 to 4 loops: more are slower |
+| Dory2.0-4B abliterated (looped) | 3.4 GB | 45-50 tok/s | 6 | Uncensored. Uses tools |
 | VibeThinker-3B | 2.2 GB | 69-70 tok/s | 15-17 | Also on the processor |
 | Qwen3-1.7B | 1.3 GB | 122 tok/s | 23 | Also on the processor |
 | Qwen2.5-Coder-1.5B | 1.1 GB | 126 tok/s | 26 | Also on the processor. No tool use |

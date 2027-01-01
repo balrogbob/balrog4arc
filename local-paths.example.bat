@@ -42,6 +42,8 @@ rem Qwen4 as made by Strata. It has no tokenizer: that comes from QWEN4, or from
 set "QWEN4_COMPACT=C:\models\Qwen4-35B-A3B-Compact.strata"
 rem Qwen3 Coder Next with a quarter of its experts merged away (REAM):
 set "QWEN3_CODER_NEXT=C:\models\Qwen3-Coder-Next-REAM.Q4_K_S.gguf"
+rem The same model with 192 of 512 experts a layer left (REAP), and without refusals:
+set "QWEN3_CODER_REAP192=C:\models\qwen3-coder-next-reap192-uncensored-IQ4_XS.gguf"
 set "QWEN38_CODER=C:\models\Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf"
 set "SWIFT_FLASH=C:\models\Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
 set "QWEN38_FLASH=C:\models\Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
@@ -92,6 +94,8 @@ set "LTX_SOUND_VAE=C:\models\ltx-2.5-audio-vae-bf16.safetensors"
 set "LTX_UPSCALER=C:\models\ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
 rem Runs on the graphics unit inside the processor (Iris Xe):
 set "DORY2=C:\models\NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF\NVIDIA-Nemotron-Labs-Dory2.0-4B-Q5_K_M.gguf"
+rem The same model without refusals:
+set "DORY2_ABLITERATED=C:\models\NVIDIA-Nemotron-Labs-Dory2.0-4B-abliterated-Q6_K.gguf"
 set "VIBETHINKER=C:\models\VibeThinker-3B\VibeThinker-3B.i1-Q5_K_M.gguf"
 set "QWEN3_SMALL=C:\models\Qwen3-0.6B-GGUF\Qwen3-0.6B-Q5_K_M.gguf"
 set "QWEN3_17B=C:\models\Qwen3-1.7B-GGUF\Qwen3-1.7B-Q5_K_M.gguf"

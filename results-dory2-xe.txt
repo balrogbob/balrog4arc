@@ -69,3 +69,21 @@ Attention against 32-bit floats on made-up rows, relative error of the answers, 
 260 greedy tokens after a short prompt, Arc, 4 loops (code / prose): int8 31.3 / 30.2 tok/s, tq4 30.6 / 30.7, tq3 31.0 / not measured.
 20 numbers hidden in 18,819 tokens, Arc, 4 loops, one reply that names them all: int8 20 of 20, tq4 20, tq3 20, tq2 20.
 Writing speed after that long text is not settled: another program used the card during most of these runs, and they came out between 21 and 29 tok/s in every format.
+
+Dory2.0-4B abliterated (Q6_K, 3.4 GB, without refusals), 2026-12-31. 2 loops, 65,536 tokens of context, int8 cache, one run each. 4.68 GiB of memory on either unit.
+Against the same weights calculated in 32-bit floats (Arc, 2 loops, 171 positions): the same top token on 167, mean difference of the log-probabilities 0.020, largest 0.18.
+
+                                              Arc A770M          Iris Xe
+Reading 9,286 tokens (documentation)          356 tok/s *        141 tok/s
+  hidden numbers found, of 20                 20                 20
+  writing after them, code / prose            49.5 / 47.6        6.4 / 6.5 tok/s
+Reading 17,484 tokens                         654 tok/s          not tested
+  hidden numbers found, of 20                 20
+  writing after them, code / prose            46.3 / 44.6
+Tool calls                                    right              right
+* the first long text after loading; slower than the longer one, cause not looked into.
+Unit tests ran on the processor during a part of the Iris Xe run.
+
+Quiz (Arc, thinking off): facts 22 of 30, sums 30 of 30, small programs that were run 10 of 12.
+Planning test (Arc, 2 seeds, thinking on, at most 8,000 tokens a reply): 12 replies, 38,691 tokens, 9 tool calls; none went in circles, 3 reached the limit while still thinking.
+Not tested with this file: other loop counts, tq4, tq3 and tq2. Its kernels are those of the original Dory2.0, which was tested with them.

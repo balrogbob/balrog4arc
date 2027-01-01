@@ -976,8 +976,10 @@ The Coder models and Inkling, second text again, with 131,072 tokens of context:
 
 | Model | Format | Found after a short text (8,000 to 9,000 tokens) | Found after a long text (89,000 to 97,000) | Reads / writes behind the long text |
 |---|---|---|---|---|
-| Qwen3-Coder-Next | int8 | 20 | 20 | 419 / 20 to 26 tok/s |
+| Qwen3-Coder-Next REAM | int8 | 20 | 20 | 419 / 20 to 26 tok/s |
 | | rq05 | 20 | 20 | 305 / 19 to 25 tok/s |
+| Qwen3-Coder-Next REAP192 | int8 | 20 | 20 | 613 / 35 to 57 tok/s |
+| | rq05 | 20 | 20 | 386 / 34 to 35 tok/s |
 | Qwen3.8 Coder | int8 | 20 | 20 | 373 / 16 to 18 tok/s |
 | | rq05 | 20 | 20 | 257 / 16 tok/s |
 | Inkling-2-Mini | int8 | 20 | 20 | - / 17 to 19 tok/s |
@@ -1232,6 +1234,7 @@ Each model has its own module, built for that file's quant, and its own start fi
 |---|---|---|---|
 | Qwen3.6-35B-A3B coding REAP50 (half of its experts pruned, for programming only) | `QWEN36_REAP50` | anik-jha / Qwen3.6-35B-A3B-coding-reap50-GGUF | `qwen36-reap50-Q4_K_M-imat.gguf` |
 | Qwen3-Coder-Next REAM (a quarter of its experts merged away; 34.5 GB, about 27 GB of free RAM) | `QWEN3_CODER_NEXT` | mradermacher / Qwen3-Coder-Next-REAM-GGUF | `Qwen3-Coder-Next-REAM.Q4_K_S.gguf` |
+| Qwen3-Coder-Next REAP192 uncensored (192 of 512 experts per layer left; 16.9 GB, about 4 GB of free RAM; for programming only) | `QWEN3_CODER_REAP192` | ch2oma / qwen3-coder-next-reap192-uncensored | `gguf/qwen3-coder-next-reap192-uncensored-IQ4_XS.gguf` |
 | Qwen3.6-35B-A3B | `QWEN36` | mudler / Qwen3.6-35B-A3B-APEX-GGUF | `Qwen3.6-35B-A3B-APEX-I-Mini.gguf` |
 |  | `QWEN36_VISION` | mudler / Qwen3.6-35B-A3B-APEX-GGUF | `mmproj.gguf` |
 |  | `QWEN36_MTP` (MTP layer, also used by the Distill) | MrFuzzihead / Qwen3.8-35B-A3B-Distill-APEX-GGUF | `mtp-Qwen3.8-35B-A3B-Distill-Q4_K_M.gguf` |
@@ -1265,6 +1268,7 @@ Each model has its own module, built for that file's quant, and its own start fi
 | Ling 3.2 Air (512 experts per layer) | `LING` | Strata's version, downloaded by Strata | `Ling-3.2-Air-SQ-96.strata` |
 |  | `LING_VISION` | Strata's version, downloaded by Strata | `Ling-3.2-Air-Vision.strata` |
 | Nemotron-Labs-Dory2.0-4B (runs on the Iris Xe) | `DORY2` | Xylolabs / NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF | `NVIDIA-Nemotron-Labs-Dory2.0-4B-Q5_K_M.gguf` |
+| Nemotron-Labs-Dory2.0-4B abliterated (without refusals; runs on the Iris Xe) | `DORY2_ABLITERATED` | javiermtinez / NVIDIA-Nemotron-Labs-Dory2.0-4B-abliterated-GGUF | `NVIDIA-Nemotron-Labs-Dory2.0-4B-abliterated-Q6_K.gguf` |
 | VibeThinker-3B (runs on the Iris Xe) | `VIBETHINKER` | mradermacher / VibeThinker-3B-i1-GGUF | `VibeThinker-3B.i1-Q5_K_M.gguf` |
 | Qwen3-0.6B (runs on the Iris Xe; also drafts for others) | `QWEN3_SMALL` | unsloth / Qwen3-0.6B-GGUF | `Qwen3-0.6B-Q5_K_M.gguf` |
 | Qwen3-1.7B (the same, larger) | `QWEN3_17B` | unsloth / Qwen3-1.7B-GGUF | `Qwen3-1.7B-Q5_K_M.gguf` |
@@ -1291,6 +1295,7 @@ Writing speed after a short prompt, greedy, alone and with the drafter. Long con
 |---|---|---|---|---|---|
 | Qwen3.6-35B-A3B coding REAP50 (Q4_K_M) | the MTP layer of Qwen3.6, 2 drafts | 87.3 → 121.0 tok/s | 87.1 → 111.6 | 125K at 609 tok/s | 20 of 20 ([results-reap50](../results-reap50-a770m.txt): as good as the whole model at code, but 7 of 30 facts) |
 | Qwen3-Coder-Next REAM (Q4_K_S) | none | 25.3 tok/s (11.7 without expert trading) | 30.8 | 123K at 327 tok/s | 20 of 20 ([results-qwen3-coder-next](../results-qwen3-coder-next-a770m.txt)) |
+| Qwen3-Coder-Next REAP192 (IQ4_XS) | none | 49.8 tok/s | 61.3 | 97K at 613 tok/s | 20 of 20 ([results-qwen3-coder-next](../results-qwen3-coder-next-a770m.txt)) |
 | Qwen3.6-35B-A3B (APEX-I-Mini) | MTP layer, 1 draft | 80.9 → 102.8 tok/s | 79.5 → 97.6 | 126K at 576 tok/s | 24 of 24 (another test, [results-recall](../results-recall-a770m.txt)) |
 | Qwen3.8-35B-A3B Distill (Mini) | the MTP layer of Qwen3.6, 2 drafts | 82.8 → 118.4 | 82.6 → 100.7 | 7.5K at 1,530 tok/s (longer not tested) | not tested |
 | Qwen3.8-35B-A3B Distill (I-Quality, 22.8 GB) | the MTP layer of Qwen3.6, 2 drafts | 52.7 → 60.8 | 52.8 → 57.2 | 104K at 509 tok/s | 20 of 20 (writes 37 tok/s there; [results-distill](../results-distill-a770m.txt)) |
@@ -1496,6 +1501,7 @@ NVIDIA's Nemotron-Labs-Dory2.0-4B runs its middle layers up to four times for ea
 - **Accuracy:** against the same weights calculated in 32-bit floats, the same top token on 170 of 171 positions at 1 and 2 loops, and on all 171 at 4.
 - **Cache formats:** `--kv tq4`, `tq3` or `tq2` (**Cache format** on the Model page) make the cache smaller, on both units. At 4 loops, all four formats gave back 20 of 20 numbers hidden in 18,800 tokens. A short text was written as fast in tq4 as in int8 (31 tok/s on the Arc). Saved conversations belong to their format.
 - **Language:** English only. It thinks before it answers.
+- **Without refusals:** there is also an abliterated version (Q6_K, 3.4 GB), which `start-dory2.0-4b-abliterated.bat` starts in the same way. At 2 loops it wrote at 45 to 50 tok/s on the Arc and about 6.4 on the Iris Xe, and found 20 of 20 numbers. It does not refuse requests; what you do with its answers is up to you.
 
 `start-dory2.0-4b.bat` starts it on port 8486 on the Iris Xe, with `--device arc` on the card. Details: [results-dory2-xe.txt](../results-dory2-xe.txt).
 
