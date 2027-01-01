@@ -20,7 +20,31 @@ KEEP = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATH", "PATHEXT", "US
         "COMMONPROGRAMFILES", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "JAVA_HOME", "LANG")
 
 
+HERE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin")
+
+
 class SandboxError(Exception): pass
+
+
+def extras():
+    """The folders with prettysuite's command line tools and the AndoC compiler, if they are there (setup/build_pretty.sh).
+
+    prettybox is many small Unix tools in one program, which also answers to their names: unix/ holds links to it. They come last in PATH, so the computer's own tools of the same name win."""
+    cli, unix, found = os.path.join(HERE, "pretty", "cli"), os.path.join(HERE, "pretty", "unix"), []
+    box = os.path.join(cli, "prettybox.exe")
+    if os.path.isfile(box):
+        found.append(cli)
+        try:
+            if not os.path.isfile(os.path.join(unix, "wc.exe")) or not os.path.samefile(os.path.join(unix, "wc.exe"), box):
+                os.makedirs(unix, exist_ok=True)
+                for f in os.listdir(unix):
+                    if f.endswith(".exe"): os.remove(os.path.join(unix, f))
+                for n in subprocess.run([box, "--list"], capture_output=True, text=True, timeout=20, creationflags=0x08000000).stdout.split():
+                    if re.fullmatch(r"[a-z][a-z0-9]*", n): os.link(box, os.path.join(unix, n + ".exe"))
+            found.append(unix)
+        except (OSError, subprocess.SubprocessError): pass  # a drive without links: prettybox NAME still works
+    if os.path.isfile(os.path.join(HERE, "andoc", "andoc.exe")): found.append(os.path.join(HERE, "andoc"))
+    return found
 
 
 class Label(ctypes.Structure): _fields_ = [("sid", P), ("attributes", w.DWORD)]
@@ -97,11 +121,15 @@ def members(job):
     return list(ids[1:1 + (ids[0] >> 32)]) if k.QueryInformationJobObject(job, 3, ids, ctypes.sizeof(ids), None) else []
 
 
+EXTRAS = extras()
+
+
 def run(command, cwd, scratch, seconds=120, gone=lambda: False, most=200_000, during=None):
     """command: list of arguments. Returns (exit code or None if it was ended, why, output). during: called ten times a second with the numbers of the running processes; when it returns True, they are ended."""
     env = {n: v for n, v in os.environ.items() if n.upper() in KEEP}
     env |= {"TEMP": str(scratch), "TMP": str(scratch), "TMPDIR": str(scratch), "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_PAGER": "cat", "PAGER": "cat", "NO_COLOR": "1"}
     env["PATH"] = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep) if not re.search(r"\\(usr|mingw64)\\bin\\?$", d, re.I))  # those need bash's shared objects
+    env["PATH"] = os.pathsep.join([env["PATH"], *EXTRAS])
     env = {n: v for n, v in env.items() if n == "PATH" or n.upper() != "PATH"}
     block = ctypes.create_unicode_buffer("".join(f"{n}={v}\0" for n, v in sorted(env.items(), key=lambda x: x[0].upper())) + "\0")
     line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))

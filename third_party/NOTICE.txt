@@ -264,4 +264,11 @@ LOOKED AT, NOTHING USED YET
                                picks the cached rows to read only every few tokens and uses them again in between: the idea
                                behind B4A_CPU_REUSE (src/cpu_attn.hpp, written anew); no code was taken
 
+INCLUDED IN THE RELEASES AS PROGRAMS, UNCHANGED
+
+  prettysuite                  https://github.com/balrogbob/prettysuite (Apache-2.0): bin/pretty, with its own LICENSE and NOTICE.
+                               Compiled with AndoC
+  AndoC                        https://github.com/balrogbob/andoc: bin/andoc, a C compiler, under the AndoC License 1.1 in that
+                               folder; its BP and BX parts are Apache-2.0. setup/pretty.pins names the exact commits of both
+
 Models keep their own licenses. No model weights are part of this repository.

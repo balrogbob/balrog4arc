@@ -18,6 +18,10 @@ Copy-Item -Recurse "$root\bin\runtime" "$stage\bin\runtime"
 if (-not (Test-Path "$root\bin\balrog4arc.exe")) { throw "bin\balrog4arc.exe is not built: run build_app.bat" }
 Copy-Item "$root\bin\balrog4arc.exe" $stage
 Set-Content "$stage\VERSION" $Version
+# prettysuite's programs and the AndoC compiler, built from their own repositories by setup/build_pretty.sh, with their licenses.
+foreach ($f in "andoc\andoc.exe", "andoc\LICENSE", "andoc\LICENSE-APACHE", "pretty\LICENSE", "pretty\NOTICE", "pretty\README.txt", "pretty\cli\prettybox.exe", "pretty\docpretty.exe") { if (-not (Test-Path "$root\bin\$f")) { throw "bin\$f is missing: run setup/build_pretty.sh on Linux or in WSL" } }
+foreach ($d in "andoc", "pretty") { Copy-Item -Recurse "$root\bin\$d" "$stage\bin\$d" }
+if (Test-Path "$stage\bin\pretty\unix") { Remove-Item -Recurse -Force "$stage\bin\pretty\unix" }  # links that the server makes by itself
 
 # A complete Python of its own, with the packages in requirements.txt: nothing on the computer has to be installed or is changed.
 $py = "$PSScriptRoot\stage\py"; Run uv python install 3.14 --install-dir $py --no-bin

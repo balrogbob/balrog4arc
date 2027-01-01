@@ -936,6 +936,15 @@ It only runs when you ask, never by itself after a model is made. **If you are n
 
 It does not repair parts that pass through each other, or change the design. Compressed `.glb` files (Draco, meshopt) and models with morph targets are refused. A generated car had 0 open edges but 21 crowded ones with 5,000 triangles and 59 with 100,000; afterwards Blender found none, also when joining points at 0.00001. `python serve/test_mesh_clean.py [model.glb]` checks it.
 
+### Programs that come along
+
+The releases include two of balrogbob's other projects, each built from its own source:
+
+- **[prettysuite](https://github.com/balrogbob/prettysuite)** (Apache-2.0). In a workspace, the model can use its command line tools: `prettybox` with more than 60 small Unix tools (awk, sed, sort, tar and so on), `docpretty` to read and write Word files, `slidepretty` for PowerPoint files and pictures of slides, and others for JSON, tables, checksums and searching. They run in the same sandbox as all commands. The programs with windows are in `bin/pretty`.
+- **[AndoC](https://github.com/balrogbob/andoc)**, a C compiler for native Windows programs and for POSIX programs on Windows. The skill `andoc` tells the model how to use it. If you publish a program compiled with it, its license asks for the words "Compiled with AndoC" in the documentation.
+
+Working from the source instead: `bash setup/build_pretty.sh`, on Linux or in WSL, builds both into `bin`. `setup/pretty.pins` names the exact commits. prettysuite's programs are compiled with AndoC.
+
 ### Search and read the web
 
 Tick **Use the web** under the message box, and the model gets two tools. They need no account, no key and no workspace, and agents have them too.
