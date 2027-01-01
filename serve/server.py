@@ -2671,10 +2671,17 @@ class Handler(BaseHTTPRequestHandler):
         return done
 
     def caged(self, what, b):
-        """The tools for a client from the internet."""
+        """The tools for a client from the internet. At home only its reader of Word and PowerPoint files is used."""
         try:
-            if what == "drop": return self.reply(200, {"deleted": self.app.cages.drop(b.get("chat"))})
-            c = self.app.cages.of(b.get("chat"))
+            all_ = self.app.cages; chat = all_.name(b.get("chat"))
+            if what == "drop": return self.reply(200, {"deleted": all_.drop(chat)})
+            if what == "upload":
+                try: data = base64.b64decode(b.get("data"), validate=True)
+                except (TypeError, ValueError): raise ApiError(400, "the data is not base64")
+                if not (b.get("keep") and self.outside): path = beside = None; text, wrong = all_.read(b.get("name"), data)
+                else: path, beside, text, wrong = all_.of(chat).take(b.get("name"), data)
+                return self.reply(200, {"path": path, "beside": beside, "text": text, "wrong": wrong})
+            c = all_.of(chat)
             if what == "file":
                 with c.lock: data = c.file(b.get("path")).read_bytes()  # while no program of the chat runs
                 return self.reply(200, data, "application/octet-stream", (("Content-Disposition", "attachment"),))
@@ -2686,19 +2693,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"ok": True, "output": said, "image": url, "name": name})
             return self.reply(200, {"ok": True, "output": c.call(b.get("name"), a, self.gone)})
         except (workspace.ToolError, cage.SandboxError, OSError) as x:
-            if what == "file": raise ApiError(404, str(x))
+            if what in ("file", "upload"): raise ApiError(404 if what == "file" else 400, str(x))
             return self.reply(200, {"ok": False, "output": f"Error: {x}"})
         except ValueError: return self.reply(200, {"ok": False, "output": "Error: the arguments are not right for this tool"})
 
     def about_space(self):
         """The workspace's tools, and which folders this browser may switch to."""
         if self.outside and not self.relayed and self.app.cages:  # from the internet: a folder of the chat's own, and programs that reach nothing else (cage.py)
-            try: return self.app.cages.about() | {"here": False, "may": False, "folders": [], "mcp": None, "web": []}
+            try: return self.app.cages.about() | {"apps": True, "here": False, "may": False, "folders": [], "mcp": None, "web": []}
             except (workspace.ToolError, cage.SandboxError, OSError) as x: journal("no folders for clients from the internet:", str(x))
         space, may = self.app.folders.space, self.may_switch()
         try: now = space.about() if space and not self.outside else None
         except OSError: now = None  # the folder is gone
-        return (now or {"folder": None, "tools": [], "system": ""}) | {"here": self.at_home(), "may": may, "folders": self.app.folders.known if may else [], "mcp": self.app.programs.about(self.at_home(), now and now["folder"]) if may else None, "web": [] if self.outside else web_reach.TOOLS}
+        apps = bool(self.app.cages) and not self.outside  # Word and PowerPoint files that are attached can be read
+        return (now or {"folder": None, "tools": [], "system": ""}) | {"apps": apps, "here": self.at_home(), "may": may, "folders": self.app.folders.known if may else [], "mcp": self.app.programs.about(self.at_home(), now and now["folder"]) if may else None, "web": [] if self.outside else web_reach.TOOLS}
 
     def set_program(self, b):
         """Switches a program of mcp.json on or off, or opens that file, which is only done at this computer: it says what is started."""
@@ -2890,7 +2898,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/beside": return self.complete(path, b, True, beside=True)  # the chat page only: not part of the API
         if path == "/api/memory/forget": return self.reply(200, {"forgotten": self.app.memory.forget() if self.app.memory else 0})
         if path == "/api/mcp": return self.set_program(b)
-        if path.startswith("/api/tools/") and self.outside: return self.caged(path[11:], b)
+        if path.startswith("/api/tools/") and (self.outside or self.app.cages and path == "/api/tools/upload"): return self.caged(path[11:], b)
         if path == "/api/tools/file":
             if not (space := self.app.folders.space): raise ApiError(404, "no workspace folder is open")
             try: f = space.file(b.get("path"))

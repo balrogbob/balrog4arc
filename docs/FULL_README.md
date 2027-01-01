@@ -270,7 +270,7 @@ serve.bat "path\to\model.gguf" --mtp "path\to\mtp.gguf"
 
 Then open http://127.0.0.1:8484. `start-qwen3.6.bat` and `start-bonsai-loop4.bat` do all of this with the settings that tested best for each model: copy `local-paths.example.bat` to `local-paths.bat`, put your model paths in it, and double-click. The server needs Python 3.11 or newer with the packages in `requirements.txt`, and a module built as described in [Build and run](#build-and-run).
 
-- **Chat:** thinking shown apart, code blocks, text files and images as attachments. Chats are [saved as files](#saved-chats) and are there in all your browsers.
+- **Chat:** thinking shown apart, code blocks, text files, Word and PowerPoint files and images as attachments. Chats are [saved as files](#saved-chats) and are there in all your browsers.
 - **While it works:** you need not wait for the reply to end. See [Talk to the model while it works](#talk-to-the-model-while-it-works).
 - **Monitor:** reading and writing speed, GPU temperature and power, CPU use (the whole system and the engine), video memory, experts in VRAM (and how many lodge in unused cache, so you can see how far it drops as the context fills), the expert cache since loading (runs from VRAM and from RAM, experts copied in), drafts accepted, prompt cache hits, and every request with its input and output.
 - **Model:** every setting of the chosen model, such as context length, cache format, drafting and memory. **Reload with new configuration** loads it again with them, after the reply at work. See [Change a model's settings](#change-a-models-settings).
@@ -948,6 +948,8 @@ Working from the source instead: `bash setup/build_pretty.sh`, on Linux or in WS
 ### Files and programs through the tunnel
 
 When you open the chat page over the internet, tick **Work with files**, and the model gets an empty folder on the server for this chat, and programs to work in it: the tools above, Python with numpy and Pillow (in the releases) and the C compiler. Ask for a Word file, a table or a picture, and it gives you a link to download it. The agents of a chat share its folder. Deleting the chat deletes the folder.
+
+**Add files** puts any file of up to 45 MB into the folder, where the model can work with it. It reads short text files and the text of Word and PowerPoint files right away; a picture it also sees, if the model can see. If you take a file off the message before sending, it is deleted from the folder, too.
 
 Somebody far away must not get what you allow yourself at home, so these programs run in an AppContainer, the cage that Windows uses for store apps:
 

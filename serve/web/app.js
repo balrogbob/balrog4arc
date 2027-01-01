@@ -116,7 +116,7 @@ function inLine() {  // under the chat: what its last message waits for, or that
   else if (!j && !chat.stub && m && m.role !== "assistant" && !m.beside) { const b = el("button", "btn small", "Get a reply"); b.type = "button"; b.onclick = () => reply(); p.append("This message has no reply yet. ", b); } else return;
   $("log").append(p);
 }
-function fresh() { open({ id: Date.now().toString(36), title: "New chat", msgs: [] }); $("input").focus(); }
+function fresh() { open({ id: Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12), title: "New chat", msgs: [] }); $("input").focus(); }
 function list() {
   Keep.sort();
   $("chats").replaceChildren(...chats.filter(c => !Agents.hidden(c)).map(c => {
@@ -440,7 +440,7 @@ function drawBox(k, m) {
 
 // ---------------------------------------------------------------- sending
 function showFiles() {
-  $("files").replaceChildren(...files.map(f => { const b = el("button", "btn small", f.name + "  ×"); if (f.image) { const i = el("img"); i.src = f.image; i.alt = ""; b.prepend(i); } b.type = "button"; b.setAttribute("aria-label", "Remove " + f.name); b.onclick = () => { files = files.filter(x => x !== f); showFiles(); }; return b; }));
+  $("files").replaceChildren(...files.map(f => { const b = el("button", "btn small", f.name + "  ×"); if (f.image) { const i = el("img"); i.src = f.image; i.alt = ""; b.prepend(i); } b.type = "button"; b.setAttribute("aria-label", "Remove " + f.name); b.onclick = () => { files = files.filter(x => x !== f); showFiles(); for (const path of f.kept || []) api("/api/tools/call", { name: "delete_file", arguments: { path }, folder: space?.folder, chat: f.home }).catch(() => {}); }; return b; }));
 }
 // The server scales images down to about a megapixel anyway. Doing it here keeps the saved chats small.
 async function picture(f) {
@@ -487,15 +487,39 @@ $("mic").onclick = async () => {
   m.start(); $("mic").textContent = "Stop recording";
 };
 const sees = id => state?.models?.find(m => m.id === (id || wanted() || state.model))?.vision;
+// With “Work with files” ticked, each file also goes into the chat's folder on the server, whatever its kind. Word and PowerPoint files are read there in any case.
+const keeps = () => settings.ws && !!space?.cage, INLINE = 40000;
+async function give(f, keep) {
+  if (f.size > 45e6) throw new Error("it is larger than 45 MB"); const at = home(chat), wait = { name: f.name + " (being sent)", pending: true }; files.push(wait); showFiles();
+  try { const r = await api("/api/tools/upload", { chat: at, name: f.name || "file", data: f.size ? await base64(f) : "", keep }), kept = [r.path, r.beside].filter(Boolean);
+    if (keep && !files.includes(wait)) for (const path of kept) api("/api/tools/call", { name: "delete_file", arguments: { path }, folder: space?.folder, chat: at }).catch(() => {});  // taken back meanwhile
+    return files.includes(wait) && { ...r, kept, home: at };
+  } finally { files = files.filter(x => x !== wait); showFiles(); }
+}
+const lies = (f, r) => `File ${r.path} (${f.size.toLocaleString("en")} bytes) is in the folder.`;
+async function addDocument(f, keep) {  // Word and PowerPoint
+  const r = await give(f, keep); if (!r) return; if (r.wrong) { notice(f.name + " could not be read: " + r.wrong + "."); if (!keep) return; }
+  const t = r.text || "", part = keep && t.length > INLINE ? t.slice(0, INLINE) : t, where = keep ? lies(f, r) + (r.beside ? ` Its text is in ${r.beside}` + (part !== t ? `; this is the first part (${INLINE.toLocaleString("en")} of ${t.length.toLocaleString("en")} characters):` : ":") : " Its text could not be read.") : "File: " + f.name;
+  files.push({ name: f.name, media: where + (r.text === null ? "" : "\n" + fenceFor(part) + "\n" + part + "\n" + fenceFor(part)), kept: r.kept, home: keep && r.home });
+}
 async function addFiles(all) {
-  for (const f of all) {
+  for (const f of [...all]) {
+    const keep = keeps();
+    if (space?.apps && /\.(docx|pptx)$/i.test(f.name)) { try { await addDocument(f, keep); } catch (e) { notice(f.name + " could not be read: " + e.message); } continue; }
+    if (keep) {
+      const seen = /^image\/(png|jpeg|webp|gif|bmp)$/.test(f.type) && sees(); let image, text, r;
+      try { if (seen) image = await picture(f); } catch { /* it still goes into the folder */ }
+      if (!image && !/^(image|audio|video)\//.test(f.type) && f.size <= INLINE) { text = await f.text(); if (/[\0\uFFFD]/.test(text)) text = undefined; }
+      try { r = await give(f, true); } catch (e) { notice(f.name + " was not added: " + e.message); continue; } if (!r) continue;
+      const media = lies(f, r) + (text ? "\n" + fenceFor(text) + "\n" + text + "\n" + fenceFor(text) : ""); files.push({ name: f.name, media, ...(image ? { images: [image] } : {}), kept: r.kept, home: r.home }); if (/^(audio|video)\//.test(f.type) && state?.omni) addMedia(f); continue;
+    }
     if (/^image\/(png|jpeg|webp|gif|bmp)$/.test(f.type)) {
       if (!sees()) { notice("This model has no vision encoder set up, so it cannot read " + f.name + "."); continue; }
       try { files.push({ name: f.name || "image", image: await picture(f) }); } catch { notice(f.name + " cannot be read as an image."); } continue;
     }
     if (/^(audio|video)\//.test(f.type)) { if (state?.omni) addMedia(f); else notice("No omni model is set up, so " + f.name + " cannot be read."); continue; }
     if (f.size > 4e6) { notice(f.name + " is larger than 4 MB."); continue; }
-    const text = await f.text(); if (text.includes("\0")) { notice(f.name + " is not a text file."); continue; } files.push({ name: f.name, text });
+    const text = await f.text(); if (text.includes("\0")) { notice(f.name + " is not a text file." + (space?.cage ? " Tick “Work with files” to give it to the model anyway." : "")); continue; } files.push({ name: f.name, text });
   }
   showFiles();
 }
@@ -516,6 +540,7 @@ $("composer").onsubmit = e => {
   e.preventDefault(); const busy = !!jobOf(chat);
   if (files.some(f => f.pending)) { notice("Wait until the attached files are read."); return; }
   const text = input.value.trim(); if (!text && !files.length || chat.stub) return;
+  if (files.some(f => f.home && f.home !== home(chat))) { notice("The attached files are in the folder of another chat. Remove them here and add them again."); return; }
   if (!busy && Keep.elsewhere(chat.msgs.at(-1))) { notice("Another page is still taking in the last reply. Wait until it is finished, or press Continue here."); return; }
   const images = files.flatMap(f => f.image ? [f.image] : f.images || []), content = [...files.filter(f => !f.image).map(f => f.media || "File: " + f.name + "\n" + fenceFor(f.text) + "\n" + f.text + "\n" + fenceFor(f.text)), text].filter(Boolean).join("\n\n");
   const hint = Agents.hint(chat), mine = { content, ...(images.length ? { images } : {}), ...(hint ? { hint } : {}) }; if (busy) { files = []; showFiles(); input.value = ""; grow(); notice(""); if (settings.while === "beside") Beside.ask(chat, mine); else { Waiting.add(chat, { ...mine, now: settings.while === "steer" || !!chat.agent }); Agents.nudge(chat); } return; }

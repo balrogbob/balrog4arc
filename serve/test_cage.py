@@ -88,7 +88,15 @@ Image.new("RGB", (9, 9), "red").save("p.png"); print("sum", numpy.arange(5).sum(
 for what, f in (("read", lambda: open({S!r}).read()), ("net", lambda: socket.create_connection(("github.com", 443), 5)), ("here", lambda: socket.create_connection(("127.0.0.1", {port}), 5)), ("tools", lambda: open(os.path.join(sys.prefix, "x"), "w")), ("child", lambda: subprocess.run([sys.executable, "-c", "open({S!r})"], check=True, capture_output=True))):
     try: f(); print("BROKE OUT", what)
     except (OSError, subprocess.CalledProcessError) as x: print("no", what)
-"""}); r = run("python p.py"); check("Python works in the cage and stays in it", "sum 10 (9, 9)" in r and "BROKE" not in r and r.count("no ") >= 5, r)
+"""}); r = run("python3 p.py"); check("Python works in the cage and stays in it", "sum 10 (9, 9)" in r and "BROKE" not in r and r.count("no ") >= 5, r)
+
+    (top / "u.md").write_text("# Über\n\n| a | b |\n|---|---|\n| 1 | 2 |\n", "utf8"); bin_ = pathlib.Path(sandbox.EXTRAS[0]); made = lambda exe, flag: subprocess.run([str(bin_ / exe), flag, str(top / "u.md")], capture_output=True).stdout
+    word, slides = made("docpretty.exe", "--docx"), made("slidepretty.exe", "--pptx"); r = c.take("Mein Bericht.docx", word); check("a Word file from the user", r[0] == "Mein Bericht.docx" and r[1] == "Mein Bericht.docx.md" and "# Über" in r[2] and "| 1 | 2 |" in r[2] and not r[3] and "Über" in run("cat 'Mein Bericht.docx.md'"), r)
+    check("the same name again", c.take("Mein Bericht.docx", word)[0] == "Mein Bericht-2.docx"); r = c.take("s.pptx", slides); check("a PowerPoint file", "Über" in (r[2] or ""), r)
+    check("a damaged one is kept, with the reason", (r := c.take("x.docx", word[:300]))[0] == "x.docx" and r[2] is None and r[3] and (c.root / "x.docx").is_file(), r)
+    for given, want in {"../../evil.exe": "evil.exe", "C:\\a\\b.txt": "b.txt", "a:b?.txt": "a_b_.txt", "--help": "help", "con.txt": "_con.txt", "": "file", ".git": "git", "x" * 300 + ".txt": "x" * 80 + ".txt"}.items(): r = c.take(given, b"x"); check(f"a name like {given[:20]!r}", r[0] == want and (c.root / want).read_bytes() == b"x", r)
+    check("read without keeping it", "# Über" in all_.read("q.docx", word)[0] and len(list((top / "cages").iterdir())) == 2); check("the number of a chat", error(all_.name, "../a").startswith("E ") and error(all_.name, None).startswith("E "))
+    check("a deleted chat", all_.of("gone") and all_.drop("gone") and len(list((top / "cages").iterdir())) == 2)
     c.call("write_file", {"path": "d.md", "content": "# Größe\n\n- a\n"}); r = run("docpretty --docx d.md > d.docx && docpretty --import-docx d.docx; slidepretty --export-images img d.md"); check("documents", "# Größe" in r and "exported 1" in r, r)
     ctypes.windll.user32.CloseDesktop(ctypes.c_void_p(all_.walls.held))
 print(f"{failed} failed" if failed else "all right"); sys.exit(failed > 0)
