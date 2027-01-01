@@ -429,6 +429,16 @@ A reply also goes on while you open another chat. One reply is written at a time
 
 Your own tools can do the same: send `"resumable": true` with a streamed request. Every part then has an `id:` line, and the first one names the reply. `GET /api/replies/<name>?from=<number>` streams the rest, `POST /api/replies/<name>/stop` ends it. Without that field, a client that hangs up ends its reply, as before. It does not work through the relay yet. `python serve/test_resume.py` checks it.
 
+### Compacting a long chat
+
+When a chat on the page has filled 80 % of the model's context, the model first writes a handoff document: what you want, what is done and how it was checked, what was learned, and what comes next. After that it is sent only the usual start (system prompt, tools, skills), the most recent messages (15 to 20 % of the context) and that document.
+
+- **Nothing is deleted.** The chat still shows every message, and the document stands where it was written; click it to read it. With agents on, the model can also search the older part with `agent_log`.
+- **It goes on by itself**, in the middle of a long task too, and as often as needed. A new document is written from the one before.
+- **Agents** do the same, each for its own context, and keep their task word for word.
+- If the document cannot be written, the chat goes on as it was.
+- The share is set in the chat's settings; 0 turns it off. This is done by the page; for other programs see `--memory` below.
+
 ### Conversations longer than the context
 
 With `--memory`, a conversation may outgrow the context instead of ending in an error. When it no longer fits, its older half leaves the prompt. Before that, the model writes down the facts of that half, while it is still in the cache. After that, its facts stay in view while they fit a small budget, and every new message brings back what fits it: up to ten facts, and up to five passages word for word.

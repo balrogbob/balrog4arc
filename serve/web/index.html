@@ -13,7 +13,7 @@
 <script src="/web/catalog.js" defer></script><script src="/web/edit.js" defer></script>
 <script src="/web/viewer.js" defer></script><script src="/web/solids.js" defer></script><script src="/web/videos.js" defer></script><script src="/web/mend.js" defer></script><script src="/web/wave.js" defer></script><script src="/web/audio.js" defer></script><script src="/web/speech.js" defer></script><script src="/web/archive.js" defer></script>
 <script src="/web/chats.js" defer></script>
-<script src="/web/downloads.js" defer></script><script src="/web/mixer.js" defer></script><script src="/web/beside.js" defer></script><script src="/web/agents.js" defer></script><script src="/web/polish.js" defer></script><script src="/web/boxes.js" defer></script><script src="/web/app.js" defer></script>
+<script src="/web/downloads.js" defer></script><script src="/web/mixer.js" defer></script><script src="/web/beside.js" defer></script><script src="/web/agents.js" defer></script><script src="/web/compact.js" defer></script><script src="/web/polish.js" defer></script><script src="/web/boxes.js" defer></script><script src="/web/app.js" defer></script>
 </head>
 <body>
 <header class="top">
@@ -96,6 +96,7 @@
         <div class="row">
           <label>Temperature<input id="s-temp" type="number" min="0" max="5" step="0.1" placeholder="Model default"></label>
           <label>Longest reply, in tokens<input id="s-max" type="number" min="1" step="1" placeholder="No limit"></label>
+          <label>Compact a chat when the context is this full, in % (0: never)<input id="s-compact" type="number" min="0" max="95" step="5"></label>
           <label class="check" id="free-box" hidden><input type="checkbox" id="free"> Run commands and delete files without asking</label>
           <label>API key<input id="s-key" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="Only if the server has one"></label>
           <label class="check"><input id="s-key-show" type="checkbox">Show the key</label><p id="s-key-note" class="small muted" role="status"></p>

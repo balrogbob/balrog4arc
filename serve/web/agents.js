@@ -25,8 +25,8 @@ const Agents = (() => {
         { name: s("Short name, such as parser or tests: small letters, digits and dashes"), task: s("The whole task, as for a colleague who has seen nothing of it"), ...(models.length > 1 ? { model: s("Only if another model suits the task better: a fast one for simple, well described work. Changing models takes time. Without it, the agent uses your model.", { enum: models }) } : {}) }, ["name", "task"]),
       f("message_agent", "Writes to another agent, or to the lead. It gets the message with its next step, or takes its work up again if it was finished. Use it for questions, answers, new details, and to ask the owner of a file for a change in it.",
         { to: s('Name of the agent, or "lead"'), text: s("The message, with all that is needed to act on it"), wait: { type: "boolean", description: "true: wait here until it answers, and get the answer as the result. Only if you cannot go on without it." } }, ["to", "text"]),
-      f("agent_log", "Without an agent: lists the agents and what they are doing. With one: reads its full log as numbered lines, with its thoughts, tool calls and their results. Use find to search, for example for the step at which a mistake was made.",
-        { agent: s("Name of the agent"), find: s("Only lines with this text or regular expression"), from: { type: "integer", description: "First line to show. Negative: counted from the end" }, lines: { type: "integer", description: "How many lines, at most 300 (default 100)" } }, []),
+      f("agent_log", "Without an agent: lists the agents and what they are doing. With one: reads its full log as numbered lines, with its thoughts, tool calls and their results. Use find to search, for example for the step at which a mistake was made. Your own log is there too, under your own name: what was taken out of your context can still be read in it.",
+        { agent: s('Name of the agent, or "lead" for the lead itself'), find: s("Only lines with this text or regular expression"), from: { type: "integer", description: "First line to show. Negative: counted from the end" }, lines: { type: "integer", description: "How many lines, at most 300 (default 100)" } }, []),
     ];
   }
 
@@ -84,17 +84,17 @@ ${task}`;
   function text(c) {
     const out = []; c.msgs.forEach((m, i) => {
       const put = (what, t) => String(t ?? "").split("\n").forEach((l, k) => out.push((k ? "  " : `[${i + 1} ${what}] `) + l));
-      if (m.role === "user") put(m.from ? "message from " + m.from : "message from the user", m.content); else if (m.role === "tool") put("result", m.content);
+      if (m.handoff) put("handoff", m.content); else if (m.role === "user") put(m.from ? "message from " + m.from : "message from the user", m.content); else if (m.role === "tool") put("result", m.content);
       else { if (m.think) put("thought", m.think); if (m.content) put("said", m.content); for (const k of m.calls || []) put("call " + k.name, Object.entries(k.args || {}).map(([n, v]) => n + ": " + (typeof v === "string" ? v : JSON.stringify(v))).join("\n")); if (m.error) put("error", m.error); }
     }); return out;
   }
   async function log(c, a) {
     const lead = leadOf(c), all = team(lead); if (!a.agent) return all.length ? all.map(x => `${x.agent.name}: ${stateOf(x)}, model ${x.agent.model}`).join("\n") : "There are no agents.";
-    const x = find(c, a.agent); if (!x?.agent) throw new Error(`There is no agent “${a.agent}”. There is: ${all.map(nameOf).join(", ") || "none"}`); await Keep.whole(x);
+    const x = find(c, a.agent); if (!x || !x.agent && x !== c) throw new Error(`There is no agent “${a.agent}”. There is: ${all.map(nameOf).join(", ") || "none"}`); await Keep.whole(x);
     const rows = text(x), most = Math.max(1, Math.min(300, Math.trunc(Number(a.lines)) || 100)); let from = Math.trunc(Number(a.from)) || 1, hits = rows.map((l, i) => [i + 1, l]); if (from < 0) from = Math.max(1, rows.length + from + 1);
     if (a.find) { let r; try { r = new RegExp(a.find, "i"); } catch { r = null; } hits = hits.filter(([, l]) => r ? r.test(l) : l.toLowerCase().includes(String(a.find).toLowerCase())); }
     hits = hits.filter(([n]) => n >= from); let out = "", n = 0; for (const [i, l] of hits) { const row = i + "\t" + (l.length > 400 ? l.slice(0, 400) + "…" : l) + "\n"; if (n >= most || out.length + row.length > 16000) break; out += row; n++; }
-    return `${x.agent.name}: ${stateOf(x)}, ${rows.length} lines${a.find ? ", " + hits.length + " found" : ""}\n` + (out || "Nothing found.") + (n < hits.length ? `… go on with from: ${hits[n][0]}` : "");
+    return `${nameOf(x)}: ${x.agent ? stateOf(x) : "this chat"}, ${rows.length} lines${a.find ? ", " + hits.length + " found" : ""}\n` + (out || "Nothing found.") + (n < hits.length ? `… go on with from: ${hits[n][0]}` : "");
   }
 
   // Who of those in line gets the card. Chats keep their places, but within a team the one goes first that another waits for, then one whose model is loaded already.

@@ -63,6 +63,8 @@ button.link { background: none; border: 0; padding: 0; color: var(--accent, inhe
 .agent .state { font-size: var(--st-fs-sm, 12px); font-weight: 400; color: var(--st-ink-muted); }
 .agent .state.asks { color: var(--st-accent-text); font-weight: 600; }
 #chat.of-agent .side, #chat.of-agent #side-btn { display: none; }
+.msg.handoff { border-left: 3px solid var(--st-line); padding-left: 12px; }
+.msg.handoff summary { cursor: pointer; color: var(--st-ink-muted); }
 .msg.user.from-agent { background: var(--st-surface-2); }
 .msg .from { display: block; font-size: var(--st-fs-sm, 12px); color: var(--st-ink-muted); margin-bottom: 4px; }
 .msg.user { align-self: flex-end; max-width: 85%; background: var(--st-accent-tint); border-radius: var(--st-r-md); padding: 10px 14px; white-space: pre-wrap; max-height: 40vh; overflow: auto; }

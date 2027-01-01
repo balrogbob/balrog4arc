@@ -69,7 +69,7 @@ let apiKey = settings.key.trim();
   $("s-key-show").onchange = () => { f.type = $("s-key-show").checked ? "text" : "password"; };
 }
 $("think").checked = settings.think; $("think").onchange = () => { settings.think = $("think").checked; store.set("settings", settings); };
-Agents.begin();
+Agents.begin(); Compact.begin();
 $("settings-btn").onclick = () => { const s = $("settings"); s.hidden = !s.hidden; $("settings-btn").setAttribute("aria-expanded", !s.hidden); };
 
 // ---------------------------------------------------------------- chats
@@ -141,7 +141,7 @@ function draw() {
 }
 function message(m) {
   const box = el("div", "msg " + m.role); m.box = undefined; Object.defineProperty(m, "box", { value: box, enumerable: false, configurable: true, writable: true });
-  if (m.beside) return Beside.box(m, box);
+  if (m.beside) return Beside.box(m, box); if (m.handoff?.done) return Compact.box(m, box);
   if (m.role === "user") {
     box.textContent = m.content; if (m.from) { box.classList.add("from-agent"); box.prepend(el("span", "from", m.from === "lead" ? "The lead" : m.from === "agents" ? "The agents" : "Agent " + m.from)); }
     if (m.images) { const p = el("div", "pictures"); p.append(...m.images.map(u => { const i = el("img"); i.src = u; i.alt = "Attached image"; return i; })); box.prepend(p); }
@@ -150,7 +150,7 @@ function message(m) {
   fill(m, jobOf(chat)?.m === m); return box;
 }
 function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a second
-  const box = m.box, old = box.querySelector("details"); box.replaceChildren();
+  const box = m.box, old = box.querySelector("details"); box.replaceChildren(); if (m.handoff) box.append(el("p", "muted small", "The context is nearly full. The model is writing a handoff document, to go on from it…"));
   if (m.think) { const d = el("details", "thought"), t = el("div", "", m.think); d.open = live && !m.content ? (old ? old.open : true) : old && m.touched ? old.open : false; d.append(el("summary", "", live && !m.content ? "Thinking…" : "Thoughts"), t); d.querySelector("summary").onclick = () => { m.touched = true; }; box.append(d); if (live) t.scrollTop = t.scrollHeight; }
   if (m.content) { const text = markdown(m.content); for (const p of text.querySelectorAll(".drawn")) hang(m, p); for (const b of text.querySelectorAll("[data-file]")) b.onclick = () => fromSpace(b); box.append(text); }
   for (const k of m.calls || []) box.append(callBox(k, m));
@@ -521,7 +521,9 @@ async function reply(back, c = chat) {
   try {
     if (!back) await myTurn(stop);
     for (let i = 0, first = true; i < 100; i++, first = false) {
+      if (!(first && back) && Compact.due(c, stop.model)) await Compact.write(c, stop);
       const m = await turn(c, stop, first ? back : null);
+      if (m.handoff) { Compact.settle(c, m); if (stop.signal.aborted) break; await myTurn(stop); continue; }  // the page was loaded again while it was written
       if (!m.calls) {  // finished: what was written meanwhile comes next, after the other chats that wait
         Beside.tell(c); if (m.error || stop.signal.aborted) break; const due = Waiting.take(c, true); if (!due.length) break;
         for (const x of due) said(c, x); if (chats.includes(c)) save(); list(); i = -1; same = 0;
@@ -544,6 +546,7 @@ async function reply(back, c = chat) {
 }
 // What the model is sent: the chat so far and the tools it may use. msgs: other messages than the chat's own.
 async function request(c, model, msgs = c.msgs) {
+  msgs = Compact.view(msgs);
   const views = await Art.views(c), draws = canDraw(), sings = canSing(), speaks = canSpeak() ? await Speech.tool() : null, solid = canSculpt(), films = canFilm(), task = msgs.findLastIndex(x => x.role === "user" && !x.steer), steered = msgs.slice(task + 1).some(x => x.steer), work = settings.ws && space?.folder, system = [settings.system.trim(), work ? space.system : "", mcpTools().length ? space.mcp.system : "", work && mcpTools().length ? space.mcp.place : ""].filter(Boolean).join("\n\n");
   const messages = [...(system ? [{ role: "system", content: system }] : []), ...msgs.filter(x => !x.error || x.content || x.calls).map(x => x.role === "tool" ? { role: "tool", tool_call_id: x.id, content: views.has(x.picture) ? [{ type: "text", text: x.content }, { type: "image_url", image_url: { url: views.get(x.picture) } }] : x.content } : ({ role: x.role, ...(x.calls ? { reasoning_content: steered && msgs.indexOf(x) < task ? "" : x.think || "", tool_calls: x.calls.map(k => ({ id: k.id, type: "function", function: { name: k.name, arguments: JSON.stringify(k.args) } })) } : {}), content: x.beside ? Beside.words(x, Beside.over(msgs, x)) : x.images ? [...x.images.map(url => ({ type: "image_url", image_url: { url } })), ...(x.content ? [{ type: "text", text: x.content }] : [])] : x.content }))];
   const body = { model: model || wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think, ...(steered ? { preserve_thinking: true } : {}) } };  // a steering message is no new task: the thoughts so far still count
@@ -553,8 +556,8 @@ async function request(c, model, msgs = c.msgs) {
   return body;
 }
 // One reply of the model. It ends with text, or with calls of tools.
-async function turn(c, stop, back) {  // back: a message whose reply went on without this page
-  const m = back || { role: "assistant", content: "", think: "" }, began = performance.now(), body = await request(c, stop.model); let dirty = true, timer = 0;
+async function turn(c, stop, back, other) {  // back: a message whose reply went on without this page. other: the model is asked something else than the chat (compact.js)
+  const m = back || { role: "assistant", content: "", think: "", ...(other ? { handoff: other.handoff } : {}) }, began = performance.now(), body = await request(c, stop.model, other?.msgs); let dirty = true, timer = 0;
   if (back) { m.content = m.think = ""; delete m.error; delete m.calls; } else { c.msgs.push(m); if (c === chat) $("log").append(message(m)); } stop.m = m; m.note = "Waiting…";
   const scroll = $("scroll"), show = () => { if (!dirty || c !== chat) return; dirty = false; const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; fill(m, true); if (end) scroll.scrollTop = scroll.scrollHeight; };
   timer = setInterval(show, 100); show(); if (c === chat) scroll.scrollTop = scroll.scrollHeight;
