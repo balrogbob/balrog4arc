@@ -67,6 +67,7 @@ FILES = {
     "ANIMA_TOKENIZER": ("Qwen/Qwen3-0.6B-Base", "/", "vocab.json", "merges.txt", "tokenizer_config.json"),
     "ANIMA_T5_TOKENIZER": ("google-t5/t5-small", "tokenizer.json"),
     "ANIMA_CONTROLS": ("Comfy-Org/Anima-LLLite", "model_patches/", *("model_patches/anima-lllite-" + n + ".safetensors" for n in ("any-test-like-v2", "inpainting-v2", "lineart-1", "scribble-1", "depth-1", "pose-1"))),
+    "ANIMA_DEPTH": ("Comfy-Org/Depth-Anything-3", "geometry_estimation/depth_anything_3_mono_large.safetensors"),
     "SEEDVR2": ("Comfy-Org/SeedVR2", "diffusion_models/seedvr2_7b_int8_convrot.safetensors"),
     "SEEDVR2_VAE": ("Comfy-Org/SeedVR2", "vae/seedvr2_ema_vae_fp16.safetensors"),
     "PIXAL3D": ("Comfy-Org/Pixal3D", "diffusion_models/pixal3d_multiview_int8_convrot.safetensors"),

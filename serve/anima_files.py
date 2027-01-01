@@ -5,7 +5,7 @@ FOLDERS = image_files.FOLDERS | {"controls": "control"}  # the parts are called 
 
 PARTS = (("model", "Folder with image models (unet)", True), ("image_vae", "Folder with VAEs", True), ("loras", "Folder with LoRAs", False), ("image_encoder", "Text encoder (Qwen3-0.6B)", True),
          ("image_tokenizer", "Tokenizer folder of the text encoder", True), ("image_tokenizer2", "T5's tokenizer.json", True), ("fast_lora", "LoRA for 8 steps (turbo)", False),
-         ("controls", "Folder with control files (LLLite)", False))
+         ("controls", "Folder with control files (LLLite)", False), ("depth_model", "Depth maps (Depth Anything 3, mono large)", False))
 KINDS = {"anima": "Anima"}
 
 

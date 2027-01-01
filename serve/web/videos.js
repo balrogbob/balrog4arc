@@ -3,11 +3,11 @@
 const Films = (() => {
   let can = null, now = null, timer = 0, shown = "", stills = [];
   const at = id => document.getElementById(id), say = (id, t) => { at(id).textContent = t; at(id).hidden = !t; }, failed = e => e.name === "AbortError" ? "" : e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message;
-  const PARTS = { prompt: "Reading the description", load: "Loading the model", move: "Loading the model", first: "Making a small version", larger: "Making it larger", second: "Working out the details", sound: "Making the sound", frames: "Drawing the frames" };
+  const PARTS = { prompt: "Reading the description", load: "Loading the model", move: "Loading the model", first: "Making a small version", larger: "Making it larger", second: "Working out the details", sound: "Making the sound", frames: "Drawing the frames", depth: "Measuring the depth" };
   const working = v => v.status === "queued" || v.status === "in_progress", pause = (ms, signal) => new Promise((ok, no) => { const t = setTimeout(ok, ms); signal?.addEventListener("abort", () => { clearTimeout(t); no(new DOMException("", "AbortError")); }, { once: true }); });
   const doing = v => v.status === "queued" ? "Waiting for its turn" : (PARTS[v.part] || "Starting") + ", " + v.progress + "% of the whole", name = v => v.title || v.prompt.split(/[.\n]/)[0].slice(0, 80) || "Video";
   async function file(id, part = "video", signal) { const r = await fetch(`/v1/videos/${id}/content?part=${part}`, { headers: headers(), signal }); if (!r.ok) { const v = await r.json().catch(() => ({})); throw new Error(r.status === 401 ? "This server needs an API key. Enter it under Settings on the Chat tab." : v.error?.message || "HTTP " + r.status); } return r.blob(); }
-  const facts = v => [v.size.replace("x", " × "), one(v.seconds) + " s", num(v.fps) + " frames per second", v.pictures?.length && (v.pictures.length === 1 ? "from a picture" : `from ${v.pictures.length} pictures`), v.passes === 1 && "one pass", "seed " + v.seed, v.timings && "made in " + secs(v.timings.seconds)].filter(Boolean).join(" · ");
+  const facts = v => [v.size.replace("x", " × "), one(v.seconds) + " s", num(v.fps) + " frames per second", v.pictures?.length && (v.pictures.length === 1 ? "from a picture" : `from ${v.pictures.length} pictures`), v.kind === "depth" ? "depth map" : v.passes === 1 && "one pass", v.kind !== "depth" && "seed " + v.seed, v.timings && "made in " + secs(v.timings.seconds)].filter(Boolean).join(" · ");
   const clean = t => String(t || "").replace(/[^\p{L}\p{N} _-]+/gu, "").trim().slice(0, 60) || "video";
   // A finished video with its player. The file is fetched once, with the key if the server wants one
   function player(id, title) {
@@ -21,7 +21,7 @@ const Films = (() => {
   async function show() {
     clearTimeout(timer); try { can = await api("/api/video"); } catch (e) { say("f-error", failed(e)); if (!at("films").hidden) timer = setTimeout(show, 5000); return; }
     if (!at("f-size").options.length) { const old = store.get("film", {}); at("f-size").append(pick("auto", "By the pictures, or landscape"), ...can.sizes.map(s => pick(s.size, s.size.replace("x", " × ") + ", up to " + Math.floor(s.seconds) + " s"))); if (old.size) at("f-size").value = old.size; if (old.seconds) at("f-seconds").value = old.seconds; if (at("f-size").selectedIndex < 0) at("f-size").selectedIndex = 0; }
-    at("f-form").hidden = !can.maker || !can.ffmpeg; say("f-empty", !can.maker ? "LTX-2.5 is not set up yet, so no new videos can be made: name its files under Video model." : !can.ffmpeg ? "Making videos needs ffmpeg in the PATH of the server's computer." : ""); shelf();
+    at("f-deep").hidden = !can.depths || !can.ffmpeg; at("f-form").hidden = !can.maker || !can.ffmpeg; say("f-empty", !can.maker ? "LTX-2.5 is not set up yet, so no new videos can be made: name its files under Video model." : !can.ffmpeg ? "Making videos needs ffmpeg in the PATH of the server's computer." : ""); shelf();
     if (!at("films").hidden && can.made.some(working)) timer = setTimeout(show, 1500);
   }
   const faces = new Map();
@@ -40,9 +40,9 @@ const Films = (() => {
     if (working(v)) { const w = el("div", "film-wait"), t = el("span", "", doing(v)), bar = el("div", "bar"), i = el("i"); t.id = "f-doing"; i.id = "f-far"; i.style.width = v.progress + "%"; bar.append(i); w.append(t); out.push(w, bar); row.append(button("Stop", () => go("cancel")), el("span", "muted small", "You can close this page: the video is made all the same.")); }
     else if (v.status === "completed") {
       playing = player(v.id, name(v)); out.push(playing.v); const next = button("Go on from its end", async () => { try { await take(await file(v.id, "last"), "last frame"); at("f-prompt").focus(); toast("Its last frame is now the first picture of the next video. Describe how it goes on."); } catch (e) { toast(failed(e)); } }); next.title = "Its last frame becomes the first picture of the next video";
-      row.append(button("Download", async () => { try { download(await playing.blob(), clean(name(v)).replace(/ /g, "-") + ".mp4"); } catch (e) { toast(failed(e)); } }, "btn small primary"), next, again, gone);
-    } else { const w = el("div", "film-wait"); w.append(el("span", "", (v.status === "failed" ? "This video was not made: " : "This video was stopped: ") + (v.error?.message || "") + ".")); out.push(w); const on = button("Go on", () => go("resume"), "btn small primary"); on.title = "Goes on from where it was"; on.disabled = !can.maker; row.append(on, again, gone); }
-    const d = el("details"); d.append(el("summary", "small", "Description"), el("pre", "", v.prompt)); at("f-view").replaceChildren(...out, row, el("p", "muted small", facts(v)), d);
+      row.append(button("Download", async () => { try { download(await playing.blob(), clean(name(v)).replace(/ /g, "-") + ".mp4"); } catch (e) { toast(failed(e)); } }, "btn small primary"), ...(v.kind ? [] : [next, again]), gone);
+    } else { const w = el("div", "film-wait"); w.append(el("span", "", (v.status === "failed" ? "This video was not made: " : "This video was stopped: ") + (v.error?.message || "") + ".")); out.push(w); const on = button("Go on", () => go("resume"), "btn small primary"); on.title = "Goes on from where it was"; on.disabled = !can.maker; row.append(...(v.kind ? [] : [on, again]), gone); }
+    const d = el("details"); d.append(el("summary", "small", "Description"), el("pre", "", v.prompt)); d.hidden = !!v.kind; at("f-view").replaceChildren(...out, row, el("p", "muted small", facts(v)), d);
   }
   function fillIn(v) { at("f-prompt").value = v.prompt; at("f-name").value = v.title || ""; at("f-size").value = v.size; at("f-seconds").value = Math.round(v.seconds * 10) / 10; at("f-fps").value = v.fps; at("f-seed").value = v.seed; at("f-passes").value = v.passes || 2; at("f-prompt").focus(); if (v.pictures?.length) toast("The pictures it was made from are not put back: add them again if you want them."); }
   const url = blob => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => no(r.error); r.readAsDataURL(blob); });
@@ -60,6 +60,10 @@ const Films = (() => {
   function begin() {
     const drop = at("f-drop"), input = at("f-file"), all = async list => { for (const f of list) if (f.type.startsWith("image/")) await take(f, f.name); }; at("f-choose").onclick = () => input.click(); input.onchange = async () => { await all([...input.files]); input.value = ""; };
     drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); }; drop.ondragleave = () => drop.classList.remove("over"); drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); all([...e.dataTransfer.files]); };
+    at("f-deep-form").onsubmit = async e => {
+      e.preventDefault(); say("f-error", ""); const f = at("f-deep-file").files[0]; if (!f) return say("f-error", "Choose a video first."); if (f.size > 45e6) return say("f-error", "This video has more than 45 MB. Cut out the part you need first.");
+      at("f-deep-go").disabled = true; try { const v = await api("/v1/videos/depth", { video: await url(f), title: clean(f.name.replace(/\.\w+$/, "")) + ", depth", start: Number(at("f-deep-start").value) || 0, seconds: Number(at("f-deep-seconds").value) || 5 }); now = v.id; await show(); } catch (x) { say("f-error", failed(x)); } at("f-deep-go").disabled = false;
+    };
     at("f-form").onsubmit = async e => {
       e.preventDefault(); say("f-error", ""); const prompt = at("f-prompt").value.trim(); if (!prompt) { say("f-error", "Describe the video first."); return at("f-prompt").focus(); }
       const body = { prompt, size: at("f-size").value, passes: Number(at("f-passes").value), title: at("f-name").value.trim(), pictures: stills.map(s => ({ image: s.u, at: s.at === "time" ? s.time : s.at, ...(s.strength ? { strength: Number(s.strength) } : {}) })) }; for (const [id, k] of [["f-seconds", "seconds"], ["f-fps", "fps"], ["f-seed", "seed"]]) if (at(id).value !== "") body[k] = Number(at(id).value);

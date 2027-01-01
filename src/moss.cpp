@@ -10,11 +10,13 @@
 #ifndef MOSS_XE
 #include "upscale_seedvr.hpp"
 #include "pipeline_anima.hpp"
+#include "engine_depth.hpp"
 #endif
 using namespace b4a; using namespace b4a::moss;
 
 // In: "make ID WIDTH HEIGHT STEPS CFG SAMPLER SEED PROMPT_BYTES NEGATIVE_BYTES LORAS MODEL_BYTES VAE_BYTES STRENGTH SOURCE MASK SMALL_WIDTH SMALL_HEIGHT [MODEL2_BYTES SHARE [STEERS]]", then the two texts, the paths of the image model and the VAE (0 bytes: those of the start) and of a second image model that makes up SHARE (0 to 1) of the result, then per LoRA "STRENGTH PATH_BYTES" and the path, then if SOURCE is 1 the WIDTH x HEIGHT x 3 bytes of the picture to start from, and if MASK is 1 a byte for each 16 x 16 pixels, 1 where it may change, and SMALL_WIDTH x SMALL_HEIGHT x 3 bytes of AnyPaint's reference (0 0: none), then per control file (STEERS, Anima only) "STRENGTH PATH_BYTES PICTURE", the path, and if PICTURE is 1 the WIDTH x HEIGHT x 3 bytes it goes by; "stop ID"; "pace MS";
 // "enlarge ID WIDTH HEIGHT NEW_WIDTH NEW_HEIGHT SEED MODEL_BYTES VAE_BYTES", then the paths of SeedVR2 and its VAE, then the picture: only on the Arc. Its steps count percent;
+// "depth ID WIDTH HEIGHT FINE MODEL_BYTES", then the path of Depth Anything 3 and the picture: its depth map, white is near. FINE 1: looks at it with the shorter side at 504, not the longer one; only on the Arc;
 // "quit". Out: one JSON object per line. After {"ev":"image"} come its width x height x 3 bytes.
 // --family anima (or anima-int8): Anima instead of MOSS-Image, with --tokenizer2, T5's tokenizer.json. Only on the Arc.
 static std::unique_ptr<Pipeline> open_any(const Files& f, std::function<void(const std::string&)> say) {
@@ -33,6 +35,7 @@ static int serve(const Files& f) {
         try { for (std::string s; line(s);) { std::istringstream in(s); std::string what; in >> what; long long id = 0;
             if (what == "quit") break; if (what == "pace") { int v = 0; in >> v; pace = v; } else if (what == "stop") { in >> id; stop = id; }
             else if (what == "enlarge") { Request r; size_t c = 0, d = 0; in >> id >> r.width >> r.height >> r.up_w >> r.up_h >> r.seed >> c >> d; if (!in || r.width < 16 || r.height < 16 || r.width > 16384 || r.height > 16384 || r.up_w < 64 || r.up_h < 64 || r.up_w > 16384 || r.up_h > 16384 || !c || !d || c > 32768 || d > 32768) break; r.model = text(c); r.vae = text(d); const auto s = text(size_t(r.width) * r.height * 3); r.source.assign(s.begin(), s.end()); std::lock_guard<std::mutex> l(m); jobs.emplace_back(id, std::move(r)); cv.notify_one(); }
+            else if (what == "depth") { Request r; size_t c = 0; in >> id >> r.width >> r.height >> r.fine >> c; if (!in || r.width < 16 || r.height < 16 || r.width > 16384 || r.height > 16384 || !c || c > 32768) break; r.depth = text(c); const auto s = text(size_t(r.width) * r.height * 3); r.source.assign(s.begin(), s.end()); std::lock_guard<std::mutex> l(m); jobs.emplace_back(id, std::move(r)); cv.notify_one(); }
             else if (what == "make") { Request r; int sampler = 0; int src = 0, mask = 0; size_t a = 0, b = 0, n = 0, c = 0, d = 0, e = 0, steers = 0; in >> id >> r.width >> r.height >> r.steps >> r.cfg >> sampler >> r.seed >> a >> b >> n >> c >> d >> r.strength >> src >> mask >> r.small_w >> r.small_h; if (!in || r.small_w < 0 || r.small_h < 0 || r.small_w > 768 || r.small_h > 768 || r.width < 16 || r.height < 16 || r.width > 4096 || r.height > 4096 || a > 1 << 20 || b > 1 << 20 || n > 64 || c > 32768 || d > 32768) break; r.er_sde = sampler == 1; r.prompt = text(a); r.negative = text(b); r.model = text(c); r.vae = text(d); if (std::string s; in >> e) { if (e > 32768 || !(in >> s)) break; r.share = std::strtof(s.c_str(), nullptr); if (!(in >> steers)) steers = 0; if (steers > 4) break; r.second = text(e); }
                 for (size_t i = 0; i < n; i++) { std::string h; if (!line(h)) throw std::runtime_error("cut off"); std::istringstream l(h); float k = 0; size_t c = 0; l >> k >> c; if (!l || c > 32768) throw std::runtime_error("bad request"); r.loras.push_back({text(c), k}); }
                 if (src) { const auto s = text(size_t(r.width) * r.height * 3); r.source.assign(s.begin(), s.end()); } if (mask) { const auto s = text(size_t(r.width / 16) * (r.height / 16)); r.mask.assign(s.begin(), s.end()); } if (r.small_w) { const auto s = text(size_t(r.small_w) * r.small_h * 3); r.small.assign(s.begin(), s.end()); }
@@ -43,19 +46,28 @@ static int serve(const Files& f) {
         const auto t0 = std::chrono::steady_clock::now(); auto made = open_any(f, [](const std::string& s) { fprintf(stderr, "%s\n", s.c_str()); fflush(stderr); }); Pipeline& p = *made; char b[400];
 #ifndef MOSS_XE
         std::unique_ptr<Upscaler> larger;  // it and the image model take turns in video memory
+        std::unique_ptr<depth::Depth> deep; std::string deep_path;  // small enough to stay beside Anima, but not beside MOSS-Image
 #endif
          snprintf(b, sizeof b, "{\"ev\":\"ready\",\"vram_gib\":%.3f,\"seconds\":%.1f}", double(p.vram()) / (1 << 30), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()); say(b);
         while (true) { std::pair<long long, Request> j; { std::unique_lock<std::mutex> l(m); cv.wait(l, [&] { return quit || !jobs.empty(); }); if (quit) break; j = std::move(jobs.front()); jobs.erase(jobs.begin()); } const long long id = j.first;
-            try { if (j.second.up_w) {
+            try { if (!j.second.depth.empty()) {
+#ifdef MOSS_XE
+                throw std::runtime_error("depth maps can only be made on the Arc graphics card"); }
+#else
+                const auto& r = j.second; if (f.device != "arc") throw std::runtime_error("depth maps can only be made on the Arc graphics card"); auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }; const double t0 = now();
+                if (!deep || deep_path != r.depth) { larger.reset(); deep.reset(); if (f.family.empty()) p.rest(); fprintf(stderr, "loading Depth Anything 3\n"); fflush(stderr); deep = std::make_unique<depth::Depth>(open_unit(), r.depth); deep_path = r.depth; } const double load = now() - t0; const auto rgb = deep->map(r.source.data(), r.height, r.width, r.fine);
+                std::lock_guard<std::mutex> l(out); printf("{\"ev\":\"image\",\"id\":%lld,\"width\":%d,\"height\":%d,\"vram_gib\":%.3f,\"load_s\":%.3f,\"loras_s\":0,\"prompt_s\":0,\"encode_s\":0,\"steps_s\":%.3f,\"decode_s\":0}\n", id, r.width, r.height, double(p.vram() + deep->vram()) / (1 << 30), load, now() - t0 - load); fwrite(rgb.data(), 1, rgb.size(), stdout); fflush(stdout); continue; }
+#endif
+                if (j.second.up_w) {
 #ifdef MOSS_XE
                 throw std::runtime_error("pictures can only be enlarged on the Arc graphics card");
 #else
                 const auto& r = j.second; if (f.device != "arc") throw std::runtime_error("pictures can only be enlarged on the Arc graphics card"); auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }; UpscaleTimes t; int told = -1;
                 const auto tell = [&](float part) { const int v = int(part * 100); if (v != told) { told = v; snprintf(b, sizeof b, "{\"ev\":\"step\",\"id\":%lld,\"at\":%d,\"of\":100}", id, v); say(b); } if (int w = pace) std::this_thread::sleep_for(std::chrono::milliseconds(w)); return !quit && stop != id; };
-                const double t0 = now(); tell(0); if (!larger || !larger->is(r.model, r.vae)) { p.rest(); larger.reset(); larger = std::make_unique<Upscaler>(open_unit(), r.model, r.vae); } const double load = now() - t0; const auto rgb = larger->run(r.source.data(), r.height, r.width, r.up_h, r.up_w, r.seed, tell, &t);
+                const double t0 = now(); tell(0); if (!larger || !larger->is(r.model, r.vae)) { p.rest(); deep.reset(); larger.reset(); larger = std::make_unique<Upscaler>(open_unit(), r.model, r.vae); } const double load = now() - t0; const auto rgb = larger->run(r.source.data(), r.height, r.width, r.up_h, r.up_w, r.seed, tell, &t);
                 if (rgb.empty()) { say("{\"ev\":\"stopped\",\"id\":" + std::to_string(id) + "}"); continue; } std::lock_guard<std::mutex> l(out);
                 printf("{\"ev\":\"image\",\"id\":%lld,\"width\":%d,\"height\":%d,\"vram_gib\":%.3f,\"load_s\":%.3f,\"loras_s\":0,\"prompt_s\":0,\"encode_s\":%.3f,\"steps_s\":%.3f,\"decode_s\":%.3f}\n", id, r.up_w, r.up_h, double(larger->vram()) / (1 << 30), load, t.encode, t.step, t.decode); fwrite(rgb.data(), 1, rgb.size(), stdout); fflush(stdout); continue; }
-                larger.reset(); {
+                larger.reset(); if (f.family.empty()) deep.reset(); {
 #endif
                 } Times t; auto rgb = p.make(j.second, [&](int i, int n) { snprintf(b, sizeof b, "{\"ev\":\"step\",\"id\":%lld,\"at\":%d,\"of\":%d}", id, i, n); say(b); if (int w = pace) std::this_thread::sleep_for(std::chrono::milliseconds(w)); return !quit && stop != id; }, &t);
                 if (rgb.empty()) { say("{\"ev\":\"stopped\",\"id\":" + std::to_string(id) + "}"); continue; } std::lock_guard<std::mutex> l(out);

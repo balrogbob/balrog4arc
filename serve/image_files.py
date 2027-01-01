@@ -37,6 +37,9 @@ def role(h):
         if not w or w[1] != (2048, 2048) or ends("blocks.28.cross_attn.q_proj.weight"): return "model", "anima", "this version of Anima has another size than the one that is supported"
         return "model", "anima", None if w[0] in ("BF16", "F16", "F32") else "this Anima is already in int8 or another small format: the engine needs the file in bf16"
     if (c := h.get("decoder.conv1.weight")) and "decoder.middle.1.to_qkv.weight" in h: return "image_vae", "anima" if c[1] == (384, 16, 3, 3, 3) else None, None if c[1] == (384, 16, 3, 3, 3) else "this VAE belongs to another model: Anima needs Qwen-Image's"
+    if ends("patch_embeddings.projection.weight") and ends("scratch.output_conv1.weight"):
+        big = h.get("model.backbone.embeddings.patch_embeddings.projection.weight", (0, ()))[1] == (1024, 3, 14, 14) and "model.backbone.encoder.layer.23.attention.attention.query.weight" in h
+        return "depth_model", "anima", None if big and "model.head.scratch.sky_output_conv2.2.weight" in h else "this Depth Anything is another version: the engine needs Depth Anything 3, mono large"
     if ends("blocks.0.attn.proj_qkv.vid.weight"):
         w = ends("blocks.35.mlp.txt.proj_out.weight")
         if not w or w[1] != (3072, 12288) or ends("blocks.36.ada.vid.attn_gate"): return "upscaler", "seedvr2", "this SeedVR2 has another size: the engine needs SeedVR2-7B"
@@ -56,7 +59,7 @@ def role(h):
     return None, None, None
 
 
-NAMES = {"model": "an image model", "image_encoder": "a text encoder", "image_vae": "a VAE", "lora": "a LoRA", "upscaler": "an upscaler", "upscaler_vae": "an upscaler's VAE", "control": "a control file", "marks": "a control file"}
+NAMES = {"model": "an image model", "image_encoder": "a text encoder", "image_vae": "a VAE", "lora": "a LoRA", "upscaler": "an upscaler", "upscaler_vae": "an upscaler's VAE", "control": "a control file", "marks": "a control file", "depth_model": "a depth model"}
 
 
 def wrong(key, path, kind="moss-image"):

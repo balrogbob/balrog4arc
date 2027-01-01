@@ -12,6 +12,7 @@ call "%~dp0local-paths.bat"
 set "MORE="
 if defined ANIMA_LORAS set MORE=--loras "%ANIMA_LORAS%"
 if defined ANIMA_CONTROLS set MORE=%MORE% --controls "%ANIMA_CONTROLS%"
+if defined ANIMA_DEPTH set MORE=%MORE% --depth-model "%ANIMA_DEPTH%"
 if defined ANIMA_FAST_LORA set MORE=%MORE% --fast-lora "%ANIMA_FAST_LORA%"
 if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
 python "%~dp0serve\server.py" "%ANIMA%" --name anima --image-family anima --image-encoder "%ANIMA_ENCODER%" --image-vae "%ANIMA_VAE%" --image-tokenizer "%ANIMA_TOKENIZER%" --image-tokenizer2 "%ANIMA_T5_TOKENIZER%" %MORE% --open %*

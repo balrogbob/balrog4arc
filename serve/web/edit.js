@@ -43,9 +43,10 @@ const Steer = (() => {
   const say = () => { const c = all.find(x => x.name === which.value); by("p-control-about").textContent = c ? c.about + (image ? "" : " Without a picture here, it goes by the one to start from.") : "A second picture can steer the pose, the lines or the layout."; for (const id of ["p-control-how", "p-control-k"]) by(id).disabled = !c; by("p-control-own").hidden = !c; };
   const put = url => { image = url; img.hidden = by("p-control-drop").hidden = !url; if (url) img.src = url; else { img.removeAttribute("src"); file.value = ""; } say(); };
   async function take(f) { by("p-error").hidden = true; try { put(await Start.load(f)); } catch { by("p-error").textContent = (f.name || "This file") + " cannot be read as a picture."; by("p-error").hidden = false; } }
-  function offer(list, kept) {  // kept: what was chosen last time, or null to leave the choice as it is
+  function offer(list, kept, deep) {  // kept: what was chosen last time, or null to leave the choice as it is. deep: depth maps can be made here
+    const o = [...by("p-control-how").options].find(o => o.value === "depth"); o.hidden = o.disabled = !deep;
     const now = kept || { name: which.value, prepare: by("p-control-how").value, strength: by("p-control-k").value }; all = list || []; by("p-control-box").hidden = !all.length; which.replaceChildren(new Option("None", ""), ...all.map(c => new Option(c.name.replace(/\.safetensors$/i, ""), c.name)));
-    if (all.some(c => c.name === now.name)) { which.value = now.name; by("p-control-how").value = now.prepare; by("p-control-k").value = now.strength; } say();
+    if (all.some(c => c.name === now.name)) { which.value = now.name; by("p-control-how").value = now.prepare === "depth" && !deep ? "none" : now.prepare; by("p-control-k").value = now.strength; } say();
   }
   which.onchange = () => { const c = all.find(x => x.name === which.value); if (c) by("p-control-how").value = c.prepare; say(); paintKeep(); };
   for (const id of ["p-control-how", "p-control-k"]) by(id).onchange = () => paintKeep();

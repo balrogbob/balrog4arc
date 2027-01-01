@@ -329,6 +329,11 @@ class AnimaOptions(PictureOptions):
 
     def enlarges(self): return False
 
+    def deepens(self):
+        """Whether depth maps can be made. That works without the rest of Anima, too."""
+        f = self.args().depth_model
+        return bool(f) and not anima_files.wrong("depth_model", str(f))
+
 
 class MusicOptions(PictureOptions):
     """The same for a music model."""

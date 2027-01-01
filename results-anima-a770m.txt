@@ -28,6 +28,13 @@ STARTING FROM A PICTURE, AND CONTROL FILES (through the server, 8 steps with the
   any-test-like-v2           0.41 s     0.22 s                   0.538 s                      0.04 GiB
   inpainting-v2              2.46 s     0.65 s                   0.589 s                      0.19 GiB
   Against the 32-bit reference (512 x 512, one step): picture encoder 0.05 %; step with any-test-like-v2 1.32 % (13.4 % without the control file), with pose 0.75 % (7.7 %), with inpainting-v2 0.60 % (36.6 %).
-  lineart, scribble and depth were tried with one picture each. pose puts the person in its place, but the arms followed the skeleton only when the prompt named the pose, too.
+  lineart and scribble were tried with one picture each, depth with two prompts. pose puts the person in its place, but the arms followed the skeleton only when the prompt named the pose, too.
+
+DEPTH MAPS WITH DEPTH ANYTHING 3 (mono large, 16-bit)
+  Loading 3.4 to 3.8 s (26 s the first time, from a slow USB drive), 0.76 GiB of VRAM.
+  Against the 32-bit reference (378 x 504): the encoder's rows 0.56 %, the depth 0.36 %, the sky 0.75 %.
+  Through the server:  a picture of 1024 x 1024    0.21 to 0.25 s
+                       a video of 768 x 448        72 frames in 23 s, 0.31 s a frame (504 on the shorter side)
+                       a video of 240 x 320        60 frames in 14.5 s, 0.24 s a frame
 
 MOSS-Image, which shares its program and some kernels: the same picture as before, bit for bit (768 x 512, 4 steps, one LoRA).

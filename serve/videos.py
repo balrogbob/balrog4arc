@@ -12,8 +12,9 @@ SECONDS, FPS, PICTURES = (1, 15), (12, 50), 8
 NUMBER = re.compile(r"video-[0-9a-f]{24}")
 MARK = "Made by a machine (LTX-2.5, balrog4arc)"  # the model's license wants its videos to say so
 # How far a video is when each part of the work begins, in percent. Roughly, from the times on an Arc A770M.
-PARTS = {"prompt": (0, 12), "load": (12, 28), "move": (28, 30), "first": (30, 42), "larger": (42, 48), "second": (48, 70), "sound": (70, 74), "frames": (74, 100)}
+PARTS = {"prompt": (0, 12), "load": (12, 28), "move": (28, 30), "first": (30, 42), "larger": (42, 48), "second": (48, 70), "sound": (70, 74), "frames": (74, 100), "depth": (0, 100)}  # depth: depths.py's, which has no other parts
 FILES = {"video": ("video.mp4", "video/mp4"), "poster": ("poster.jpg", "image/jpeg"), "last": ("last.png", "image/png"), "sheet": ("sheet.jpg", "image/jpeg")}
+SOURCE = "source.bin"  # the video that a depth map is made of, only while that goes on
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -131,8 +132,8 @@ class Film:
             k = 448 / max(w, h)
             self.cell = round(w * k), round(h * k)
             self.sheet = Image.new("RGB", (self.cell[0] * 3 + 16, self.cell[1] * 2 + 8))
-            self.p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", f"{self.r['fps']:g}", "-i", "-", "-i", str(self.sound), "-c:v", "libx264", "-crf", "17", "-preset", "medium", "-threads", "8", "-pix_fmt", "yuv420p",
-                                       "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-metadata", "comment=" + MARK, str(self.folder / "part.mp4")], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=HIDDEN); cores.full_speed(self.p)
+            self.p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", f"{self.r['fps']:g}", "-i", "-", *(["-i", str(self.sound)] if self.sound.exists() else []), "-c:v", "libx264", "-crf", "17", "-preset", "medium", "-threads", "8", "-pix_fmt", "yuv420p",
+                                       "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-metadata", "comment=" + self.r.get("mark", MARK), str(self.folder / "part.mp4")], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=HIDDEN); cores.full_speed(self.p)
         if i in self.six or i == self.r["frames"] - 1:
             im = Image.frombytes("RGB", (w, h), rgb)
             if i == 0: im.save(self.folder / "poster.jpg", quality=88)
@@ -168,7 +169,9 @@ class Shelf:
     def __init__(self, folder):
         self.folder, self.lock, self.live = pathlib.Path(folder), threading.RLock(), {}  # live: number -> the work going on
         for a in self.list():  # the server ended during these
-            if a["status"] in ("queued", "in_progress"): self.note(a["id"], status="stopped", error="the server was closed")
+            if a["status"] in ("queued", "in_progress"):
+                self.note(a["id"], status="stopped", error="the server was closed")
+                (self.folder / a["id"] / SOURCE).unlink(missing_ok=True)
 
     def about(self, number):
         if not NUMBER.fullmatch(number): return None
@@ -200,7 +203,7 @@ class Shelf:
         here = self.folder / number
         here.mkdir()
         for i, (im, _, _) in enumerate(r["pictures"]): im.save(here / f"picture-{i}.png", compress_level=3)
-        a = {"id": number, "t": time.time(), "status": "queued", "progress": 0} | {k: r[k] for k in ("title", "prompt", "width", "height", "frames", "fps", "seed", "passes", "calm")} | {"pictures": [{"frame": f, "strength": s} for _, f, s in r["pictures"]]}
+        a = {"id": number, "t": time.time(), "status": "queued", "progress": 0} | {k: r[k] for k in ("title", "prompt", "width", "height", "frames", "fps", "seed", "passes", "calm")} | {"pictures": [{"frame": f, "strength": s} for _, f, s in r["pictures"]]} | ({"kind": r["kind"]} if "kind" in r else {})
         with self.lock:
             self.write(a)
             self.live[number] = a
@@ -210,7 +213,7 @@ class Shelf:
         """The request of a video that was stopped or failed, to go on with it."""
         with self.lock:
             a = self.about(number)
-            if not a or number in self.live or a["status"] == "completed": return None
+            if not a or number in self.live or a["status"] == "completed" or a.get("kind"): return None
             r = {k: a[k] for k in ("title", "prompt", "width", "height", "frames", "fps", "seed", "passes", "calm")}
             try: r["pictures"] = [(Image.open(self.folder / number / f"picture-{i}.png").convert("RGB"), p["frame"], p["strength"]) for i, p in enumerate(a["pictures"])]
             except OSError: return None
@@ -223,6 +226,7 @@ class Shelf:
         with self.lock:
             a = self.note(number, **new)
             self.live.pop(number, None)
+            (self.folder / number / SOURCE).unlink(missing_ok=True)
             if a and a["status"] == "completed": (self.folder / number / "latents.bin").unlink(missing_ok=True)
             return a
 
@@ -256,7 +260,7 @@ class Shelf:
 def public(a):
     """What the API says about a video."""
     out = {"id": a["id"], "object": "video", "status": a["status"], "progress": a.get("progress", 0), "created_at": int(a["t"]), "size": f"{a['width']}x{a['height']}", "seconds": round(a["frames"] / a["fps"], 2)}
-    out |= {k: a[k] for k in ("title", "prompt", "frames", "fps", "seed", "passes", "pictures", "part", "timings", "vram_gib") if k in a and a[k] not in (None, "")}
+    out |= {k: a[k] for k in ("title", "prompt", "frames", "fps", "seed", "passes", "pictures", "part", "kind", "timings", "vram_gib") if k in a and a[k] not in (None, "")}
     if a["status"] == "completed": out["url"] = f"/v1/videos/{a['id']}/content"
     if a.get("error"): out["error"] = {"message": a["error"]}
     return out

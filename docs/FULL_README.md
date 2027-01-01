@@ -520,7 +520,7 @@ Measurements: [results-moss-a770m.txt](../results-moss-a770m.txt).
 | Loading, also after a change of LoRAs | 9 to 14 s |
 
 - **Memory:** 2.8 GiB of VRAM. The file in bf16 is rounded to int8 when it is loaded.
-- **Files:** the model (`anima-base-v1.0.safetensors`), its text encoder (Qwen3-0.6B in bf16), Qwen-Image's VAE, the tokenizer folder of Qwen3 and the `tokenizer.json` of T5. The tab **Downloads** has all of them. The turbo LoRA for 8 steps, a folder with other LoRAs and a folder with control files are optional.
+- **Files:** the model (`anima-base-v1.0.safetensors`), its text encoder (Qwen3-0.6B in bf16), Qwen-Image's VAE, the tokenizer folder of Qwen3 and the `tokenizer.json` of T5. The tab **Downloads** has all of them. The turbo LoRA for 8 steps, a folder with other LoRAs, a folder with control files and Depth Anything 3 are optional.
 - **Prompts:** start with quality words such as "masterpiece, best quality, score_7, safe". What to avoid is filled in with a usual list, which works with a guidance above 1. **Improve prompt** and the chat models follow Anima's form while it is chosen.
 - **Sizes:** up to 1536 x 1536. **Enhance** works with SeedVR2, as for MOSS-Image.
 - **Start from a picture:** as with MOSS-Image, with a strength, and with marked places that alone are painted anew. If the inpainting control file is there, marked places use it by themselves.
@@ -531,16 +531,25 @@ Measurements: [results-moss-a770m.txt](../results-moss-a770m.txt).
 | any-test-like-v2 | lines, strokes or a gray picture | yes |
 | lineart | a line drawing, black on white | yes |
 | scribble | rough strokes, white on black | yes |
-| depth | a depth map, near is white | no, bring your own |
+| depth | a depth map, near is white | yes, with Depth Anything 3 |
 | pose | a DWPose skeleton in its usual colours; it is a weak one, so name the pose in the prompt, too | no, bring your own |
 | inpainting-v2 | used for marked places by itself | |
 
   The files are in [Comfy-Org/Anima-LLLite](https://huggingface.co/Comfy-Org/Anima-LLLite), under Anima's license. A control file adds 0.01 to 0.2 GiB of VRAM and 5 to 15% to the time of a step. Lower the strength when the picture follows too closely.
 - **Not yet:** blending two models, and the sheets for 3D models. MOSS-Image does these. Only the Arc card runs Anima.
-- **API:** `/v1/images/generations` with `"model": "anima"`; `GET /api/images?model=anima` lists its files. Without a model, MOSS-Image is used if it is set up. `control` takes `{"name": ..., "image": a data URL, "prepare": "none", "gray", "lines" or "strokes", "strength": 0 to 2}`, or a list of up to 3. `"anypaint": false` leaves the inpainting file out.
+- **API:** `/v1/images/generations` with `"model": "anima"`; `GET /api/images?model=anima` lists its files. Without a model, MOSS-Image is used if it is set up. `control` takes `{"name": ..., "image": a data URL, "prepare": "none", "gray", "lines", "strokes" or "depth", "strength": 0 to 2}`, or a list of up to 3. `"anypaint": false` leaves the inpainting file out.
 - **License:** the model is for non-commercial use, under the [CircleStone Labs Non-Commercial License](https://huggingface.co/circlestone-labs/Anima/blob/main/LICENSE.md). Read it before you offer Anima to others.
 
 Measurements: [results-anima-a770m.txt](../results-anima-a770m.txt).
+
+#### Depth maps
+
+A depth map shows how near or far everything in a picture is: white is near, black is far, and so is the sky. Depth Anything 3 (mono large, 1.3 GB, Apache-2.0) makes them on the Arc card. Get it on the tab **Downloads**, or name its file under **Image model**, family Anima. It needs 0.8 GiB of VRAM and works without Anima's other files, too.
+
+- **For Anima's depth control file:** choose the control file and any picture. **Make a depth map** is then chosen under **Prepare the picture**.
+- **Of a picture:** on the Pictures tab, choose **Start from a picture**, then **Make its depth map**. A picture takes 0.2 to 0.3 s.
+- **Of a video:** on the Video tab, open **Depth map of a video**. It takes up to 60 seconds of a video of up to 45 MB, keeps its sound, and needs ffmpeg, but not LTX-2.5. A frame of 768 x 448 takes 0.3 s. Each frame is brought to full black and white on its own, so the brightness can change a little from frame to frame.
+- **API:** `POST /v1/images/depth` with `image` (a data URL) answers like `/v1/images/generations`. `POST /v1/videos/depth` with `video` (base64 or a data URL), `start`, `seconds` (5 if left out) and `title` begins a video like `/v1/videos` does. Both take `detail`: `usual` looks at a picture with 504 pixels on its longer side, `fine` on its shorter one. `usual` is the default for pictures, `fine` for videos.
 
 #### Mix LoRAs and image models into one file
 
@@ -674,6 +683,7 @@ Hugging Face hands them out once you are signed in and have accepted the license
 | `GET /v1/videos/ID` | How far it is: `status` and `progress`. `GET /v1/videos` lists all |
 | `GET /v1/videos/ID/content` | The `.mp4`. With `part`: `poster`, `last` (the last frame) or `sheet` (six frames) |
 | `POST /v1/videos/ID/cancel`, `/resume`, `/delete` | Stops it, goes on with it, deletes it |
+| `POST /v1/videos/depth` | Begins the [depth map](#depth-maps) of a video |
 
 **License:** LTX-2.5's weights have the [LTX-2.x Community License](https://github.com/Lightricks/LTX-2/blob/main/LICENSE-2_x): free of charge below 10 million dollars of yearly revenue. Videos must be marked as made by a machine, so every file says so in its comment. Leave that in.
 
@@ -1701,6 +1711,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - [ds4](https://github.com/antirez/ds4) by antirez, its [fork](https://github.com/iamwavecut/ds4) by iamwavecut (both MIT), and the model code of [DeepSeek-V4-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash) by deepseek-ai (MIT): references for DeepSeek V4 Flash.
 - [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) by OpenMOSS (Apache-2.0): the model code the forward pass follows. Its text encoder follows Hugging Face transformers (Apache-2.0), its decoder is FLUX.2's by Black Forest Labs, and the er_sde sampler comes from [ER-SDE](https://arxiv.org/abs/2309.06169). The chat model's instructions for prompts follow its prompt guide.
 - [Anima](https://huggingface.co/circlestone-labs/Anima) by CircleStone Labs, built on NVIDIA Cosmos: the model (its own non-commercial license; no weights are part of this repository). The control files are [Anima-LLLite](https://huggingface.co/kohya-ss/Anima-LLLite) by kohya-ss. The forward pass and the control layers follow [sd-scripts](https://github.com/kohya-ss/sd-scripts) by kohya-ss (Apache-2.0, after NVIDIA's Cosmos-Predict2 code, Apache-2.0) and Hugging Face [diffusers](https://github.com/huggingface/diffusers) (Apache-2.0), which also describes the decoder, Qwen-Image's by Alibaba's Qwen team after the one of Wan. The rules of the T5 tokenizer are those of Google's [SentencePiece](https://github.com/google/sentencepiece) (Apache-2.0).
+- [Depth Anything 3](https://github.com/ByteDance-Seed/Depth-Anything-3) by ByteDance Seed (code and the mono large model Apache-2.0): the model code that the depth maps follow. Its picture encoder is DINOv2 by Meta (Apache-2.0).
 - [MOSS AnyPaint](https://huggingface.co/yijunwang2/moss-anypaint) by yijunwang2 and RealRebelAI, after [krea2-anypaint](https://github.com/alexw5702-afk/krea2-anypaint) by alexw5702-afk (code MIT, LoRA Apache-2.0): how marked places are filled so that they fit the rest.
 - [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) by the ACE-Step team (code and models MIT): the model code, prompts and planner rules the songs follow. Its sound decoder has the Oobleck design by Stability AI, as Hugging Face diffusers describes it (Apache-2.0). Its text reader is Qwen3-Embedding-0.6B by Alibaba's Qwen team.
 - [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) by Alibaba's Qwen team (code and models Apache-2.0): the model code, prompts and rules the speech follows. Its encoder for recordings is [Mimi](https://huggingface.co/kyutai/mimi) by Kyutai, as Hugging Face transformers describes it (Apache-2.0).

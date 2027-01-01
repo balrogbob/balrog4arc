@@ -9,6 +9,8 @@ TEXT = {"model.language_model.embed_tokens.weight": (I, [248320, 4096]), "model.
 VAE = {"decoder.conv_in.weight": (S, [512, 32, 3, 3]), "bn.running_var": (S, [128])}
 SEED = {"blocks.0.attn.proj_qkv.vid.weight": (I, [9216, 3072]), "blocks.35.mlp.txt.proj_out.weight": (I, [3072, 12288]), "blocks.35.mlp.txt.proj_out.weight_scale": (S, [3072, 1]), "positive_conditioning": (B, [58, 5120])}
 SEED_VAE = {"decoder.conv_in.weight": (S, [512, 16, 3, 3, 3]), "decoder.up_blocks.0.upsamplers.0.upscale_conv.weight": (S, [4096, 512, 1, 1, 1])}
+DEPTH = {"model.backbone.embeddings.patch_embeddings.projection.weight": ("F32", [1024, 3, 14, 14]), "model.backbone.encoder.layer.23.attention.attention.query.weight": ("F32", [1024, 1024]), "model.head.scratch.output_conv1.weight": ("F32", [128, 256, 3, 3]), "model.head.scratch.sky_output_conv2.2.weight": ("F32", [1, 32, 1, 1])}
+SMALL = {**DEPTH, "model.backbone.embeddings.patch_embeddings.projection.weight": ("F32", [768, 3, 14, 14])}
 CASES = [("upscaler", SEED, None), ("upscaler_vae", SEED_VAE, None), ("upscaler", {**SEED, "blocks.35.mlp.txt.proj_out.weight": (B, [3072, 12288])}, "not in int8"), ("upscaler", {k: v for k, v in SEED.items() if "35" not in k}, "another size"), ("upscaler", MOSS, "is an image model, not an upscaler"), ("image_vae", SEED_VAE, "not a VAE"),
          ("model", MOSS, None), ("image_encoder", TEXT, None), ("image_vae", VAE, None), ("fast_lora", {"layers.0.proj.ffn_up_gate.lora_A.weight": (B, [16, 3072])}, None),
          ("model", {**MOSS, "layers.41.proj.qkv.weight": (B, [9216, 3072])}, "not in int8"), ("model", {**MOSS, "layers.42.proj.qkv.weight": (I, [9216, 3072])}, "other layers"), ("model", VAE, "is a VAE, not an image model"),
@@ -20,7 +22,7 @@ QVAE = {"decoder.conv1.weight": (B, [384, 16, 3, 3, 3]), "decoder.middle.1.to_qk
 TURBO = {"diffusion_model.blocks.0.mlp.layer1.lora_A.weight": (B, [32, 2048])}
 STEER = {"lllite_conditioning1.conv1.weight": (S, [32, 3, 4, 4]), "lllite_dit_blocks_0_self_attn_q_proj.down.weight": (S, [64, 2048])}
 MARKS = {**STEER, "lllite_conditioning1.conv1.weight": (S, [32, 4, 4, 4])}
-ANIMAS = [("model", ANIMA, None), ("image_encoder", QWEN, None), ("image_vae", QVAE, None), ("fast_lora", TURBO, None), ("model", MOSS, "does not belong to Anima"), ("image_vae", VAE, "does not belong to Anima"), ("image_encoder", TEXT, "does not belong to Anima"),
+ANIMAS = [("depth_model", DEPTH, None), ("depth_model", SMALL, "another version"), ("depth_model", SEED, "is an upscaler, not a depth model"), ("model", ANIMA, None), ("image_encoder", QWEN, None), ("image_vae", QVAE, None), ("fast_lora", TURBO, None), ("model", MOSS, "does not belong to Anima"), ("image_vae", VAE, "does not belong to Anima"), ("image_encoder", TEXT, "does not belong to Anima"),
           ("model", STEER, "is a control file, not"), ("fast_lora", {"layers.0.proj.ffn_up_gate.lora_A.weight": (B, [16, 3072])}, "does not belong"), ("model", {**ANIMA, "net.blocks.27.cross_attn.q_proj.weight": (I, [2048, 2048])}, "in bf16"), ("model", {**ANIMA, "net.blocks.28.cross_attn.q_proj.weight": (B, [2048, 2048])}, "another size"), ("image_tokenizer2", ANIMA, "not T5's")]
 bad = 0
 with tempfile.TemporaryDirectory() as d:

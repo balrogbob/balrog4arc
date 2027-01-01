@@ -17,7 +17,7 @@ struct Request { std::string prompt, negative; int width = 1024, height = 1024, 
     // For masks with AnyPaint's LoRA: a small picture of the whole with the marked places filled in, [small_h][small_w][3].
     std::vector<uint8_t> small; int small_w = 0, small_h = 0;
     // Control files (Anima only), each with the picture it goes by, [height][width][3]. Without a picture of its own it goes by source and the marked places.
-    struct Steer { std::string path; float strength = 1.0f; std::vector<uint8_t> picture; }; std::vector<Steer> steers;
+    struct Steer { std::string path; float strength = 1.0f; std::vector<uint8_t> picture; }; std::vector<Steer> steers; std::string depth; bool fine = false;  // depth: Depth Anything 3, which makes a depth map of the source and nothing else
     int up_w = 0, up_h = 0; };  // not 0: nothing is made, SeedVR2 brings source to this size (upscale_seedvr.hpp; model and vae are its files)
 constexpr int ROOM = (XMX ? 7936 : 4096) + 512 + 576;  // tokens: a picture of 1984 x 1024 pixels (1024 x 1024 without XMX), a prompt, and a reference of 384 x 384
 constexpr int BESIDE = 1088 * 1088;  // pixels the card can decode with all three models in its memory
