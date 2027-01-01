@@ -26,7 +26,7 @@ assert plain.split(b"\n")[0].endswith(b" 0 0 0 0") and plain.endswith(str(V).enc
 for b in ({"checkpoint2": "a"}, {"checkpoint2": "sub/b", "checkpoint2_share": 0}, {"checkpoint2": "sub/b", "checkpoint2_share": 1e-300}, {"checkpoint2": ""}, {"checkpoint2": None}): assert images.line(3, ask(**b), 1) == plain, b
 r = ask(checkpoint2="sub/b", checkpoint2_share=0.3)
 assert (r["model"], r["second"], r["share"]) == (str(A), str(B), 0.3) and ask(checkpoint2="sub/b")["share"] == 0.5 and ask(checkpoint="sub/b", checkpoint2="a")["second"] == str(A)
-got = images.line(3, r, 1); assert got.split(b"\n")[0].endswith(b" 0 0 0 0 %d 0.3" % len(str(B))) and got.endswith(str(V).encode() + str(B).encode())
+got = images.line(3, r, 1); assert got.split(b"\n")[0].endswith(b" 0 0 0 0 %d 0.3 0" % len(str(B))) and got.endswith(str(V).encode() + str(B).encode())
 for bad in (str(B), "../b", "c"): refused("no image model named", checkpoint2=bad)
 refused("no image model named", checkpoint2=["a"]); refused("checkpoint2_share must", checkpoint2="sub/b", checkpoint2_share=1.2); refused("checkpoint2_share must", checkpoint2="sub/b", checkpoint2_share=-0.1); refused("checkpoint2_share must", checkpoint2="sub/b", checkpoint2_share="x"); refused("needs checkpoint2", checkpoint2_share=0.5)
 import view_sheets

@@ -16,6 +16,8 @@ struct Request { std::string prompt, negative; int width = 1024, height = 1024, 
     std::vector<uint8_t> source, mask; float strength = 1.0f;
     // For masks with AnyPaint's LoRA: a small picture of the whole with the marked places filled in, [small_h][small_w][3].
     std::vector<uint8_t> small; int small_w = 0, small_h = 0;
+    // Control files (Anima only), each with the picture it goes by, [height][width][3]. Without a picture of its own it goes by source and the marked places.
+    struct Steer { std::string path; float strength = 1.0f; std::vector<uint8_t> picture; }; std::vector<Steer> steers;
     int up_w = 0, up_h = 0; };  // not 0: nothing is made, SeedVR2 brings source to this size (upscale_seedvr.hpp; model and vae are its files)
 constexpr int ROOM = (XMX ? 7936 : 4096) + 512 + 576;  // tokens: a picture of 1984 x 1024 pixels (1024 x 1024 without XMX), a prompt, and a reference of 384 x 384
 constexpr int BESIDE = 1088 * 1088;  // pixels the card can decode with all three models in its memory
@@ -42,7 +44,7 @@ public:
     void rest() override { reader_.reset(); engine_.reset(); decoder_.reset(); set_.clear(); }
     size_t vram() const override { return (reader_ ? reader_->vram() : 0) + (engine_ ? engine_->vram() : 0) + (decoder_ ? decoder_->vram() : 0); }
     std::vector<uint8_t> make(const Request& r, const std::function<bool(int, int)>& step, Times* times) override {
-        if (r.width % 64 || r.height % 64 || r.width < 256 || r.height < 256 || r.width > 2048 || r.height > 2048) throw std::runtime_error("the picture's sides must be multiples of 64 from 256 to 2048"); if (r.steps < 1 || r.steps > 200) throw std::runtime_error("steps must be from 1 to 200");
+        if (r.width % 64 || r.height % 64 || r.width < 256 || r.height < 256 || r.width > 2048 || r.height > 2048) throw std::runtime_error("the picture's sides must be multiples of 64 from 256 to 2048"); if (r.steps < 1 || r.steps > 200) throw std::runtime_error("steps must be from 1 to 200"); if (!r.steers.empty()) throw std::runtime_error("MOSS-Image has no control files");
         if (On::MOST && r.width * r.height > On::MOST) throw std::runtime_error("pictures on the CPU can have at most 1024 x 1024 pixels");
         const bool from = !r.source.empty(); if (from && (r.source.size() != size_t(r.width) * r.height * 3 || !(r.strength > 0 && r.strength <= 1))) throw std::runtime_error("the picture to start from does not fit"); if (!r.mask.empty() && (!from || r.mask.size() != size_t(r.width / 16) * (r.height / 16))) throw std::runtime_error("the mask does not fit"); if (r.small.size() != size_t(r.small_w) * r.small_h * 3) throw std::runtime_error("the reference picture does not fit"); const int rh = r.small_h / 16, rw = r.small_w / 16;
         Times t; double at = now(); auto lap = [&](double& to) { const double n = now(); to += n - at; at = n; };

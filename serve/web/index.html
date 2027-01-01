@@ -119,6 +119,15 @@
           <div class="row" id="p-larger" hidden><button class="btn small" id="p-up" type="button">Enlarge this picture</button><label>To<select class="btn" id="p-scale" title="SeedVR2 keeps the picture and adds the detail"><option value="1">same size, cleaner</option><option value="2">2 × the size</option><option value="4" selected>4 × the size</option></select></label></div>
         </div>
       </div>
+      <fieldset class="ways" id="p-control-box" hidden><legend>Control picture</legend>
+        <p class="muted small" id="p-control-about"></p>
+        <div class="row">
+          <label>Control file<select class="btn" id="p-control"></select></label>
+          <label>Prepare the picture<select class="btn" id="p-control-how"><option value="none">Use it as it is</option><option value="gray">Take out the colour</option><option value="lines">Make a line drawing</option><option value="strokes">Make white strokes on black</option></select></label>
+          <label>Strength<input id="p-control-k" type="number" min="0" max="2" step="0.05" value="1"></label>
+        </div>
+        <div class="row" id="p-control-own"><button class="btn small" id="p-control-choose" type="button">Choose picture</button><input type="file" id="p-control-file" accept="image/*" aria-label="Control picture" hidden><img id="p-control-img" alt="The control picture" hidden><button class="btn small" id="p-control-drop" type="button" hidden>Remove picture</button></div>
+      </fieldset>
       <label id="p-family-box" hidden>Model family<select class="btn" id="p-family"></select></label>
       <p class="muted small" id="p-family-note" hidden></p>
       <div class="row">

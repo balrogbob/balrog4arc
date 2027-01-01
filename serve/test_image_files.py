@@ -18,8 +18,10 @@ ANIMA = {"net.llm_adapter.embed.weight": (B, [32128, 1024]), "net.blocks.27.cros
 QWEN = {"model.embed_tokens.weight": (B, [151936, 1024]), "model.layers.27.self_attn.q_norm.weight": (B, [128])}
 QVAE = {"decoder.conv1.weight": (B, [384, 16, 3, 3, 3]), "decoder.middle.1.to_qkv.weight": (B, [1152, 384, 1, 1])}
 TURBO = {"diffusion_model.blocks.0.mlp.layer1.lora_A.weight": (B, [32, 2048])}
+STEER = {"lllite_conditioning1.conv1.weight": (S, [32, 3, 4, 4]), "lllite_dit_blocks_0_self_attn_q_proj.down.weight": (S, [64, 2048])}
+MARKS = {**STEER, "lllite_conditioning1.conv1.weight": (S, [32, 4, 4, 4])}
 ANIMAS = [("model", ANIMA, None), ("image_encoder", QWEN, None), ("image_vae", QVAE, None), ("fast_lora", TURBO, None), ("model", MOSS, "does not belong to Anima"), ("image_vae", VAE, "does not belong to Anima"), ("image_encoder", TEXT, "does not belong to Anima"),
-          ("fast_lora", {"layers.0.proj.ffn_up_gate.lora_A.weight": (B, [16, 3072])}, "does not belong"), ("model", {**ANIMA, "net.blocks.27.cross_attn.q_proj.weight": (I, [2048, 2048])}, "in bf16"), ("model", {**ANIMA, "net.blocks.28.cross_attn.q_proj.weight": (B, [2048, 2048])}, "another size"), ("image_tokenizer2", ANIMA, "not T5's")]
+          ("model", STEER, "is a control file, not"), ("fast_lora", {"layers.0.proj.ffn_up_gate.lora_A.weight": (B, [16, 3072])}, "does not belong"), ("model", {**ANIMA, "net.blocks.27.cross_attn.q_proj.weight": (I, [2048, 2048])}, "in bf16"), ("model", {**ANIMA, "net.blocks.28.cross_attn.q_proj.weight": (B, [2048, 2048])}, "another size"), ("image_tokenizer2", ANIMA, "not T5's")]
 bad = 0
 with tempfile.TemporaryDirectory() as d:
     p = pathlib.Path(d) / "a.safetensors"
@@ -44,6 +46,8 @@ with tempfile.TemporaryDirectory() as d:
     shelf = f.Shelf(home, "model"); same("models", shelf.names(), ["A.safetensors", "b.safetensors", "sub/c.safetensors"]); same("VAEs", f.Shelf(home, "image_vae").names(), ["v.safetensors"]); same("no folder", f.Shelf(None, "lora").names(), [])
     same("in a folder below", shelf.find("sub/c.safetensors"), home / "sub" / "c.safetensors")
     for n in ("../outside.safetensors", str(pathlib.Path(d) / "outside.safetensors"), "v.safetensors", "none", "", None, 3, ["b.safetensors"]): same(f"find {n!r}"[:40], shelf.find(n), None)
+    steers = pathlib.Path(d) / "steers"; steers.mkdir(); write(steers / "pose.safetensors", {"lllite_conditioning1.conv1.weight": (S, [32, 3, 4, 4]), "lllite_unet_x.down.weight": (S, [4, 4])}); same("another model's control file", bool(anima_files.wrong("controls", steers)), True)
+    write(steers / "any.safetensors", STEER); write(steers / "paint.safetensors", MARKS); write(steers / "aspp.safetensors", {**STEER, "lllite_conditioning1.aspp.0.weight": (S, [1])}); same("control files", f.Shelf(steers, "control", "anima").names(), ["any.safetensors"]); same("for marks", f.Shelf(steers, "marks", "anima").names(), ["paint.safetensors"]); same("their folder", anima_files.wrong("controls", steers), None); same("a folder without", bool(anima_files.wrong("controls", home)), True)
     (home / "b.safetensors").unlink(); write(home / "A.safetensors", VAE); (home / "A.safetensors").open("ab").write(b"  "); same("after changes", shelf.names(), ["sub/c.safetensors"]); same("one file", f.Shelf(home / "v.safetensors", "image_vae").names(), ["v.safetensors"])
     check("model", home, None); check("loras", home, None); check("image_vae", home / "sub", "no file that is a VAE for MOSS-Image")
 for folder in sys.argv[1:]:

@@ -520,11 +520,24 @@ Measurements: [results-moss-a770m.txt](../results-moss-a770m.txt).
 | Loading, also after a change of LoRAs | 9 to 14 s |
 
 - **Memory:** 2.8 GiB of VRAM. The file in bf16 is rounded to int8 when it is loaded.
-- **Files:** the model (`anima-base-v1.0.safetensors`), its text encoder (Qwen3-0.6B in bf16), Qwen-Image's VAE, the tokenizer folder of Qwen3 and the `tokenizer.json` of T5. The tab **Downloads** has all of them. The turbo LoRA for 8 steps and a folder with other LoRAs are optional.
+- **Files:** the model (`anima-base-v1.0.safetensors`), its text encoder (Qwen3-0.6B in bf16), Qwen-Image's VAE, the tokenizer folder of Qwen3 and the `tokenizer.json` of T5. The tab **Downloads** has all of them. The turbo LoRA for 8 steps, a folder with other LoRAs and a folder with control files are optional.
 - **Prompts:** start with quality words such as "masterpiece, best quality, score_7, safe". What to avoid is filled in with a usual list, which works with a guidance above 1. **Improve prompt** and the chat models follow Anima's form while it is chosen.
 - **Sizes:** up to 1536 x 1536. **Enhance** works with SeedVR2, as for MOSS-Image.
-- **Not yet:** starting from a picture, marked places, control pictures, blending two models, and the sheets for 3D models. MOSS-Image does these, apart from control pictures. Only the Arc card runs Anima.
-- **API:** `/v1/images/generations` with `"model": "anima"`; `GET /api/images?model=anima` lists its files. Without a model, MOSS-Image is used if it is set up.
+- **Start from a picture:** as with MOSS-Image, with a strength, and with marked places that alone are painted anew. If the inpainting control file is there, marked places use it by themselves.
+- **Control pictures:** a second picture steers the lines, the pose or the layout, through a control file (ControlNet-LLLite). Choose the file and the picture under **Control picture**. Without a picture of its own, it goes by the one to start from.
+
+| Control file | The picture it goes by | Prepared from any picture |
+|---|---|---|
+| any-test-like-v2 | lines, strokes or a gray picture | yes |
+| lineart | a line drawing, black on white | yes |
+| scribble | rough strokes, white on black | yes |
+| depth | a depth map, near is white | no, bring your own |
+| pose | a DWPose skeleton in its usual colours; it is a weak one, so name the pose in the prompt, too | no, bring your own |
+| inpainting-v2 | used for marked places by itself | |
+
+  The files are in [Comfy-Org/Anima-LLLite](https://huggingface.co/Comfy-Org/Anima-LLLite), under Anima's license. A control file adds 0.01 to 0.2 GiB of VRAM and 5 to 15% to the time of a step. Lower the strength when the picture follows too closely.
+- **Not yet:** blending two models, and the sheets for 3D models. MOSS-Image does these. Only the Arc card runs Anima.
+- **API:** `/v1/images/generations` with `"model": "anima"`; `GET /api/images?model=anima` lists its files. Without a model, MOSS-Image is used if it is set up. `control` takes `{"name": ..., "image": a data URL, "prepare": "none", "gray", "lines" or "strokes", "strength": 0 to 2}`, or a list of up to 3. `"anypaint": false` leaves the inpainting file out.
 - **License:** the model is for non-commercial use, under the [CircleStone Labs Non-Commercial License](https://huggingface.co/circlestone-labs/Anima/blob/main/LICENSE.md). Read it before you offer Anima to others.
 
 Measurements: [results-anima-a770m.txt](../results-anima-a770m.txt).
@@ -1687,7 +1700,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - [MemKernel](https://github.com/flufy3d/MemKernel) by the MemKernel Contributors (MIT): the idea of a small, fixed store of facts beside the context, the ranks for who said something, and some rules for noting facts. The code in `serve/memory.py` is our own.
 - [ds4](https://github.com/antirez/ds4) by antirez, its [fork](https://github.com/iamwavecut/ds4) by iamwavecut (both MIT), and the model code of [DeepSeek-V4-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash) by deepseek-ai (MIT): references for DeepSeek V4 Flash.
 - [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) by OpenMOSS (Apache-2.0): the model code the forward pass follows. Its text encoder follows Hugging Face transformers (Apache-2.0), its decoder is FLUX.2's by Black Forest Labs, and the er_sde sampler comes from [ER-SDE](https://arxiv.org/abs/2309.06169). The chat model's instructions for prompts follow its prompt guide.
-- [Anima](https://huggingface.co/circlestone-labs/Anima) by CircleStone Labs, built on NVIDIA Cosmos: the model (its own non-commercial license; no weights are part of this repository). The forward pass follows [sd-scripts](https://github.com/kohya-ss/sd-scripts) by kohya-ss (Apache-2.0, after NVIDIA's Cosmos-Predict2 code, Apache-2.0) and Hugging Face [diffusers](https://github.com/huggingface/diffusers) (Apache-2.0), which also describes the decoder, Qwen-Image's by Alibaba's Qwen team after the one of Wan. The rules of the T5 tokenizer are those of Google's [SentencePiece](https://github.com/google/sentencepiece) (Apache-2.0).
+- [Anima](https://huggingface.co/circlestone-labs/Anima) by CircleStone Labs, built on NVIDIA Cosmos: the model (its own non-commercial license; no weights are part of this repository). The control files are [Anima-LLLite](https://huggingface.co/kohya-ss/Anima-LLLite) by kohya-ss. The forward pass and the control layers follow [sd-scripts](https://github.com/kohya-ss/sd-scripts) by kohya-ss (Apache-2.0, after NVIDIA's Cosmos-Predict2 code, Apache-2.0) and Hugging Face [diffusers](https://github.com/huggingface/diffusers) (Apache-2.0), which also describes the decoder, Qwen-Image's by Alibaba's Qwen team after the one of Wan. The rules of the T5 tokenizer are those of Google's [SentencePiece](https://github.com/google/sentencepiece) (Apache-2.0).
 - [MOSS AnyPaint](https://huggingface.co/yijunwang2/moss-anypaint) by yijunwang2 and RealRebelAI, after [krea2-anypaint](https://github.com/alexw5702-afk/krea2-anypaint) by alexw5702-afk (code MIT, LoRA Apache-2.0): how marked places are filled so that they fit the rest.
 - [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) by the ACE-Step team (code and models MIT): the model code, prompts and planner rules the songs follow. Its sound decoder has the Oobleck design by Stability AI, as Hugging Face diffusers describes it (Apache-2.0). Its text reader is Qwen3-Embedding-0.6B by Alibaba's Qwen team.
 - [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) by Alibaba's Qwen team (code and models Apache-2.0): the model code, prompts and rules the speech follows. Its encoder for recordings is [Mimi](https://huggingface.co/kyutai/mimi) by Kyutai, as Hugging Face transformers describes it (Apache-2.0).

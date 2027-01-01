@@ -28,6 +28,9 @@ def header(path):
 def role(h):
     """(part, kind, what is wrong with it or None) of a header. part: model, image_encoder, image_vae or lora; None if it is none that is known."""
     ends = lambda s: next((h[k] for k in h if k.endswith(s)), None)
+    if c := h.get("lllite_conditioning1.conv1.weight"):  # marks: it looks at the picture and at marked places in it
+        if not any(k.startswith("lllite_dit_blocks_") for k in h): return "control", None, "this control file belongs to another image model"
+        return "marks" if c[1][1:2] == (4,) else "control", "anima", "its layers (ASPP) are not supported" if any(".aspp." in k for k in h) else None
     if any(".lora_" in k or ".lora_A." in k for k in h): return "lora", "moss-image" if any("ffn_up_gate" in k for k in h) else "anima" if any("blocks" in k and ("mlp.layer1" in k or "mlp_layer1" in k or "cross_attn.output_proj" in k or "cross_attn_output_proj" in k) for k in h) else None, None
     if ends("llm_adapter.embed.weight"):
         w = ends("blocks.27.cross_attn.q_proj.weight")
@@ -53,13 +56,14 @@ def role(h):
     return None, None, None
 
 
-NAMES = {"model": "an image model", "image_encoder": "a text encoder", "image_vae": "a VAE", "lora": "a LoRA", "upscaler": "an upscaler", "upscaler_vae": "an upscaler's VAE"}
+NAMES = {"model": "an image model", "image_encoder": "a text encoder", "image_vae": "a VAE", "lora": "a LoRA", "upscaler": "an upscaler", "upscaler_vae": "an upscaler's VAE", "control": "a control file", "marks": "a control file"}
 
 
 def wrong(key, path, kind="moss-image"):
     """What is wrong with `path` as this part of a model of this kind, in words for the page; None if it fits."""
     p = pathlib.Path(os.path.expandvars(str(path)))
     if not p.is_absolute(): return "give the whole path, starting with the drive"
+    if key == "controls": return None if p.is_dir() and any(Shelf(p, k, kind).names() for k in ("control", "marks")) else f"there is no folder with control files for {KINDS[kind]} there"
     if key in FOLDERS and p.is_dir(): return None if key == "loras" or Shelf(p, FOLDERS[key], kind).names() else f"the folder has no file that is {NAMES[FOLDERS[key]]} for {KINDS[kind]}"
     if key == "loras": return "there is no such folder"
     if key == "image_tokenizer":

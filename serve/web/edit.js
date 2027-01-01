@@ -9,10 +9,14 @@ const Start = (() => {
   function clear() { pen.clearRect(0, 0, marks.width, marks.height); marked = false; usual(); }
   function drop() { image = null; box.classList.remove("on"); by("p-edit").hidden = true; img.removeAttribute("src"); by("p-size").disabled = false; file.value = ""; }
   const data = blob => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => no(r.error); r.readAsDataURL(blob); });
-  async function set(blob) {
-    const me = from = {}, b = await createImageBitmap(blob), k = Math.min(1, 2048 / Math.max(b.width, b.height)); let url;
+  async function load(blob, b) {  // a data URL of at most 2048 pixels a side
+    b ||= await createImageBitmap(blob); const k = Math.min(1, 2048 / Math.max(b.width, b.height)); let url;
     if (k === 1 && /^image\/(png|jpeg|webp)$/.test(blob.type)) url = await data(blob);
     else { const c = document.createElement("canvas"); c.width = Math.max(1, Math.round(b.width * k)); c.height = Math.max(1, Math.round(b.height * k)); const g = c.getContext("2d"); g.imageSmoothingQuality = "high"; g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.drawImage(b, 0, 0, c.width, c.height); url = c.toDataURL("image/jpeg", 0.95); }
+    return url;
+  }
+  async function set(blob) {
+    const me = from = {}, b = await createImageBitmap(blob), url = await load(blob, b);
     if (me !== from) return; const f = Math.min(1, 1024 / Math.max(b.width, b.height)); marks.width = Math.max(1, Math.round(b.width * f)); marks.height = Math.max(1, Math.round(b.height * f)); stage.style.aspectRatio = b.width + " / " + b.height; stage.style.maxWidth = Math.round(360 * b.width / b.height) + "px"; b.close();
     image = url; img.src = url; own = false; box.classList.add("on"); by("p-edit").hidden = false; by("p-size").disabled = true; clear();
   }
@@ -30,5 +34,23 @@ const Start = (() => {
   by("p-choose").onclick = () => file.click(); file.onchange = () => { if (file.files[0]) take(file.files[0]); };
   by("p-unmark").onclick = clear; by("p-drop").onclick = () => { from = null; drop(); by("p-choose").focus(); }; much.oninput = () => { own = true; say(); };
   box.ondragover = e => { e.preventDefault(); box.classList.add("over"); }; box.ondragleave = () => box.classList.remove("over"); box.ondrop = e => { e.preventDefault(); box.classList.remove("over"); if (e.dataTransfer.files[0]) take(e.dataTransfer.files[0]); };
-  return { take, image: () => image, request: () => image ? { size: undefined, image, strength: Number(much.value), ...(marked ? { mask: mask() } : {}) } : {} };
+  return { take, load, image: () => image, request: () => image ? { size: undefined, image, strength: Number(much.value), ...(marked ? { mask: mask() } : {}) } : {} };
+})();
+
+// The control picture of Anima: which control file, the picture it goes by, and how that is prepared. Without a picture of its own it goes by the one to start from.
+const Steer = (() => {
+  const by = id => document.getElementById(id), file = by("p-control-file"), img = by("p-control-img"), which = by("p-control"); let image = null, all = [];
+  const say = () => { const c = all.find(x => x.name === which.value); by("p-control-about").textContent = c ? c.about + (image ? "" : " Without a picture here, it goes by the one to start from.") : "A second picture can steer the pose, the lines or the layout."; for (const id of ["p-control-how", "p-control-k"]) by(id).disabled = !c; by("p-control-own").hidden = !c; };
+  const put = url => { image = url; img.hidden = by("p-control-drop").hidden = !url; if (url) img.src = url; else { img.removeAttribute("src"); file.value = ""; } say(); };
+  async function take(f) { by("p-error").hidden = true; try { put(await Start.load(f)); } catch { by("p-error").textContent = (f.name || "This file") + " cannot be read as a picture."; by("p-error").hidden = false; } }
+  function offer(list, kept) {  // kept: what was chosen last time, or null to leave the choice as it is
+    const now = kept || { name: which.value, prepare: by("p-control-how").value, strength: by("p-control-k").value }; all = list || []; by("p-control-box").hidden = !all.length; which.replaceChildren(new Option("None", ""), ...all.map(c => new Option(c.name.replace(/\.safetensors$/i, ""), c.name)));
+    if (all.some(c => c.name === now.name)) { which.value = now.name; by("p-control-how").value = now.prepare; by("p-control-k").value = now.strength; } say();
+  }
+  which.onchange = () => { const c = all.find(x => x.name === which.value); if (c) by("p-control-how").value = c.prepare; say(); paintKeep(); };
+  for (const id of ["p-control-how", "p-control-k"]) by(id).onchange = () => paintKeep();
+  by("p-control-choose").onclick = () => file.click(); file.onchange = () => { if (file.files[0]) take(file.files[0]); }; by("p-control-drop").onclick = () => { put(null); by("p-control-choose").focus(); };
+  const box = by("p-control-box"); box.ondragover = e => { e.preventDefault(); }; box.ondrop = e => { e.preventDefault(); if (which.value && e.dataTransfer.files[0]) take(e.dataTransfer.files[0]); };
+  const kept = () => ({ name: which.value, prepare: by("p-control-how").value, strength: Number(by("p-control-k").value) || 0 });
+  return { offer, kept, take, request: () => which.value ? { control: { ...kept(), ...(image ? { image } : {}) } } : {} };
 })();

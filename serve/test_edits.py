@@ -49,4 +49,15 @@ r = u(seed=7); t = images.enlarge_line(3, r["picture"], (400, 240), 7, ("m.st", 
 for bad in ({"scale": 9}, {"scale": "4"}, {"image": "x"}, {"image": None}, {"seed": -1}, {"image": url(Image.new("RGB", (10, 60)))}):
     try: u(**bad); raise SystemExit(f"WRONG: {list(bad)} was taken")
     except images.BadRequest: pass
+
+# Control pictures: lines are found, read() takes one or a list and refuses what it does not know, and the engine's line ends with them.
+import controls, pathlib
+ring = Image.new("RGB", (200, 120), (200, 180, 90)); ring.paste((40, 30, 80), (80, 40, 120, 80)); d = controls.prepare(ring, 400, 240, "lines"); s = controls.prepare(ring, 400, 240, "strokes")
+assert len(d) == 400 * 240 * 3 and bytes(255 - x for x in d) == s and d[(120 * 400 + 20) * 3] == 255 and min(d) == 0 and sum(x == 255 for x in d) > 0.8 * len(d)
+assert controls.prepare(Image.new("RGB", (64, 64), "red"), 16, 16, "lines") == b"\xff" * 768 and controls.prepare(ring, 16, 16, "gray")[:1] != b"" and controls.prepare(Image.new("RGB", (9, 9), "red"), 8, 8, "none") == b"\xff\0\0" * 64
+files = {"x-lineart-1.st": pathlib.Path("a"), "x-pose-1.st": pathlib.Path("b"), "c": pathlib.Path("c"), "d": pathlib.Path("d")}; read = lambda v: controls.read(v, files, images.number, images.BadRequest)
+assert [(p, k, how, im and im.size) for p, k, how, im in read([{"name": "x-lineart-1.st", "image": url(ring)}, {"name": "x-pose-1.st", "strength": 0.5}])] == [("a", 1.0, "lines", (200, 120)), ("b", 0.5, "none", None)] and read({"name": "c", "strength": 0}) == []
+for bad in (3, {"name": "../a"}, {"name": None}, {"name": ["c"]}, {"name": "c", "prepare": "x"}, {"name": "c", "prepare": []}, {"name": "c", "strength": 3}, {"name": "c", "image": "x"}, [{"name": "c"}] * 2, [{"name": n} for n in files]):
+    try: read(bad); raise SystemExit(f"WRONG: {bad} was taken")
+    except images.BadRequest: pass
 print("all right")

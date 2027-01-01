@@ -3,6 +3,7 @@
 // kohya-ss/sd-scripts' anima_models.py (Apache-2.0, after NVIDIA's Cosmos-Predict2); the kernels are those of MOSS-Image, ACE-Step and Pixal3D here.
 // The file holds bf16. Its matrices are turned and rounded to int8 when they are loaded (ace::big_matrix), or kept as fp16 (wide).
 #pragma once
+#include "control_anima.hpp"
 #include "engine_ace.hpp"
 #include "kernels_pixal.hpp"
 #include "text_anima.hpp"
@@ -13,6 +14,8 @@ constexpr int AD = 2048, AH = 16, AF = 8192, AL = 28, LOW_RANK = 256, SPOT = 64;
 
 // A prompt as keys and values for all layers.
 struct Prompt { std::unique_ptr<Memory> mem; std::vector<half*> k; std::vector<bf16*> v; int n = 0; };
+
+using Controls = std::vector<std::pair<Control*, float>>;  // control files that looked at their pictures, and how strongly they steer
 
 class Engine {
     struct Layer { ace::Big qkv, o, cq, ckv, co, up, down; float *qw, *kw, *cqw, *ckw; bool bound, cbound; }; struct Shift { std::vector<float> a, b; };
@@ -40,6 +43,7 @@ public:
         for (const char* n : {"llm_adapter.out_proj", "x_embedder.proj.1", "t_embedder.1.linear_1", "t_embedder.1.linear_2", "final_layer.linear", "final_layer.adaln_modulation.1", "final_layer.adaln_modulation.2"}) o.push_back(n); return o; }
     size_t vram() const { return mem_.used; }
     int most() const { return most_; }
+    int tokens() const { return pad(h_ * w_); }  // of a picture, with what fills up the last group
     const SafeTensors& file() const { return f_; }
     std::vector<float> seen;  // for tests: the picture's rows behind layer `watch`
     int watch = -1;
@@ -59,14 +63,14 @@ public:
             auto& o = steps_[s]; o.resize(TURN); spread(shifts_.size(), [&](size_t i) { const bool last = i + 1 == shifts_.size(); const size_t N = last ? 2 : 3; auto v = plain(shifts_[i].b, plain(shifts_[i].a, e, LOW_RANK), N * AD); for (size_t k = 0; k < v.size(); k++) v[k] += all[k]; for (size_t k = 0; k < AD; k++) v[AD + k] += 1.0f; std::copy(v.begin(), v.end(), &o[i * 3 * AD]); }); }  // [norm][shift, 1 + scale, gate]
     }
     // latent, out: [16][2 h][2 w].
-    void step(const float* latent, const Prompt& p, size_t which, float* out) {
+    void step(const float* latent, const Prompt& p, size_t which, float* out, const Controls& controls = {}) {
         const int P = h_ * w_, S = pad(P); const size_t W = size_t(w_) * 2, H = size_t(h_) * 2; if (!P) throw std::runtime_error("no size was set"); std::vector<sycl::half> in(size_t(S) * SPOT, sycl::half(0.0f));
         for (int t = 0; t < P; t++) for (int c = 0; c < 16; c++) for (int k = 0; k < 4; k++) in[size_t(t) * SPOT + c * 4 + k] = latent[(c * H + t / w_ * 2 + k / 2) * W + t % w_ * 2 + k % 2];
         q_.wait_and_throw(); q_.memcpy(turn_, steps_.at(which).data(), TURN * 4); q_.memcpy(a_, in.data(), in.size() * 2).wait_and_throw(); dense<Out::Float>(q_, in_, nullptr, a_, SPOT, AD, S, x_);
-        for (int i = 0; i < AL; i++) { const Layer& l = layers_[i]; const float *s = turn_ + size_t(i) * 9 * AD, *c = s + 3 * AD, *f = c + 3 * AD; const size_t D = AD;
-            multiply<AD, Tail::Store>(l.qkv, x_, s + D, s, S, y_); pixal::heads_at<AH, 128, true, true>(q_, y_, zeros_, l.qw, l.kw, turns_, 0, S, S, qs_, ks_, vs_); attend(l.bound, ks_, vs_, P, S, S); multiply<AD, Tail::Add>(l.o, a_, nullptr, nullptr, S, x_, s + 2 * D);
-            multiply<AD, Tail::Store>(l.cq, x_, c + D, c, S, y_); ace::queries(q_, y_, AD, l.cqw, nullptr, S, qs_); attend(l.cbound, p.k[i], p.v[i], p.n, p.n, S); multiply<AD, Tail::Add>(l.co, a_, nullptr, nullptr, S, x_, c + 2 * D);
-            multiply<AD, Tail::Store>(l.up, x_, f + D, f, S, y_); pixal::gelu(q_, y_, size_t(S) * AF); multiply<AF, Tail::Add>(l.down, y_, nullptr, nullptr, S, x_, f + 2 * D);
+        for (int i = 0; i < AL; i++) { const Layer& l = layers_[i]; const float *s = turn_ + size_t(i) * 9 * AD, *c = s + 3 * AD, *f = c + 3 * AD; const size_t D = AD; const auto steer = [&](Control::Place place, const float* shift, int YR) { bool any = false; for (auto& [control, strength] : controls) if (control->at(i, place)) { if (!any) to_half<2>(q_, x_, shift + D, shift, AD, S, a_); any = true; control->add(i, place, a_, S, strength, y_, YR); } };
+            multiply<AD, Tail::Store>(l.qkv, x_, s + D, s, S, y_); steer(Control::Self, s, 3 * AD); pixal::heads_at<AH, 128, true, true>(q_, y_, zeros_, l.qw, l.kw, turns_, 0, S, S, qs_, ks_, vs_); attend(l.bound, ks_, vs_, P, S, S); multiply<AD, Tail::Add>(l.o, a_, nullptr, nullptr, S, x_, s + 2 * D);
+            multiply<AD, Tail::Store>(l.cq, x_, c + D, c, S, y_); steer(Control::Cross, c, AD); ace::queries(q_, y_, AD, l.cqw, nullptr, S, qs_); attend(l.cbound, p.k[i], p.v[i], p.n, p.n, S); multiply<AD, Tail::Add>(l.co, a_, nullptr, nullptr, S, x_, c + 2 * D);
+            multiply<AD, Tail::Store>(l.up, x_, f + D, f, S, y_); steer(Control::Forward, f, AF); pixal::gelu(q_, y_, size_t(S) * AF); multiply<AF, Tail::Add>(l.down, y_, nullptr, nullptr, S, x_, f + 2 * D);
             if (i == watch) { seen.resize(size_t(P) * AD); q_.memcpy(seen.data(), x_, seen.size() * 4).wait_and_throw(); } }
         const float* f = turn_ + size_t(AL) * 9 * AD; to_half<2>(q_, x_, f + AD, f, AD, S, a_); dense<Out::Float>(q_, out_, nullptr, a_, AD, SPOT, S, latent_); std::vector<float> o(size_t(S) * SPOT); q_.memcpy(o.data(), latent_, o.size() * 4).wait_and_throw(); q_.throw_asynchronous();
         for (int t = 0; t < P; t++) for (int k = 0; k < 4; k++) for (int c = 0; c < 16; c++) out[(c * H + t / w_ * 2 + k / 2) * W + t % w_ * 2 + k % 2] = o[size_t(t) * SPOT + k * 16 + c];

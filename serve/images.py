@@ -1,6 +1,6 @@
 """Pictures made by MOSS-Image or Anima: what a request may ask for, and PNG files. The engine is bin/moss.exe, run by server.py's Painter."""
 import math, os, random, struct, zlib
-import edits, pictures
+import controls, edits, pictures
 
 SIZES = ((1024, 1024), (1152, 896), (896, 1152), (1216, 832), (832, 1216), (1344, 768), (768, 1344), (768, 768), (512, 512),
          (1984, 1024), (1024, 1984), (1408, 1408), (1664, 1216), (1216, 1664), (1856, 1088), (1088, 1856))  # two megapixels: only the graphics card, and about three times slower
@@ -10,9 +10,9 @@ FAST = {"steps": 8, "cfg": 1.0, "sampler": "euler"}  # with the 8-step LoRA
 FAST4 = FAST | {"steps": 4}  # with the 4-step LoRA: coherent, but plainer
 FULL = {"steps": 25, "cfg": 2.5, "sampler": "er_sde"}
 AVOID = "worst quality, low quality, score_1, score_2, score_3, blurry, jpeg artifacts, sepia"  # what Anima is told to avoid if a request says nothing about it
-# What each family of image models is used with. edits: whether it can start from a picture; blends: whether two of its models can be mixed
-KINDS = {"moss-image": {"full": FULL, "fast": FAST, "fast4": FAST4, "sizes": SIZES, "most": MOST, "usual": USUAL, "avoid": "", "edits": True, "blends": True},
-         "anima": {"full": {"steps": 30, "cfg": 4.0, "sampler": "euler"}, "fast": FAST, "fast4": FAST4, "sizes": (*SIZES, (1536, 1536)), "most": {"arc": 1536 * 1536}, "usual": {"arc": "1024x1024"}, "avoid": AVOID, "edits": False, "blends": False}}
+# What each family of image models is used with. edits: whether it can start from a picture; sheets: whether it can paint the sheets for 3D models; blends: whether two of its models can be mixed
+KINDS = {"moss-image": {"full": FULL, "fast": FAST, "fast4": FAST4, "sizes": SIZES, "most": MOST, "usual": USUAL, "avoid": "", "edits": True, "sheets": True, "blends": True},
+         "anima": {"full": {"steps": 30, "cfg": 4.0, "sampler": "euler"}, "fast": FAST, "fast4": FAST4, "sizes": (*SIZES, (1536, 1536)), "most": {"arc": 1536 * 1536}, "usual": {"arc": "1024x1024"}, "avoid": AVOID, "edits": True, "sheets": False, "blends": False}}
 
 
 class BadRequest(Exception): pass
@@ -73,6 +73,8 @@ def request(b, shelves, fast, fast4=None, device="arc", masks=None, family="moss
     image: a data URL of a picture to start from; strength: how much of it is made anew, 0.05 to 1; mask (white: may change) or areas: only there. masks: AnyPaint's LoRA or None, used with every mask unless "anypaint" is false.
     enhance: a number from 1 to 8 (true: 4): SeedVR2 then makes the finished picture that many times as large.
     checkpoint2: the name of a second image model to blend into the first; checkpoint2_share: how much of the result it is, 0 to 1 (0.5 without it). ComfyUI's ModelMergeSimple counts the other way: its ratio is the share of the first.
+    control (Anima): {"name": a control file, "image": a data URL, "prepare": "none", "gray", "lines" or "strokes", "strength": 0 to 2}, or a list of up to 3. Without an image it goes by the picture to start from.
+    Where a mask marks places and a control file for them is there, Anima uses it by itself, unless "anypaint" is false.
     "ignored": the LoRAs that were left out because "fast" is the way to use them."""
     kind, text, no = KINDS[family], b.get("prompt"), b.get("negative_prompt")
     if no is None: no = kind["avoid"]
@@ -80,7 +82,8 @@ def request(b, shelves, fast, fast4=None, device="arc", masks=None, family="moss
     if not isinstance(text, str) or not text.strip() or len(text) > 32000: raise BadRequest("prompt must be a text of up to 32,000 characters")
     if not isinstance(no, str) or len(no) > 32000: raise BadRequest("negative_prompt must be a text of up to 32,000 characters")
     image, size = b.get("image"), b.get("size") or "auto"
-    if not kind["edits"] and any(b.get(k) is not None for k in ("image", "mask", "areas", "strength")): raise BadRequest("Anima cannot start from a picture yet: choose MOSS-Image for that")
+    if b.get("control") and "controls" not in shelves: raise BadRequest("MOSS-Image has no control files: choose Anima for that")
+    steers = controls.read(b["control"], shelves["controls"].files(), number, BadRequest) if b.get("control") else []
     if not kind["blends"] and b.get("checkpoint2"): raise BadRequest("two Anima models cannot be blended yet")
     if image is None and any(b.get(k) is not None for k in ("mask", "areas", "strength")): raise BadRequest("mask, areas and strength need an image to start from")
     if b.get("mask") is not None and b.get("areas") is not None: raise BadRequest("give a mask or areas, not both")
@@ -88,7 +91,7 @@ def request(b, shelves, fast, fast4=None, device="arc", masks=None, family="moss
     except pictures.BadImage as x: raise BadRequest(str(x))
     if size == "auto":
         size = kind["usual"][device]
-        if image: size = "%dx%d" % edits.near(*image.size, most, math.prod(int(v) for v in size.split("x")))
+        if like := image or next((im for *_, im in steers if im), None): size = "%dx%d" % edits.near(*like.size, most, math.prod(int(v) for v in size.split("x")))
     try: w, h = (int(x) for x in str(size).split("x"))
     except ValueError: raise BadRequest("size must be WIDTHxHEIGHT, such as 1024x1024")
     if not all(256 <= x <= 2048 and x % 64 == 0 for x in (w, h)) or w * h > most: raise BadRequest(f"both sides must be multiples of 64, at least 256, and together at most {most / 1e6:.2f} megapixels")
@@ -121,6 +124,9 @@ def request(b, shelves, fast, fast4=None, device="arc", masks=None, family="moss
     if paint:
         chosen.append((str(masks), 1.0))
         edit.look()
+    if any(im is None for *_, im in steers) and not image: raise BadRequest("the control file needs a picture to go by: give control an image")
+    steers = [(p, k, controls.prepare(im or image, w, h, how)) for p, k, how, im in steers]
+    if edit and edit.mask and b.get("anypaint") is not False and "marks" in shelves and (own := list(there["marks"].values())): steers.append((str(own[-1]), 1.0, b""))  # the newest: names end in a version
     files = {}
     for key, part, what in (("checkpoint", "model", "image model"), ("vae", "image_vae", "VAE")):
         name = b.get(key)
@@ -133,12 +139,14 @@ def request(b, shelves, fast, fast4=None, device="arc", masks=None, family="moss
     second = str(there["model"][second]) if second and share else ""
     if second == files["model"]: second = ""  # a model blended with itself is that model
     return {"prompt": text, "negative": no, "width": w, "height": h, "steps": number(b, "steps", base["steps"], 1, 100, True), "cfg": number(b, "cfg", base["cfg"], 0, 30), "sampler": sampler,
-            "seed": number(b, "seed", random.randrange(1 << 32), 0, (1 << 32) - 1, True), "edit": edit, "strength": number(b, "strength", 1.0 if edit and edit.mask else 0.7, 0.05, 1), "loras": chosen, "ignored": ignored, "enhance": enhance, **files, "second": second, "share": share if second else 0, "n": number(b, "n", 1, 1, 8, True)}
+            "seed": number(b, "seed", random.randrange(1 << 32), 0, (1 << 32) - 1, True), "edit": edit, "strength": number(b, "strength", 1.0 if edit and edit.mask else 0.7, 0.05, 1), "loras": chosen, "steers": steers, "ignored": ignored, "enhance": enhance, **files, "second": second, "share": share if second else 0, "n": number(b, "n", 1, 1, 8, True)}
 
 
 def line(i, r, seed):
     """The request as moss.exe reads it."""
     a, b, m, v, m2 = (r[k].encode("utf8", "replace") for k in ("prompt", "negative", "model", "image_vae", "second"))
-    out = b"make %d %d %d %d %g %d %d %d %d %d %d %d %g %d %d %d %d%s\n" % (i, r["width"], r["height"], r["steps"], r["cfg"], r["sampler"] == "er_sde", seed, len(a), len(b), len(r["loras"]), len(m), len(v), r["strength"], bool(r["edit"]), bool(r["edit"] and r["edit"].mask), *(r["edit"].small_size if r["edit"] else (0, 0)), b" %d %g" % (len(m2), r["share"]) if m2 else b"") + a + b + m + v + m2
+    out = b"make %d %d %d %d %g %d %d %d %d %d %d %d %g %d %d %d %d%s\n" % (i, r["width"], r["height"], r["steps"], r["cfg"], r["sampler"] == "er_sde", seed, len(a), len(b), len(r["loras"]), len(m), len(v), r["strength"], bool(r["edit"]), bool(r["edit"] and r["edit"].mask), *(r["edit"].small_size if r["edit"] else (0, 0)), b" %d %g %d" % (len(m2), r["share"], len(r["steers"])) if m2 or r["steers"] else b"") + a + b + m + v + m2
     for path, strength in r["loras"]: out += b"%g %d\n" % (strength, len(path.encode("utf8"))) + path.encode("utf8")
-    return out + r["edit"].source + r["edit"].mask + r["edit"].small if r["edit"] else out
+    if r["edit"]: out += r["edit"].source + r["edit"].mask + r["edit"].small
+    for path, strength, rgb in r["steers"]: out += b"%g %d %d\n" % (strength, len(path.encode("utf8")), bool(rgb)) + path.encode("utf8") + rgb
+    return out

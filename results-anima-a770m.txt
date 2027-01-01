@@ -22,4 +22,12 @@ AGAINST A 32-BIT REFERENCE ON THE PROCESSOR (test_anima; prompt of 74 and 91 tok
   image decoder, 384 x 256      0.02 %      0.02 %
   Both tokenizers: the same tokens as the reference for this prompt.
 
+STARTING FROM A PICTURE, AND CONTROL FILES (through the server, 8 steps with the turbo LoRA, 1024 x 1024)
+  From a picture, strength 0.6: 0.5 s to read it, 4.4 s for the steps. Marked place with the inpainting control file: 5.0 s for the steps.
+                            loading    looking at the picture   per pass (0.512 s without)   VRAM
+  any-test-like-v2           0.41 s     0.22 s                   0.538 s                      0.04 GiB
+  inpainting-v2              2.46 s     0.65 s                   0.589 s                      0.19 GiB
+  Against the 32-bit reference (512 x 512, one step): picture encoder 0.05 %; step with any-test-like-v2 1.32 % (13.4 % without the control file), with pose 0.75 % (7.7 %), with inpainting-v2 0.60 % (36.6 %).
+  lineart, scribble and depth were tried with one picture each. pose puts the person in its place, but the arms followed the skeleton only when the prompt named the pose, too.
+
 MOSS-Image, which shares its program and some kernels: the same picture as before, bit for bit (768 x 512, 4 steps, one LoRA).

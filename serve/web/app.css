@@ -211,6 +211,7 @@ dt { color: var(--st-ink-muted); } dd { margin: 0; overflow-wrap: anywhere; }
 .stage { position: relative; width: 100%; border-radius: var(--st-r-sm); overflow: hidden; }
 .stage img, .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .stage canvas { opacity: 0.55; cursor: crosshair; touch-action: none; }
+#p-control-own img { height: 96px; max-width: 100%; border-radius: var(--st-r-sm); }
 .drawn { display: block; margin: 4px 0; }
 .drawn .shot-open { border-radius: var(--st-r-sm); overflow: hidden; background: var(--st-surface-2); }
 .drawn > span { display: block; margin-top: 4px; }

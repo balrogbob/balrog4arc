@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import anima_files, archive, chats, cores, cutouts, downloads, image_files, images, link, mcp_client, memory, mesh_clean, mixer, music, music_files, omni, options, pictures, relay, rotquant, solid_files, solids, speech, speech_files, tunnel, video_files, videos, workspace
+import anima_files, archive, chats, controls, cores, cutouts, downloads, image_files, images, link, mcp_client, memory, mesh_clean, mixer, music, music_files, omni, options, pictures, relay, rotquant, solid_files, solids, speech, speech_files, tunnel, video_files, videos, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -708,7 +708,8 @@ class Painter(Maker):
         """After its files were set: what there is to choose from, and whether pictures can be made at all."""
         a, kind = self.options.args(), self.OPTIONS.ARCH
         old = getattr(self, "shelves", {})
-        self.shelves = {k: image_files.Shelf(getattr(a, k), part, kind) for k, part in image_files.FOLDERS.items()}
+        self.shelves = {k: image_files.Shelf(getattr(a, k), part, kind) for k, part in self.OPTIONS.FILES.FOLDERS.items()}
+        if "controls" in self.shelves: self.shelves["marks"] = image_files.Shelf(a.controls, "marks", kind)
         for k in old: self.shelves[k].last = old[k].last
         self.set_up, self.enlarges = self.options.complete(), self.options.enlarges()
 
@@ -2342,7 +2343,7 @@ class Handler(BaseHTTPRequestHandler):
             kind, makers = images.KINDS[p.OPTIONS.ARCH], [e for e in app.engines if isinstance(e, Painter) and (e.set_up or e is p)]
             a, there = p.options.args(), {k: x.files() for k, x in p.shelves.items()}
             quick = lambda base, f: base | {"lora": next((n for n, q in there["loras"].items() if os.path.normcase(os.path.abspath(q)) == os.path.normcase(os.path.abspath(f))), None)} if f and pathlib.Path(f).is_file() else None
-            return self.reply(200, {"engine": p.name, "family": p.OPTIONS.ARCH, "families": [{"model": e.name, "name": e.TITLE} for e in makers], "edits": kind["edits"], "blends": kind["blends"], "avoid": kind["avoid"], "state": p.state, "device": a.image_device, "models": list(there["model"]), "vaes": list(there["image_vae"]), "loras": list(there["loras"]), "slots": image_files.SLOTS,
+            return self.reply(200, {"engine": p.name, "family": p.OPTIONS.ARCH, "families": [{"model": e.name, "name": e.TITLE} for e in makers], "edits": kind["edits"], "sheets": kind["sheets"], "controls": [{"name": n, "prepare": controls.usual(n)[0], "about": controls.usual(n)[1]} for n in there.get("controls", ())], "marks": bool(there.get("marks")), "blends": kind["blends"], "avoid": kind["avoid"], "state": p.state, "device": a.image_device, "models": list(there["model"]), "vaes": list(there["image_vae"]), "loras": list(there["loras"]), "slots": image_files.SLOTS,
                                     "used": {"model": p.shelves["model"].usual(there["model"]), "vae": p.shelves["image_vae"].usual(there["image_vae"])}, "fast": quick(kind["fast"], a.fast_lora), "fast4": quick(kind["fast4"], a.fast4_lora), "mask": quick({}, a.mask_lora), "full": kind["full"],
                                     "sizes": [f"{w}x{h}" for w, h in kind["sizes"] if w * h <= kind["most"][a.image_device]], "size": kind["usual"][a.image_device], "most": kind["most"][a.image_device], "makes": p.set_up, "enlarges": p.enlarges})
         if path == "/api/image-model": return self.reply(200, self.about_studio(self.painters((parse_qs(urlsplit(self.path).query).get("family") or [None])[0])))
@@ -2911,7 +2912,7 @@ class Handler(BaseHTTPRequestHandler):
         import view_sheets as v; from PIL import Image
         app, stream, begun = self.app, bool(b.get("stream")), time.time()
         e = app.painter(b.get("model")); device = e.options.args().image_device
-        if not images.KINDS[e.OPTIONS.ARCH]["edits"]: raise ApiError(400, f"{e.TITLE} cannot paint a sheet with four views: choose MOSS-Image for that")
+        if not images.KINDS[e.OPTIONS.ARCH]["sheets"]: raise ApiError(400, f"{e.TITLE} cannot paint a sheet with four views: choose MOSS-Image for that")
         try: p = v.plan(b, device); e.order(v.drafted(p))
         except images.BadRequest as x: raise ApiError(400, str(x))
         rid, at = "img-" + uuid.uuid4().hex[:24], 0
@@ -3403,12 +3404,12 @@ def read_models(a):
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
     small = os.path.expandvars(listed.get("small_drafter", ""))
-    known = {"id": "name", "was": "was", "prune": "prune", "autoprune": "autoprune", "merge": "merge", "thin_order": "thin_order", "thin_by": "thin_by", "thin_spread": "thin_spread", "thin_keep": "thin_keep", "thin_layers": "thin_layers", "draft_most": "draft_most", "draft_sure": "draft_sure", "draft_device": "draft_device", "file": "model", "drafter": "mtp", "draft": "draft", "draft_model": "draft_model", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "device": "device", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "raise_loops": "raise_loops", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "image_tokenizer2": "image_tokenizer2", "image_family": "image_family", "loras": "loras", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "video_model": "video_model", "video_encoder": "video_encoder", "video_vae": "video_vae", "video_sound_vae": "video_sound_vae", "video_upscaler": "video_upscaler", "solid_shape": "solid_shape", "solid_colour": "solid_colour", "solid_cutter": "solid_cutter"}
+    known = {"id": "name", "was": "was", "prune": "prune", "autoprune": "autoprune", "merge": "merge", "thin_order": "thin_order", "thin_by": "thin_by", "thin_spread": "thin_spread", "thin_keep": "thin_keep", "thin_layers": "thin_layers", "draft_most": "draft_most", "draft_sure": "draft_sure", "draft_device": "draft_device", "file": "model", "drafter": "mtp", "draft": "draft", "draft_model": "draft_model", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "device": "device", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "raise_loops": "raise_loops", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "image_tokenizer2": "image_tokenizer2", "image_family": "image_family", "loras": "loras", "controls": "controls", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "video_model": "video_model", "video_encoder": "video_encoder", "video_vae": "video_vae", "video_sound_vae": "video_sound_vae", "video_upscaler": "video_upscaler", "solid_shape": "solid_shape", "solid_colour": "solid_colour", "solid_cutter": "solid_cutter"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
         m = argparse.Namespace(**vars(a))
-        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "draft_model", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "image_tokenizer2", "loras", "fast_lora", "fast4_lora", "mask_lora", "upscaler", "upscaler_vae", "music_full", "music_encoder", "music_vae", "music_planner", "speech_ready", "speech_design", "speech_clone", "solid_model", "solid_eyes", "solid_shape", "solid_colour", "solid_cutter", "video_model", "video_encoder", "video_vae", "video_sound_vae", "video_upscaler") else v)
+        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "draft_model", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "image_tokenizer2", "loras", "controls", "fast_lora", "fast4_lora", "mask_lora", "upscaler", "upscaler_vae", "music_full", "music_encoder", "music_vae", "music_planner", "speech_ready", "speech_design", "speech_clone", "solid_model", "solid_eyes", "solid_shape", "solid_colour", "solid_cutter", "video_model", "video_encoder", "video_vae", "video_sound_vae", "video_upscaler") else v)
         if "llama_server" in r:
             m.guest, m.vram_gib = m.guest or "llama-server.exe", m.vram_gib or 3  # beside another model only if there is room for it
             m.kv, m.mtp = "llama.cpp", None
@@ -3477,6 +3478,7 @@ def main():
     o("--image-tokenizer2", metavar="FILE", help="with --image-family anima: the tokenizer.json of T5")
     o("--image-tokenizer", metavar="FOLDER", help="with --image-encoder: the folder with vocab.json, merges.txt and tokenizer_config.json of Qwen3.5")
     o("--loras", metavar="FOLDER", help="with --image-encoder: LoRAs that requests may use")
+    o("--controls", metavar="FOLDER", help="with --image-family anima: control files (ControlNet-LLLite), which let a second picture steer the one that is made")
     o("--fast-lora", metavar="FILE", help="with --image-encoder: the LoRA for pictures in 8 steps")
     o("--fast4-lora", metavar="FILE", help="with --image-encoder: the LoRA for pictures in 4 steps")
     o("--mask-lora", metavar="FILE", help="with --image-encoder: AnyPaint's LoRA, used when only marked places of a picture change")
