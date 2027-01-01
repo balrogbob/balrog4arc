@@ -9,7 +9,7 @@
 #include "vae_flux2.hpp"
 
 namespace b4a::moss {
-struct Files { std::string model, encoder, vae, tokenizer, device = XMX ? "arc" : "xe"; bool later = false; };  // later: load nothing before the first picture asks for it
+struct Files { std::string model, encoder, vae, tokenizer, family, second_tokenizer, device = XMX ? "arc" : "xe"; bool later = false; };  // later: load nothing before the first picture asks for it
 struct Request { std::string prompt, negative; int width = 1024, height = 1024, steps = 8; float cfg = 1.0f; uint64_t seed = 0; bool er_sde = false; std::vector<std::pair<std::string, float>> loras; std::string model, vae;  // model, vae: other files than the ones loaded, empty for those of the start
     std::string second; float share = 0;  // another image model to blend in, and how much of the result it is, 0 to 1
     // A picture to start from, [height][width][3], how much of the way from noise it goes again (1: all of it), and, one per 16 x 16 pixels, what may change (1) or stays (0). No mask: everything may.

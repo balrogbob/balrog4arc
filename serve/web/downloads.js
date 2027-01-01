@@ -50,7 +50,7 @@ const Shelf = (() => {
       r.said.textContent = m.state === "running" ? `${gb(m.have)} of ${gb(m.size)}` + (m.note ? ", " + m.note : m.rate ? `, ${(m.rate / 1e6).toFixed(1)} MB/s` + left(m) : "") : WORDS[m.state] + (m.state === "failed" ? ": " + m.error : m.state === "there" || m.state === "cannot" ? "" : m.have ? `, ${gb(m.have)} of ${gb(m.size)}` : `, ${gb(m.size)}`);
       if (r.told) r.said.textContent += ". " + r.told;
       own(m, r, d.here);
-      r.from.replaceChildren(...(m.state === "there" ? [] : m.sources.flatMap((s, i) => { const a = el("a", "", s); a.href = "https://huggingface.co/" + s; a.target = "_blank"; a.rel = "noopener noreferrer"; return i ? [", ", a] : ["From ", a]; })));
+      r.from.replaceChildren(...(m.state === "there" ? [] : m.sources.flatMap((s, i) => { const a = el("a", "", s); a.href = "https://huggingface.co/" + s; a.target = "_blank"; a.rel = "noopener noreferrer"; return i ? [", ", a] : ["From ", a]; })), ...(m.terms ? [". " + m.terms.text + " ", link("License", m.terms.link)] : []));
     }
     const at = document.activeElement; $("dl-list").replaceChildren(...list.map(m => rows.get(m.id).box)); if (at && at !== document.activeElement && at.isConnected) at.focus({ preventScroll: true });
   }

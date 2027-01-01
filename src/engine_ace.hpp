@@ -19,11 +19,11 @@ inline int pad(int n) { return (n + PAD - 1) / PAD * PAD; }
 struct Big { void* w = nullptr; float* s = nullptr; int N = 0, K = 0; };  // s: the rows' scales, which only int8 has
 struct Fp16 { half* w = nullptr; float* b = nullptr; int N = 0, K = 0; };
 
-// Several matrices with the same input as one, in fp16 or with each row turned and rounded. pairs: hidden rows, then as many gates.
+// Several matrices with the same input as one, in fp16 or with each row turned and rounded. pairs: hidden rows, then as many gates. A part without a name is all zeros.
 inline Big big_matrix(Memory& mem, const SafeTensors& f, const std::vector<std::pair<std::string, size_t>>& parts, size_t K, bool wide, bool pairs = false) {
-    if (wide) { std::vector<float> w; for (auto& [name, rows] : parts) { const auto v = checked(f, name + ".weight", rows * K); w.insert(w.end(), v.begin(), v.end()); } const size_t R = (w.size() / K + 255) / 256 * 256; w.resize(R * K, 0.0f); return {mem.put<half>(pack_half(w.data(), R, K, pairs)), nullptr, int(R), int(K)}; }
+    if (wide) { std::vector<float> w; for (auto& [name, rows] : parts) { const auto v = name.empty() ? std::vector<float>(rows * K, 0.0f) : checked(f, name + ".weight", rows * K); w.insert(w.end(), v.begin(), v.end()); } const size_t R = (w.size() / K + 255) / 256 * 256; w.resize(R * K, 0.0f); return {mem.put<half>(pack_half(w.data(), R, K, pairs)), nullptr, int(R), int(K)}; }
     size_t N = 0; for (auto& p : parts) N += p.second; const size_t R = (N + 255) / 256 * 256; std::vector<int8_t> w(R * K, 0); std::vector<float> s(R, 0.0f); size_t at = 0;
-    for (auto& [name, rows] : parts) { const auto v = checked(f, name + ".weight", rows * K);
+    for (auto& [name, rows] : parts) { if (name.empty()) { at += rows; continue; } const auto v = checked(f, name + ".weight", rows * K);
         spread(rows, [&](size_t r) { std::vector<float> x(&v[r * K], &v[r * K] + K); for (size_t g = 0; g < K; g += 256) for (int d = 1; d < 256; d *= 4) for (int i = 0; i < 256; i++) if (!(i / d % 4)) { float *p = &x[g + i], a = p[0], b = p[d], c = p[2 * d], e = p[3 * d], h = (a + b + c + e) * 0.5f; p[0] = h - e; p[d] = h - c; p[2 * d] = h - b; p[3 * d] = h - a; }
             float m = 0; for (float y : x) m = std::max(m, std::fabs(y)); if (!(m < 1e6f)) throw std::runtime_error(name + " holds a value that is not a number"); const float k = m > 0 ? 127 / m : 0; s[at + r] = m / 127; for (size_t i = 0; i < K; i++) w[(at + r) * K + i] = int8_t(std::lrint(x[i] * k)); });
         at += rows; }

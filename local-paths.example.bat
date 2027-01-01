@@ -66,6 +66,15 @@ set "MOSS_LORAS=C:\models\loras"
 set "MOSS_FAST_LORA=C:\models\loras\8-steps-dmd2-lora.safetensors"
 set "MOSS_FAST4_LORA=C:\models\loras\moss_image_sft_4step_v2.0.safetensors"
 set "MOSS_MASK_LORA=C:\models\loras\moss_anypaint_rank32.safetensors"
+rem Anima makes illustrations and anime from words. ANIMA_ENCODER is Qwen3-0.6B in bf16, ANIMA_VAE Qwen-Image's. ANIMA_TOKENIZER is the folder with vocab.json, merges.txt and
+rem tokenizer_config.json of Qwen3, ANIMA_T5_TOKENIZER the tokenizer.json of T5. ANIMA_LORAS (a folder) and ANIMA_FAST_LORA (the turbo LoRA, for 8 steps) are optional.
+set "ANIMA=C:\models\anima-base-v1.0.safetensors"
+set "ANIMA_ENCODER=C:\models\qwen_3_06b_base.safetensors"
+set "ANIMA_VAE=C:\models\qwen_image_vae.safetensors"
+set "ANIMA_TOKENIZER=C:\models\qwen3_tokenizer"
+set "ANIMA_T5_TOKENIZER=C:\models\t5_tokenizer\tokenizer.json"
+set "ANIMA_LORAS=C:\models\loras\anima"
+set "ANIMA_FAST_LORA=C:\models\loras\anima\anima-turbo-lora-v0.2.safetensors"
 rem ACE-Step 1.5 makes songs. These are folders of its checkpoints; the full model (slower, better) and the planner are optional. All of this can be set on the page, too: tab Audio model.
 set "ACE=C:\models\ACE-Step-1.5\acestep-v15-turbo"
 set "ACE_FULL=C:\models\ACE-Step-1.5\acestep-v15-base"

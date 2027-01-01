@@ -61,6 +61,11 @@ FILES = {
     "MOSS_VAE": ("Comfy-Org/MOSS-Image", "vae/flux2-vae.safetensors"),
     "MOSS_TOKENIZER": ("Qwen/Qwen3.5-9B", "/", "vocab.json", "merges.txt", "tokenizer_config.json"),
     "MOSS_MASK_LORA": ("yijunwang2/moss-anypaint", "moss_anypaint_rank32.safetensors"),
+    "ANIMA": ("circlestone-labs/Anima", "split_files/diffusion_models/anima-base-v1.0.safetensors"),
+    "ANIMA_ENCODER": ("circlestone-labs/Anima", "split_files/text_encoders/qwen_3_06b_base.safetensors"),
+    "ANIMA_VAE": ("circlestone-labs/Anima", "split_files/vae/qwen_image_vae.safetensors"),
+    "ANIMA_TOKENIZER": ("Qwen/Qwen3-0.6B-Base", "/", "vocab.json", "merges.txt", "tokenizer_config.json"),
+    "ANIMA_T5_TOKENIZER": ("google-t5/t5-small", "tokenizer.json"),
     "SEEDVR2": ("Comfy-Org/SeedVR2", "diffusion_models/seedvr2_7b_int8_convrot.safetensors"),
     "SEEDVR2_VAE": ("Comfy-Org/SeedVR2", "vae/seedvr2_ema_vae_fp16.safetensors"),
     "PIXAL3D": ("Comfy-Org/Pixal3D", "diffusion_models/pixal3d_multiview_int8_convrot.safetensors"),
@@ -88,6 +93,9 @@ TOGETHER = {"QWEN4": "Qwen4-35B-A3B", "QWEN4_COMPACT": "Qwen4-35B-A3B"}
 # Hugging Face gives these only to people who are signed in and have accepted the terms there. The server uses no account, so the page sends them to the browser for these.
 GATED = {"Lightricks/LTX-2.5"}
 
+# What the page says beside the button for models whose license sets limits that people may not expect.
+TERMS = {"circlestone-labs/Anima": {"text": "For non-commercial use of the model. Licensed by CircleStone Labs LLC under the CircleStone Labs Non-Commercial License. Built on NVIDIA Cosmos.", "link": "https://huggingface.co/circlestone-labs/Anima/blob/main/LICENSE.md"}}
+
 
 def ask(path): return json.load(urllib.request.urlopen(urllib.request.Request("https://huggingface.co/api/models/" + path, headers={"User-Agent": "balrog4arc"}), timeout=30))
 
@@ -113,6 +121,7 @@ for var, (repo, *names) in FILES.items():
         files.append({"repo": r, "version": sha, "path": n, "size": there[n]["size"]} | ({"sha256": there[n]["lfs"]["oid"]} if "lfs" in there[n] else {}))
     out[var] = {"to": TOGETHER.get(var, repo.split("/")[1]), "files": files} | ({"folder": folder.strip("/")} if folder else {})
     if repo in GATED: out[var]["gated"] = True
+    if repo in TERMS: out[var]["terms"] = TERMS[repo]
     if names[0].endswith(".part-aa"): out[var]["join"] = names[0][:-len(".part-aa")]
 to = pathlib.Path(__file__).parent.parent / "serve" / "downloads.json"
 to.write_text("{\n" + ",\n".join(f" {json.dumps(k)}: {json.dumps(v)}" for k, v in out.items()) + "\n}\n", "utf8")

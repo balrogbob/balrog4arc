@@ -9,7 +9,7 @@ PARTS = (("model", "Folder with image models (unet)", True), ("image_vae", "Fold
 LARGER = ("upscaler", "upscaler_vae")  # SeedVR2 makes pictures larger. It works with or without an image model
 FOLDERS = {"model": "model", "image_vae": "image_vae", "loras": "lora"}
 SLOTS = 5  # LoRAs to choose on the page
-KINDS = {"moss-image": "MOSS-Image"}  # what the engine can run
+KINDS = {"moss-image": "MOSS-Image", "anima": "Anima"}  # what the engine can run
 TOKENIZER = ("vocab.json", "merges.txt", "tokenizer_config.json")
 
 
@@ -28,7 +28,12 @@ def header(path):
 def role(h):
     """(part, kind, what is wrong with it or None) of a header. part: model, image_encoder, image_vae or lora; None if it is none that is known."""
     ends = lambda s: next((h[k] for k in h if k.endswith(s)), None)
-    if any(".lora_" in k or ".lora_A." in k for k in h): return "lora", "moss-image" if any("ffn_up_gate" in k for k in h) else None, None
+    if any(".lora_" in k or ".lora_A." in k for k in h): return "lora", "moss-image" if any("ffn_up_gate" in k for k in h) else "anima" if any("blocks" in k and ("mlp.layer1" in k or "mlp_layer1" in k or "cross_attn.output_proj" in k or "cross_attn_output_proj" in k) for k in h) else None, None
+    if ends("llm_adapter.embed.weight"):
+        w = ends("blocks.27.cross_attn.q_proj.weight")
+        if not w or w[1] != (2048, 2048) or ends("blocks.28.cross_attn.q_proj.weight"): return "model", "anima", "this version of Anima has another size than the one that is supported"
+        return "model", "anima", None if w[0] in ("BF16", "F16", "F32") else "this Anima is already in int8 or another small format: the engine needs the file in bf16"
+    if (c := h.get("decoder.conv1.weight")) and "decoder.middle.1.to_qkv.weight" in h: return "image_vae", "anima" if c[1] == (384, 16, 3, 3, 3) else None, None if c[1] == (384, 16, 3, 3, 3) else "this VAE belongs to another model: Anima needs Qwen-Image's"
     if ends("blocks.0.attn.proj_qkv.vid.weight"):
         w = ends("blocks.35.mlp.txt.proj_out.weight")
         if not w or w[1] != (3072, 12288) or ends("blocks.36.ada.vid.attn_gate"): return "upscaler", "seedvr2", "this SeedVR2 has another size: the engine needs SeedVR2-7B"
@@ -38,12 +43,13 @@ def role(h):
         if not w or last: return "model", "moss-image", "this version of MOSS-Image has other layers than the one that is supported"
         return "model", "moss-image", None if w[0] == "I8" and ends("layers.41.proj.qkv.weight_scale") else "this MOSS-Image is not in int8: the engine needs the int8 convrot file"
     if e := ends("embed_tokens.weight"):
-        if e[1] != (248320, 4096) or not ends("layers.31.mlp.up_proj.weight"): return "image_encoder", None, "MOSS-Image needs Qwen3.5-9B as its text encoder, and this is another language model"
+        if e[1][1:] == (1024,) and ends("layers.27.self_attn.q_norm.weight") and not ends("layers.28.self_attn.q_norm.weight"): return "image_encoder", "anima", None if e[0] in ("BF16", "F16", "F32") else "this Qwen3-0.6B is not in bf16"
+        if e[1] != (248320, 4096) or not ends("layers.31.mlp.up_proj.weight"): return "image_encoder", None, "MOSS-Image needs Qwen3.5-9B as its text encoder, Anima needs Qwen3-0.6B, and this is another language model"
         return "image_encoder", "moss-image", None if e[0] == "I8" and ends("layers.31.mlp.up_proj.weight_scale") else "this Qwen3.5-9B is not in int8: the engine needs the int8 convrot file"
     if c := ends("decoder.conv_in.weight"):
         if len(c[1]) == 5 and c[1][1] == 16 and ends("decoder.up_blocks.0.upsamplers.0.upscale_conv.weight"): return "upscaler_vae", "seedvr2", None
         ok = c[1][1:2] == (32,) and ends("bn.running_var")
-        return "image_vae", "moss-image" if ok else None, None if ok else "this VAE belongs to another image model: MOSS-Image needs FLUX.2's"
+        return "image_vae", "moss-image" if ok else None, None if ok else "this VAE belongs to another image model: MOSS-Image needs FLUX.2's, Anima needs Qwen-Image's"
     return None, None, None
 
 
@@ -61,6 +67,11 @@ def wrong(key, path, kind="moss-image"):
         lost = [n for n in TOKENIZER if not (p / n).is_file()]
         return f"the folder has no {' and no '.join(lost)}" if lost else None
     if not p.is_file(): return "there is no such folder or file" if key in FOLDERS else "there is no such file"
+    if key == "image_tokenizer2":
+        try: t = json.loads(p.read_text("utf8")) if p.stat().st_size < 1 << 26 else None
+        except (OSError, ValueError, RecursionError): t = None
+        m = t.get("model") if isinstance(t, dict) else None
+        return None if isinstance(m, dict) and m.get("type") == "Unigram" and isinstance(m.get("vocab"), list) and 32000 <= len(m["vocab"]) <= 32128 else "this is not T5's tokenizer.json"
     try: part, of, why = role(header(p))
     except ValueError as x: return str(x)
     want = "lora" if key in ("fast_lora", "fast4_lora", "mask_lora") else key

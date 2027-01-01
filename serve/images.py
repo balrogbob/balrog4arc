@@ -1,4 +1,4 @@
-"""Pictures made by MOSS-Image: what a request may ask for, and PNG files. The engine is bin/moss.exe, run by server.py's Painter."""
+"""Pictures made by MOSS-Image or Anima: what a request may ask for, and PNG files. The engine is bin/moss.exe, run by server.py's Painter."""
 import math, os, random, struct, zlib
 import edits, pictures
 
@@ -9,6 +9,10 @@ USUAL = {"arc": "1024x1024", "xe": "512x512", "cpu": "512x512"}  # what a reques
 FAST = {"steps": 8, "cfg": 1.0, "sampler": "euler"}  # with the 8-step LoRA
 FAST4 = FAST | {"steps": 4}  # with the 4-step LoRA: coherent, but plainer
 FULL = {"steps": 25, "cfg": 2.5, "sampler": "er_sde"}
+AVOID = "worst quality, low quality, score_1, score_2, score_3, blurry, jpeg artifacts, sepia"  # what Anima is told to avoid if a request says nothing about it
+# What each family of image models is used with. edits: whether it can start from a picture; blends: whether two of its models can be mixed
+KINDS = {"moss-image": {"full": FULL, "fast": FAST, "fast4": FAST4, "sizes": SIZES, "most": MOST, "usual": USUAL, "avoid": "", "edits": True, "blends": True},
+         "anima": {"full": {"steps": 30, "cfg": 4.0, "sampler": "euler"}, "fast": FAST, "fast4": FAST4, "sizes": (*SIZES, (1536, 1536)), "most": {"arc": 1536 * 1536}, "usual": {"arc": "1024x1024"}, "avoid": AVOID, "edits": False, "blends": False}}
 
 
 class BadRequest(Exception): pass
@@ -63,27 +67,31 @@ def number(b, key, default, lo, hi, whole=False):
     return int(v) if whole else float(v)
 
 
-def request(b, shelves, fast, fast4=None, device="arc", masks=None):
+def request(b, shelves, fast, fast4=None, device="arc", masks=None, family="moss-image"):
     """Checks a request and fills in what it leaves out. shelves: the models, VAEs and LoRAs there are, by the names "model", "image_vae" and "loras" (image_files.Shelf).
     fast, fast4: the LoRA files for 8 and 4 steps, or None. "fast": true or 8, 4, or false. Without that, steps, cfg and sampler, a request gets 8 steps if it can.
     image: a data URL of a picture to start from; strength: how much of it is made anew, 0.05 to 1; mask (white: may change) or areas: only there. masks: AnyPaint's LoRA or None, used with every mask unless "anypaint" is false.
     enhance: a number from 1 to 8 (true: 4): SeedVR2 then makes the finished picture that many times as large.
     checkpoint2: the name of a second image model to blend into the first; checkpoint2_share: how much of the result it is, 0 to 1 (0.5 without it). ComfyUI's ModelMergeSimple counts the other way: its ratio is the share of the first.
     "ignored": the LoRAs that were left out because "fast" is the way to use them."""
-    text, no = b.get("prompt"), b.get("negative_prompt") or ""
+    kind, text, no = KINDS[family], b.get("prompt"), b.get("negative_prompt")
+    if no is None: no = kind["avoid"]
+    most = kind["most"][device]
     if not isinstance(text, str) or not text.strip() or len(text) > 32000: raise BadRequest("prompt must be a text of up to 32,000 characters")
     if not isinstance(no, str) or len(no) > 32000: raise BadRequest("negative_prompt must be a text of up to 32,000 characters")
     image, size = b.get("image"), b.get("size") or "auto"
+    if not kind["edits"] and any(b.get(k) is not None for k in ("image", "mask", "areas", "strength")): raise BadRequest("Anima cannot start from a picture yet: choose MOSS-Image for that")
+    if not kind["blends"] and b.get("checkpoint2"): raise BadRequest("two Anima models cannot be blended yet")
     if image is None and any(b.get(k) is not None for k in ("mask", "areas", "strength")): raise BadRequest("mask, areas and strength need an image to start from")
     if b.get("mask") is not None and b.get("areas") is not None: raise BadRequest("give a mask or areas, not both")
     try: image = None if image is None else edits.read(image, "image")
     except pictures.BadImage as x: raise BadRequest(str(x))
     if size == "auto":
-        size = USUAL[device]
-        if image: size = "%dx%d" % edits.near(*image.size, MOST[device], math.prod(int(v) for v in size.split("x")))
+        size = kind["usual"][device]
+        if image: size = "%dx%d" % edits.near(*image.size, most, math.prod(int(v) for v in size.split("x")))
     try: w, h = (int(x) for x in str(size).split("x"))
     except ValueError: raise BadRequest("size must be WIDTHxHEIGHT, such as 1024x1024")
-    if not all(256 <= x <= 2048 and x % 64 == 0 for x in (w, h)) or w * h > MOST[device]: raise BadRequest(f"both sides must be multiples of 64, at least 256, and together at most {MOST[device] / 1e6:.2f} megapixels")
+    if not all(256 <= x <= 2048 and x % 64 == 0 for x in (w, h)) or w * h > most: raise BadRequest(f"both sides must be multiples of 64, at least 256, and together at most {most / 1e6:.2f} megapixels")
     mode = b.get("quality")
     quick = b.get("fast")
     if quick is None: quick = bool(fast) and mode not in ("high", "hd", "full")
@@ -92,7 +100,7 @@ def request(b, shelves, fast, fast4=None, device="arc", masks=None):
     if quick and not (fast if quick == 8 else fast4): raise BadRequest(f"the LoRA for {quick} steps is not set up on this server")
     enhance = b.get("enhance") or None
     if enhance: enhance = 4.0 if enhance is True else number(b, "enhance", None, 1, 8)
-    base = {0: FULL, 4: FAST4, 8: FAST}[quick]
+    base = kind[{0: "full", 4: "fast4", 8: "fast"}[quick]]
     sampler = b.get("sampler") or base["sampler"]
     if sampler not in ("euler", "er_sde"): raise BadRequest("sampler can be euler or er_sde")
     chosen, ignored, own = [], [], {os.path.normcase(os.path.abspath(p)) for p in (fast, fast4, masks) if p}

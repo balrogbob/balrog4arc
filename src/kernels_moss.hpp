@@ -284,17 +284,18 @@ constexpr int kAttSlm = 16384 + 16384 + 4096 + 4096;
 // room: attention_room(PS) numbers of working memory, only without XMX.
 constexpr size_t attention_room(int PS) { return XMX ? 0 : size_t(4) * 512 * PS * 5 / 4; }
 // H: how many heads of 128 channels. first, some: only these groups of 64 queries, counted through all heads, so that a long attention can go in parts.
+// asks: how many queries there are, a multiple of 64, if not PS: for attention to a prompt, whose PS keys are others than the queries' own.
 // WIN: so many windows of PS tokens stand one after the other in every array, and counts says how many of each count.
-template <bool BOUND, bool WIN = false, int H = HEADS> sycl::event attention(sycl::queue& q, const half* qs, const half* ks, const bf16* vs, int n, int PS, half* out, half* room = nullptr, int wins = 1, const int* counts = nullptr, int first = 0, int some = -1) {
+template <bool BOUND, bool WIN = false, int H = HEADS> sycl::event attention(sycl::queue& q, const half* qs, const half* ks, const bf16* vs, int n, int PS, half* out, half* room = nullptr, int wins = 1, const int* counts = nullptr, int first = 0, int some = -1, int asks = 0) {
 #ifdef MOSS_XE
-    if (WIN) throw std::runtime_error("attention in windows has no kernel for this unit");
+    if (WIN || asks) throw std::runtime_error("this kind of attention has no kernel for this unit");
     return lone::attention(q, qs, ks, vs, n, PS, out, room);
 #endif
-    const int B = PS / 64;
+    const int QS = asks ? asks : PS, B = QS / 64;
     return launch<32, kAttSlm>(q, some >= 0 ? size_t(some) : size_t(H) * B * (WIN ? wins : 1), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         es::slm_init<kAttSlm>(); const int all = first + int(it.get_group_linear_id()), win = WIN ? all / (H * B) : 0, g = WIN ? all % (H * B) : all, me = int(it.get_local_linear_id()), h = g / B, q0 = g % B * 64, part = me >> 4, mine = me & 15;  // part: which 32 queries
         const size_t plane = size_t(PS) * HD; int count = n; size_t before = 0; if constexpr (WIN) { before = size_t(win) * H * plane; count = es::block_load<int, 1>(counts + win, es::properties{es::alignment<4>})[0]; }
-        const half *Q = qs + before + h * plane + size_t(q0) * HD, *K = ks + before + h * plane + size_t(mine) * 8 * HD; const bf16* V = vs + before + h * plane + mine * 128;
+        const half *Q = qs + before + size_t(h) * QS * HD + size_t(q0) * HD, *K = ks + before + h * plane + size_t(mine) * 8 * HD; const bf16* V = vs + before + h * plane + mine * 128;
         { es::simd<uint32_t, 64> a = es::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(Q + me * 256)), b = es::block_load<uint32_t, 64>(reinterpret_cast<const uint32_t*>(Q + me * 256 + 128)); es::slm_block_store<uint32_t, 64>(me * 512, a); es::slm_block_store<uint32_t, 64>(me * 512 + 256, b); }
         es::barrier();
         es::simd<float, 256> acc = 0.0f; es::simd<float, 32> S = 0.0f, best = -1e30f; es::simd<uint32_t, 32> i(0u, 1u), put = (i >> 2) * 32u + (i & 3u) * 4u;

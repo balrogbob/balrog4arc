@@ -262,6 +262,9 @@ const Art = {
 const SHAPES = { square: 1, landscape: 4 / 3, portrait: 3 / 4, wide: 16 / 9, tall: 9 / 16, sheet: 2.8 };
 // How MOSS-Image wants to be told what to paint. Polish uses it too.
 const PAINTS_FROM = `one or two paragraphs of plain, concrete prose that keep everything the user named and add what is open. Say the medium first (photograph, watercolour, 3D render), then subject and action, setting, framing, light, materials, colours, mood. Put words that must be readable in the picture in "quotes", exactly. No lists of tags, no "masterpiece", nothing the picture should not contain.`;
+// The same for Anima, which learned from tagged illustrations.
+const ANIMA_FROM = `"masterpiece, best quality, score_7, safe, " first, then short lower-case tags divided by commas: who or what and how many (1girl, 2boys, no humans), looks, clothes, pose, expression, setting, light, framing. Then one to three plain sentences that say how it all belongs together. Keep everything the user named and add what is open. It paints illustrations, anime and art, not photographs, and can write only a word or two.`;
+const paintsFrom = () => paint?.family === "anima" ? ANIMA_FROM : PAINTS_FROM;
 const DRAW = { type: "function", function: { name: "make_picture", description: `Makes a picture with the image model on this computer. Use it when the user asks for a picture, or when showing something explains it better than words. Not for charts or exact diagrams.
 Write the prompt yourself, in English, even if the user's wish is short ("make pretty beach"): ${PAINTS_FROM}
 You get the picture back to look at, and the user does not see it yet. If it is right, show it: write ![short description](picture:NUMBER) on a line of its own in your reply. If something that matters is wrong, make a new one with a better prompt.`,
@@ -292,9 +295,10 @@ const Choice = {
   tool(t) {
     const models = (paint?.models || []).map(plainName), loras = this.loras().map(plainName), more = {}, edits = t === EDIT, again = edits ? " Or if the picture to change was made with it at the user's wish." : "", names = l => l.length <= 100 ? { enum: l } : {};
     if (models.length > 1) more.model = { type: "string", ...names(models), description: "The image model. Only if the user names one or asks for another one." + again + " Otherwise leave it out: then the one the user has set is used" };
-    if (models.length > 1) { more.model2 = { type: "string", ...names(models), description: "A second image model to blend into the first, which mixes their styles. Only if the user asks for a blend and names it." + again }; more.share = { type: "number", description: "With model2: how much of the blend is the second model, in percent. Default: 50" }; }
+    if (models.length > 1 && paint.blends) { more.model2 = { type: "string", ...names(models), description: "A second image model to blend into the first, which mixes their styles. Only if the user asks for a blend and names it." + again }; more.share = { type: "number", description: "With model2: how much of the blend is the second model, in percent. Default: 50" }; }
     if (loras.length) more.loras = { type: "array", description: "LoRAs, which add a style or a subject. Only if the user names one, asks for one, or wants none: then give an empty list, []." + again + " Otherwise leave this out: then those the user has set are used. What you give replaces them", items: { type: "object", properties: { name: { type: "string", ...names(loras) }, strength: { type: "number", description: "Default: 1. Weaker: 0.5" } }, required: ["name"] } };
-    return { ...t, function: { ...t.function, parameters: { ...t.function.parameters, properties: { ...t.function.parameters.properties, ...more } } } };
+    const { elements, ...plain } = t.function.parameters.properties, anima = paint?.family === "anima";  // places are MOSS-Image's own form
+    return { ...t, function: { ...t.function, description: t.function.description.replace(PAINTS_FROM, paintsFrom()), parameters: { ...t.function.parameters, properties: { ...plain, ...(elements && !anima ? { elements } : {}), ...more } } } };
   },
   find(all, name, what) {  // the file a model means: its name, or the only one that contains what it wrote
     const plain = s => plainName(String(s ?? "")).toLowerCase().replace(/[\s_-]+/g, " ").trim(), want = plain(name), hit = all.filter(n => plain(n) === want), near = want ? all.filter(n => plain(n).includes(want)) : [];
@@ -364,7 +368,7 @@ async function draw1(c, m, k, stop) {
   const began = performance.now(); let words = "waiting for its turn", timer = 0;
   try {
     if (!paint) await painting(); if (!paint) throw new Error("The image model is not available.");
-    const [w, h] = sizeFor(a.shape, a.detail === "high"), prompt = larger ? (old?.prompt || "An attached picture") : a.prompt.trim(), body = larger ? { image: source, scale: [1, 2, 4].includes(Number(a.scale)) ? Number(a.scale) : 4, stream: true } : edits ? { ...order(prompt), size: undefined, image: base, ...(areas ? { areas } : {}), strength: Math.min(1, Math.max(0.05, amount || (areas ? 1 : 0.7))) } : { ...order(list?.length ? laidOut(prompt, list, w, h) : prompt), size: w + "x" + h }; if (sheet) Object.assign(body, { object: prompt, ...(["width", "depth", "height"].every(x => Number(a[x]) > 0) ? { width: Number(a.width), depth: Number(a.depth), height: Number(a.height) } : {}), ...(typeof a.style === "string" && a.style.trim() ? { style: a.style.slice(0, 200) } : {}), detail: a.detail === "high" ? "high" : "normal" }); if (!larger) Object.assign(body, Choice.read(a)); if (Number.isInteger(a.seed) && a.seed >= 0) body.seed = a.seed % 4294967296;
+    const [w, h] = sizeFor(a.shape, a.detail === "high"), prompt = larger ? (old?.prompt || "An attached picture") : a.prompt.trim(), body = larger ? { image: source, scale: [1, 2, 4].includes(Number(a.scale)) ? Number(a.scale) : 4, stream: true } : edits ? { ...order(prompt), size: undefined, image: base, ...(areas ? { areas } : {}), strength: Math.min(1, Math.max(0.05, amount || (areas ? 1 : 0.7))) } : { ...order(list?.length && paint.family !== "anima" ? laidOut(prompt, list, w, h) : prompt), size: w + "x" + h }; if (sheet) Object.assign(body, { object: prompt, ...(["width", "depth", "height"].every(x => Number(a[x]) > 0) ? { width: Number(a.width), depth: Number(a.depth), height: Number(a.height) } : {}), ...(typeof a.style === "string" && a.style.trim() ? { style: a.style.slice(0, 200) } : {}), detail: a.detail === "high" ? "high" : "normal" }); if (!larger) Object.assign(body, Choice.read(a)); if (Number.isInteger(a.seed) && a.seed >= 0) body.seed = a.seed % 4294967296;
     const tick = () => { k.note = (state?.state === "loading" ? "loading the model" : words) + ", " + secs((performance.now() - began) / 1000); redraw(); }; timer = setInterval(tick, 500); tick();
     let got = null; await paintNow(body, stop.signal, v => { words = sheet ? (v.stage === "draft" ? "laying out the sheet" : `painting the ${{ front: "front", right: "right side", back: "back", left: "left side" }[v.stage]}`) + `, ${Math.round(v.step / v.steps * 100)}%` : larger ? `${v.step}%` : `step ${v.step} of ${v.steps}`; }, v => { got = pictured(v, body, prompt); if (sheet) got.sides = v.sides, got.matched = v.matched; }, sheet ? "views" : larger ? "upscale" : "generations"); if (!got) throw new Error("No picture came back.");
     const n = Math.max(0, ...inChat(c).map(p => p.n)) + 1, id = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8), { blob, src, ...rest } = got; URL.revokeObjectURL(src); await Art.put(id, { png: blob, seen: await picture(blob) }); k.picture = { ...rest, n, id };
@@ -542,7 +546,7 @@ async function request(c, model, msgs = c.msgs) {
   const body = { model: model || wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think, ...(steered ? { preserve_thinking: true } : {}) } };  // a steering message is no new task: the thoughts so far still count
   if (settings.temp !== "") body.temperature = Number(settings.temp); if (settings.max !== "") body.max_tokens = Number(settings.max);
   if (draws && !paint) await painting();
-  const mend = !state?.relay && (work || solid || Solids.made(c).length > 0), heard = Sounds.editor(c, sings || speaks); if (work || draws || sings || speaks || solid || films || mend || heard || mcpTools().length) body.tools = [...(work ? space.tools : []), ...mcpTools(), ...(draws ? [Choice.tool(DRAW), ...(solid ? [Choice.tool(VIEWS)] : []), Choice.tool(EDIT), ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(speaks ? [speaks] : []), ...(heard ? [heard] : []), ...(Sounds.remaker(c, sings) ? [Sounds.remaker(c, sings)] : []), ...(solid ? [Solids.tool(draws)] : []), ...(films ? [Films.tool(draws)] : []), ...(mend ? [Solids.cleanup(work)] : []), ...(draws || sings || speaks || solid || films ? [SAVE(work, draws, sings || speaks, solid, films)] : [])];
+  const mend = !state?.relay && (work || solid || Solids.made(c).length > 0), heard = Sounds.editor(c, sings || speaks); if (work || draws || sings || speaks || solid || films || mend || heard || mcpTools().length) body.tools = [...(work ? space.tools : []), ...mcpTools(), ...(draws ? [Choice.tool(DRAW), ...(paint?.edits === false ? [] : [...(solid ? [Choice.tool(VIEWS)] : []), Choice.tool(EDIT)]), ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(speaks ? [speaks] : []), ...(heard ? [heard] : []), ...(Sounds.remaker(c, sings) ? [Sounds.remaker(c, sings)] : []), ...(solid ? [Solids.tool(draws && paint?.edits !== false)] : []), ...(films ? [Films.tool(draws)] : []), ...(mend ? [Solids.cleanup(work)] : []), ...(draws || sings || speaks || solid || films ? [SAVE(work, draws, sings || speaks, solid, films)] : [])];
   return body;
 }
 // One reply of the model. It ends with text, or with calls of tools.
@@ -774,10 +778,10 @@ $("o-reset").onclick = () => { for (const f of opt.fields) { const b = $("o-" + 
 const pick = (v, t) => { const o = el("option", "", t); o.value = v; return o; };
 // One settings tab. x: how the ids of its elements begin; flag: the model's mark in the server's state
 function Studio(x, path, flag, words) {
-  const at = n => $(x + "-" + n); let stu = null, stuAsk = 0;
+  const at = n => $(x + "-" + n); let stu = null, stuAsk = 0, family = "";  // family: which of several families of models is shown
   const stuEdits = () => { const o = {}; if (!stu) return o; for (const p of stu.parts) { const v = $(x + "-" + p.key).value.trim(); if (v !== p.value) o[p.key] = v || null; } if (at("device").value !== stu.device) o[stu.device_key] = at("device").value; return o; };
-  async function show() { const ask = ++stuAsk; try { const v = await api(path); if (ask === stuAsk) stuDraw(v, stu ? stuEdits() : {}); } catch (e) { at("error").hidden = false; at("error").textContent = e.message; } }
-  function check() { const m = state.models.find(m => m[flag])?.state; if (stu && m && m !== stu.state) show(); }
+  async function show() { const ask = ++stuAsk; try { const v = await api(path + (family && "?family=" + family)); if (ask === stuAsk) stuDraw(v, stu ? stuEdits() : {}); } catch (e) { at("error").hidden = false; at("error").textContent = e.message; } }
+  function check() { const m = state.models.find(m => stu ? m.id === stu.engine : m[flag])?.state; if (stu && m && m !== stu.state) show(); }
   function stuDraw(v, keep) {
     const focus = document.activeElement?.id; stu = v; at("family").replaceChildren(...v.families.map(f => pick(f.id, f.name))); at("family").value = v.family; at("title").textContent = v.families.find(f => f.id === v.family).name + " files";
     at("device").replaceChildren(...v.devices.map(([k, t]) => pick(k, t))); at("device").value = keep[v.device_key] ?? v.device; at("where").textContent = v.here ? words.files : "The files can only be changed in a browser on the computer itself.";
@@ -792,7 +796,7 @@ function Studio(x, path, flag, words) {
   function stuWrong(key, why) { const n = $(x + "n-" + key); if (!n) return; n.className = "small " + (why ? "error-text" : "muted"); n.textContent = why ? why[0].toUpperCase() + why.slice(1) + "." : ""; }
   async function stuBrowse(key) {  // the window opens on the computer, which is where this page is, too
     const all = on => document.querySelectorAll(`#${x}-parts .browse`).forEach(b => { b.disabled = !on; }), note = at("note"); all(false); note.textContent = "Choose in the window that has opened. It may be behind the browser."; at("error").hidden = true; let said = "";
-    try { const r = await api(path + "/browse", { key, value: $(x + "-" + key).value }); if (r.path) { $(x + "-" + key).value = r.path; stuWrong(key, r.wrong); } } catch (e) { said = e.message; }
+    try { const r = await api(path + "/browse", { key, value: $(x + "-" + key).value, ...(family && { family }) }); if (r.path) { $(x + "-" + key).value = r.path; stuWrong(key, r.wrong); } } catch (e) { said = e.message; }
     all(true); stuNotes(); if (said) { at("error").hidden = false; at("error").textContent = said; }
   }
   function stuNotes() {
@@ -803,9 +807,10 @@ function Studio(x, path, flag, words) {
     at("save").disabled = !n; at("load").textContent = on ? "Reload" : "Load"; at("load").disabled = !v.set_up && !v.enlarges || busy || !!n || (on && !v.pending); at("unload").disabled = v.state !== "ready";
     at("note").textContent = n ? n + (n > 1 ? " changes" : " change") + " not saved yet." : v.pending ? "Saved, but the model still runs with the earlier settings. Reload it to use these." : "";
   }
-  async function stuSend(body) { for (const id of ["save", "load", "unload"].map(n => x + "-" + n)) $(id).disabled = true; try { const v = await api(path, body); stuAsk++; stuDraw(v, {}); at("note").textContent ||= body.options ? "Saved." : ""; poll(); } catch (e) { stuNotes(); at("error").hidden = false; at("error").textContent = e.message; } }
+  async function stuSend(body) { for (const id of ["save", "load", "unload"].map(n => x + "-" + n)) $(id).disabled = true; try { const v = await api(path, family ? { ...body, family } : body); stuAsk++; stuDraw(v, {}); at("note").textContent ||= body.options ? "Saved." : ""; poll(); } catch (e) { stuNotes(); at("error").hidden = false; at("error").textContent = e.message; } }
   at("form").onsubmit = e => { e.preventDefault(); if (!at("save").disabled) stuSend({ options: stuEdits() }); };
   at("load").onclick = () => stuSend({ do: "reload" }); at("unload").onclick = () => stuSend({ do: "unload" }); at("device").onchange = stuNotes;
+  at("family").onchange = () => { family = at("family").value; stu = null; show(); };
   return { show, check };
 }
 const imageStudio = Studio("i", "/api/image-model", "paints", {
@@ -825,13 +830,17 @@ const audioStudio = Studio("u", "/api/audio-model", "sings", {
   devices: { arc: "Fastest. The chat model leaves the card while a song is made.", xe: "Much slower. The chat model can stay on the card; about 10 GB of system RAM are used.", cpu: "Slowest. The chat model can stay on the card; about 10 GB of system RAM are used." } });
 
 // ---------------------------------------------------------------- pictures
-let paint = null, drawing = null;
+let paint = null, drawing = null, painter = store.get("painter", "");  // painter: the chosen family's engine
+const paintKey = () => paint.family === "moss-image" ? "paint" : "paint-" + paint.family;  // what was chosen is kept for each family
 const plainName = n => n.replace(/\.safetensors$/i, "");
 const fastNow = () => $("p-fast8").checked ? 8 : $("p-fast4").checked ? 4 : 0;
 async function painting() {  // what the server offers, read when the tab is opened
-  try { paint = await api("/api/images"); } catch (e) { $("p-error").hidden = false; $("p-error").textContent = e.message; return; }
-  const kept = store.get("paint", {}), first = !$("p-size").options.length, fill = (id, names, want) => { $(id).replaceChildren(...names.map(n => pick(n, id === "p-size" ? n.replace("x", " × ") : plainName(n)))); if (names.includes(want)) $(id).value = want; };
+  const before = paint?.family, ask = () => api("/api/images" + (painter && "?model=" + encodeURIComponent(painter)));
+  try { paint = await ask().catch(e => { if (!painter) throw e; painter = ""; return ask(); }); if (painter && !paint.makes) { const v = await api("/api/images"); if (v.makes) { paint = v; painter = ""; } } } catch (e) { $("p-error").hidden = false; $("p-error").textContent = e.message; return; }
+  const kept = store.get(paintKey(), {}), first = before !== paint.family, fill = (id, names, want) => { $(id).replaceChildren(...names.map(n => pick(n, id === "p-size" ? n.replace("x", " × ") : plainName(n)))); if (names.includes(want)) $(id).value = want; };
   fill("p-model", paint.models, kept.model || paint.used.model); fill("p-model2", ["", ...paint.models], kept.model2 || ""); $("p-model2").options[0].text = "None"; if (first) $("p-share").value = kept.share ?? 50; $("p-blend").hidden = paint.models.length < 2; shareNote(); fill("p-vae", paint.vaes, kept.vae || paint.used.vae); fill("p-size", paint.sizes, kept.device === paint.device && kept.size || paint.size);
+  $("p-family").replaceChildren(...paint.families.map(f => pick(f.model, f.name))); $("p-family").value = paint.engine; $("p-family-box").hidden = paint.families.length < 2; $("p-family-note").hidden = paint.edits; $("p-family-note").textContent = "Anima paints illustrations and anime. It cannot start from a picture or paint sheets for 3D models yet; chats paint with it, too, while it is chosen here.";
+  $("p-start").hidden = !paint.edits && !paint.enlarges; if (!paint.blends) $("p-blend").hidden = true; if (first && ["", ...AVOIDS].includes($("p-no").value.trim())) $("p-no").value = paint.avoid; if (paint.avoid) AVOIDS.add(paint.avoid);
   const slots = first ? kept.loras || [] : lorasNow(true);
   $("p-larger").hidden = $("p-enhance-box").hidden = !paint.enlarges; $("p-go").disabled = !paint.makes; $("p-go").title = paint.makes ? "" : "No image model is set up. Pictures can still be enlarged."; if (first) $("p-enhance").value = kept.enhance || "";
   $("p-lora-box").hidden = !paint.loras.length;
@@ -843,15 +852,18 @@ async function painting() {  // what the server offers, read when the tab is ope
   }));
   if (first) { const want = kept.fast ?? 8; $("p-fast8").checked = want === 8; $("p-fast4").checked = want === 4; }
   for (const [id, has] of [["p-fast8", paint.fast], ["p-fast4", paint.fast4]]) { $(id).disabled = !has; if (!has) $(id).checked = false; $(id).parentElement.title = has ? "" : "Set its LoRA under Image model"; }
+  $("p-fast4").parentElement.hidden = paint.family !== "moss-image";  // there is no such LoRA for Anima
   if (first) usual(); else wayNote();
 }
+const AVOIDS = new Set();  // what the families fill in by themselves
+$("p-family").onchange = () => { painter = $("p-family").value; store.set("painter", painter); painting(); };
 const lorasNow = all => [...$("p-loras").children].map(r => ({ name: r.children[0].value, strength: Number(r.children[1].value) })).filter(l => all || l.name);
-const blendNow = () => $("p-model2").value && $("p-model2").value !== $("p-model").value && Number($("p-share").value) ? { checkpoint2: $("p-model2").value, checkpoint2_share: Number($("p-share").value) / 100 } : {};
+const blendNow = () => paint.blends && $("p-model2").value && $("p-model2").value !== $("p-model").value && Number($("p-share").value) ? { checkpoint2: $("p-model2").value, checkpoint2_share: Number($("p-share").value) / 100 } : {};
 function shareNote() { $("p-share-now").textContent = $("p-share").value + "%"; $("p-share-box").hidden = !$("p-model2").value; }
 $("p-share").oninput = shareNote; $("p-share").onchange = () => paintKeep(); $("p-model2").onchange = () => { shareNote(); paintKeep(); };
-function paintKeep() { store.set("paint", { model: $("p-model").value, model2: $("p-model2").value, share: Number($("p-share").value), vae: $("p-vae").value, size: $("p-size").value, device: paint?.device, fast: fastNow(), enhance: $("p-enhance").value, loras: lorasNow(true) }); }
+function paintKeep() { store.set(paintKey(), { model: $("p-model").value, model2: $("p-model2").value, share: Number($("p-share").value), vae: $("p-vae").value, size: $("p-size").value, device: paint?.device, fast: fastNow(), enhance: $("p-enhance").value, loras: lorasNow(true) }); }
 for (const id of ["p-model", "p-vae", "p-size", "p-enhance"]) $(id).onchange = paintKeep;
-function wayNote() { const f = fastNow(), off = [!paint.fast && "8", !paint.fast4 && "4"].filter(Boolean); $("p-way").textContent = (f === 4 ? "Quickest, and plainer." : f === 8 ? "" : `Full quality, ${paint.full.steps} steps.`) + (off.length ? ` ${off.join(" and ")} steps: set the LoRA under Image model first.` : ""); }
+function wayNote() { const f = fastNow(), off = [!paint.fast && "8", !paint.fast4 && paint.family === "moss-image" && "4"].filter(Boolean); $("p-way").textContent = (f === 4 ? "Quickest, and plainer." : f === 8 ? "" : `Full quality, ${paint.full.steps} steps.`) + (off.length ? ` ${off.join(" and ")} steps: set the LoRA under Image model first.` : ""); }
 function usual() { const f = fastNow(), d = f === 8 ? paint.fast : f === 4 ? paint.fast4 : paint.full; $("p-steps").value = d.steps; $("p-cfg").value = d.cfg; $("p-sampler").value = d.sampler; wayNote(); }
 for (const [id, other] of [["p-fast8", "p-fast4"], ["p-fast4", "p-fast8"]]) $(id).onchange = () => { if ($(id).checked) $(other).checked = false; usual(); paintKeep(); };
 const shots = [];  // the newest first, like the cards
@@ -877,7 +889,7 @@ $("p-catalog").onclick = async () => {
   b.disabled = false; b.textContent = "Download catalog";
 };
 function order(prompt) {  // a request with what is chosen on the page
-  const body = { prompt, negative_prompt: $("p-no").value.trim(), size: $("p-size").value, n: 1, fast: fastNow() || false, sampler: $("p-sampler").value, stream: true, checkpoint: $("p-model").value, ...blendNow(), vae: $("p-vae").value, loras: lorasNow() };
+  const body = { prompt, model: paint.engine, negative_prompt: $("p-no").value.trim(), size: $("p-size").value, n: 1, fast: fastNow() || false, sampler: $("p-sampler").value, stream: true, checkpoint: $("p-model").value, ...blendNow(), vae: $("p-vae").value, loras: lorasNow() };
   for (const [id, k] of [["p-steps", "steps"], ["p-cfg", "cfg"]]) if ($(id).value !== "") body[k] = Number($(id).value); return body;
 }
 async function paintNow(body, signal, step, got, what = "generations") {

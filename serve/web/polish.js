@@ -1,12 +1,12 @@
 // "Improve prompt" on the Pictures and Video tabs: the chat model writes the text in the prompt box anew, in the form that the chosen model was trained on.
-// The rules for each are those of the chat's own tools (PAINTS_FROM in app.js, Films.READS in videos.js). It is an ordinary chat request that nothing keeps.
+// The rules for each are those of the chat's own tools (PAINTS_FROM and ANIMA_FROM in app.js, Films.READS in videos.js). It is an ordinary chat request that nothing keeps.
 "use strict";
 const Polish = (() => {
   const at = id => document.getElementById(id), LONGEST = 4000;  // tokens, thoughts included: a model that goes in circles has to end
   const FORMS = {
     p: { box: "p-prompt", form: "p-form", error: "p-error", empty: "Describe the picture first.", about() {
       const image = Start.image(), marked = image && Start.request().mask, loras = lorasNow().map(l => plainName(l.name)), size = at("p-size").value.replace("x", " x "), blend = blendNow().checkpoint2;
-      return { maker: "an image model of the MOSS-Image family", rules: "Write " + PAINTS_FROM, images: image ? [image] : [], facts: [
+      return { maker: paint?.family === "anima" ? "the image model Anima" : "an image model of the MOSS-Image family", rules: "Write " + paintsFrom(), images: image ? [image] : [], facts: [
         at("p-model").value && `The model file is called "${plainName(at("p-model").value)}"` + (blend ? `, blended with "${plainName(blend)}"` : "") + (loras.length ? `, with the LoRAs ${loras.map(n => `"${n}"`).join(", ")}` : "") + ". If a name clearly says that it is made for one style, such as anime or photographs, use that style unless the user names another.",
         !image && size && `The picture will be ${size} pixels: choose a framing that suits this shape.`,
         image && "The user starts from a picture. The prompt describes the whole picture as it should look afterwards, not the change." + (marked ? " Only a place that the user has marked is painted anew: say most about what belongs there." : "")] }; } },

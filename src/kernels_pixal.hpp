@@ -77,12 +77,12 @@ inline sycl::event inherit(sycl::queue& q, const half* x, const int* parent, con
 // ---- A convolution of 3 x 3 x 3 over voxels of which only some exist. x: [voxel][C]; one row of it, `none`, is all zeros. near: [place][voxel], the rows of the 27 neighbours, or none;
 // a list of ROW numbers per place. w: [n / 8][place][k / 16][pair][n % 8][2]. Slot i works on voxel who[i] and writes row to[i] of out; without the lists, i. A negative who leaves the slot out.
 // One thread makes 32 channels of 16 voxels. T is a multiple of 16. N 32s, C 16s.
-inline sycl::event surround(sycl::queue& q, const half* w, const float* bias, const half* x, const int* near, int ROW, int none, const int* who, const int* to, int C, int N, int T, half* out) {
+inline sycl::event surround(sycl::queue& q, const half* w, const float* bias, const half* x, const int* beside, int ROW, int none, const int* who, const int* to, int C, int N, int T, half* out) {
     if (C % 16 || N % 32 || T % 16) throw std::runtime_error("a convolution of this size has no kernel");
     const int GT = T / 16;
     return launch<1, 0>(q, size_t(N / 32) * GT, [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
         const int id = int(it.get_global_linear_id()), n0 = id / GT * 32, t0 = id % GT * 16; es::simd<float, 512> acc = 0.0f; es::simd<int, 16> v(t0, 1); if (who) v = loadi(who + t0); es::simd_mask<16> off = v < 0; v.merge(0, off); const half* W = w + size_t(n0) * 27 * C;
-        for (int s = 0; s < 27; s++) { es::simd<int, 16> r; if (who) { es::simd<uint32_t, 16> at = es::convert<uint32_t>(v) * 4u; r = es::gather<int, 16>(near + size_t(s) * ROW, at); r.merge(none, off); } else r = loadi(near + size_t(s) * ROW + t0);
+        for (int s = 0; s < 27; s++) { es::simd<int, 16> r; if (who) { es::simd<uint32_t, 16> at = es::convert<uint32_t>(v) * 4u; r = es::gather<int, 16>(beside + size_t(s) * ROW, at); r.merge(none, off); } else r = loadi(beside + size_t(s) * ROW + t0);
             es::simd_mask<16> gone = r == none; if (gone.all()) continue;
             for (int k = 0; k < C; k += 16) { es::simd<half, 256> b;
 #pragma unroll

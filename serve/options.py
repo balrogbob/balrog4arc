@@ -2,7 +2,7 @@
 The model list (models.json) or the command line holds the suggested values and is never written. Paths can only be seen: whoever may use the page over
 the network must not be able to choose which files are opened or which program is started."""
 import argparse, json, os, pathlib, re, struct, threading
-import image_files, music_files, rotquant, solid_files, video_files, speech_files
+import anima_files, image_files, music_files, rotquant, solid_files, video_files, speech_files
 
 LAB = "Experimental"
 PRUNES = ("qwen35moe", "qwen3next", "qwen4exp")  # those whose engine can leave experts out
@@ -320,6 +320,14 @@ class PictureOptions(Options):
         self.places = now
 
     def files(self): return [[p["label"], p["value"]] for p in self.parts() if p["value"]]
+
+
+class AnimaOptions(PictureOptions):
+    """The same for Anima. It only runs on the graphics card, and uses the upscaler that is set for MOSS-Image."""
+    DEVICES = {"arc": UNITS["arc"]}
+    FILES, ARCH = anima_files, "anima"
+
+    def enlarges(self): return False
 
 
 class MusicOptions(PictureOptions):

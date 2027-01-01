@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -24,6 +25,7 @@ inline float half_value(uint16_t h) {
 class SafeTensors {
 public:
     std::string path; std::map<std::string, SafeTensor> tensors; std::string prefix;  // prefix: what stands before every name in this file
+    std::function<void(const std::string& name, const SafeTensor& t, std::vector<float>& v)> change;  // what floats() still does to the values, such as adding a LoRA
     explicit SafeTensors(const std::string& p) : path(p), f_(std::filesystem::path(reinterpret_cast<const char8_t*>(p.c_str())), std::ios::binary) {
         if (!f_) throw std::runtime_error("cannot open " + p);
         f_.seekg(0, std::ios::end); const uint64_t size = uint64_t(f_.tellg()); uint64_t n = 0; f_.seekg(0); f_.read(reinterpret_cast<char*>(&n), 8);
@@ -42,11 +44,12 @@ public:
     std::vector<int8_t> bytes(const std::string& name) const { auto& t = at(name); if (t.type != "I8" && t.type != "U8") throw std::runtime_error(name + " is " + t.type + ", not int8"); std::vector<int8_t> v(t.bytes); read(t, v.data(), 0, t.bytes); return v; }
     std::vector<float> floats(const std::string& name) const {  // F32, F16 or BF16
         auto& t = at(name); std::vector<float> v(t.count());
-        if (t.type == "F32") { read(t, v.data(), 0, t.bytes); return v; }
+        if (t.type == "F32") { read(t, v.data(), 0, t.bytes); if (change) change(name, t, v); return v; }
         if (t.type != "F16" && t.type != "BF16") throw std::runtime_error(name + " is " + t.type + ", not a float format");
         std::vector<uint16_t> h(v.size()); read(t, h.data(), 0, t.bytes);
         if (t.type == "F16") for (size_t i = 0; i < v.size(); i++) v[i] = half_value(h[i]);
         else for (size_t i = 0; i < v.size(); i++) { const uint32_t u = uint32_t(h[i]) << 16; std::memcpy(&v[i], &u, 4); }
+        if (change) change(name, t, v);
         return v;
     }
 private:

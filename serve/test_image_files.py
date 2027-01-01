@@ -14,6 +14,12 @@ CASES = [("upscaler", SEED, None), ("upscaler_vae", SEED_VAE, None), ("upscaler"
          ("model", {**MOSS, "layers.41.proj.qkv.weight": (B, [9216, 3072])}, "not in int8"), ("model", {**MOSS, "layers.42.proj.qkv.weight": (I, [9216, 3072])}, "other layers"), ("model", VAE, "is a VAE, not an image model"),
          ("image_vae", {"decoder.conv_in.weight": (S, [512, 4, 3, 3])}, "another image model"), ("image_encoder", {"model.embed_tokens.weight": (B, [32000, 4096])}, "another language model"),
          ("fast_lora", {"unet.down.lora_down.weight": (B, [16, 320])}, "does not belong"), ("model", {"x": (B, [1])}, "not an image model that is known")]
+ANIMA = {"net.llm_adapter.embed.weight": (B, [32128, 1024]), "net.blocks.27.cross_attn.q_proj.weight": (B, [2048, 2048])}
+QWEN = {"model.embed_tokens.weight": (B, [151936, 1024]), "model.layers.27.self_attn.q_norm.weight": (B, [128])}
+QVAE = {"decoder.conv1.weight": (B, [384, 16, 3, 3, 3]), "decoder.middle.1.to_qkv.weight": (B, [1152, 384, 1, 1])}
+TURBO = {"diffusion_model.blocks.0.mlp.layer1.lora_A.weight": (B, [32, 2048])}
+ANIMAS = [("model", ANIMA, None), ("image_encoder", QWEN, None), ("image_vae", QVAE, None), ("fast_lora", TURBO, None), ("model", MOSS, "does not belong to Anima"), ("image_vae", VAE, "does not belong to Anima"), ("image_encoder", TEXT, "does not belong to Anima"),
+          ("fast_lora", {"layers.0.proj.ffn_up_gate.lora_A.weight": (B, [16, 3072])}, "does not belong"), ("model", {**ANIMA, "net.blocks.27.cross_attn.q_proj.weight": (I, [2048, 2048])}, "in bf16"), ("model", {**ANIMA, "net.blocks.28.cross_attn.q_proj.weight": (B, [2048, 2048])}, "another size"), ("image_tokenizer2", ANIMA, "not T5's")]
 bad = 0
 with tempfile.TemporaryDirectory() as d:
     p = pathlib.Path(d) / "a.safetensors"
@@ -23,6 +29,11 @@ with tempfile.TemporaryDirectory() as d:
         print("ok   " if ok else "WRONG", key, "->", got)
     for key, h, want in CASES:
         t = json.dumps({"__metadata__": {"format": "pt"}, **{k: {"dtype": a, "shape": s, "data_offsets": [0, 0]} for k, (a, s) in h.items()}}).encode(); p.write_bytes(struct.pack("<Q", len(t)) + t); check(key, p, want)
+    import anima_files
+    for key, h, want in ANIMAS:
+        t = json.dumps({k: {"dtype": a, "shape": s, "data_offsets": [0, 0]} for k, (a, s) in h.items()}).encode(); p.write_bytes(struct.pack("<Q", len(t)) + t); got = anima_files.wrong(key, p); ok = got is None if want is None else bool(got) and want in got; bad += not ok; print("ok   " if ok else "WRONG", "Anima's", key, "->", got)
+    for h, key in ((ANIMA, "model"), (QVAE, "image_vae"), (TURBO, "fast_lora")):
+        t = json.dumps({k: {"dtype": a, "shape": s, "data_offsets": [0, 0]} for k, (a, s) in h.items()}).encode(); p.write_bytes(struct.pack("<Q", len(t)) + t); check(key, p, "does not belong to MOSS-Image")
     for junk in (b"", b"GGUF", b"\xff" * 64, struct.pack("<Q", 4) + b"[1,2", struct.pack("<Q", 6) + b"[1, 2]", struct.pack("<Q", 7) + b'{"a":1}'): p.write_bytes(junk); check("model", p, "not a .safetensors file")
     check("model", "a.safetensors", "whole path"); check("model", pathlib.Path(d) / "none", "there is no such"); check("loras", d, None); check("loras", p, "no such folder"); check("image_tokenizer", d, "no vocab.json")
     def write(q, h): t = json.dumps({k: {"dtype": a, "shape": s, "data_offsets": [0, 0]} for k, (a, s) in h.items()}).encode(); q.parent.mkdir(exist_ok=True); q.write_bytes(struct.pack("<Q", len(t)) + t)

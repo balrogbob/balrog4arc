@@ -9,12 +9,21 @@
 #include "pipeline_moss.hpp"
 #ifndef MOSS_XE
 #include "upscale_seedvr.hpp"
+#include "pipeline_anima.hpp"
 #endif
 using namespace b4a; using namespace b4a::moss;
 
 // In: "make ID WIDTH HEIGHT STEPS CFG SAMPLER SEED PROMPT_BYTES NEGATIVE_BYTES LORAS MODEL_BYTES VAE_BYTES STRENGTH SOURCE MASK SMALL_WIDTH SMALL_HEIGHT [MODEL2_BYTES SHARE]", then the two texts, the paths of the image model and the VAE (0 bytes: those of the start) and of a second image model that makes up SHARE (0 to 1) of the result, then per LoRA "STRENGTH PATH_BYTES" and the path, then if SOURCE is 1 the WIDTH x HEIGHT x 3 bytes of the picture to start from, and if MASK is 1 a byte for each 16 x 16 pixels, 1 where it may change, and SMALL_WIDTH x SMALL_HEIGHT x 3 bytes of AnyPaint's reference (0 0: none); "stop ID"; "pace MS";
 // "enlarge ID WIDTH HEIGHT NEW_WIDTH NEW_HEIGHT SEED MODEL_BYTES VAE_BYTES", then the paths of SeedVR2 and its VAE, then the picture: only on the Arc. Its steps count percent;
 // "quit". Out: one JSON object per line. After {"ev":"image"} come its width x height x 3 bytes.
+// --family anima (or anima-int8): Anima instead of MOSS-Image, with --tokenizer2, T5's tokenizer.json. Only on the Arc.
+static std::unique_ptr<Pipeline> open_any(const Files& f, std::function<void(const std::string&)> say) {
+    if (f.family.empty()) return open_pipeline(f, ROOM, say);
+#ifndef MOSS_XE
+    if (f.device == "arc") return std::make_unique<anima::Pipeline>(f, say);
+#endif
+    throw std::runtime_error("Anima runs on the Arc graphics card only");
+}
 static std::string hex(const std::string& s) { std::string o; char b[3]; for (unsigned char c : s) { snprintf(b, 3, "%02x", c); o += b; } return o; }
 static int serve(const Files& f) {
     _setmode(_fileno(stdin), _O_BINARY); _setmode(_fileno(stdout), _O_BINARY); std::mutex m, out; std::condition_variable cv; std::vector<std::pair<long long, Request>> jobs; std::atomic<bool> quit{false}; std::atomic<long long> stop{-1}; std::atomic<int> pace{0};
@@ -29,7 +38,7 @@ static int serve(const Files& f) {
                 if (src) { const auto s = text(size_t(r.width) * r.height * 3); r.source.assign(s.begin(), s.end()); } if (mask) { const auto s = text(size_t(r.width / 16) * (r.height / 16)); r.mask.assign(s.begin(), s.end()); } if (r.small_w) { const auto s = text(size_t(r.small_w) * r.small_h * 3); r.small.assign(s.begin(), s.end()); } std::lock_guard<std::mutex> l(m); jobs.emplace_back(id, std::move(r)); cv.notify_one(); } } }
         catch (const std::exception&) {} { std::lock_guard<std::mutex> l(m); quit = true; } cv.notify_one(); }).detach();
     try {
-        const auto t0 = std::chrono::steady_clock::now(); auto made = open_pipeline(f, ROOM, [](const std::string& s) { fprintf(stderr, "%s\n", s.c_str()); fflush(stderr); }); Pipeline& p = *made; char b[400];
+        const auto t0 = std::chrono::steady_clock::now(); auto made = open_any(f, [](const std::string& s) { fprintf(stderr, "%s\n", s.c_str()); fflush(stderr); }); Pipeline& p = *made; char b[400];
 #ifndef MOSS_XE
         std::unique_ptr<Upscaler> larger;  // it and the image model take turns in video memory
 #endif
@@ -56,12 +65,12 @@ static int serve(const Files& f) {
 }
 int main(int argc, char** argv) try {
     Files f; Request r; std::string out, latent; int limit = 300; bool serving = false, sized = false; for (int i = 1; i < argc; i++) { const std::string a = argv[i]; if (a == "--serve") { serving = true; continue; } if (a == "--later") { f.later = true; continue; } if (i + 1 >= argc) throw std::runtime_error(a + " needs a value"); const std::string v = argv[++i];
-        if (a == "--model") f.model = v; else if (a == "--encoder") f.encoder = v; else if (a == "--vae") f.vae = v; else if (a == "--tokenizer") f.tokenizer = v; else if (a == "--model2") r.second = v; else if (a == "--share") r.share = std::stof(v); else if (a == "--device") f.device = v; else if (a == "--prompt") r.prompt = v; else if (a == "--negative") r.negative = v; else if (a == "--out") out = v; else if (a == "--steps") r.steps = std::stoi(v); else if (a == "--cfg") r.cfg = std::stof(v); else if (a == "--seed") r.seed = std::stoull(v); else if (a == "--limit") limit = std::stoi(v); else if (a == "--latent") latent = v;
+        if (a == "--model") f.model = v; else if (a == "--encoder") f.encoder = v; else if (a == "--vae") f.vae = v; else if (a == "--tokenizer") f.tokenizer = v; else if (a == "--tokenizer2") f.second_tokenizer = v; else if (a == "--family") { if (v != "anima" && v != "anima-int8") throw std::runtime_error("families: anima, anima-int8"); f.family = v; } else if (a == "--model2") r.second = v; else if (a == "--share") r.share = std::stof(v); else if (a == "--device") f.device = v; else if (a == "--prompt") r.prompt = v; else if (a == "--negative") r.negative = v; else if (a == "--out") out = v; else if (a == "--steps") r.steps = std::stoi(v); else if (a == "--cfg") r.cfg = std::stof(v); else if (a == "--seed") r.seed = std::stoull(v); else if (a == "--limit") limit = std::stoi(v); else if (a == "--latent") latent = v;
         else if (a == "--sampler") { if (v != "euler" && v != "er_sde") throw std::runtime_error("samplers: euler, er_sde"); r.er_sde = v == "er_sde"; } else if (a == "--size") { if (sscanf(v.c_str(), "%dx%d", &r.width, &r.height) != 2) throw std::runtime_error("--size is WIDTHxHEIGHT"); sized = true; }
         else if (a == "--lora") { const size_t e = v.rfind('='); const bool s = e != std::string::npos && v.find_first_not_of("0123456789.-", e + 1) == std::string::npos && e + 1 < v.size(); r.loras.push_back({s ? v.substr(0, e) : v, s ? std::stof(v.substr(e + 1)) : 1.0f}); } else throw std::runtime_error("unknown option " + a); }
     if (!(serving && f.later)) if (f.model.empty() || f.encoder.empty() || f.vae.empty() || f.tokenizer.empty() || (out.empty() && !serving)) throw std::runtime_error("--model, --encoder, --vae, --tokenizer and --out are needed"); if (serving) return serve(f); if (!sized && f.device == "cpu") r.width = r.height = 512;
     std::thread([limit] { std::this_thread::sleep_for(std::chrono::seconds(limit)); fputs("stopped: over the time limit\n", stderr); std::_Exit(3); }).detach();
-    auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }; double t0 = now(); auto made = open_pipeline(f, ROOM, [](const std::string& s) { printf("%s\n", s.c_str()); fflush(stdout); }); Pipeline& p = *made; printf("loaded in %.1f s, %.2f GiB of %s\n", now() - t0, double(p.vram()) / (1 << 30), f.device == "cpu" ? "system RAM" : "video memory"); fflush(stdout); t0 = now();
+    auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }; double t0 = now(); auto made = open_any(f, [](const std::string& s) { printf("%s\n", s.c_str()); fflush(stdout); }); Pipeline& p = *made; printf("loaded in %.1f s, %.2f GiB of %s\n", now() - t0, double(p.vram()) / (1 << 30), f.device == "cpu" ? "system RAM" : "video memory"); fflush(stdout); t0 = now();
     Times t; auto rgb = p.make(r, [&](int i, int n) { printf("step %d of %d, %.2f s\n", i, n, now() - t0); fflush(stdout); return true; }, &t); printf("LoRAs %.2f s, prompt %.2f s, steps %.2f s (%.2f each), decoding %.2f s, together %.2f s\n", t.loras, t.read, t.steps, t.steps / r.steps, t.decode, now() - t0);
     std::ofstream o(out, std::ios::binary); o << "P6\n" << r.width << " " << r.height << "\n255\n"; o.write(reinterpret_cast<char*>(rgb.data()), std::streamsize(rgb.size())); if (!o) throw std::runtime_error("cannot write " + out);
     if (!latent.empty()) { std::ofstream l(latent, std::ios::binary); l.write(reinterpret_cast<const char*>(p.last.data()), std::streamsize(p.last.size() * 4)); } return 0;

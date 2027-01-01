@@ -108,6 +108,7 @@ Speeds are for writing code on [our test PC](docs/FULL_README.md#test-setup) wit
 | Model | Makes | Download | Time on the A770M |
 |---|---|---|---|
 | MOSS-Image | Pictures | 25 GB with SeedVR2 | 12 s for 1024 x 1024 in 8 steps |
+| Anima | Illustrations and anime, for non-commercial use of the model | 6 GB | 5 s for 1024 x 1024 in 8 steps with the turbo LoRA |
 | SeedVR2-7B | Larger, sharper pictures | with MOSS-Image | 26 s to 4096 x 4096 |
 | Pixal3D | Textured 3D models | 9 GB | 1.5 to 3 minutes |
 | LTX-2.5 | Videos with sound | 40 GB, after accepting its license | 3 minutes for 5 s at 1280 x 704 |
