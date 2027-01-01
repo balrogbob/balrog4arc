@@ -11,12 +11,12 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import chats, cores, cutouts, downloads, image_files, images, link, mcp_client, memory, mesh_clean, mixer, music, music_files, omni, options, pictures, relay, rotquant, solid_files, solids, speech, speech_files, tunnel, video_files, videos, workspace
+import archive, chats, cores, cutouts, downloads, image_files, images, link, mcp_client, memory, mesh_clean, mixer, music, music_files, omni, options, pictures, relay, rotquant, solid_files, solids, speech, speech_files, tunnel, video_files, videos, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 JS, CSS, FONT = "text/javascript; charset=utf-8", "text/css; charset=utf-8", "font/woff2"
-WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/mixer.js": ("mixer.js", JS), "/web/beside.js": ("beside.js", JS), "/web/polish.js": ("polish.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/mend.js": ("mend.js", JS), "/web/wave.js": ("wave.js", JS), "/web/speech.js": ("speech.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS), "/web/videos.js": ("videos.js", JS), "/web/videos.css": ("videos.css", CSS),
+WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/archive.js": ("archive.js", JS), "/web/mixer.js": ("mixer.js", JS), "/web/beside.js": ("beside.js", JS), "/web/polish.js": ("polish.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/mend.js": ("mend.js", JS), "/web/wave.js": ("wave.js", JS), "/web/speech.js": ("speech.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS), "/web/videos.js": ("videos.js", JS), "/web/videos.css": ("videos.css", CSS),
        "/web/favicon.svg": ("favicon.svg", "image/svg+xml"), "/web/fonts/outfit-latin-wght.woff2": ("fonts/outfit-latin-wght.woff2", FONT), "/web/fonts/outfit-latin-ext-wght.woff2": ("fonts/outfit-latin-ext-wght.woff2", FONT)}
 BODY_LIMIT = 64 << 20
 QUIET = ":no-think"  # added to the model name: answer without thinking. Harnesses can use it for titles and summaries
@@ -450,7 +450,7 @@ class Engine:
             if self.state != "ready": raise self.down()
             rec["state"], rec["begun"], self.live[i] = "reading", time.time(), q
             b = prompt.encode("utf8", "replace")
-            head = ("aside" if p.get("aside") else "gen") + " %d %d %g %d %g %g %g %g %d %d %d %d %d\n" % (i, p["max"], p["temperature"], p["top_k"], p["top_p"], p["min_p"], p["presence"], p["frequency"], p["seed"], p["cold"], len(b), len(images), bool(p.get("raise")))
+            head = ("keep" if p.get("keep") else "aside" if p.get("aside") else "gen") + " %d %d %g %d %g %g %g %g %d %d %d %d %d\n" % (i, p["max"], p["temperature"], p["top_k"], p["top_p"], p["min_p"], p["presence"], p["frequency"], p["seed"], p["cold"], len(b), len(images), bool(p.get("raise")))
             try: self.send(b"".join([head.encode(), b, *(x for k, w, h, px in images for x in (b"%s %d %d\n" % (k.encode(), w, h), px))]))
             except OSError: raise ApiError(503, "the engine stopped")
             sent, beat, seen, step, utf = True, time.time(), 0, time.time(), codecs.getincrementaldecoder("utf8")("replace")
@@ -1566,6 +1566,7 @@ class App:
         self.folders = workspace.Folders(keep / "workspaces.json", keep / "undo", args.skills, args.workspace)
         self.programs = mcp_client.Programs(args.mcp or HERE.parent / "mcp.json", keep / "mcp-on.json")
         self.chats = None if args.no_save_chats else chats.Chats(keep / "chats")
+        self.archive = archive.ChatArchive(args.archive_dir or keep / "archive", self.chats, keep, args.archive_pack_mib) if self.chats else None
         self.solids, self.tidying = solids.Shelf(keep / "solids"), threading.Lock()  # one repair at a time
         self.videos = videos.Shelf(keep / "videos")
         self.films = {}  # number of a video -> the wish to stop it, while it is made
@@ -1916,6 +1917,21 @@ class App:
         finally:
             journal(e.name, "request ends:", " ".join(f"{k} {rec[k]}" for k in ("state", "prompt", "cached", "made") if k in rec))
             self.leave(me)
+
+    def hand_over(self, b):
+        """Has the model that knows a chat write its context to a file: (the file or None, is it only for the archive, the tokens it knows, the model's name)."""
+        e, end, least = self.pick(b.get("model")), None, 0
+        if type(e) is not Engine or not e.args.keep_gib: return None, False, 0, e.name
+        def build():
+            text, think, tools, images = self.prompt(b, e)
+            told = [m for m in b["messages"] if isinstance(m, dict) and m.get("role") in ("system", "developer")]
+            other = self.prompt(b | {"messages": told + [{"role": "user", "content": "\u00b7"}]}, e)[0]; same = len(os.path.commonprefix([text, other]))
+            return text, self.sampling(b, e) | {"max": e.count(text[:same]) if same else 1, "keep": True, "cold": False}, images
+        for m in self.generate(e, build, lambda: False, {"state": "archiving"}):
+            if m["ev"] == "end": end = m
+        if not end or end["reason"] != "kept": raise ApiError(500, "the engine did not hand over this chat's context")
+        path = bytes.fromhex(end["file"]).decode("utf8")
+        return path or None, bool(end["made"]), end["kept"], e.name
 
     def beside(self, e, build, gone, rec):
         """The events of a reply that does not wait for the one at work: a copy of the model answers from the same context, while the reply at work
@@ -2336,6 +2352,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/downloads": return self.reply(200, self.about_shelf())
         if path == "/api/mixer": return self.reply(200, self.about_mixer())
         if path.startswith("/api/chats"): return self.chat_files(path)
+        if path == "/api/archive": return self.archived()
         if path == "/api/model": return self.reply(200, self.about(app.pick(next(iter(parse_qs(urlsplit(self.path).query).get("model", [])), ""))))
         if path == "/api/state":
             m = re.search(r"(?:^|&)since=([0-9.]{1,20})(?:&|$)", urlsplit(self.path).query)
@@ -2389,6 +2406,26 @@ class Handler(BaseHTTPRequestHandler):
         except chats.ChatError as x: raise ApiError(x.status, str(x), x.code)
         except OSError as x: raise ApiError(500, f"the chat could not be saved or read: {x.strerror or x}")
         raise ApiError(404, "not found")
+
+    def archived(self, b=None):
+        """The archive of chats: its list, or an order from the page. For the same browsers as the saved chats."""
+        a = self.app.archive
+        if not a: raise ApiError(404, "this server keeps no chats (--no-save-chats)")
+        if not self.may_switch(): raise ApiError(403, "the archive can only be used at the computer itself" + ("" if self.app.args.api_key else ", as this server has no API key"), "only_at_the_computer")
+        try:
+            if b is None: return self.reply(200, a.list())
+            do, n = b.get("do"), b.get("id")
+            if not isinstance(n, str) or not re.fullmatch(r"[\w-]{1,80}", n): raise ApiError(400, "id must name a chat")
+            if do == "add":
+                r = b.get("request")
+                if r is not None and not (isinstance(r, dict) and isinstance(r.get("messages"), list) and r["messages"]): raise ApiError(400, "request must be the chat as it would be sent to the model")
+                if not isinstance(b.get("rev"), str): raise ApiError(400, "rev must be the chat's version")
+                self.app.chats.get(n); return self.reply(200, a.start("add", lambda step: a.add(n, b["rev"], (lambda: self.app.hand_over(r)) if r else lambda: (None, False, 0, None), step)))
+            if do == "restore": a.group(n); return self.reply(200, a.start("restore", lambda step: a.restore(n, step)))
+            if do == "delete": a.group(n); return self.reply(200, a.start("delete", lambda step: a.delete(n)))
+            raise ApiError(400, "do can be add, restore or delete")
+        except chats.ChatError as x: raise ApiError(x.status, str(x), x.code)
+        except archive.ArchiveError as x: raise ApiError(409, str(x), "archive")
 
     def mix_shelves(self):
         """{"models" or "loras": (its folder or None, {name: path})} for the Utilities tab."""
@@ -2661,6 +2698,7 @@ class Handler(BaseHTTPRequestHandler):
             if not (tape := self.app.tapes.get(m[1])): raise ApiError(404, "this reply is no longer here")
             tape.stopped = True
             return self.reply(200, {"stopped": True})
+        if path == "/api/archive": return self.archived(b)
         if path == "/api/downloads": return self.set_shelf(b)
         if path == "/api/mixer": return self.mix(b)
         if path == "/api/beside": return self.complete(path, b, True, beside=True)  # the chat page only: not part of the API
@@ -3455,6 +3493,8 @@ def main():
     o("--open-think", action="store_true", help="the model thinks, but its chat template does not begin the thinking (VibeThinker)")
     o("--device", choices=tuple(options.UNITS), help="what a model for either graphics unit runs on (Dory2.0, VibeThinker, LFM3): arc, the graphics card; xe, the graphics unit inside the processor, so that it may stay loaded beside a model on the card; cpu, the processor itself (VibeThinker and Qwen3 only); auto (default), the card if there is room. The Model tab can change it")
     o("--igpu", action="store_true", help="the same as --device xe")
+    o("--archive-dir", default=None, help="where archived chats go, with the model's context, deduplicated and compressed (default: the folder archive inside --keep-dir)")
+    o("--archive-pack-mib", type=int, default=512, help="the largest size of one file of the archive, in MiB")
     o("--no-save-chats", action="store_true", help="leave the chats of the chat page in each browser. Otherwise they are saved in the folder chats of --keep-dir, one JSON file each, for all your browsers")
     o("--no-save-profile", action="store_true", help="do not keep which experts are used. Otherwise that is counted, and the next load places the experts by it")
     o("--no-raise-loops", dest="raise_loops", action="store_false", help="do not go on with more loops when a reply repeats itself (models that can loop)")

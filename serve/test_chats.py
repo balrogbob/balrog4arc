@@ -90,6 +90,10 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         check("at the computer no key is needed", call(b, "/api/chats", key=None)[0] == 200)
         check("a proxy is not this computer", call(b, "/api/chats", key=None, more={"X-Forwarded-For": "1.2.3.4"})[0] == 403)
         check("switched off", call(c, "/api/chats")[0] == 404)
+        check("the archive needs the key", call(a, "/api/archive")[0] == 200 and call(a, "/api/archive", key="wrong")[0] == 401 and call(a, "/api/archive", {"do": "delete", "id": "x"}, key=None)[0] == 401)
+        check("no archive for other web sites", call(a, "/api/archive", {"do": "delete", "id": "x"}, more={"Origin": "http://evil.example"})[0] == 403)
+        check("only what is there", call(a, "/api/archive", {"do": "add", "id": "nochat01", "rev": "1"})[0] == 404 and call(a, "/api/archive", {"do": "restore", "id": "../x"})[0] == 400 and call(a, "/api/archive", {"do": "restore", "id": "x"})[0] == 409)
+        check("no archive without chats", call(c, "/api/archive")[0] == 404)
         check("delete over the web", call(a, "/api/chats/mjweb001/delete", {})[0] == 200 and call(a, "/api/chats/mjweb001")[0] == 404 and call(a, "/api/chats/media/" + p)[0] == 404)
     finally:
         for r in runs: r[1].kill(); r[1].wait()

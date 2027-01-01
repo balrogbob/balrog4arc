@@ -768,6 +768,16 @@ The server keeps each chat of the chat page as a JSON file in `cache/chats` (the
 - **Deleting** a chat deletes its file, and the pictures and songs that no other chat shows.
 - `--no-save-chats` leaves all chats in the browsers.
 
+### Archived chats
+
+**Archive**, beside a chat in the list, packs the chat away: its messages, its pictures and songs, and what the model had read of it. It leaves the list, and **Archive** under the list shows it with **Bring back**. After that the model goes on without reading the chat again.
+
+- **What is shared is stored once.** Most chats start with the same system prompt and tools, and that part of the context is the same, byte for byte. Files are cut into pieces of about 16 KB at places that their content decides, and every piece is stored once for all chats and models, compressed with zstd. Two conversations of 117,000 tokens with Muse-Glimmer that had 93,000 in common: the first took 959 MiB of its 1,016, the second only 401 of its 1,028.
+- **How long it takes:** 13 to 16 seconds for each GB in, and about 8 back. In a test with 13,627 tokens the chat was back after 1.6 seconds and the next answer came 1.2 seconds later; reading it again took 41.
+- **The model must be loaded** for its context to be archived too. Otherwise, or if the chat is shorter than 1,024 tokens, only the messages and pictures are, and the page says so. The context fits the same model file, cache format and settings.
+- **Safety:** a chat leaves the list only after its archived copy has been read back and compared. Every piece has a checksum, which is checked again when the chat comes back.
+- **Where:** in the folder `archive` of `--keep-dir`, or in `--archive-dir`. The files in it grow to 512 MiB each (`--archive-pack-mib`). They hold what was said, so treat the folder as private. It has no size limit: delete archived chats to get the room back. 1 GiB of the drive always stays free.
+
 `python serve/test_chats.py` checks this.
 
 ### Work in a folder
@@ -1586,6 +1596,7 @@ The main options from the usage text in [src/balrog.cpp](../src/balrog.cpp):
 | `--profile F` | Place experts by a usage profile (default: `profiles/<module>.bin` if it exists). |
 | `--save-profile F` | Write which experts this run used. |
 | `--no-save-chats` | For the server: leave the chats of the chat page in each browser, instead of in files. See [Saved chats](#saved-chats) |
+| `--archive-dir DIR`, `--archive-pack-mib N` | For the server: where archived chats go (`archive` in `--keep-dir`), and the largest size of one file there (512). See [Archived chats](#archived-chats) |
 | `--no-save-profile` | For the server: do not learn. Otherwise each model counts which experts your work uses and adds that to `learned/<module>.bin` (after requests, at most every two minutes, and when it closes), and its next load places the experts by it, before `profiles/<module>.bin`. The file holds counts only, no text, and stays on this computer. Delete it to start over. `"no_save_profile": true` does this for one model in `models.json`. |
 | `--vram-gib X` | Cap VRAM use. |
 | `--reserve-gib X` | VRAM to leave for the desktop (default 1). |

@@ -121,11 +121,17 @@ class Chats:
             media = media_of(msgs)
             return {"id": name, "rev": str(path.stat().st_mtime_ns), "missing": sorted(x for x in media if not self.find(x))}
 
-    def delete(self, name):
+    def media_names(self, msgs):
+        """The files that a chat shows, as far as they are there."""
+        return sorted(n for x in media_of(msgs) for n in (x, x + ".seen") if self.find(n))
+
+    def delete(self, name, rev=None):
+        """rev: only if it is still this version."""
         path = self.path(name)
         with self.lock:
             try: old = self.read(path)
             except ChatError: old = {"msgs": []}
+            if rev is not None and (not old or old.get("rev") != rev): raise ChatError(409, "this chat was changed meanwhile", "chat_changed")
             path.unlink(missing_ok=True)
             self.token = self.next()
             if old: self.drop(media_of(old["msgs"]))

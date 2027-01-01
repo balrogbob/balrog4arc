@@ -80,7 +80,7 @@ class Server {
             std::vector<std::string> w; for (size_t i = 0; i < s.size();) { size_t k = std::min(s.find(' ', i), s.size()); if (k > i) w.push_back(s.substr(i, k - i)); i = k + 1; } if (w.empty()) continue;
             if (w[0] == "quit") break; if (w[0] == "stop" && w.size() == 2) { const long long id = std::atoll(w[1].c_str()); std::lock_guard<std::mutex> g(mu); bool waits = false; for (auto& x : jobs) if (x.id == id && x.kind == "aside") waits = x.dead = true; if (!waits) (id == aside ? aside_stopped : stopped) = id; continue; } if (w[0] == "thin" && w.size() == 8) { std::string l; for (size_t i = 1; i < 8; i++) l += w[i] + " "; try { const Thin t = Thin::of(l); std::lock_guard g(thin_mu); thin_to = t; thin_asked++; } catch (std::exception& x) { fprintf(stderr, "thin: %s\n", x.what()); } continue; } if (w[0] == "guide" && w.size() == 3) { guide_bar = std::clamp(std::atoi(w[1].c_str()), 1, 99); guide_most = std::clamp(std::atoi(w[2].c_str()), 0, 15); continue; } if (w[0] == "pace" && w.size() == 2) { pause_ms = std::clamp(std::atoi(w[1].c_str()), 0, 5000); continue; }
             Job j; j.kind = w[0]; size_t bytes = 0;
-            if ((w[0] == "gen" || w[0] == "aside") && w.size() == 14) { j.id = std::atoll(w[1].c_str()); j.max = std::atoi(w[2].c_str()); j.temp = std::atof(w[3].c_str()); j.top_k = std::atoi(w[4].c_str()); j.top_p = std::atof(w[5].c_str()); j.min_p = std::atof(w[6].c_str()); j.presence = std::atof(w[7].c_str()); j.frequency = std::atof(w[8].c_str()); j.seed = std::strtoull(w[9].c_str(), nullptr, 10); j.cold = w[10] == "1"; bytes = std::strtoull(w[11].c_str(), nullptr, 10); j.pictures.resize(std::min(256ull, std::strtoull(w[12].c_str(), nullptr, 10))); j.raise = w[13] == "1"; }
+            if ((w[0] == "gen" || w[0] == "aside" || w[0] == "keep") && w.size() == 14) { j.id = std::atoll(w[1].c_str()); j.max = std::atoi(w[2].c_str()); j.temp = std::atof(w[3].c_str()); j.top_k = std::atoi(w[4].c_str()); j.top_p = std::atof(w[5].c_str()); j.min_p = std::atof(w[6].c_str()); j.presence = std::atof(w[7].c_str()); j.frequency = std::atof(w[8].c_str()); j.seed = std::strtoull(w[9].c_str(), nullptr, 10); j.cold = w[10] == "1"; bytes = std::strtoull(w[11].c_str(), nullptr, 10); j.pictures.resize(std::min(256ull, std::strtoull(w[12].c_str(), nullptr, 10))); j.raise = w[13] == "1"; }
             else if (w[0] == "speak" && w.size() == 6) { j.id = std::atoll(w[1].c_str()); j.max = std::atoi(w[2].c_str()); j.temp = std::atof(w[3].c_str()); j.seed = std::strtoull(w[4].c_str(), nullptr, 10); bytes = std::strtoull(w[5].c_str(), nullptr, 10); }
             else if (w[0] == "tok" && w.size() == 3) { j.id = std::atoll(w[1].c_str()); bytes = std::strtoull(w[2].c_str(), nullptr, 10); } else { fprintf(stderr, "bad command\n"); break; }
             j.text.resize(bytes); if (bytes && fread(j.text.data(), 1, bytes, stdin) != bytes) break;
@@ -111,6 +111,7 @@ class Server {
     // Their tokens are known from the start, so only the file that is wanted gets read. Returns its place in `parked`, or -1.
     int restore(const std::vector<int>& t, int least) {
         {
+            files.look();  // one may have come back from the archive
             Keeper::Entry* pick = nullptr; for (auto& f : files.list) { std::vector<Mark> k; for (int p : f.marks) k.push_back({p, nullptr}); if (const int u = usable(f.have, k, t); u > least) { least = u; pick = &f; } } if (!pick) return -1;
             return fetch(*pick);
         }
@@ -150,6 +151,21 @@ class Server {
         }
         int n = 0; for (size_t i = all.size(); i--;) n += files.write(all[i].p->have, all[i].at, all[i].b);
         if (n) fprintf(stderr, "saved %d conversation%s in %.1f s\n", n, n == 1 ? "" : "s", now() - t0);
+    }
+    // For the archive: finds the conversation that keeps the most of t, in the context, in system RAM or in a file, and names a file with it.
+    // least: where the chat's own text begins, as what stands before it (the system prompt and the tools) is the same in many chats.
+    void hand_over(const Job& j, const std::vector<int>& t) {
+        auto say_it = [&](const std::string& file, int kept, bool made) { say("{\"ev\":\"end\",\"id\":%lld,\"reason\":\"kept\",\"file\":\"%s\",\"kept\":%d,\"made\":%s,\"prompt\":%zu}", j.id, hex(file).c_str(), kept, made ? "true" : "false", t.size()); };
+        if (!files.on()) return say_it("", 0, false); files.look(); int best = usable(have, marks, t), from = -1; for (size_t i = 0; i < parked.size(); i++) if (const int u = usable(parked[i].have, parked[i].marks, t); u > best) { best = u; from = int(i); }
+        const Keeper::Entry* file = nullptr; for (auto& f : files.list) { std::vector<Mark> k; for (int p : f.marks) k.push_back({p, nullptr}); if (const int u = usable(f.have, k, t); u > best || (u == best && u > 0)) { best = u; file = &f; } }
+        if (best <= std::max(j.max, Keeper::LEAST)) return say_it("", best, false); if (file) return say_it(file->path, best, false);
+        Parked now_there; const Parked* p = from >= 0 ? &parked[size_t(from)] : &now_there;
+        if (from < 0) { const uint64_t need = M->bytes(e); MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (!GlobalMemoryStatusEx(&ms) || std::min(ms.ullAvailPhys, ms.ullAvailPageFile) < need + (4ull << 30)) { fprintf(stderr, "not enough free memory to copy a conversation for the archive\n"); return say_it("", best, false); }
+            std::shared_ptr<B4aMark> m(M->mark(e, 1, err, sizeof err), [f = M->unmark](B4aMark* k) { if (k) f(k); }); must(m ? 0 : 1); now_there = {have, marks, m, need}; }
+        std::vector<Keeper::Blob> b; std::vector<int> pos; auto add = [&](B4aMark* m) { Keeper::Blob x; M->pack(m, &x.head, &x.head_size, &x.data, &x.size); b.push_back(x); }; add(p->all.get());
+        for (size_t k = 0; k < p->marks.size(); k++) if (k == 0 || k + 3 >= p->marks.size()) { pos.push_back(p->marks[k].pos); add(p->marks[k].m.get()); }
+        const auto to = files.aside(j.id); const uint64_t size = files.size(p->have, pos, b); std::error_code x; const auto s = std::filesystem::space(to.parent_path(), x); if (x || s.available < size + (1ull << 30)) { fprintf(stderr, "not enough disk space to hand a conversation to the archive\n"); return say_it("", best, false); }
+        const bool ok = files.store(to, size, p->have, pos, b); const auto u = to.u8string(); say_it(ok ? std::string(u.begin(), u.end()) : "", best, ok);
     }
     // Makes the context a prefix of t, keeping as much of it as it can. At least one token of t is left to feed.
     int rewind(const std::vector<int>& t, bool cold) {
@@ -214,6 +230,7 @@ class Server {
         }
         const int P = int(t.size());
         if (t.empty()) { say("{\"ev\":\"end\",\"id\":%lld,\"reason\":\"empty\"}", j.id); return; } if (P >= st.context) { say("{\"ev\":\"end\",\"id\":%lld,\"reason\":\"too_long\",\"prompt\":%d,\"context\":%d}", j.id, P, st.context); return; }
+        if (j.kind == "keep") return hand_over(j, t);
         const int kept = rewind(t, j.cold); say("{\"ev\":\"start\",\"id\":%lld,\"prompt\":%d,\"cached\":%d,\"tokenize_ms\":%.1f}", j.id, P, kept, (t1 - t0) * 1e3);
         // Checkpoints belong where later prompts are likely to part from this one: where the first message after the system prompt starts,
         // and where the last message (the reply to come) starts, since the chat template rewrites the reply's thinking afterwards.
@@ -281,7 +298,7 @@ public:
         const auto b = g.ints.find("tokenizer.ggml.bos_token_id"); const int bos = b == g.ints.end() ? -1 : int(b->second); say("{\"ev\":\"ready\",\"module\":\"%s\",\"name\":\"%s\",\"trained_context\":%lld,\"draft\":%d,\"batch\":%d,\"image_tokens\":%d,\"cell\":%d,\"temperature\":%g,\"top_p\":%g,\"top_k\":%d,\"min_p\":%g,\"can\":%d,\"bos\":\"%s\",\"tts\":\"%s\",\"template\":\"%s\"}", name, hex(title == g.strs.end() ? name : title->second).c_str(), (long long)g.arch_int("context_length", 0), o.draft, o.batch, o.image_tokens, cell, f("general.sampling.temp", 1.0), f("general.sampling.top_p", mistral ? 1.0 : 0.95), k == g.ints.end() ? (mistral ? 0 : 20) : int(k->second), f("general.sampling.min_p", mistral ? 0.005 : 0.0), o.sounds ? o.sounds->can(o.vision) : o.vision ? 1 : 0, hex(bos >= 0 ? tok.written(bos) : "").c_str(), hex(g.strs.count("tokenizer.chat_template.tts") ? g.strs.at("tokenizer.chat_template.tts") : "").c_str(), hex(tok.chat_template).c_str()); resume(); status();
         self = this; if (cancel_module) cancel_module(cancelled); std::thread ear([&] { listen(); });
         for (;;) { Job j; { std::unique_lock<std::mutex> l(mu); cv.wait(l, [&] { return closed || !jobs.empty(); }); if (closed) break; j = std::move(jobs.front()); jobs.pop_front(); if (j.kind == "aside") aside = j.id; }
-            try { if (j.kind == "tok") say("{\"ev\":\"count\",\"id\":%lld,\"n\":%zu}", j.id, tok.encode(j.text).size()); else if (j.kind == "aside") { answer_aside(j); aside = -1; } else { current = j.id; j.kind == "speak" ? speak(j) : generate(j); current = -1; learn(false); } }
+            try { if (j.kind == "tok") say("{\"ev\":\"count\",\"id\":%lld,\"n\":%zu}", j.id, tok.encode(j.text).size()); else if (j.kind == "aside") { answer_aside(j); aside = -1; } else { current = j.id; j.kind == "speak" ? speak(j) : generate(j); current = -1; if (j.kind != "keep") learn(false); } }
             catch (std::exception& x) { say("{\"ev\":\"fatal\",\"id\":%lld,\"hex\":\"%s\"}", j.id, hex(x.what()).c_str()); fprintf(stderr, "ERROR: %s\n", x.what()); fflush(nullptr); std::_Exit(4); } }  // after a GPU error nothing in the engine can be trusted
         ear.join(); learn(true); try { keep_all(); } catch (std::exception& x) { fprintf(stderr, "could not save the conversations: %s\n", x.what()); } return copied ? 0 : 5;
     }

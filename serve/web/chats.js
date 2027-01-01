@@ -97,5 +97,8 @@ const Keep = (() => {
   const take = m => { held.delete(m.rid); m.by = me(); notice(""); reply(m); };
   // The numbers of the pictures and songs in use, or null while that is not known
   const used = () => on === null || on && first ? null : new Set([...chats.flatMap(c => c.msgs.flatMap(m => [m.picture || m.song, ...(m.calls || []).flatMap(k => (k.takes || []).map(s => s.id))])), ...rows.flatMap(r => r.media)]);
-  return { save, open: c => c.stub ? load(c) : resume(c), tick, remove, media, used, sort, me, elsewhere, take, shared: () => !!on };
+  // For the archive: the whole chat, saved; and a chat that the server has taken out of the list
+  async function whole(c) { if (c.stub) await load(c); save(); while (pushing.has(c)) await wait(50); }
+  function gone(c) { moves++; Waiting.clear(c); Beside.forget(c); chats = chats.filter(x => x !== c); outbox(chats.filter(dirty), c.id); if (c === chat) fresh(); else list(); }
+  return { whole, gone, save, open: c => c.stub ? load(c) : resume(c), tick, remove, media, used, sort, me, elsewhere, take, shared: () => !!on };
 })();

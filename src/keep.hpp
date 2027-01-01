@@ -46,6 +46,7 @@ public:
     std::vector<Entry> list;
 
     bool on() const { return most > 0; }
+    std::filesystem::path aside(long long id) const { return dir / ("chat-" + std::to_string(id) + ".toarchive"); }  // not among the saved ones, and not counted with them
     uint64_t limit() const { return most; }
     void open(const std::string& folder, const std::string& k, double gib) {
         if (folder.empty() || gib <= 0) return; std::error_code e; dir = std::filesystem::u8path(folder); std::filesystem::create_directories(dir, e); if (!std::filesystem::is_directory(dir, e)) { fprintf(stderr, "cannot use the folder for saved conversations\n"); return; }
@@ -67,6 +68,19 @@ public:
     }
     void touch(Entry& n) { std::error_code e; n.used = std::filesystem::file_time_type::clock::now(); std::filesystem::last_write_time(std::filesystem::u8path(n.path), n.used, e); }
 
+    uint64_t size(const std::vector<int>& have, const std::vector<int>& marks, const std::vector<Blob>& blobs) const { uint64_t n = 8 + 8 + key.size() + 8 + 8 + have.size() * 4 + 8 + marks.size() * 4; for (auto& b : blobs) n += 16 + b.head_size + b.size; return n; }
+    // One file, which has its name only when it is complete.
+    bool store(const std::filesystem::path& p, uint64_t total, const std::vector<int>& have, const std::vector<int>& marks, const std::vector<Blob>& blobs) const {
+        std::error_code e; auto part = p; part.replace_extension(".part");
+        bool ok = false; { File f(_wfopen(part.c_str(), L"wb"), fclose); const std::vector<char> kv(key.begin(), key.end()); if (f) { ok = put(f.get(), MAGIC, 8) && put(f.get(), kv) && put(f.get(), &total, 8) && put(f.get(), have) && put(f.get(), marks); for (auto& b : blobs) { const uint64_t h[2] = {b.head_size, b.size}; ok = ok && put(f.get(), h, 16) && put(f.get(), b.head, b.head_size) && put(f.get(), b.data, b.size); } ok = fflush(f.get()) == 0 && ok; } }
+        if (ok) { std::filesystem::rename(part, p, e); ok = !e; } if (!ok) { std::filesystem::remove(part, e); fprintf(stderr, "could not write a saved conversation\n"); return false; } return true;
+    }
+    // Takes in files that came into the folder after the start, such as conversations back from the archive. Returns how many.
+    int look() {
+        int n = 0; std::error_code e; if (!on()) return 0; std::erase_if(list, [&](const Entry& x) { return !std::filesystem::exists(std::filesystem::u8path(x.path), e); });
+        for (auto& f : std::filesystem::directory_iterator(dir, e)) if (f.path().extension() == ".b4ak" && std::none_of(list.begin(), list.end(), [&](const Entry& x) { return x.path == text(f.path()); })) if (Entry x; head(f.path(), x)) { list.push_back(std::move(x)); n++; } return n;
+    }
+
     bool write(const std::vector<int>& have, const std::vector<int>& marks, const std::vector<Blob>& blobs) {
         auto within = [](const std::vector<int>& a, const std::vector<int>& b) { return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin()); };
         for (auto& n : list) if (within(have, n.have)) { touch(n); return false; }  // already there
@@ -82,9 +96,8 @@ public:
         if (space() + used < total + SPARE) return full();
         while (k < old.size() && (used + total > most || space() < total + SPARE)) { std::filesystem::remove(old[k].p, e); used -= old[k].n; const auto gone = text(old[k].p); std::erase_if(list, [&](const Entry& n) { return n.path == gone; }); k++; }
         if (space() < total + SPARE) return full();
-        std::filesystem::path p; const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); for (int i = 0;; i++) { p = dir / (std::to_string(stamp) + "-" + std::to_string(i) + ".b4ak"); if (!std::filesystem::exists(p, e)) break; } auto part = p; part.replace_extension(".part");
-        bool ok = false; { File f(_wfopen(part.c_str(), L"wb"), fclose); const std::vector<char> kv(key.begin(), key.end()); if (f) { ok = put(f.get(), MAGIC, 8) && put(f.get(), kv) && put(f.get(), &total, 8) && put(f.get(), have) && put(f.get(), marks); for (auto& b : blobs) { const uint64_t h[2] = {b.head_size, b.size}; ok = ok && put(f.get(), h, 16) && put(f.get(), b.head, b.head_size) && put(f.get(), b.data, b.size); } ok = fflush(f.get()) == 0 && ok; } }
-        if (ok) { std::filesystem::rename(part, p, e); ok = !e; } if (!ok) { std::filesystem::remove(part, e); fprintf(stderr, "could not write a saved conversation\n"); return false; }
+        std::filesystem::path p; const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); for (int i = 0;; i++) { p = dir / (std::to_string(stamp) + "-" + std::to_string(i) + ".b4ak"); if (!std::filesystem::exists(p, e)) break; }
+        if (!store(p, total, have, marks, blobs)) return false;
         for (size_t i = list.size(); i--;) if (within(list[i].have, have)) drop(i);  // the new one continues it
         if (Entry n; head(p, n)) list.push_back(std::move(n)); return true;
     }

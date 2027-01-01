@@ -11,7 +11,8 @@
 <script src="/web/markdown.js" defer></script>
 <script src="/web/gallery.js" defer></script>
 <script src="/web/catalog.js" defer></script><script src="/web/edit.js" defer></script>
-<script src="/web/viewer.js" defer></script><script src="/web/solids.js" defer></script><script src="/web/videos.js" defer></script><script src="/web/mend.js" defer></script><script src="/web/wave.js" defer></script><script src="/web/audio.js" defer></script><script src="/web/speech.js" defer></script><script src="/web/chats.js" defer></script>
+<script src="/web/viewer.js" defer></script><script src="/web/solids.js" defer></script><script src="/web/videos.js" defer></script><script src="/web/mend.js" defer></script><script src="/web/wave.js" defer></script><script src="/web/audio.js" defer></script><script src="/web/speech.js" defer></script><script src="/web/archive.js" defer></script>
+<script src="/web/chats.js" defer></script>
 <script src="/web/downloads.js" defer></script><script src="/web/mixer.js" defer></script><script src="/web/beside.js" defer></script><script src="/web/polish.js" defer></script><script src="/web/app.js" defer></script>
 </head>
 <body>
@@ -46,6 +47,8 @@
     <button class="btn wide narrow-only" id="side-close" type="button">Back to the chat</button>
     <button class="btn primary wide" id="new" type="button">New chat</button>
     <div id="chats" class="chats"></div>
+    <details id="archived" class="archived" hidden><summary id="archived-title">Archive</summary><p class="muted small" id="archived-note"></p><div id="archived-list"></div></details>
+    <p class="muted small" id="archived-now" role="status"></p>
     <p class="muted small" id="chats-note">Chats stay in this browser.</p>
   </aside>
   <section class="talk">
