@@ -5,6 +5,7 @@ import json, os, pathlib, struct, threading
 # (key, label, whether it is needed). The keys are the names of server.py's options. FOLDERS: the ones whose files are chosen anew for every picture.
 PARTS = (("model", "Folder with image models (unet)", True), ("image_vae", "Folder with VAEs", True), ("loras", "Folder with LoRAs", False), ("image_encoder", "Text encoder", True),
          ("image_tokenizer", "Tokenizer folder of the text encoder", True), ("fast_lora", "LoRA for 8 steps", False), ("fast4_lora", "LoRA for 4 steps", False), ("mask_lora", "LoRA for marked places (AnyPaint)", False),
+         ("control_lora", "Control LoRA for color and depth", False), ("depth_model", "Depth maps (Depth Anything 3, mono large)", False),
          ("upscaler", "Upscaler (SeedVR2-7B)", False), ("upscaler_vae", "VAE of the upscaler", False))
 LARGER = ("upscaler", "upscaler_vae")  # SeedVR2 makes pictures larger. It works with or without an image model
 FOLDERS = {"model": "model", "image_vae": "image_vae", "loras": "lora"}
@@ -31,6 +32,7 @@ def role(h):
     if c := h.get("lllite_conditioning1.conv1.weight"):  # marks: it looks at the picture and at marked places in it
         if not any(k.startswith("lllite_dit_blocks_") for k in h): return "control", None, "this control file belongs to another image model"
         return "marks" if c[1][1:2] == (4,) else "control", "anima", "its layers (ASPP) are not supported" if any(".aspp." in k for k in h) else None
+    if (w := ends("video_embedder.weight")) and w[1][1:] == (384,) and any("ffn_up_gate.lora_" in k for k in h): return "control", "moss-image", None  # a LoRA with a way in for two maps
     if any(".lora_" in k or ".lora_A." in k for k in h): return "lora", "moss-image" if any("ffn_up_gate" in k for k in h) else "anima" if any("blocks" in k and ("mlp.layer1" in k or "mlp_layer1" in k or "cross_attn.output_proj" in k or "cross_attn_output_proj" in k) for k in h) else None, None
     if ends("llm_adapter.embed.weight"):
         w = ends("blocks.27.cross_attn.q_proj.weight")
@@ -81,10 +83,10 @@ def wrong(key, path, kind="moss-image"):
         return None if isinstance(m, dict) and m.get("type") == "Unigram" and isinstance(m.get("vocab"), list) and 32000 <= len(m["vocab"]) <= 32128 else "this is not T5's tokenizer.json"
     try: part, of, why = role(header(p))
     except ValueError as x: return str(x)
-    want = "lora" if key in ("fast_lora", "fast4_lora", "mask_lora") else key
+    want = "lora" if key in ("fast_lora", "fast4_lora", "mask_lora") else "control" if key == "control_lora" else key
     if part is None: return f"this file is not {NAMES[want]} that is known here"
     if part != want: return f"this file is {NAMES[part]}, not {NAMES[want]}"
-    return why or (None if of == kind or key in LARGER else f"this file does not belong to {KINDS[kind]}")
+    return why or (None if of == kind or key in LARGER or key == "depth_model" else f"this file does not belong to {KINDS[kind]}")
 
 
 class Shelf:

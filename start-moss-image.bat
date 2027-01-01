@@ -15,6 +15,8 @@ if defined MOSS_LORAS set MORE=--loras "%MOSS_LORAS%"
 if defined MOSS_FAST_LORA set MORE=%MORE% --fast-lora "%MOSS_FAST_LORA%"
 if defined MOSS_FAST4_LORA set MORE=%MORE% --fast4-lora "%MOSS_FAST4_LORA%"
 if defined MOSS_MASK_LORA set MORE=%MORE% --mask-lora "%MOSS_MASK_LORA%"
+if defined MOSS_CONTROL_LORA set MORE=%MORE% --control-lora "%MOSS_CONTROL_LORA%"
+if defined ANIMA_DEPTH set MORE=%MORE% --depth-model "%ANIMA_DEPTH%"
 if defined SEEDVR2 set MORE=%MORE% --upscaler "%SEEDVR2%" --upscaler-vae "%SEEDVR2_VAE%"
 if exist "%~dp0python\python.exe" set "PATH=%~dp0python;%PATH%"
 python "%~dp0serve\server.py" "%MOSS%" --name moss-image --image-encoder "%MOSS_ENCODER%" --image-vae "%MOSS_VAE%" --image-tokenizer "%MOSS_TOKENIZER%" %MORE% --open %*

@@ -67,13 +67,14 @@ def number(b, key, default, lo, hi, whole=False):
     return int(v) if whole else float(v)
 
 
-def request(b, shelves, fast, fast4=None, device="arc", masks=None, family="moss-image", deep=False):
+def request(b, shelves, fast, fast4=None, device="arc", masks=None, family="moss-image", deep=False, guide=None):
     """Checks a request and fills in what it leaves out. shelves: the models, VAEs and LoRAs there are, by the names "model", "image_vae" and "loras" (image_files.Shelf).
     fast, fast4: the LoRA files for 8 and 4 steps, or None. "fast": true or 8, 4, or false. Without that, steps, cfg and sampler, a request gets 8 steps if it can.
     image: a data URL of a picture to start from; strength: how much of it is made anew, 0.05 to 1; mask (white: may change) or areas: only there. masks: AnyPaint's LoRA or None, used with every mask unless "anypaint" is false.
     enhance: a number from 1 to 8 (true: 4): SeedVR2 then makes the finished picture that many times as large.
     checkpoint2: the name of a second image model to blend into the first; checkpoint2_share: how much of the result it is, 0 to 1 (0.5 without it). ComfyUI's ModelMergeSimple counts the other way: its ratio is the share of the first.
     control (Anima): {"name": a control file, "image": a data URL, "prepare": "none", "gray", "lines", "strokes" or "depth", "strength": 0 to 2}, or a list of up to 3. Without an image it goes by the picture to start from.
+    control (MOSS-Image): the same with the names in controls.MAPS and "until", 0.05 to 1. guide: its control file for color and depth, or None.
     Where a mask marks places and a control file for them is there, Anima uses it by itself, unless "anypaint" is false.
     elements (MOSS-Image): places and what belongs there, see layout.read. The prompt then describes the whole picture.
     "ignored": the LoRAs that were left out because "fast" is the way to use them."""
@@ -83,8 +84,10 @@ def request(b, shelves, fast, fast4=None, device="arc", masks=None, family="moss
     if not isinstance(text, str) or not text.strip() or len(text) > 32000: raise BadRequest("prompt must be a text of up to 32,000 characters")
     if not isinstance(no, str) or len(no) > 32000: raise BadRequest("negative_prompt must be a text of up to 32,000 characters")
     image, size = b.get("image"), b.get("size") or "auto"
-    if b.get("control") and "controls" not in shelves: raise BadRequest("MOSS-Image has no control files: choose Anima for that")
-    steers = controls.read(b["control"], shelves["controls"].files(), number, BadRequest, deep) if b.get("control") else []
+    if b.get("control") and family == "moss-image":
+        if not guide: raise BadRequest("MOSS-Image's control file for color and depth is not set up on this server")
+        steers, tails = controls.maps(b["control"], guide, number, BadRequest, deep)
+    else: steers, tails = controls.read(b["control"], shelves["controls"].files(), number, BadRequest, deep) if b.get("control") else [], []
     if not kind["blends"] and b.get("checkpoint2"): raise BadRequest("two Anima models cannot be blended yet")
     if image is None and any(b.get(k) is not None for k in ("mask", "areas", "strength")): raise BadRequest("mask, areas and strength need an image to start from")
     if b.get("mask") is not None and b.get("areas") is not None: raise BadRequest("give a mask or areas, not both")
@@ -131,7 +134,7 @@ def request(b, shelves, fast, fast4=None, device="arc", masks=None, family="moss
         edit.look()
     if any(im is None for *_, im in steers) and not image: raise BadRequest("the control file needs a picture to go by: give control an image")
     maps = [i for i, (_, _, how, _) in enumerate(steers) if how == "depth"]  # of these the engine makes depth maps first
-    steers = [(p, k, controls.prepare(im or image, w, h, how)) for p, k, how, im in steers]
+    steers = [(p, k, controls.prepare(im or image, w, h, how), *(tails[i:i + 1])) for i, (p, k, how, im) in enumerate(steers)]
     if edit and edit.mask and b.get("anypaint") is not False and "marks" in shelves and (own := list(there["marks"].values())): steers.append((str(own[-1]), 1.0, b""))  # the newest: names end in a version
     files = {}
     for key, part, what in (("checkpoint", "model", "image model"), ("vae", "image_vae", "VAE")):
@@ -154,5 +157,5 @@ def line(i, r, seed):
     out = b"make %d %d %d %d %g %d %d %d %d %d %d %d %g %d %d %d %d%s\n" % (i, r["width"], r["height"], r["steps"], r["cfg"], r["sampler"] == "er_sde", seed, len(a), len(b), len(r["loras"]), len(m), len(v), r["strength"], bool(r["edit"]), bool(r["edit"] and r["edit"].mask), *(r["edit"].small_size if r["edit"] else (0, 0)), b" %d %g %d" % (len(m2), r["share"], len(r["steers"])) if m2 or r["steers"] else b"") + a + b + m + v + m2
     for path, strength in r["loras"]: out += b"%g %d\n" % (strength, len(path.encode("utf8"))) + path.encode("utf8")
     if r["edit"]: out += r["edit"].source + r["edit"].mask + r["edit"].small
-    for path, strength, rgb in r["steers"]: out += b"%g %d %d\n" % (strength, len(path.encode("utf8")), bool(rgb)) + path.encode("utf8") + rgb
+    for path, strength, rgb, *tail in r["steers"]: out += b"%g %d %d%s\n" % (strength, len(path.encode("utf8")), bool(rgb), b" %d %g" % tail[0] if tail else b"") + path.encode("utf8") + rgb
     return out

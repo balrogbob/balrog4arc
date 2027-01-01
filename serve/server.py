@@ -16,7 +16,7 @@ import anima_files, archive, chats, controls, cores, cutouts, depths, downloads,
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 JS, CSS, FONT = "text/javascript; charset=utf-8", "text/css; charset=utf-8", "font/woff2"
-WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/archive.js": ("archive.js", JS), "/web/mixer.js": ("mixer.js", JS), "/web/beside.js": ("beside.js", JS), "/web/polish.js": ("polish.js", JS), "/web/boxes.js": ("boxes.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/mend.js": ("mend.js", JS), "/web/wave.js": ("wave.js", JS), "/web/speech.js": ("speech.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS), "/web/videos.js": ("videos.js", JS), "/web/videos.css": ("videos.css", CSS),
+WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/archive.js": ("archive.js", JS), "/web/mixer.js": ("mixer.js", JS), "/web/beside.js": ("beside.js", JS), "/web/agents.js": ("agents.js", JS), "/web/polish.js": ("polish.js", JS), "/web/boxes.js": ("boxes.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/mend.js": ("mend.js", JS), "/web/wave.js": ("wave.js", JS), "/web/speech.js": ("speech.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS), "/web/videos.js": ("videos.js", JS), "/web/videos.css": ("videos.css", CSS),
        "/web/favicon.svg": ("favicon.svg", "image/svg+xml"), "/web/fonts/outfit-latin-wght.woff2": ("fonts/outfit-latin-wght.woff2", FONT), "/web/fonts/outfit-latin-ext-wght.woff2": ("fonts/outfit-latin-ext-wght.woff2", FONT)}
 BODY_LIMIT = 64 << 20
 QUIET = ":no-think"  # added to the model name: answer without thinking. Harnesses can use it for titles and summaries
@@ -213,7 +213,7 @@ class Engine:
         if a.allow_repeats: c += ["--allow-repeats"]
         if a.no_save_profile: c += ["--no-save-profile"]
         if a.vram_gib: c += ["--vram-gib", str(a.vram_gib)]
-        if a.keep_gib: c += ["--keep-dir", str(a.keep_dir), "--keep-gib", str(a.keep_gib)]
+        if a.keep_gib: c += ["--keep-dir", str(a.keep_dir), "--keep-gib", str(a.keep_gib), "--keep-chats", str(a.keep_chats)]
         if a.keep_gib and self.resume: c += ["--resume", f"{self.resume:.3f}"]
         return c
 
@@ -701,6 +701,7 @@ class Painter(Maker):
     def __init__(self, args):
         super().__init__(args)
         self.later = False  # start without the image model: the first request does not need it
+        self.mapped = {}  # the last depth maps made
         self.on = None  # its two programs know their device
         self.arrange()
 
@@ -711,7 +712,36 @@ class Painter(Maker):
         self.shelves = {k: image_files.Shelf(getattr(a, k), part, kind) for k, part in self.OPTIONS.FILES.FOLDERS.items()}
         if "controls" in self.shelves: self.shelves["marks"] = image_files.Shelf(a.controls, "marks", kind)
         for k in old: self.shelves[k].last = old[k].last
-        self.set_up, self.enlarges = self.options.complete(), self.options.enlarges()
+        self.set_up, self.enlarges, self.deepens = self.options.complete(), self.options.enlarges(), self.options.deepens()
+
+    def deeper(self, r):
+        """Before a request for depth maps: they do not need the image model to be loaded."""
+        if self.state in ("stopped", "failed"): self.later = True
+        return r
+
+    def map(self, r, gone, rec):
+        """Depth maps: of a picture (from depths.request()) or of each frame of a video (from depths.film()), with the events of generate() or of a Director."""
+        model, whole = self.options.args().depth_model, "film" not in r
+        begun, load, steps = time.time(), 0.0, 0.0
+        # The last few maps are kept: making one pushes the image model off the card, and several pictures after the same one are the rule.
+        key = whole and (hashlib.sha256(r["depth"][0]).digest(), r["width"], r["height"], r["fine"], str(model))
+        if key and (got := self.mapped.get(key)): yield got | {"load_s": 0.0, "steps_s": 0.0, "picture": 0, "seed": 0}; return
+        if not whole and (pcm := depths.sound(r)): yield {"ev": "sound", "pcm": pcm}
+        with contextlib.closing((x for x in [r["depth"][0]]) if whole else depths.frames(r)) as all:
+            for k, rgb in enumerate(all):
+                got = None
+                with contextlib.closing(self.ask(lambda i: depths.line(i, (rgb, r["width"], r["height"]), r["fine"], model), "image", gone, rec)) as run:
+                    for m in run:
+                        if m["ev"] != "image": yield m | {"picture": 0}
+                        else: got = m
+                if not got: return
+                if whole:
+                    for old in list(self.mapped)[:-7]: self.mapped.pop(old, None)
+                    self.mapped[key] = got; yield got | {"picture": 0, "seed": 0}; return
+                load, steps = load + got["load_s"], steps + got["steps_s"]
+                yield {"ev": "step", "part": "depth", "at": k + 1, "of": r["frames"]}
+                yield {"ev": "frame", "at": k, "rgb": got["rgb"]}
+        yield {"ev": "done", "vram_gib": got["vram_gib"], "load_s": round(load, 2), "steps_s": round(steps, 2), "seconds": round(time.time() - begun, 1)}
 
     def larger(self, b):
         """A request to make a picture larger, with everything filled in."""
@@ -727,13 +757,18 @@ class Painter(Maker):
 
     NO_UPSCALER = "pictures cannot be made larger here: that needs SeedVR2-7B and its VAE, set under Image model on the page, and the graphics card as the device"
 
+    def guide(self):
+        """MOSS-Image's control file for color and depth, if it is there."""
+        f = self.options.args().control_lora
+        return f if self.OPTIONS.ARCH == "moss-image" and f and pathlib.Path(f).is_file() else None
+
     def order(self, b):
         """A request with everything filled in. Names are looked up in the folders as they are now."""
         a = self.options.args()
         if not self.set_up: raise images.BadRequest("no image model is set up, so this server can only make pictures larger: name its files on the page, under Image model")
         if b.get("enhance") and not self.enlarges: raise images.BadRequest(self.NO_UPSCALER)
         self.later = False
-        r = images.request(b, self.shelves, *(p if p and pathlib.Path(p).is_file() else None for p in (a.fast_lora, a.fast4_lora)), a.image_device, a.mask_lora if a.mask_lora and pathlib.Path(a.mask_lora).is_file() else None, self.OPTIONS.ARCH, self.deepens)
+        r = images.request(b, self.shelves, *(p if p and pathlib.Path(p).is_file() else None for p in (a.fast_lora, a.fast4_lora)), a.image_device, a.mask_lora if a.mask_lora and pathlib.Path(a.mask_lora).is_file() else None, self.OPTIONS.ARCH, self.deepens, self.guide())
         for k in ("model", "image_vae"): self.shelves[k].last = next((n for n, p in self.shelves[k].files().items() if str(p) == r[k]), None)
         return r
 
@@ -769,7 +804,7 @@ class Painter(Maker):
                     if m["ev"] != "image": yield m | {"picture": 0}
                     else: got = m
             if not got: return
-            k = r["maps"].pop(0); r["steers"][k] = (*r["steers"][k][:2], got["rgb"])
+            k = r["maps"].pop(0); r["steers"][k] = (*r["steers"][k][:2], got["rgb"], *r["steers"][k][3:])
         raw = [] if "picture" not in r else [({}, r["picture"])]
         files = self.upscaler()
         for k in range(r["n"]) if not raw else ():
@@ -802,34 +837,6 @@ class AnimaPainter(Painter):
     enlarges = property(lambda self: bool(self.set_up and self.other and self.other.enlarges), lambda self, v: None)
 
     def upscaler(self): return self.other.upscaler()
-
-    def arrange(self):
-        super().arrange()
-        self.deepens = self.options.deepens()
-
-    def deeper(self, r):
-        """Before a request for depth maps: they do not need Anima's own files to be loaded."""
-        if self.state in ("stopped", "failed"): self.later = True
-        return r
-
-    def map(self, r, gone, rec):
-        """Depth maps: of a picture (from depths.request()) or of each frame of a video (from depths.film()), with the events of generate() or of a Director."""
-        model, whole = self.options.args().depth_model, "film" not in r
-        begun, load, steps = time.time(), 0.0, 0.0
-        if not whole and (pcm := depths.sound(r)): yield {"ev": "sound", "pcm": pcm}
-        with contextlib.closing((x for x in [r["depth"][0]]) if whole else depths.frames(r)) as all:
-            for k, rgb in enumerate(all):
-                got = None
-                with contextlib.closing(self.ask(lambda i: depths.line(i, (rgb, r["width"], r["height"]), r["fine"], model), "image", gone, rec)) as run:
-                    for m in run:
-                        if m["ev"] != "image": yield m | {"picture": 0}
-                        else: got = m
-                if not got: return
-                if whole: yield got | {"picture": 0, "seed": 0}; return
-                load, steps = load + got["load_s"], steps + got["steps_s"]
-                yield {"ev": "step", "part": "depth", "at": k + 1, "of": r["frames"]}
-                yield {"ev": "frame", "at": k, "rgb": got["rgb"]}
-        yield {"ev": "done", "vram_gib": got["vram_gib"], "load_s": round(load, 2), "steps_s": round(steps, 2), "seconds": round(time.time() - begun, 1)}
 
     def command(self): return super().command() + ["--family", "anima-int8", "--tokenizer2", self.args.image_tokenizer2 or ""]
 
@@ -1707,8 +1714,9 @@ class App:
 
     def surveyor(self):
         """The engine that makes depth maps."""
-        if e := next((e for e in self.engines if isinstance(e, Painter) and e.deepens), None): return e
-        raise ApiError(501, "depth maps need Depth Anything 3: name its file on the page, under Image model, with the family Anima", "no_depth_model")
+        found = [e for e in self.engines if isinstance(e, Painter) and e.deepens]
+        if found: return min(found, key=lambda e: (e.state != "ready", not isinstance(e, AnimaPainter)))  # the one that runs, else Anima's, which can keep both in video memory
+        raise ApiError(501, "depth maps need Depth Anything 3: name its file on the page, under Image model", "no_depth_model")
 
     def musician(self, name):
         """The engine for a request for a song."""
@@ -2412,7 +2420,7 @@ class Handler(BaseHTTPRequestHandler):
             kind, makers = images.KINDS[p.OPTIONS.ARCH], [e for e in app.engines if isinstance(e, Painter) and (e.set_up or e is p)]
             a, there = p.options.args(), {k: x.files() for k, x in p.shelves.items()}
             quick = lambda base, f: base | {"lora": next((n for n, q in there["loras"].items() if os.path.normcase(os.path.abspath(q)) == os.path.normcase(os.path.abspath(f))), None)} if f and pathlib.Path(f).is_file() else None
-            return self.reply(200, {"engine": p.name, "family": p.OPTIONS.ARCH, "families": [{"model": e.name, "name": e.TITLE} for e in makers], "edits": kind["edits"], "sheets": kind["sheets"], "controls": [{"name": n, "prepare": controls.usual(n, p.deepens)[0], "about": controls.usual(n, p.deepens)[1]} for n in there.get("controls", ())], "marks": bool(there.get("marks")), "blends": kind["blends"], "avoid": kind["avoid"], "state": p.state, "device": a.image_device, "models": list(there["model"]), "vaes": list(there["image_vae"]), "loras": list(there["loras"]), "slots": image_files.SLOTS,
+            return self.reply(200, {"engine": p.name, "family": p.OPTIONS.ARCH, "families": [{"model": e.name, "name": e.TITLE} for e in makers], "edits": kind["edits"], "sheets": kind["sheets"], "controls": [{"name": n, "prepare": controls.usual(n, p.deepens)[0], "about": controls.usual(n, p.deepens)[1]} for n in there.get("controls", ())] + (controls.offered(p.deepens) if p.guide() else []), "marks": bool(there.get("marks")), "blends": kind["blends"], "avoid": kind["avoid"], "state": p.state, "device": a.image_device, "models": list(there["model"]), "vaes": list(there["image_vae"]), "loras": list(there["loras"]), "slots": image_files.SLOTS,
                                     "used": {"model": p.shelves["model"].usual(there["model"]), "vae": p.shelves["image_vae"].usual(there["image_vae"])}, "fast": quick(kind["fast"], a.fast_lora), "fast4": quick(kind["fast4"], a.fast4_lora), "mask": quick({}, a.mask_lora), "full": kind["full"],
                                     "sizes": [f"{w}x{h}" for w, h in kind["sizes"] if w * h <= kind["most"][a.image_device]], "size": kind["usual"][a.image_device], "most": kind["most"][a.image_device], "makes": p.set_up, "enlarges": p.enlarges, "depths": any(isinstance(e, Painter) and e.deepens for e in app.engines)})
         if path == "/api/image-model": return self.reply(200, self.about_studio(self.painters((parse_qs(urlsplit(self.path).query).get("family") or [None])[0])))
@@ -3501,12 +3509,12 @@ def read_models(a):
         if not a.omni and (h := listed.get("omni")): a.omni, a.omni_mmproj, a.omni_device = *(os.path.expandvars(h.get(k, "")) for k in ("file", "vision")), h.get("device", "auto")
     except (OSError, ValueError, KeyError, TypeError) as x: sys.exit(f"cannot read {a.models}: {x}")
     small = os.path.expandvars(listed.get("small_drafter", ""))
-    known = {"id": "name", "was": "was", "prune": "prune", "autoprune": "autoprune", "merge": "merge", "thin_order": "thin_order", "thin_by": "thin_by", "thin_spread": "thin_spread", "thin_keep": "thin_keep", "thin_layers": "thin_layers", "draft_most": "draft_most", "draft_sure": "draft_sure", "draft_device": "draft_device", "file": "model", "drafter": "mtp", "draft": "draft", "draft_model": "draft_model", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "device": "device", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "raise_loops": "raise_loops", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "image_tokenizer2": "image_tokenizer2", "image_family": "image_family", "loras": "loras", "controls": "controls", "depth_model": "depth_model", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "video_model": "video_model", "video_encoder": "video_encoder", "video_vae": "video_vae", "video_sound_vae": "video_sound_vae", "video_upscaler": "video_upscaler", "video_filler": "video_filler", "solid_shape": "solid_shape", "solid_colour": "solid_colour", "solid_cutter": "solid_cutter"}
+    known = {"id": "name", "was": "was", "prune": "prune", "autoprune": "autoprune", "merge": "merge", "thin_order": "thin_order", "thin_by": "thin_by", "thin_spread": "thin_spread", "thin_keep": "thin_keep", "thin_layers": "thin_layers", "draft_most": "draft_most", "draft_sure": "draft_sure", "draft_device": "draft_device", "file": "model", "drafter": "mtp", "draft": "draft", "draft_model": "draft_model", "vision": "mmproj", "template": "template", "tokenizer": "tokenizer", "image_tokens": "image_tokens", "open_think": "open_think", "igpu": "igpu", "device": "device", "context": "context", "kv": "kv", "batch": "batch", "park_gib": "park_gib", "load_timeout": "load_timeout", "reserve_system_ram": "reserve_system_ram", "reserve_vram": "reserve_vram", "vram_gib": "vram_gib", "kv_in_vram": "kv_in_vram", "temp": "temp", "no_think": "no_think", "allow_repeats": "allow_repeats", "raise_loops": "raise_loops", "no_save_profile": "no_save_profile", "loop": "loop", "loop_passes": "loop_passes", "llama_server": "guest", "takes": "takes", "image_encoder": "image_encoder", "image_vae": "image_vae", "image_tokenizer": "image_tokenizer", "image_tokenizer2": "image_tokenizer2", "image_family": "image_family", "loras": "loras", "controls": "controls", "depth_model": "depth_model", "fast_lora": "fast_lora", "fast4_lora": "fast4_lora", "mask_lora": "mask_lora", "control_lora": "control_lora", "upscaler": "upscaler", "upscaler_vae": "upscaler_vae", "image_device": "image_device", "music_full": "music_full", "music_encoder": "music_encoder", "music_vae": "music_vae", "music_planner": "music_planner", "music_device": "music_device", "speech_ready": "speech_ready", "speech_design": "speech_design", "speech_clone": "speech_clone", "speech_device": "speech_device", "solid_model": "solid_model", "solid_eyes": "solid_eyes", "video_model": "video_model", "video_encoder": "video_encoder", "video_vae": "video_vae", "video_sound_vae": "video_sound_vae", "video_upscaler": "video_upscaler", "video_filler": "video_filler", "solid_shape": "solid_shape", "solid_colour": "solid_colour", "solid_cutter": "solid_cutter"}
     out = []
     for r in rows:
         if wrong := set(r) - set(known): sys.exit(f"{a.models}: unknown setting {', '.join(sorted(wrong))}")
         m = argparse.Namespace(**vars(a))
-        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "draft_model", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "image_tokenizer2", "loras", "controls", "depth_model", "fast_lora", "fast4_lora", "mask_lora", "upscaler", "upscaler_vae", "music_full", "music_encoder", "music_vae", "music_planner", "speech_ready", "speech_design", "speech_clone", "solid_model", "solid_eyes", "solid_shape", "solid_colour", "solid_cutter", "video_model", "video_encoder", "video_vae", "video_sound_vae", "video_upscaler", "video_filler") else v)
+        for k, v in r.items(): setattr(m, known[k], os.path.expandvars(v) if k in ("file", "drafter", "draft_model", "vision", "template", "tokenizer", "loop", "llama_server", "image_encoder", "image_vae", "image_tokenizer", "image_tokenizer2", "loras", "controls", "depth_model", "fast_lora", "fast4_lora", "mask_lora", "control_lora", "upscaler", "upscaler_vae", "music_full", "music_encoder", "music_vae", "music_planner", "speech_ready", "speech_design", "speech_clone", "solid_model", "solid_eyes", "solid_shape", "solid_colour", "solid_cutter", "video_model", "video_encoder", "video_vae", "video_sound_vae", "video_upscaler", "video_filler") else v)
         if "llama_server" in r:
             m.guest, m.vram_gib = m.guest or "llama-server.exe", m.vram_gib or 3  # beside another model only if there is room for it
             m.kv, m.mtp = "llama.cpp", None
@@ -3576,10 +3584,11 @@ def main():
     o("--image-tokenizer", metavar="FOLDER", help="with --image-encoder: the folder with vocab.json, merges.txt and tokenizer_config.json of Qwen3.5")
     o("--loras", metavar="FOLDER", help="with --image-encoder: LoRAs that requests may use")
     o("--controls", metavar="FOLDER", help="with --image-family anima: control files (ControlNet-LLLite), which let a second picture steer the one that is made")
-    o("--depth-model", metavar="FILE", help="with --image-family anima: Depth Anything 3, mono large (.safetensors), which makes depth maps of pictures and videos, also for control files")
+    o("--depth-model", metavar="FILE", help="with --image-encoder: Depth Anything 3, mono large (.safetensors), which makes depth maps of pictures and videos, also for control files")
     o("--fast-lora", metavar="FILE", help="with --image-encoder: the LoRA for pictures in 8 steps")
     o("--fast4-lora", metavar="FILE", help="with --image-encoder: the LoRA for pictures in 4 steps")
     o("--mask-lora", metavar="FILE", help="with --image-encoder: AnyPaint's LoRA, used when only marked places of a picture change")
+    o("--control-lora", metavar="FILE", help="with --image-encoder: MOSS-Image's control LoRA for color and depth, which lets a color map and a depth map steer the picture")
     o("--upscaler", metavar="FILE", help="SeedVR2-7B in int8 (.safetensors), which makes pictures larger and adds the detail. Alone, without a model, the server only does that")
     o("--upscaler-vae", metavar="FILE", help="with --upscaler: its VAE (.safetensors)")
     o("--image-device", choices=("arc", "xe", "cpu"), help="what makes the pictures: the graphics card (default), the Iris Xe in the processor, or the processor. On the last two a chat model can stay on the card")
@@ -3620,6 +3629,7 @@ def main():
     o("--checkpoints", type=int, default=16, help="points a conversation can go back to without reading it again, in system RAM (default 16)")
     o("--park-gib", type=float, default=8, help="system RAM for conversations put aside while another runs (default 8)")
     o("--keep-gib", type=float, help="disk space for conversations saved when a model is unloaded or the server closes (default 8, 0: none)")
+    o("--keep-chats", type=int, help="but the newest conversations stay in any case, this many, as long as the drive has room: a chat that leads agents goes through several (default 7, or 0 with --keep-gib)")
     o("--keep-dir", default=str(ROOT / "cache"), help="where to save them (default: cache, beside the server). They hold what was said")
     o("--memory", action="store_true", help="let conversations outgrow the context: the model notes the facts of the older half before it leaves, and what fits a question is brought back. Kept in the folder memory inside --keep-dir. A request with \"memory\": false goes without")
     o("--memory-kb", type=int, default=128, help="room for the facts of one conversation, in KB (default 128; 16 to 4096)")
@@ -3652,6 +3662,7 @@ def main():
     try: target = link.check(a.relay, relay_key, a.relay_ca) if a.relay else None
     except link.LinkError as x: sys.exit(str(x))
     if bool(a.model) == bool(a.models) and not ((a.upscaler or a.solid_model or a.video_model or a.video_filler or a.speech_ready or a.speech_design or a.speech_clone) and not a.model and not a.models): sys.exit("give one model file, or --models with a list")
+    if a.keep_chats is None: a.keep_chats = 7 if a.keep_gib is None else 0  # a chat that leads four agents, and two more. Whoever sets a size means it
     if a.keep_gib is None: a.keep_gib = 8
     a.paints, a.sings, a.solid_device, a.video_device = bool(a.image_encoder or a.upscaler), bool(a.music_encoder), None, None
     a.sculpts = bool(a.solid_model and not a.model and not a.models and not a.paints)
@@ -3670,7 +3681,7 @@ def main():
         if m.reserve_vram is not None and not (isinstance(m.reserve_vram, (int, float)) and VRAM_MARGIN[0] <= m.reserve_vram <= VRAM_MARGIN[1]): sys.exit("the video memory to leave free must be {} to {} MiB".format(*VRAM_MARGIN))
     for m in listed:
         if not m.paints: continue
-        for k in ("fast_lora", "fast4_lora", "mask_lora", "depth_model", "upscaler", "upscaler_vae"):
+        for k in ("fast_lora", "fast4_lora", "mask_lora", "control_lora", "depth_model", "upscaler", "upscaler_vae"):
             if (f := getattr(m, k)) and not pathlib.Path(f).is_file():
                 print(f"{m.name}: cannot find {f}", file=sys.stderr, flush=True)
                 setattr(m, k, None)
@@ -3691,7 +3702,7 @@ def main():
         e = Engine(found[0])
         c = e.command()
         c[c.index("--serve")] = "--tune"
-        for k in ("--checkpoints", "--park-gib", "--keep-dir", "--keep-gib", "--mmproj", "--image-tokens"):
+        for k in ("--checkpoints", "--park-gib", "--keep-dir", "--keep-gib", "--keep-chats", "--mmproj", "--image-tokens"):
             if k in c: del c[c.index(k):c.index(k) + 2]
         print(f"tuning {e.name}: this takes some minutes, best with nothing else running", flush=True)
         sys.exit(subprocess.call(c, env=e.environment()))

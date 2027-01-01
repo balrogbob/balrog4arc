@@ -74,3 +74,15 @@ PLACES (BOXES), 2027-01-01
   included (the card had reached 80 C and was slowed down). All writing is spelled right in both. Base: every piece in or at its box. SFT: title, figure and two pieces in their boxes, two small ones elsewhere.
   Places set by a chat model (Muse-Glimmer-1.5-30B, asked as the page does, no thinking): a desk with five things and a label, 6 usable boxes in 21 s, all where the description wants them.
   With thinking, a concert poster: 6 usable boxes in 90 s. Not painted from these boxes yet.
+
+COLOR AND DEPTH AS CONTROL, 2027-01-01
+  The color and depth control LoRA with MOSS-Image SFT (int8), 960 x 640, 8 steps with the 8-step LoRA, one seed for each of two scenes. Depth maps by Depth Anything 3.
+  Depth (a living room turned into a winter cabin; a cyclist in a street turned into a painted knight on a horse): every large thing stands where it stood, down to lamp posts and
+    curtains, and the prompt decides what it is. At half strength nearly the same. Color: places are followed loosely, more is left to the prompt. Both together: as with depth.
+  All steps 5.9 s with a control picture, 5.6 to 5.8 s without; encoding the maps 0.4 to 0.6 s; decoding 5.7 s instead of 0.3 to 0.9 s.
+  The depth model and the image model change places on the card: about 27 s more, the first time a picture is used. Its map is then kept, so the next pictures after it do not pay this.
+  Taken away again: the same picture as before, bit for bit.
+  Image models whose first layer is on another scale are refused. Not tested: the processor engine, 25 steps, more seeds, other control LoRAs.
+  MoGe 3 (run on the processor with ComfyUI's code) against Depth Anything 3, the same two scenes: MoGe's maps are clearly sharper (single leaves, ironwork, drainpipes, wires, a book).
+    In the finished pictures the difference is small: overhead wires, and a window and a door, stay where they were only with MoGe's map. Everything large is the same with both.
+    Depth Anything 3 stays the one in use. A map made elsewhere can be given as it is (prepare: none).

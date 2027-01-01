@@ -6,7 +6,7 @@ const Keep = (() => {
   let on = null, token = "", rows = [], moves = 0, failed = 0, syncing = false, first = true, mine_ = "";
   const wait = ms => new Promise(ok => setTimeout(ok, ms));
   const me = () => { if (!(mine_ ||= store.get("me", ""))) store.set("me", mine_ = Math.random().toString(36).slice(2, 12)); return mine_; };
-  const text = c => JSON.stringify([c.title, c.msgs], (k, v) => k === "touched" || k === "open" ? undefined : v);  // what was only folded in or out is no change
+  const text = c => JSON.stringify([c.title, c.msgs, c.agent], (k, v) => k === "touched" || k === "open" ? undefined : v);  // what was only folded in or out is no change
   const dirty = c => !c.stub && text(c) !== saved.get(c), born = c => c.at || parseInt(c.id, 36) || 0;
   const sort = () => chats.sort((a, b) => born(b) - born(a));
   async function send(path, body) {
@@ -16,7 +16,7 @@ const Keep = (() => {
   // What the server does not have yet stays in this browser. Chats that another tab put there stay too.
   function outbox(list, gone) {
     const known = new Set([...chats.map(c => c.id), gone]), others = store.get("chats", []).filter(c => !known.has(c.id));
-    return store.set("chats", [...list.map(({ id, title, msgs, rev, at }) => ({ id, title, msgs, rev, at })), ...others]);
+    return store.set("chats", [...list.map(({ id, title, msgs, rev, at, agent }) => ({ id, title, msgs, rev, at, agent })), ...others]);
   }
   const FULL = "This browser's storage is full, so new messages are not being saved. Delete some chats to make room.";
   function save() {
@@ -27,11 +27,11 @@ const Keep = (() => {
     wanted.add(c); if (pushing.has(c)) return; pushing.add(c);
     while (wanted.delete(c) && chats.includes(c) && dirty(c)) {
       const t = text(c); if (refused.get(c) === t) break;
-      try { const r = await send("/api/chats/" + c.id, { title: c.title, msgs: c.msgs, rev: c.rev ?? null, at: born(c) || undefined }); c.rev = r.rev; saved.set(c, t); moves++; give(r.missing); }
+      try { const r = await send("/api/chats/" + c.id, { title: c.title, msgs: c.msgs, agent: c.agent, rev: c.rev ?? null, at: born(c) || undefined }); c.rev = r.rev; saved.set(c, t); moves++; give(r.missing); }
       catch (e) {
         if (e.code === "chat_gone") { c.rev = null; wanted.add(c); }
         else if (e.code === "chat_changed") {  // nothing is lost: both versions stay
-          const old = c.id; c.id = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6); c.title = c.title.slice(0, 190) + " (copy)"; c.rev = null; wanted.add(c); token = ""; outbox(chats.filter(dirty), old); list();
+          const old = c.id; c.id = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6); c.title = c.title.slice(0, 190) + " (copy)"; Agents.moved(old, c.id); c.rev = null; wanted.add(c); token = ""; outbox(chats.filter(dirty), old); list();
           toast("This chat was also changed in another browser. Both versions are kept; yours is the copy.");
         } else { failed = Date.now(); if (e.status >= 400 && e.status !== 401) { if (e.status < 500) refused.set(c, t); notice("This chat could not be saved on the server: " + e.message); } }
       }
@@ -53,7 +53,7 @@ const Keep = (() => {
     if (loading.has(c)) return; loading.add(c);
     try {
       const v = await send("/api/chats/" + c.id); if (!c.stub) return;
-      Object.assign(c, { title: v.title, msgs: v.msgs, rev: v.rev, at: v.at }); delete c.stub; saved.set(c, text(c)); if (c === chat) { draw(); list(); resume(c); }
+      Object.assign(c, { title: v.title, msgs: v.msgs, rev: v.rev, at: v.at, ...(v.agent ? { agent: v.agent } : {}) }); delete c.stub; saved.set(c, text(c)); if (c === chat) { draw(); list(); Agents.draw(); } if (c === chat || c.agent) resume(c);
     } catch (e) { if (e.code === "chat_gone") { chats = chats.filter(x => x !== c); if (c === chat) fresh(); else list(); } else if (c === chat) notice(e instanceof TypeError ? "Cannot reach the server. Is it still running?" : e.message); }
     finally { loading.delete(c); }
   }
@@ -64,13 +64,13 @@ const Keep = (() => {
       rows = v.chats; token = v.token; const there = new Map(chats.map(c => [c.id, c])), ours = c => dirty(c) || pushing.has(c) || jobOf(c), now = [];
       for (const r of rows) {
         let c = there.get(r.id) || (chat?.id === r.id ? chat : null); there.delete(r.id);
-        if (!c) c = { id: r.id, title: r.title, msgs: [], rev: r.rev, at: r.at, stub: true };
-        else if (!ours(c)) { if (c.rev !== r.rev) { c.stub = true; c.rev = r.rev; } c.title = r.title; c.at = r.at; }
+        if (!c) c = { id: r.id, title: r.title, msgs: [], rev: r.rev, at: r.at, stub: true, ...(r.agent ? { agent: r.agent } : {}) };
+        else if (!ours(c)) { if (c.rev !== r.rev) { c.stub = true; c.rev = r.rev; } c.title = r.title; c.at = r.at; if (r.agent) c.agent = r.agent; }
         now.push(c);
       }
       chats = [...now, ...[...there.values()].filter(c => ours(c) || !c.rev)]; sort(); list(); for (const r of rows) give(r.missing);
       if (v.damaged) notice(v.damaged + (v.damaged === 1 ? " chat file is" : " chat files are") + " damaged and not in the list.");
-      if (first) { first = false; save(); const id = rows.find(r => r.open === me())?.id, c = id && chats.find(c => c.id === id); if (c && !jobs.length && !chat.msgs.length && !chats.includes(chat) && !$("input").value) open(c); }
+      if (first) { first = false; save(); const id = rows.find(r => r.open === me() && !r.agent)?.id; for (const r of rows) if (r.agent && r.open === me()) load(chats.find(c => c.id === r.id)); const c = id && chats.find(c => c.id === id); if (c && !jobs.length && !chat.msgs.length && !chats.includes(chat) && !$("input").value) open(c); }
       if (chat?.stub && chats.includes(chat)) load(chat);
     } catch { /* the next look at the server tries again */ } finally { syncing = false; }
   }
@@ -92,7 +92,7 @@ const Keep = (() => {
   async function resume(c) {
     const m = c.msgs.at(-1); if (!m?.rid || jobOf(c) || elsewhere(m)) return;
     if (talk) { answers.delete(m.rid); talk.postMessage({ ask: m.rid }); await wait(300); if (answers.has(m.rid)) { held.add(m.rid); if (c === chat && m.box) fill(m); return; } }
-    if (chat === c && !jobOf(c) && c.msgs.at(-1) === m) reply(m);
+    if ((chat === c || c.agent) && !jobOf(c) && c.msgs.at(-1) === m) reply(m, c);
   }
   const take = m => { held.delete(m.rid); m.by = me(); notice(""); reply(m); };
   // The numbers of the pictures and songs in use, or null while that is not known

@@ -27,6 +27,7 @@ def pictures():
 
 
 class Engine:
+    mapped = {}
     """Stands in for the engine: a depth map is the picture's colours the other way round."""
     options = types.SimpleNamespace(args=lambda: types.SimpleNamespace(depth_model="m.st"))
     map, asked, broken = server.AnimaPainter.map, 0, 0
@@ -68,6 +69,7 @@ def films(d):
     quiet = videos.Film(here, wide); [quiet.add(m["at"], m["rgb"]) for m in Engine().map(wide, lambda: False, {}) if m["ev"] == "frame"]; quiet.finish(); assert b"audio" not in subprocess.run(["ffprobe", "-v", "error", "-show_streams", str(here / "video.mp4")], capture_output=True).stdout
     assert [m["ev"] for m in Engine().map(r, lambda: True, {})] == ["sound", "beat"]  # nobody waits any more
     one = [m for m in Engine().map(depths.request({"image": url(Image.new("RGB", (20, 16), "red"))}), lambda: False, {})]; assert [m["ev"] for m in one] == ["beat", "image"] and one[1]["rgb"][:3] == b"\0\xff\xff" and one[1]["seed"] == 0
+    again = [m for m in Engine().map(depths.request({"image": url(Image.new("RGB", (20, 16), "red"))}), lambda: False, {})]; assert [m["ev"] for m in again] == ["image"] and again[0]["rgb"] == one[1]["rgb"] and again[0]["load_s"] == 0  # the same picture once more: the map is still there
     print("videos: right")
 
 

@@ -122,6 +122,12 @@ USED AS A REFERENCE (our own code, written from their design or behaviour)
       How a marked place is filled: the kept part goes back in before every step, and a small reference picture with its own positions, passed through the
       layers once at time 0, is looked at in every step (engine_moss.hpp, pipeline_moss.hpp, serve/edits.py). Written anew after its code.
       License: LICENSE-moss-anypaint.txt.
+  MOSS-Image color and depth control LoRA by darask0, Apache-2.0    https://huggingface.co/Comfy-Org/MOSS-Image
+      How the two maps go in (256 more channels beside the picture's own, with a first layer of their own) and until which step they guide (engine_moss.hpp,
+      pipeline_moss.hpp, serve/controls.py), after the file itself and ComfyUI's example workflow for it. Written anew.
+  awesome-llm-apps, Apache-2.0 (its skills are marked MIT)    https://github.com/Shubhamsaboo/awesome-llm-apps
+      Agent skills by Shubham Saboo and contributors. Shortened, merged and rewritten for skills/: write-docs, edit-text, write-email, write-minutes, make-a-decision,
+      plan-project, analyze-data, python, web-app, design-ui, research, check-facts, and a few points in fix-a-bug and review-changes.
   ACE-Step 1.5, MIT (code and models)    https://github.com/ace-step/ACE-Step-1.5
       Copyright (c) 2026 ACEStep
       The forward pass (host_ace.hpp, engine_ace.hpp, engine_ace_cpu.hpp, kernels_ace.hpp, planner_ace.hpp) follows modeling_acestep_v15_turbo.py, the full model's

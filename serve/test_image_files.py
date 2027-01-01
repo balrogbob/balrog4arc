@@ -11,11 +11,13 @@ SEED = {"blocks.0.attn.proj_qkv.vid.weight": (I, [9216, 3072]), "blocks.35.mlp.t
 SEED_VAE = {"decoder.conv_in.weight": (S, [512, 16, 3, 3, 3]), "decoder.up_blocks.0.upsamplers.0.upscale_conv.weight": (S, [4096, 512, 1, 1, 1])}
 DEPTH = {"model.backbone.embeddings.patch_embeddings.projection.weight": ("F32", [1024, 3, 14, 14]), "model.backbone.encoder.layer.23.attention.attention.query.weight": ("F32", [1024, 1024]), "model.head.scratch.output_conv1.weight": ("F32", [128, 256, 3, 3]), "model.head.scratch.sky_output_conv2.2.weight": ("F32", [1, 32, 1, 1])}
 SMALL = {**DEPTH, "model.backbone.embeddings.patch_embeddings.projection.weight": ("F32", [768, 3, 14, 14])}
+GUIDE = {"layers.0.proj.ffn_up_gate.lora_A.weight": (B, [64, 3072]), "video_embedder.weight": (B, [3072, 384]), "video_embedder.bias": (B, [3072])}
 CASES = [("upscaler", SEED, None), ("upscaler_vae", SEED_VAE, None), ("upscaler", {**SEED, "blocks.35.mlp.txt.proj_out.weight": (B, [3072, 12288])}, "not in int8"), ("upscaler", {k: v for k, v in SEED.items() if "35" not in k}, "another size"), ("upscaler", MOSS, "is an image model, not an upscaler"), ("image_vae", SEED_VAE, "not a VAE"),
          ("model", MOSS, None), ("image_encoder", TEXT, None), ("image_vae", VAE, None), ("fast_lora", {"layers.0.proj.ffn_up_gate.lora_A.weight": (B, [16, 3072])}, None),
          ("model", {**MOSS, "layers.41.proj.qkv.weight": (B, [9216, 3072])}, "not in int8"), ("model", {**MOSS, "layers.42.proj.qkv.weight": (I, [9216, 3072])}, "other layers"), ("model", VAE, "is a VAE, not an image model"),
          ("image_vae", {"decoder.conv_in.weight": (S, [512, 4, 3, 3])}, "another image model"), ("image_encoder", {"model.embed_tokens.weight": (B, [32000, 4096])}, "another language model"),
-         ("fast_lora", {"unet.down.lora_down.weight": (B, [16, 320])}, "does not belong"), ("model", {"x": (B, [1])}, "not an image model that is known")]
+         ("fast_lora", {"unet.down.lora_down.weight": (B, [16, 320])}, "does not belong"), ("model", {"x": (B, [1])}, "not an image model that is known"),
+         ("control_lora", GUIDE, None), ("control_lora", {"layers.0.proj.ffn_up_gate.lora_A.weight": (B, [16, 3072])}, "is a LoRA, not a control file"), ("mask_lora", GUIDE, "is a control file, not a LoRA"), ("depth_model", DEPTH, None)]
 ANIMA = {"net.llm_adapter.embed.weight": (B, [32128, 1024]), "net.blocks.27.cross_attn.q_proj.weight": (B, [2048, 2048])}
 QWEN = {"model.embed_tokens.weight": (B, [151936, 1024]), "model.layers.27.self_attn.q_norm.weight": (B, [128])}
 QVAE = {"decoder.conv1.weight": (B, [384, 16, 3, 3, 3]), "decoder.middle.1.to_qkv.weight": (B, [1152, 384, 1, 1])}

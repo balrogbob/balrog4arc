@@ -56,6 +56,15 @@ button.link { background: none; border: 0; padding: 0; color: var(--accent, inhe
 #log { padding-top: var(--st-s-6); padding-bottom: var(--st-s-6); display: flex; flex-direction: column; gap: var(--st-s-5); }
 .empty { margin: 18vh 0 0; text-align: center; }
 .msg { min-width: 0; overflow-wrap: anywhere; }
+.agents-bar { display: flex; align-items: center; gap: 8px; padding: 8px var(--st-s-4); border-bottom: 1px solid var(--st-line); }
+#agents-row { display: flex; gap: 4px; flex: 1; min-width: 0; overflow-x: auto; }
+.agent { display: flex; flex-direction: column; align-items: flex-start; background: none; border: 0; border-radius: var(--st-r-sm); padding: 4px 12px; cursor: pointer; white-space: nowrap; }
+.agent[aria-selected="true"] { background: var(--st-accent-tint); color: var(--st-accent-text); font-weight: 500; }
+.agent .state { font-size: var(--st-fs-sm, 12px); font-weight: 400; color: var(--st-ink-muted); }
+.agent .state.asks { color: var(--st-accent-text); font-weight: 600; }
+#chat.of-agent .side, #chat.of-agent #side-btn { display: none; }
+.msg.user.from-agent { background: var(--st-surface-2); }
+.msg .from { display: block; font-size: var(--st-fs-sm, 12px); color: var(--st-ink-muted); margin-bottom: 4px; }
 .msg.user { align-self: flex-end; max-width: 85%; background: var(--st-accent-tint); border-radius: var(--st-r-md); padding: 10px 14px; white-space: pre-wrap; max-height: 40vh; overflow: auto; }
 .msg .foot { display: flex; gap: var(--st-s-3); align-items: center; margin-top: 6px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); font-variant-numeric: tabular-nums; flex-wrap: wrap; }
 .msg .foot button, .code button { background: none; border: 0; padding: 2px 0; cursor: pointer; color: inherit; text-decoration: underline; text-underline-offset: 3px; }

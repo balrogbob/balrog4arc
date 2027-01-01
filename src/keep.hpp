@@ -31,7 +31,7 @@ class Keeper {
     static constexpr char MAGIC[9] = "B4AKEEP1";
     static constexpr uint64_t SPARE = 1ull << 30;  // disk space that is always left free
     using File = std::unique_ptr<FILE, int (*)(FILE*)>;
-    std::filesystem::path dir; std::string key; uint64_t most = 0;
+    std::filesystem::path dir; std::string key; uint64_t most = 0; size_t few = 0;  // the `few` newest files stay even if they take more than `most`
 
     static std::string text(const std::filesystem::path& p) { const auto u = p.u8string(); return std::string(u.begin(), u.end()); }
     static bool get(FILE* f, void* p, size_t n) { return fread(p, 1, n, f) == n; }
@@ -47,10 +47,10 @@ public:
 
     bool on() const { return most > 0; }
     std::filesystem::path aside(long long id) const { return dir / ("chat-" + std::to_string(id) + ".toarchive"); }  // not among the saved ones, and not counted with them
-    uint64_t limit() const { return most; }
-    void open(const std::string& folder, const std::string& k, double gib) {
+    bool fits(uint64_t sum, size_t count) const { return sum <= most || count <= few; }  // this many conversations of this size together
+    void open(const std::string& folder, const std::string& k, double gib, int least = 0) {
         if (folder.empty() || gib <= 0) return; std::error_code e; dir = std::filesystem::u8path(folder); std::filesystem::create_directories(dir, e); if (!std::filesystem::is_directory(dir, e)) { fprintf(stderr, "cannot use the folder for saved conversations\n"); return; }
-        key = k; most = uint64_t(gib * 1073741824.0);
+        key = k; most = uint64_t(gib * 1073741824.0); few = size_t(std::max(least, 0));
         for (auto& f : std::filesystem::directory_iterator(dir, e)) { if (f.path().extension() == ".part") { std::error_code x; std::filesystem::remove(f.path(), x); } else if (Entry n; f.path().extension() == ".b4ak" && head(f.path(), n)) list.push_back(std::move(n)); }
         if (!list.empty()) fprintf(stderr, "%zu saved conversation%s for this model\n", list.size(), list.size() == 1 ? "" : "s");
     }
@@ -84,7 +84,7 @@ public:
     bool write(const std::vector<int>& have, const std::vector<int>& marks, const std::vector<Blob>& blobs) {
         auto within = [](const std::vector<int>& a, const std::vector<int>& b) { return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin()); };
         for (auto& n : list) if (within(have, n.have)) { touch(n); return false; }  // already there
-        uint64_t total = 8 + 8 + key.size() + 8 + 8 + have.size() * 4 + 8 + marks.size() * 4; for (auto& b : blobs) total += 16 + b.head_size + b.size; if (total > most) return false;
+        uint64_t total = 8 + 8 + key.size() + 8 + 8 + have.size() * 4 + 8 + marks.size() * 4; for (auto& b : blobs) total += 16 + b.head_size + b.size; if (!fits(total, 1)) return false;
         auto drop = [&](size_t i) { std::error_code e; std::filesystem::remove(std::filesystem::u8path(list[i].path), e); list.erase(list.begin() + i); };
         // Make room: the files of every model in the folder count, and the one used longest ago goes first.
         std::error_code e; struct Old { std::filesystem::path p; uint64_t n; std::filesystem::file_time_type t; }; std::vector<Old> old; uint64_t used = 0; for (auto& f : std::filesystem::directory_iterator(dir, e)) if (f.path().extension() == ".b4ak") { old.push_back({f.path(), f.file_size(e), f.last_write_time(e)}); used += old.back().n; }
@@ -94,7 +94,7 @@ public:
         // Check first that it can fit at all, so that nothing is deleted for a save that then fails.
         auto full = [&] { fprintf(stderr, "not enough disk space to save a conversation: it needs %.1f GiB and %.1f GiB is free, of which %.0f GiB stays free\n", total / 1073741824.0, space() / 1073741824.0, SPARE / 1073741824.0); return false; };
         if (space() + used < total + SPARE) return full();
-        while (k < old.size() && (used + total > most || space() < total + SPARE)) { std::filesystem::remove(old[k].p, e); used -= old[k].n; const auto gone = text(old[k].p); std::erase_if(list, [&](const Entry& n) { return n.path == gone; }); k++; }
+        while (k < old.size() && (!fits(used + total, old.size() - k + 1) || space() < total + SPARE)) { std::filesystem::remove(old[k].p, e); used -= old[k].n; const auto gone = text(old[k].p); std::erase_if(list, [&](const Entry& n) { return n.path == gone; }); k++; }
         if (space() < total + SPARE) return full();
         std::filesystem::path p; const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); for (int i = 0;; i++) { p = dir / (std::to_string(stamp) + "-" + std::to_string(i) + ".b4ak"); if (!std::filesystem::exists(p, e)) break; }
         if (!store(p, total, have, marks, blobs)) return false;

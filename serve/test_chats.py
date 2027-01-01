@@ -81,6 +81,10 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         a, b, c = (r[0] for r in runs); new = {"title": "web", "msgs": drawn(p), "rev": None}
         check("the state tells it", call(a, "/api/state")[1]["chats"] and call(c, "/api/state")[1]["chats"] is None)
         check("save and list", call(a, "/api/chats/mjweb001", new)[1]["missing"] == [p] and len(call(a, "/api/chats")[1]["chats"]) == 2)
+        who = {"of": "mjweb001", "name": "parser", "model": "m", "by": "m", "n": 1, "told": False}; r = call(a, "/api/chats/mjagent1", {"title": "parser", "msgs": [], "agent": who | {"junk": "x"}, "rev": None})[1]
+        check("an agent's chat", call(a, "/api/chats/mjagent1")[1]["agent"] == who and next(c for c in call(a, "/api/chats")[1]["chats"] if c["id"] == "mjagent1")["agent"] == who)
+        check("only its details change", call(a, "/api/chats/mjagent1", {"title": "parser", "msgs": [], "agent": who | {"told": True}, "rev": r["rev"]})[1]["rev"] != r["rev"] and call(a, "/api/chats/mjagent1")[1]["agent"]["told"])
+        check("no agent of something else", "agent" not in (call(a, "/api/chats/mjagent2", {"title": "x", "msgs": [], "agent": who | {"of": "../x"}, "rev": None}) and call(a, "/api/chats/mjagent2")[1])); [call(a, f"/api/chats/mjagent{i}/delete", {}) for i in (1, 2)]
         check("a picture over the web", call(a, "/api/chats/media/" + p, PNG)[0] == 200 and call(a, "/api/chats/media/" + p) == (200, PNG))
         check("no key, no chats", call(a, "/api/chats", key="wrong")[0] == 401 and call(a, "/api/chats/mjweb001", key=None)[0] == 401)
         check("no other web site", call(a, "/api/chats/mjweb001/delete", {}, more={"Origin": "http://evil.example"})[0] == 403)

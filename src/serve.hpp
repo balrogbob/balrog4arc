@@ -43,7 +43,7 @@ inline int (*hint_module)(B4aEngine*, const int*, int) = nullptr;  // a module's
 inline void (*cancel_module)(bool (*)()) = nullptr;  // a module's b4a_cancel, if it has one
 inline void (*tell_ahead)(B4aEngine*, const int*, int) = nullptr;  // a module's b4a_ahead, if it has one
 inline int (*state_module)(B4aEngine*, int, const float*, float*, char*, int) = nullptr;  // a module's b4a_state, if it has one
-struct ServeOptions { const B4aSoundModule* sounds = nullptr; int draft = 1, batch = 1024, marks = 16; double park_gib = 8, keep_gib = 0, resume = 0; std::string keep_dir, key; Guide* guide = nullptr; /* a small model that drafts */ Thin thin; int guide_bar = 60, guide_most = 3; const B4aVisionModule* eyes = nullptr; B4aVision* vision = nullptr; int image_tokens = 0; Learned learned; bool circles = false; /* circles: let a reply repeat itself without end */ };
+struct ServeOptions { const B4aSoundModule* sounds = nullptr; int draft = 1, batch = 1024, marks = 16; double park_gib = 8, keep_gib = 0, resume = 0; int keep_chats = 0; std::string keep_dir, key; Guide* guide = nullptr; /* a small model that drafts */ Thin thin; int guide_bar = 60, guide_most = 3; const B4aVisionModule* eyes = nullptr; B4aVision* vision = nullptr; int image_tokens = 0; Learned learned; bool circles = false; /* circles: let a reply repeat itself without end */ };
 
 class Server {
     struct Picture { std::string key; int w = 0, h = 0; std::vector<uint8_t> rgb; /* or, with h = 0, the w samples of a recording */ };
@@ -101,10 +101,20 @@ class Server {
         size_t same = 0; while (same < h.size() && same < t.size() && h[same] == t[same]) same++; if (same == h.size() && same < t.size()) return int(same);
         for (size_t i = k.size(); i--;) if (k[i].pos <= int(same) && k[i].pos < int(t.size())) return k[i].pos; return 0;
     }
+    // What a file gets of a conversation: the whole cache, its first checkpoint and its last three. Returns the size.
+    uint64_t pack(const Parked& p, std::vector<int>& at, std::vector<Keeper::Blob>& b) {
+        uint64_t size = 4096 + p.have.size() * 4; auto add = [&](B4aMark* m) { Keeper::Blob x; M->pack(m, &x.head, &x.head_size, &x.data, &x.size); size += x.size; b.push_back(x); }; add(p.all.get());
+        for (size_t k = 0; k < p.marks.size(); k++) if (k == 0 || k + 3 >= p.marks.size()) { at.push_back(p.marks[k].pos); add(p.marks[k].m.get()); } return size;
+    }
+    // System RAM has no more room for this conversation. In a file it can still come back without being read again: a model that leads agents goes through several in turn.
+    void spill(const Parked& p) {
+        if (!files.on() || int(p.have.size()) < Keeper::LEAST) return; const double t0 = now(); std::vector<int> at; std::vector<Keeper::Blob> b; const uint64_t size = pack(p, at, b);
+        if (files.write(p.have, at, b)) fprintf(stderr, "moved a conversation of %zu tokens from RAM to a file, %.2f GiB in %.1f s\n", p.have.size(), size / 1073741824.0, now() - t0);
+    }
     // Copies the conversation to system RAM, so that another can have the context and this one can come back without being read again.
     void park() {
-        const uint64_t need = M->bytes(e), most = uint64_t(o.park_gib * 1073741824.0); if (need > most) return; uint64_t used = 0; for (auto& p : parked) used += p.bytes; while (!parked.empty() && used + need > most) { used -= parked.front().bytes; parked.erase(parked.begin()); }
-        MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (!GlobalMemoryStatusEx(&ms) || ms.ullAvailPhys < need + (2ull << 30) || ms.ullAvailPageFile < need + (3ull << 30)) { parked.clear(); return; }
+        const uint64_t need = M->bytes(e), most = uint64_t(o.park_gib * 1073741824.0); if (need > most) return; uint64_t used = 0; for (auto& p : parked) used += p.bytes; while (!parked.empty() && used + need > most) { spill(parked.front()); used -= parked.front().bytes; parked.erase(parked.begin()); }
+        MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (!GlobalMemoryStatusEx(&ms) || ms.ullAvailPhys < need + (2ull << 30) || ms.ullAvailPageFile < need + (3ull << 30)) { for (auto& p : parked) spill(p); parked.clear(); return; }
         std::shared_ptr<B4aMark> m(M->mark(e, 1, err, sizeof err), M->unmark); if (!m) throw std::runtime_error(err); parked.push_back({have, marks, std::move(m), need});
     }
     // Looks for a conversation in the files that shares more than `least` tokens with t, and brings the best one back to system RAM.
@@ -146,8 +156,7 @@ class Server {
         // Each with its first checkpoint and its last three. The newest conversations that fit together are written, newest last.
         struct Out { const Parked* p; std::vector<int> at; std::vector<Keeper::Blob> b; }; std::vector<Out> all; uint64_t sum = 0;
         for (size_t i = parked.size(); i--;) {
-            auto& p = parked[i]; if (int(p.have.size()) < Keeper::LEAST) continue; Out o{&p, {}, {}}; uint64_t size = 4096 + p.have.size() * 4; auto add = [&](B4aMark* m) { Keeper::Blob x; M->pack(m, &x.head, &x.head_size, &x.data, &x.size); size += x.size; o.b.push_back(x); }; add(p.all.get());
-            for (size_t k = 0; k < p.marks.size(); k++) if (k == 0 || k + 3 >= p.marks.size()) { o.at.push_back(p.marks[k].pos); add(p.marks[k].m.get()); } if (sum + size > files.limit()) break; sum += size; all.push_back(std::move(o));
+            auto& p = parked[i]; if (int(p.have.size()) < Keeper::LEAST) continue; Out o{&p, {}, {}}; const uint64_t size = pack(p, o.at, o.b); if (!files.fits(sum + size, all.size() + 1)) break; sum += size; all.push_back(std::move(o));
         }
         int n = 0; for (size_t i = all.size(); i--;) n += files.write(all[i].p->have, all[i].at, all[i].b);
         if (n) fprintf(stderr, "saved %d conversation%s in %.1f s\n", n, n == 1 ? "" : "s", now() - t0);
@@ -162,8 +171,7 @@ class Server {
         Parked now_there; const Parked* p = from >= 0 ? &parked[size_t(from)] : &now_there;
         if (from < 0) { const uint64_t need = M->bytes(e); MEMORYSTATUSEX ms{}; ms.dwLength = sizeof ms; if (!GlobalMemoryStatusEx(&ms) || std::min(ms.ullAvailPhys, ms.ullAvailPageFile) < need + (4ull << 30)) { fprintf(stderr, "not enough free memory to copy a conversation for the archive\n"); return say_it("", best, false); }
             std::shared_ptr<B4aMark> m(M->mark(e, 1, err, sizeof err), [f = M->unmark](B4aMark* k) { if (k) f(k); }); must(m ? 0 : 1); now_there = {have, marks, m, need}; }
-        std::vector<Keeper::Blob> b; std::vector<int> pos; auto add = [&](B4aMark* m) { Keeper::Blob x; M->pack(m, &x.head, &x.head_size, &x.data, &x.size); b.push_back(x); }; add(p->all.get());
-        for (size_t k = 0; k < p->marks.size(); k++) if (k == 0 || k + 3 >= p->marks.size()) { pos.push_back(p->marks[k].pos); add(p->marks[k].m.get()); }
+        std::vector<Keeper::Blob> b; std::vector<int> pos; pack(*p, pos, b);
         const auto to = files.aside(j.id); const uint64_t size = files.size(p->have, pos, b); std::error_code x; const auto s = std::filesystem::space(to.parent_path(), x); if (x || s.available < size + (1ull << 30)) { fprintf(stderr, "not enough disk space to hand a conversation to the archive\n"); return say_it("", best, false); }
         const bool ok = files.store(to, size, p->have, pos, b); const auto u = to.u8string(); say_it(ok ? std::string(u.begin(), u.end()) : "", best, ok);
     }
@@ -292,7 +300,7 @@ class Server {
     void learn(bool last) { try { o.learned.step(now(), last, [&](const std::string& p) { return !M->save_profile(e, p.c_str()); }); } catch (std::exception& x) { fprintf(stderr, "%s; the use of the experts is not kept\n", x.what()); o.learned.off(); } }
 
 public:
-    Server(const B4aModule* m, B4aEngine* en, const Tokenizer& t, int v, ServeOptions op) : M(m), e(en), tok(t), vocab(v), o(op) { files.open(o.keep_dir, o.key, o.keep_gib); if (o.vision) { int row, extra; uint64_t vram; o.eyes->about(o.vision, &row, &cell, &extra, &vram); } }
+    Server(const B4aModule* m, B4aEngine* en, const Tokenizer& t, int v, ServeOptions op) : M(m), e(en), tok(t), vocab(v), o(op) { files.open(o.keep_dir, o.key, o.keep_gib, o.keep_chats); if (o.vision) { int row, extra; uint64_t vram; o.eyes->about(o.vision, &row, &cell, &extra, &vram); } }
     int run(const Gguf& g, const char* name) {
         _setmode(_fileno(stdin), _O_BINARY); auto f = [&](const char* k, double d) { auto it = g.floats.find(k); return it == g.floats.end() ? d : double(it->second); }; auto title = g.strs.find("general.name"); auto k = g.ints.find("general.sampling.top_k"); const bool mistral = tok.find("[MODEL_SETTINGS]") >= 0;  // its card asks for temperature 1 and min_p 0.005, and nothing else; the file does not say so
         const auto b = g.ints.find("tokenizer.ggml.bos_token_id"); const int bos = b == g.ints.end() ? -1 : int(b->second); say("{\"ev\":\"ready\",\"module\":\"%s\",\"name\":\"%s\",\"trained_context\":%lld,\"draft\":%d,\"batch\":%d,\"image_tokens\":%d,\"cell\":%d,\"temperature\":%g,\"top_p\":%g,\"top_k\":%d,\"min_p\":%g,\"can\":%d,\"bos\":\"%s\",\"tts\":\"%s\",\"template\":\"%s\"}", name, hex(title == g.strs.end() ? name : title->second).c_str(), (long long)g.arch_int("context_length", 0), o.draft, o.batch, o.image_tokens, cell, f("general.sampling.temp", 1.0), f("general.sampling.top_p", mistral ? 1.0 : 0.95), k == g.ints.end() ? (mistral ? 0 : 20) : int(k->second), f("general.sampling.min_p", mistral ? 0.005 : 0.0), o.sounds ? o.sounds->can(o.vision) : o.vision ? 1 : 0, hex(bos >= 0 ? tok.written(bos) : "").c_str(), hex(g.strs.count("tokenizer.chat_template.tts") ? g.strs.at("tokenizer.chat_template.tts") : "").c_str(), hex(tok.chat_template).c_str()); resume(); status();

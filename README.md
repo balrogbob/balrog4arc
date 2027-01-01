@@ -39,6 +39,7 @@ The small models also run on the processor's graphics unit (tested: Iris Xe), an
 | | What you get | More |
 |---|---|---|
 | **Chat page** | Thinking shown apart, files and pictures as attachments, chats saved on your computer, a phone view | [Chat](docs/FULL_README.md#chat-page-monitor-and-api) |
+| **Agents** | The model hands parts of a task to up to four agents with contexts of their own. They write to each other, and you to them | [How](docs/FULL_README.md#agents) |
 | **Talk while it works** | Queue messages, steer a task halfway, or let a copy of the model answer at once | [How](docs/FULL_README.md#talk-to-the-model-while-it-works) |
 | **API** | OpenAI-compatible: chat, completions, tool calls, streaming, pictures, sound | [API](docs/FULL_README.md#chat-page-monitor-and-api) |
 | **Many models** | Swapped on request, each with its own settings; downloads with pause and checksum, or point to files you already have | [Swapping](docs/FULL_README.md#several-models-behind-one-address) · [Downloads](docs/FULL_README.md#download-models-from-the-page) |

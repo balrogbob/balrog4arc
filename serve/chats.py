@@ -34,6 +34,12 @@ def media_of(msgs):
     return out
 
 
+def agent_of(a):
+    """Of a chat that is an agent's: whose, its name and model. None if it is not, or not in order."""
+    if not isinstance(a, dict) or not all(isinstance(a.get(k), str) and len(a[k]) <= 200 for k in ("of", "name", "model")) or not CHAT.fullmatch(a["of"]): return None
+    return {k: a[k] for k in ("of", "name", "model")} | ({"by": a["by"][:200]} if isinstance(a.get("by"), str) else {}) | {"n": a["n"] if isinstance(a.get("n"), int) else 0, "told": a.get("told") is not False} | ({"state": a["state"][:60]} if isinstance(a.get("state"), str) else {})
+
+
 class Chats:
     def __init__(self, folder):
         self.folder, self.media, self.lock, self.seen = pathlib.Path(folder), pathlib.Path(folder) / "media", threading.RLock(), {}
@@ -66,7 +72,7 @@ class Chats:
         except FileNotFoundError: return None
         except ValueError: raise ChatError(500, f"the file of this chat is damaged: {path.name}", "chat_damaged")
         if not isinstance(c, dict) or not isinstance(c.get("msgs"), list) or not all(isinstance(m, dict) for m in c["msgs"]): raise ChatError(500, f"the file of this chat is damaged: {path.name}", "chat_damaged")
-        return {"id": path.stem, "title": str(c.get("title") or "Chat"), "at": c["at"] if isinstance(c.get("at"), (int, float)) else int(rev) // 1_000_000, "rev": rev, "msgs": c["msgs"]}
+        return {"id": path.stem, "title": str(c.get("title") or "Chat"), "at": c["at"] if isinstance(c.get("at"), (int, float)) else int(rev) // 1_000_000, "rev": rev, "msgs": c["msgs"]} | ({"agent": a} if (a := agent_of(c.get("agent"))) else {})
 
     def find(self, name):
         """The file of a picture or song, or None."""
@@ -86,7 +92,7 @@ class Chats:
                         c = self.read(p)
                         if not c: continue
                         last = c["msgs"][-1] if c["msgs"] else {}
-                        row = key, {k: c[k] for k in ("id", "title", "at", "rev")} | {"open": last.get("by") if last.get("rid") else None}, media_of(c["msgs"])
+                        row = key, {k: c[k] for k in ("id", "title", "at", "rev", "agent") if k in c} | {"open": last.get("by") if last.get("rid") else None}, media_of(c["msgs"])
                 except ChatError: row = key, None, set()  # it stays where it is, for its owner to look at
                 except OSError: continue
                 there[p.stem] = row
@@ -106,15 +112,16 @@ class Chats:
         path, title, msgs, rev, at = self.path(name), b.get("title"), b.get("msgs"), b.get("rev"), b.get("at")
         if not isinstance(title, str) or not isinstance(msgs, list) or not all(isinstance(m, dict) for m in msgs): raise ChatError(400, "a chat needs a title and its msgs")
         if rev is not None and not isinstance(rev, str): raise ChatError(400, "rev must be the version that was changed, or null")
+        agent = agent_of(b.get("agent"))
         now = int(time.time() * 1000)
         at = int(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and 0 < at < now + 60_000 else now
         with self.lock:
             old = self.read(path)
-            if old and old["rev"] != rev and (old["title"], old["msgs"]) != (title[:200], msgs): raise ChatError(409, "this chat was changed in another browser", "chat_changed")
+            if old and old["rev"] != rev and (old["title"], old["msgs"], old.get("agent")) != (title[:200], msgs, agent): raise ChatError(409, "this chat was changed in another browser", "chat_changed")
             if not old and rev is not None: raise ChatError(409, "this chat was deleted in another browser", "chat_gone")
-            if not old or (old["title"], old["msgs"]) != (title[:200], msgs):
-                try: data = json.dumps({"title": title[:200], "at": at, "msgs": msgs}, ensure_ascii=False, indent=1).encode("utf8")
-                except UnicodeEncodeError: data = json.dumps({"title": title[:200], "at": at, "msgs": msgs}, indent=1).encode("ascii")  # half of a character pair
+            if not old or (old["title"], old["msgs"], old.get("agent")) != (title[:200], msgs, agent):
+                try: data = json.dumps({"title": title[:200], "at": at, **({"agent": agent} if agent else {}), "msgs": msgs}, ensure_ascii=False, indent=1).encode("utf8")
+                except UnicodeEncodeError: data = json.dumps({"title": title[:200], "at": at, **({"agent": agent} if agent else {}), "msgs": msgs}, indent=1).encode("ascii")  # half of a character pair
                 self.write(path, data)
                 self.token = self.next()
                 if old: self.drop(media_of(old["msgs"]) - media_of(msgs))

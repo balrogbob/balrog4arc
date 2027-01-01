@@ -60,10 +60,11 @@ public:
         for (int i = 0; i < LAYERS; i++) { const std::string p = "layers." + std::to_string(i) + ".proj."; auto& l = layers_[i];
             l.lqkv = low(*fresh, set, {{p + "qkv", 0, 3 * DIM}, {p + "q", 0, DIM}, {p + "k", DIM, DIM}, {p + "v", 2 * DIM, DIM}}, 3 * DIM, DIM, false); l.lo = low(*fresh, set, {{p + "o", 0, DIM}}, DIM, DIM, false); l.lup = low(*fresh, set, {{p + "ffn_up_gate", 0, 2 * FF}}, 2 * FF, DIM, true); l.ldown = low(*fresh, set, {{p + "ffn_down", 0, DIM}}, DIM, FF, false);
             most = std::max({most, l.lqkv.rank, l.lo.rank, l.lup.rank, l.ldown.rank}); }
-        if (most) lx_ = fresh->dev<half>(size_t(most_) * most); low_ = std::move(fresh); bool text = false;
-        for (auto& [name, m] : floats_) { std::vector<float> w; for (auto& part : m.parts) { bool any = false; for (auto& [lora, strength] : set) any |= strength != 0 && lora->find(part.name); if (!any && !m.changed) continue; if (w.empty()) w = whole(m); for (auto& [lora, strength] : set) if (auto* d = lora->find(part.name)) lora->add(*d, strength, &w[size_t(part.first) * m.K], part.rows, m.K); m.now |= any; }
-            if (!w.empty()) { auto h = pack_half(w.data(), m.N, m.K, m.pairs); q_.memcpy(m.w, h.data(), h.size() * 2).wait_and_throw(); if (name.rfind("text_", 0) == 0) text = true; } m.changed = m.now; m.now = false; }
-        steps_.clear(); return text;
+        if (most) lx_ = fresh->dev<half>(size_t(most_) * most); bool text = false;
+        const Lora* own = nullptr; for (auto& [lora, s] : set) if (s != 0 && lora->wide()) own = lora; guide_in_ = {};
+        for (auto& [name, m] : floats_) { std::vector<float> w; if (own && name == "video_embedder") { w = way_in(*own, *fresh, whole(m)); m.now = true; } for (auto& part : m.parts) { bool any = false; for (auto& [lora, strength] : set) any |= strength != 0 && lora->find(part.name); if (!any && !m.changed) continue; if (w.empty()) w = whole(m); for (auto& [lora, strength] : set) if (auto* d = lora->find(part.name)) lora->add(*d, strength, &w[size_t(part.first) * m.K], part.rows, m.K); m.now |= any; }
+            if (!w.empty()) { auto h = pack_half(w.data(), m.N, m.K, m.pairs); q_.memcpy(m.w, h.data(), h.size() * 2).wait_and_throw(); if (name.rfind("text_", 0) == 0) text = true; } if (name == "video_embedder" && (m.changed || m.now)) { const auto b = own ? own->way_in_bias() : vec(name + ".bias", DIM); q_.memcpy(picture_in_.b, b.data(), b.size() * 4).wait_and_throw(); } m.changed = m.now; m.now = false; }
+        low_ = std::move(fresh); steps_.clear(); return text;
     }
     // rows: the text encoder's output, [n][4096]. rh, rw: the size of the reference() that the steps will look at, if there is one.
     Prompt prompt(const float* rows, int n, int h, int w, int rh = 0, int rw = 0) {
@@ -96,10 +97,16 @@ public:
         if (kept_ && held_ < L * LAYERS) { sycl::free(kept_, q_); kept_ = nullptr; } if (!kept_) { kept_ = sycl::malloc_host<half>(L * LAYERS, q_); held_ = L * LAYERS; if (!kept_) throw std::runtime_error("out of system RAM"); }
         Memory m(q_); const float* rope = m.put<float>(positions(h, w, 0, S, rh, rw, true)); shifts(which); begin(latent, R, S); layers(rope, R, S, [&](int i) { q_.memcpy(kept_ + size_t(i) * L, y_, L * 2); }); q_.wait_and_throw(); rows_ = R;
     }
+    // The color map and the depth map as latents, [256][h][w], for the steps that are guided; nullptr: none. Needs a control file among the loras().
+    void guide(const float* maps, int P) {
+        q_.wait_and_throw(); guide_.reset(); if (!maps) return; if (!guide_in_.w) throw std::runtime_error("the control file for color and depth is not in use");
+        const size_t Q = size_t(P + 15) / 16 * 16; std::vector<sycl::half> in(Q * 2 * LATENT, sycl::half(0.0f)); for (size_t t = 0; t < size_t(P); t++) for (size_t k = 0; k < 2 * LATENT; k++) in[t * 2 * LATENT + k] = maps[k * P + t];
+        guide_ = std::make_unique<Memory>(q_); maps_ = guide_->dev<half>(in.size()); q_.memcpy(maps_, in.data(), in.size() * 2).wait_and_throw();
+    }
     // latent, out: [128][h][w].
-    void step(const float* latent, const Prompt& p, size_t which, float* out) {
+    void step(const float* latent, const Prompt& p, size_t which, float* out, bool guided = false) {
         const int P = p.h * p.w, R = p.rh * p.rw, n = P + R + p.n, S = pad(n); const size_t D = DIM, L = size_t(R) * 3 * D; if (R && R != rows_) throw std::runtime_error("the reference picture is missing"); shifts(which);
-        const int Q = begin(latent, P, S); q_.memcpy(x_ + size_t(P + R) * D, p.rows, size_t(p.n) * D * 4);
+        const int Q = begin(latent, P, S); if (guided) dense<Out::Add>(q_, guide_in_.w, nullptr, maps_, 2 * LATENT, DIM, Q, x_); q_.memcpy(x_ + size_t(P + R) * D, p.rows, size_t(p.n) * D * 4);
         layers(p.rope, n, S, [&](int i) { if (R) q_.memcpy(y_ + size_t(P) * 3 * D, kept_ + size_t(i) * L, L * 2); }); const float* gf = turn_ + size_t(LAYERS) * 2 * D + 3 * D;
         to_half<true>(q_, x_, gf + D, gf + 2 * D, DIM, Q, a_); dense<Out::Float>(q_, picture_out_.w, nullptr, a_, DIM, LATENT, Q, latent_);
         std::vector<float> o(size_t(Q) * LATENT); q_.memcpy(o.data(), latent_, o.size() * 4).wait_and_throw(); q_.throw_asynchronous();
@@ -139,6 +146,12 @@ private:
     Fp16 fp16(const std::string& n, size_t N, size_t K, bool bias = true) { auto w = f_.floats(n + ".weight"); if (w.size() != N * K) throw std::runtime_error(n + " has an unexpected size"); half* d = mem_.put<half>(pack_half(w.data(), N, K, false)); floats_[n] = {d, int(N), int(K), false, {{n, 0, int(N)}}}; return {d, bias ? mem_.put<float>(vec(n + ".bias", N)) : nullptr}; }
     struct Part { std::string name; int first, rows; }; struct Float { half* w = nullptr; int N = 0, K = 0; bool pairs = false; std::vector<Part> parts; bool changed = false, now = false; };
     std::vector<float> whole(const Float& m) const { std::vector<float> w; for (auto& p : m.parts) { auto x = f_.floats(p.name + ".weight"); w.insert(w.end(), x.begin(), x.end()); } return w; }
+    // A control file's own way in: the part for the maps goes to the card, the part for the picture comes back. usual: the model's.
+    std::vector<float> way_in(const Lora& l, Memory& m, const std::vector<float>& usual) {
+        const auto all = l.way_in(); auto w = usual; fits(all, usual, l.way_in_bias().size()); std::vector<float> maps(size_t(DIM) * 2 * LATENT);
+        for (size_t n = 0; n < DIM; n++) { std::copy_n(&all[n * 3 * LATENT], LATENT, &w[n * LATENT]); std::copy_n(&all[n * 3 * LATENT + LATENT], 2 * LATENT, &maps[n * 2 * LATENT]); }
+        guide_in_ = {m.put<half>(pack_half(maps.data(), DIM, 2 * LATENT, false)), nullptr}; return w;
+    }
     // One pair of matrices for all LoRAs of a layer: the ranks stand side by side, the strengths are in the second matrix.
     Low low(Memory& m, const std::vector<std::pair<const Lora*, float>>& set, const std::vector<Part>& parts, int N, int K, bool pairs) {
         int r = 0; for (auto& p : parts) for (auto& [lora, s] : set) if (auto* d = lora->find(p.name)) if (s != 0) r += d->rank; if (!r) return {}; const int R = (r + 15) / 16 * 16; std::vector<float> a(size_t(R) * K, 0.0f), b(size_t(N) * R, 0.0f); int at = 0;
@@ -163,6 +176,7 @@ private:
             for (int a = 0; a < 4; a++) for (int b = 0; b < 16; b++) { r[size_t(t) * HD + a * 16 + b] = float(std::cos(c[a] * f[b])); r[size_t(t) * HD + 64 + a * 16 + b] = float(std::sin(c[a] * f[b])); } }
         return r;
     }
+    std::unique_ptr<Memory> guide_; half* maps_ = nullptr; Fp16 guide_in_{};
     sycl::queue q_; Memory mem_; Weights f_; int most_; std::vector<Layer> layers_; std::vector<Block> blocks_; Fp16 text_in_, picture_in_, picture_out_, time0_, time2_, shared_, head_; std::vector<float> out_norm_; std::vector<std::vector<float>> steps_;
     float *x_, *scale_, *turn_, *latent_; half *y_, *qs_, *ks_, *a_, *plain_, *lx_ = nullptr, *room_ = nullptr, *kept_ = nullptr; size_t held_ = 0; int rows_ = 0; std::map<std::string, Float> floats_; std::unique_ptr<Memory> low_; bf16* vs_; int8_t* bytes_;
 };

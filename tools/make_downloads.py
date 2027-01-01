@@ -61,6 +61,7 @@ FILES = {
     "MOSS_VAE": ("Comfy-Org/MOSS-Image", "vae/flux2-vae.safetensors"),
     "MOSS_TOKENIZER": ("Qwen/Qwen3.5-9B", "/", "vocab.json", "merges.txt", "tokenizer_config.json"),
     "MOSS_MASK_LORA": ("yijunwang2/moss-anypaint", "moss_anypaint_rank32.safetensors"),
+    "MOSS_CONTROL_LORA": ("Comfy-Org/MOSS-Image", "loras/moss_image_color_depth_control.safetensors"),
     "ANIMA": ("circlestone-labs/Anima", "split_files/diffusion_models/anima-base-v1.0.safetensors"),
     "ANIMA_ENCODER": ("circlestone-labs/Anima", "split_files/text_encoders/qwen_3_06b_base.safetensors"),
     "ANIMA_VAE": ("circlestone-labs/Anima", "split_files/vae/qwen_image_vae.safetensors"),

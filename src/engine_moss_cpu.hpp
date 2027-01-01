@@ -33,7 +33,10 @@ public:
     int most() const { return most_; }
     bool loras(const std::vector<std::pair<const Lora*, float>>& set) {
         for (int i = 0; i < LAYERS; i++) { const std::string p = "layers." + std::to_string(i) + ".proj."; auto& l = layers_[i]; l.lqkv = low(set, {{p + "qkv", 0, 3 * D}, {p + "q", 0, D}, {p + "k", D, D}, {p + "v", 2 * D, D}}, 3 * D, D); l.lo = low(set, {{p + "o", 0, D}}, D, D); l.lup = low(set, {{p + "ffn_up_gate", 0, 2 * FF}}, 2 * FF, D); l.ldown = low(set, {{p + "ffn_down", 0, D}}, D, FF); }
-        bool text = false; for (auto& [name, m] : dense_) { bool any = false; for (auto& [lora, s] : set) any |= s != 0 && lora->find(name); if (!any && !changed_[name]) continue; auto w = f_.floats(name + ".weight"); for (auto& [lora, s] : set) if (auto* d = lora->find(name)) lora->add(*d, s, w.data(), int(m.w.N), int(m.w.K)); m.w = pack_floats(w.data(), m.w.N, m.w.K); changed_[name] = any; if (name.rfind("text_", 0) == 0) text = true; }
+        const Lora* own = nullptr; for (auto& [lora, s] : set) if (s != 0 && lora->wide()) own = lora; guide_in_ = {};
+        bool text = false; for (auto& [name, m] : dense_) { const bool in = name == "video_embedder"; bool any = own && in; for (auto& [lora, s] : set) any |= s != 0 && lora->find(name); if (!any && !changed_[name]) continue; auto w = f_.floats(name + ".weight"); if (in) m.b = own ? own->way_in_bias() : vec(name + ".bias", D);
+            if (own && in) { const auto all = own->way_in(); fits(all, w, m.b.size()); std::vector<float> maps(D * 2 * LATENT); for (size_t n = 0; n < D; n++) { std::copy_n(&all[n * 3 * LATENT], LATENT, &w[n * LATENT]); std::copy_n(&all[n * 3 * LATENT + LATENT], 2 * LATENT, &maps[n * 2 * LATENT]); } guide_in_ = pack_floats(maps.data(), D, 2 * LATENT); }
+            for (auto& [lora, s] : set) if (auto* d = lora->find(name)) lora->add(*d, s, w.data(), int(m.w.N), int(m.w.K)); m.w = pack_floats(w.data(), m.w.N, m.w.K); changed_[name] = any; if (name.rfind("text_", 0) == 0) text = true; }
         steps_.clear(); return text;
     }
     Prompt prompt(const float* rows, int n, int h, int w, int rh = 0, int rw = 0) {
@@ -52,8 +55,9 @@ public:
     void reference(const float* latent, int rh, int rw, int h, int w, size_t which) {
         const size_t R = size_t(rh) * rw, L = R * 3 * D; if (!R) throw std::runtime_error("the reference picture has no size"); kept_.resize(L * LAYERS); begin(latent, R, R); layers(positions(h, w, 0, rh, rw, true), R, which, [&](size_t i) { std::memcpy(&kept_[i * L], y_, L * 4); }); rows_ = R;
     }
-    void step(const float* latent, const Prompt& p, size_t which, float* out) {
-        const size_t P = size_t(p.h) * p.w, R = size_t(p.rh) * p.rw, L = R * 3 * D, S = P + R + p.n; const auto& m = steps_.at(which); if (R && R != rows_) throw std::runtime_error("the reference picture is missing"); begin(latent, P, S); std::memcpy(x_ + (P + R) * D, p.rows.data(), p.rows.size() * 4);
+    void guide(const float* maps, int P) { guide_.clear(); if (!maps) return; if (!guide_in_.N) throw std::runtime_error("the control file for color and depth is not in use"); std::vector<float> in(size_t(P) * 2 * LATENT); for (size_t t = 0; t < size_t(P); t++) for (size_t k = 0; k < 2 * LATENT; k++) in[t * 2 * LATENT + k] = maps[k * P + t]; guide_.resize(size_t(P) * D); multiply(t_, guide_in_, in.data(), P, guide_.data()); }
+    void step(const float* latent, const Prompt& p, size_t which, float* out, bool guided = false) {
+        const size_t P = size_t(p.h) * p.w, R = size_t(p.rh) * p.rw, L = R * 3 * D, S = P + R + p.n; const auto& m = steps_.at(which); if (R && R != rows_) throw std::runtime_error("the reference picture is missing"); begin(latent, P, S); if (guided) for (size_t k = 0; k < guide_.size(); k++) x_[k] += guide_[k]; std::memcpy(x_ + (P + R) * D, p.rows.data(), p.rows.size() * 4);
         layers(p.rope, S, which, [&](size_t i) { if (R) std::memcpy(y_ + P * 3 * D, &kept_[i * L], L * 4); }); std::vector<float> f1(D);
         for (size_t k = 0; k < D; k++) f1[k] = out_norm_[k] * (1 + m[7 * D + k]); t_.run(P, [&](size_t t) { unit(x_ + t * D, f1.data(), &m[6 * D], a_ + t * D, D); }); std::vector<float> o(P * LATENT); run("final_linear_video", a_, P, o.data());
         for (size_t t = 0; t < P; t++) for (size_t k = 0; k < LATENT; k++) out[k * P + t] = o[t * LATENT + k];
@@ -67,6 +71,7 @@ private:
             enter(f1.data(), sa, S); matrix(l.qkv, l.lqkv, S, y_); between(i++); look(y_, l.qw, l.kw, rope, S, a_); squeeze(a_, D, S); matrix(l.o, l.lo, S, y_); leave(ga, S);
             enter(f2.data(), sf, S); matrix(l.up, l.lup, S, y_); t_.run(S, [&](size_t t) { situ(y_ + t * 2 * FF, y_ + t * 2 * FF + FF, g_ + t * FF, FF); }); squeeze(g_, FF, S); matrix(l.down, l.ldown, S, y_); leave(gf, S); }
     }
+    Floats guide_in_; std::vector<float> guide_;  // a control file's way in for the two maps, and what it makes of them for every place of the picture
     static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
     void room(size_t S) { if (S <= room_) return; x_ = Block<float>(S * D); y_ = Block<float>(S * 2 * FF); a_ = Block<float>(S * D); g_ = Block<float>(S * FF); u_ = Block<uint8_t>(S * FF); s_ = Block<float>(S); room_ = S; }
     void norms(const std::string& p, std::vector<float>& q, std::vector<float>& k) { q = vec(p + "q_norm.weight", HD); k = vec(p + "k_norm.weight", HD); for (auto& v : q) v *= 0.08838834764831845f; }

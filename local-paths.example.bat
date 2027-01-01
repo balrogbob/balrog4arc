@@ -57,7 +57,7 @@ set "HY4_VISION=C:\models\Hy4-Flash\Hy4-Flash-Vision.strata"
 set "LING_VISION=C:\models\Ling-3.2-Air\Ling-3.2-Air-Vision.strata"
 rem MOSS-Image makes pictures from words. Both int8 files are the "int8_convrot" kind made for ComfyUI. MOSS_TOKENIZER is the folder with vocab.json, merges.txt and
 rem tokenizer_config.json of Qwen3.5. MOSS_LORAS (a folder), MOSS_FAST_LORA and MOSS_FAST4_LORA (the LoRAs for 8 and
-rem 4 steps) and MOSS_MASK_LORA (AnyPaint's, for marked places) are optional. MOSS and MOSS_VAE can also be folders, to choose from their files for every picture. All of this can be set on the page, too: tab Image model.
+rem 4 steps) MOSS_MASK_LORA (AnyPaint's, for marked places) and MOSS_CONTROL_LORA (for color and depth maps; ANIMA_DEPTH below makes the depth maps) are optional. MOSS and MOSS_VAE can also be folders, to choose from their files for every picture. All of this can be set on the page, too: tab Image model.
 set "MOSS=C:\models\moss_image_sft_int8_convrot.safetensors"
 set "MOSS_ENCODER=C:\models\qwen3.5_9b_int8_convrot.safetensors"
 set "MOSS_VAE=C:\models\flux2-vae.safetensors"
@@ -66,6 +66,7 @@ set "MOSS_LORAS=C:\models\loras"
 set "MOSS_FAST_LORA=C:\models\loras\8-steps-dmd2-lora.safetensors"
 set "MOSS_FAST4_LORA=C:\models\loras\moss_image_sft_4step_v2.0.safetensors"
 set "MOSS_MASK_LORA=C:\models\loras\moss_anypaint_rank32.safetensors"
+set "MOSS_CONTROL_LORA=C:\models\loras\moss_image_color_depth_control.safetensors"
 rem Anima makes illustrations and anime from words. ANIMA_ENCODER is Qwen3-0.6B in bf16, ANIMA_VAE Qwen-Image's. ANIMA_TOKENIZER is the folder with vocab.json, merges.txt and
 rem tokenizer_config.json of Qwen3, ANIMA_T5_TOKENIZER the tokenizer.json of T5. ANIMA_LORAS (a folder) and ANIMA_FAST_LORA (the turbo LoRA, for 8 steps) are optional,
 rem and so are ANIMA_CONTROLS, a folder with control files (ControlNet-LLLite), and ANIMA_DEPTH, Depth Anything 3 (mono large), which makes depth maps of pictures and videos.

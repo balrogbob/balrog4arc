@@ -37,18 +37,24 @@ const Start = (() => {
   return { take, load, image: () => image, request: () => image ? { size: undefined, image, strength: Number(much.value), ...(marked ? { mask: mask() } : {}) } : {} };
 })();
 
-// The control picture of Anima: which control file, the picture it goes by, and how that is prepared. Without a picture of its own it goes by the one to start from.
+// The control picture: which control file (Anima) or map (MOSS-Image), the picture it goes by, and how that is prepared. Without a picture of its own it goes by the one to start from.
 const Steer = (() => {
-  const by = id => document.getElementById(id), file = by("p-control-file"), img = by("p-control-img"), which = by("p-control"); let image = null, all = [];
+  const by = id => document.getElementById(id), file = by("p-control-file"), img = by("p-control-img"), which = by("p-control"); let image = null, all = [], deeper = false;
+  const PLAIN = { depth: "Depth", color: "Areas of color", "color and depth": "Areas of color and depth" };  // what MOSS-Image offers
+  function ways() {  // only the ways that suit what is chosen
+    const c = all.find(x => x.name === which.value), how = by("p-control-how");
+    for (const o of how.options) o.hidden = o.disabled = c?.ways ? !c.ways.includes(o.value) : o.value === "areas" || o.value === "depth" && !deeper;
+    if (how.selectedOptions[0]?.disabled) how.value = c?.prepare || "none";
+  }
   const say = () => { const c = all.find(x => x.name === which.value); by("p-control-about").textContent = c ? c.about + (image ? "" : " Without a picture here, it goes by the one to start from.") : "A second picture can steer the pose, the lines or the layout."; for (const id of ["p-control-how", "p-control-k"]) by(id).disabled = !c; by("p-control-own").hidden = !c; };
   const put = url => { image = url; img.hidden = by("p-control-drop").hidden = !url; if (url) img.src = url; else { img.removeAttribute("src"); file.value = ""; } say(); };
   async function take(f) { by("p-error").hidden = true; try { put(await Start.load(f)); } catch { by("p-error").textContent = (f.name || "This file") + " cannot be read as a picture."; by("p-error").hidden = false; } }
   function offer(list, kept, deep) {  // kept: what was chosen last time, or null to leave the choice as it is. deep: depth maps can be made here
-    const o = [...by("p-control-how").options].find(o => o.value === "depth"); o.hidden = o.disabled = !deep;
-    const now = kept || { name: which.value, prepare: by("p-control-how").value, strength: by("p-control-k").value }; all = list || []; by("p-control-box").hidden = !all.length; which.replaceChildren(new Option("None", ""), ...all.map(c => new Option(c.name.replace(/\.safetensors$/i, ""), c.name)));
-    if (all.some(c => c.name === now.name)) { which.value = now.name; by("p-control-how").value = now.prepare === "depth" && !deep ? "none" : now.prepare; by("p-control-k").value = now.strength; } say();
+    deeper = deep;
+    const now = kept || { name: which.value, prepare: by("p-control-how").value, strength: by("p-control-k").value }; all = list || []; by("p-control-box").hidden = !all.length; which.replaceChildren(new Option("None", ""), ...all.map(c => new Option(c.ways ? PLAIN[c.name] : c.name.replace(/\.safetensors$/i, ""), c.name)));
+    if (all.some(c => c.name === now.name)) { which.value = now.name; by("p-control-how").value = now.prepare === "depth" && !deep ? "none" : now.prepare; by("p-control-k").value = now.strength; } ways(); say();
   }
-  which.onchange = () => { const c = all.find(x => x.name === which.value); if (c) by("p-control-how").value = c.prepare; say(); paintKeep(); };
+  which.onchange = () => { const c = all.find(x => x.name === which.value); if (c) by("p-control-how").value = c.prepare; ways(); say(); paintKeep(); };
   for (const id of ["p-control-how", "p-control-k"]) by(id).onchange = () => paintKeep();
   by("p-control-choose").onclick = () => file.click(); file.onchange = () => { if (file.files[0]) take(file.files[0]); }; by("p-control-drop").onclick = () => { put(null); by("p-control-choose").focus(); };
   const box = by("p-control-box"); box.ondragover = e => { e.preventDefault(); }; box.ondrop = e => { e.preventDefault(); if (which.value && e.dataTransfer.files[0]) take(e.dataTransfer.files[0]); };

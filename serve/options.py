@@ -303,6 +303,11 @@ class PictureOptions(Options):
         a = self.args()
         return a.image_device == "arc" and all(getattr(a, k) and not image_files.wrong(k, str(getattr(a, k))) for k in image_files.LARGER)
 
+    def deepens(self):
+        """Whether depth maps can be made: with Depth Anything 3, on the graphics card."""
+        a = self.args()
+        return a.image_device == "arc" and bool(a.depth_model) and self.complete() and not image_files.wrong("depth_model", str(a.depth_model))
+
     def place(self, new):
         """new: paths to change; None or an empty one goes back to what the start file says. All or none of them."""
         labels, now = {k: label for k, label, _ in self.FILES.PARTS}, dict(self.places)

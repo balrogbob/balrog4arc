@@ -60,4 +60,15 @@ assert [(p, k, how, im and im.size) for p, k, how, im in read([{"name": "x-linea
 for bad in (3, {"name": "../a"}, {"name": None}, {"name": ["c"]}, {"name": "c", "prepare": "x"}, {"name": "c", "prepare": []}, {"name": "c", "strength": 3}, {"name": "c", "image": "x"}, [{"name": "c"}] * 2, [{"name": n} for n in files]):
     try: read(bad); raise SystemExit(f"WRONG: {bad} was taken")
     except images.BadRequest: pass
+# MOSS-Image's maps: one file, two maps, each once; the engine's line gets the map's number and until when it guides.
+guide = lambda v, deep=True: controls.maps(v, "g", images.number, images.BadRequest, deep)
+assert [(r[:3], t) for r, t in zip(*guide({"name": "color and depth", "image": url(ring)}))] == [(("g", 1.0, "areas"), (1, 0.6)), (("g", 1.0, "depth"), (2, 0.6))]
+assert guide([{"name": "depth", "until": 1}, {"name": "color", "prepare": "none", "until": 1, "strength": 0.5}]) == ([("g", 1.0, "depth", None), ("g", 0.5, "none", None)], [(2, 1), (1, 1)]) and guide({"name": "depth"}, False)[0][0][2] == "none" and guide({"name": "color", "strength": 0}) == ([], [])
+for bad in (3, {"name": "x"}, {"name": []}, {"name": "color", "prepare": "depth"}, {"name": "depth", "prepare": "lines"}, {"name": "color and depth", "prepare": "none"}, {"name": "depth", "until": 0}, [{"name": "depth"}, {"name": "color and depth"}], [{"name": "depth"}, {"name": "color", "until": 1}], {"name": "depth", "image": "x"}):
+    try: guide(bad); raise SystemExit(f"WRONG: {bad} was taken")
+    except images.BadRequest: pass
+try: guide({"name": "color and depth"}, False); raise SystemExit("WRONG: a depth map without a depth model")
+except images.BadRequest: pass
+assert [c["name"] for c in controls.offered(True)] == ["depth", "color", "color and depth"] and [c["name"] for c in controls.offered(False)] == ["depth", "color"] and controls.offered(False)[0]["prepare"] == "none"
+flat = controls.prepare(ring, 320, 192, "areas"); assert len(flat) == 320 * 192 * 3 and len({flat[i:i + 3] for i in range(0, len(flat), 3)}) <= 12 and flat[:3] != flat[(96 * 320 + 160) * 3:][:3]
 print("all right")

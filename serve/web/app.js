@@ -13,7 +13,9 @@ $("theme").onclick = () => { const t = document.documentElement.dataset.theme ==
 let lab = false;  // the Experimental tab is open, not the Model tab
 let welcomed = false;  // without a model the page first shows the downloads
 function tab(name) {
+  const agents = name === "agents"; if (agents) name = "chat";  // the same page, for another chat
   for (const t of ["chat", "images", "audio", "solids", "films", "monitor", "lab", "options", "studio", "sound", "utter", "sculptor", "director", "mixer", "shelf"]) { if (t !== "lab") $(t).hidden = t !== (name === "lab" ? "options" : name); $("tab-" + t).setAttribute("aria-selected", t === name); }
+  $("tab-agents").setAttribute("aria-selected", false); if (agents) Agents.show(); else if (name === "chat") Agents.leave();
   $("machines").hidden = true;
   history.replaceState(null, "", { chat: "/", images: "/pictures", audio: "/audio", solids: "/3d", films: "/video", monitor: "/monitor", options: "/model", lab: "/experimental", studio: "/image-model", sound: "/audio-model", utter: "/speech-model", sculptor: "/3d-model", director: "/video-model", mixer: "/utilities", shelf: "/downloads" }[name]);
   if (state?.relay && name !== "chat") return machines();
@@ -67,24 +69,25 @@ let apiKey = settings.key.trim();
   $("s-key-show").onchange = () => { f.type = $("s-key-show").checked ? "text" : "password"; };
 }
 $("think").checked = settings.think; $("think").onchange = () => { settings.think = $("think").checked; store.set("settings", settings); };
+Agents.begin();
 $("settings-btn").onclick = () => { const s = $("settings"); s.hidden = !s.hidden; $("settings-btn").setAttribute("aria-expanded", !s.hidden); };
 
 // ---------------------------------------------------------------- chats
 let chats = store.get("chats", []), chat = null, files = [];
 const save = () => Keep.save();  // finds by itself what changed (chats.js)
-function open(c) { chat = c; draw(); list(); setTimeout(() => { if (chat === c) Keep.open(c); }); }  // fetches its messages if need be; a reply that this page lost sight of goes on
+function open(c) { chat = c; draw(); list(); Agents.draw(); setTimeout(() => { if (chat === c) Keep.open(c); }); }  // fetches its messages if need be; a reply that this page lost sight of goes on
 // Replies go on while another chat is open. One is at work at a time, with all its tools, as they share the workspace and the graphics card; the others wait in line.
 // A job is the AbortController that stops the reply, with its chat, the model it was sent to, and m: the message being written.
 const jobs = []; let working = null;
 const jobOf = c => jobs.find(j => j.chat === c);
-function moveUp() { if (!working && (working = jobs.find(j => j.go) || null)) { const go = working.go; delete working.go; go(); } jobsMoved(); }
+function moveUp() { if (!working && (working = Agents.next(jobs.filter(j => j.go)) || null)) { const go = working.go; delete working.go; go(); } jobsMoved(); }
 async function myTurn(j) {  // waits until the job is the one at work
   if (working === j) return;
   if (j.signal.aborted) throw new DOMException("", "AbortError");
   await new Promise((ok, no) => { j.go = ok; j.signal.addEventListener("abort", () => { delete j.go; no(new DOMException("", "AbortError")); }, { once: true }); moveUp(); });
 }
-function jobsMoved() { buttons(); list(); inLine(); }
-function buttons() { const on = !!jobOf(chat); $("halt").hidden = !on; $("send").textContent = !on ? "Send" : ({ steer: "Steer", beside: "Ask now" })[settings.while] || "Queue"; showWaiting(); }
+function jobsMoved() { buttons(); list(); inLine(); Agents.draw(); }
+function buttons() { const on = !!jobOf(chat); $("halt").hidden = !on; $("send").textContent = !on ? "Send" : ({ steer: "Steer", beside: "Ask now" })[settings.while] || (chat.agent ? "Steer" : "Queue"); showWaiting(); }
 
 // Messages written while the model works. They wait here, by chat, until they are due: one that steers goes along with the next step, the others each get a reply of their own.
 const Waiting = (() => {
@@ -104,7 +107,7 @@ function showWaiting() {
     row.append(b("Edit", () => { if (!Waiting.of(chat).includes(x)) return; Waiting.drop(chat, x); input.value = [x.content, input.value].filter(Boolean).join("\n\n"); for (const i of x.images || []) files.push({ name: "picture", image: i }); showFiles(); grow(); input.focus(); }), b("Remove", () => Waiting.drop(chat, x))); return row;
   }));
 }
-function said(c, x, steer) { Beside.tell(c); c.at = Date.now(); const m = { role: "user", content: x.content, ...(x.images?.length ? { images: x.images } : {}), ...(steer ? { steer: true } : {}) }; c.msgs.push(m); if (c === chat) { $("log").querySelector(".empty")?.remove(); $("log").append(message(m)); $("scroll").scrollTop = $("scroll").scrollHeight; } }
+function said(c, x, steer) { Beside.tell(c); c.at = Date.now(); const m = { role: "user", content: x.content, ...(x.from ? { from: x.from } : {}), ...(x.images?.length ? { images: x.images } : {}), ...(steer ? { steer: true } : {}) }; c.msgs.push(m); if (c === chat) { $("log").querySelector(".empty")?.remove(); $("log").append(message(m)); $("scroll").scrollTop = $("scroll").scrollHeight; } }
 function say(x) { said(chat, x); list(); save(); reply(); }  // sends a message in the chat that is open
 function inLine() {  // under the chat: what its last message waits for, or that nothing answers it
   $("log").querySelector(".in-line")?.remove(); const j = jobOf(chat), m = chat.msgs.at(-1), p = el("p", "in-line muted small");
@@ -115,11 +118,11 @@ function inLine() {  // under the chat: what its last message waits for, or that
 function fresh() { open({ id: Date.now().toString(36), title: "New chat", msgs: [] }); $("input").focus(); }
 function list() {
   Keep.sort();
-  $("chats").replaceChildren(...chats.map(c => {
+  $("chats").replaceChildren(...chats.filter(c => !Agents.hidden(c)).map(c => {
     const row = el("div", "chat-row"), name = el("button", "name", c.title), del = el("button", "del", "Delete");
     row.setAttribute("aria-current", c === chat); name.onclick = () => c !== chat && open(c); name.title = c.title; del.setAttribute("aria-label", "Delete " + c.title);
     const pack = el("button", "del", "Archive"); pack.type = "button"; pack.hidden = !Keep.shared() || !c.rev; pack.setAttribute("aria-label", "Archive " + c.title); pack.onclick = () => Archive.add(c);
-    del.onclick = () => { if (confirm("Delete “" + c.title + "”" + (Keep.shared() ? " in all your browsers" : "") + "? This cannot be undone.")) Keep.remove(c); };
+    del.onclick = () => { if (confirm("Delete “" + c.title + "”" + (Keep.shared() ? " in all your browsers" : "") + (Agents.team(c).length ? ", with its agents" : "") + "? This cannot be undone.")) { for (const a of Agents.team(c)) Keep.remove(a); Keep.remove(c); } };
     const j = jobOf(c); row.append(name, ...(j ? [el("span", "at-work" + (j.asks ? " asks" : ""), j.asks ? "asks you" : j.go ? "in line" : "writing")] : []), pack, del); return row;
   }));
 }
@@ -140,7 +143,7 @@ function message(m) {
   const box = el("div", "msg " + m.role); m.box = undefined; Object.defineProperty(m, "box", { value: box, enumerable: false, configurable: true, writable: true });
   if (m.beside) return Beside.box(m, box);
   if (m.role === "user") {
-    box.textContent = m.content;
+    box.textContent = m.content; if (m.from) { box.classList.add("from-agent"); box.prepend(el("span", "from", m.from === "lead" ? "The lead" : m.from === "agents" ? "The agents" : "Agent " + m.from)); }
     if (m.images) { const p = el("div", "pictures"); p.append(...m.images.map(u => { const i = el("img"); i.src = u; i.alt = "Attached image"; return i; })); box.prepend(p); }
     return box;
   }
@@ -164,13 +167,13 @@ function fill(m, live) {  // (re)draws a reply; cheap enough to do a few times a
   box.append(foot);
 }
 // One use of a tool: what was asked for, what came back, and the question when it needs the user's consent.
-const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", view_image: "Looked at", screenshot: "Took a picture of", list_windows: "Listed the open windows", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", save_file: "Saved", cleanup_model: "Repaired", run: "Ran", git: "Ran git", skill: "Read the skill" };
+const TELL = { list_files: "Listed", find_files: "Looked for", grep: "Searched for", read_file: "Read", view_image: "Looked at", screenshot: "Took a picture of", list_windows: "Listed the open windows", write_file: "Wrote", edit_file: "Edited", delete_file: "Deleted", save_file: "Saved", cleanup_model: "Repaired", run: "Ran", git: "Ran git", skill: "Read the skill", start_agent: "Started the agent", message_agent: "Wrote to", agent_log: "Looked into the log of" };
 function callBox(k, m) {
   if (PAINTS.includes(k.name)) return drawBox(k, m);
   if (["make_song", "speak", "edit_song", "rework_song"].includes(k.name)) return Sounds.songBox(k, m);
   if (k.name === "make_3d_model" || k.name === "cleanup_model" && (k.solid || !k.args?.file)) return Solids.box(k, m);
   if (k.name === "make_video") return Films.box(k);
-  const box = el("div", "tool"), d = el("details"), a = k.args || {}, [program, tool] = k.name.includes("__") ? k.name.split(/__(.*)/s) : [], what = program ? tool : a.command || a.arguments || a.path || a.file || a.pattern || a.name || a.what || a.window || (k.name === "screenshot" ? "the screen" : "");
+  const box = el("div", "tool"), d = el("details"), a = k.args || {}, [program, tool] = k.name.includes("__") ? k.name.split(/__(.*)/s) : [], what = program ? tool : k.name === "message_agent" ? a.to : k.name === "agent_log" ? a.agent || "all agents" : k.name === "start_agent" ? a.name : a.command || a.arguments || a.path || a.file || a.pattern || a.name || a.what || a.window || (k.name === "screenshot" ? "the screen" : "");
   d.append(el("summary", "", (k.state === "failed" ? "Failed: " : k.state === "refused" ? "Not allowed: " : k.output === undefined ? "Wants: " : "") + (program ? program + ":" : TELL[k.name] || k.name) + " " + String(what).split("\n")[0].slice(0, 160)));
   const more = Object.entries(a).filter(([n, v]) => v !== what || String(v).includes("\n")).map(([n, v]) => n + ": " + (typeof v === "string" ? v : JSON.stringify(v))).join("\n\n"); if (more) d.append(el("pre", "", more)); if (k.output !== undefined) d.append(el("pre", "", k.output));
   if (k.picture) { const i = pictureNode(m, "seen", k.picture, () => [k.picture]); i.classList.add("draft"); d.append(i); }
@@ -183,7 +186,7 @@ async function tools() { try { showSpace(await api("/api/tools")); } catch { sho
 const mcpTools = () => space?.mcp?.tools || [];
 const folderName = f => f.split(/[\\/]/).filter(Boolean).pop() || f;
 function showSpace(v) {
-  space = v; $("space-note").textContent = ""; const on = !!v?.folder; $("ws-box").hidden = $("free-box").hidden = !on; if (on) { $("ws-name").textContent = "Work in " + folderName(v.folder); $("ws-box").title = v.folder; }
+  space = v; $("space-note").textContent = ""; const on = !!v?.folder; $("ws-box").hidden = $("free-box").hidden = $("agents-box").hidden = !on; if (on) { $("ws-name").textContent = "Work in " + folderName(v.folder); $("ws-box").title = v.folder; }
   $("space-btn").hidden = !v || !(v.may || on); if ($("space-btn").hidden) openSpace(false);
   $("space-about").textContent = !v ? "" : (on ? "The model can work in the marked folder while “Work in " + folderName(v.folder) + "” is ticked. " : "Choose a folder, and the model gets tools to read, change and search its files and to run commands there. ") + (v.here ? "" : v.may ? "New folders can only be chosen in a browser on the computer itself, at localhost. Here you can switch between those." : "The folder can only be changed in a browser on the computer itself, at localhost.");
   showPrograms(v); $("space-choose").hidden = !v?.here; $("space-close").hidden = !on || !v.may;
@@ -218,6 +221,7 @@ $("space-choose").onclick = () => changeSpace({ do: "choose" }); $("space-close"
 $("ws").checked = !!settings.ws; $("ws").onchange = () => { settings.ws = $("ws").checked; store.set("settings", settings); };
 // "Run without asking" is deliberately not remembered: it holds until the page is closed.
 async function useTool(c, m, k, stop) {
+  if (Agents.NAMES.includes(k.name)) return Agents.use(c, m, k, stop);
   if (PAINTS.includes(k.name)) return draw1(c, m, k, stop);
   if (k.name === "make_song" || k.name === "speak") return Sounds.sing(c, m, k, stop);
   if (k.name === "edit_song") return Sounds.change(c, m, k);
@@ -507,13 +511,13 @@ $("composer").onsubmit = e => {
   const text = input.value.trim(); if (!text && !files.length || chat.stub) return;
   if (!busy && Keep.elsewhere(chat.msgs.at(-1))) { notice("Another page is still taking in the last reply. Wait until it is finished, or press Continue here."); return; }
   const images = files.flatMap(f => f.image ? [f.image] : f.images || []), content = [...files.filter(f => !f.image).map(f => f.media || "File: " + f.name + "\n" + fenceFor(f.text) + "\n" + f.text + "\n" + fenceFor(f.text)), text].filter(Boolean).join("\n\n");
-  const mine = { content, ...(images.length ? { images } : {}) }; if (busy) { files = []; showFiles(); input.value = ""; grow(); notice(""); if (settings.while === "beside") Beside.ask(chat, mine); else Waiting.add(chat, { ...mine, now: settings.while === "steer" }); return; }
+  const mine = { content, ...(images.length ? { images } : {}) }; if (busy) { files = []; showFiles(); input.value = ""; grow(); notice(""); if (settings.while === "beside") Beside.ask(chat, mine); else { Waiting.add(chat, { ...mine, now: settings.while === "steer" || !!chat.agent }); Agents.nudge(chat); } return; }
   if (!chats.includes(chat)) { chat.title = (text || files[0].name).slice(0, 60); chats.unshift(chat); }
   chat.at = Date.now(); files = []; showFiles(); input.value = ""; grow(); notice(""); say(mine);
 };
 
-async function reply(back) {
-  const c = chat; if (jobOf(c)) return; const stop = Object.assign(new AbortController(), { chat: c, model: wanted() }); jobs.push(stop); jobsMoved(); let last = "", same = 0;
+async function reply(back, c = chat) {
+  if (jobOf(c)) return; const own = Agents.modelOf(c), stop = Object.assign(new AbortController(), { chat: c, model: own && state?.models.some(m => m.id === own) ? own : wanted() }); jobs.push(stop); jobsMoved(); let last = "", same = 0;
   try {
     if (!back) await myTurn(stop);
     for (let i = 0, first = true; i < 100; i++, first = false) {
@@ -535,7 +539,7 @@ async function reply(back) {
   finally {  // every call needs an answer, or the next message would not make sense to the model
     for (const m of c.msgs) for (const k of m.calls || []) if (k.output === undefined) { k.output = "Stopped by the user."; k.state = "failed"; c.msgs.splice(c.msgs.indexOf(m) + 1 + m.calls.indexOf(k), 0, { role: "tool", id: k.id, content: k.output }); if (c === chat && m.box) fill(m); }
     jobs.splice(jobs.indexOf(stop), 1); if (working === stop) working = null; if (chats.includes(c)) save(); if (c === chat) for (const m of c.msgs) if (m.box && m.calls?.some(k => k.picture)) fill(m);
-    moveUp();
+    Agents.over(c); moveUp();
   }
 }
 // What the model is sent: the chat so far and the tools it may use. msgs: other messages than the chat's own.
@@ -545,7 +549,7 @@ async function request(c, model, msgs = c.msgs) {
   const body = { model: model || wanted(), messages, stream: true, resumable: true, stream_options: { include_usage: true }, return_progress: true, chat_template_kwargs: { enable_thinking: settings.think, ...(steered ? { preserve_thinking: true } : {}) } };  // a steering message is no new task: the thoughts so far still count
   if (settings.temp !== "") body.temperature = Number(settings.temp); if (settings.max !== "") body.max_tokens = Number(settings.max);
   if (draws && !paint) await painting();
-  const mend = !state?.relay && (work || solid || Solids.made(c).length > 0), heard = Sounds.editor(c, sings || speaks); if (work || draws || sings || speaks || solid || films || mend || heard || mcpTools().length) body.tools = [...(work ? space.tools : []), ...mcpTools(), ...(draws ? [Choice.tool(DRAW), ...(paint?.edits === false ? [] : [...(solid && paint?.sheets !== false ? [Choice.tool(VIEWS)] : []), Choice.tool(EDIT)]), ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(speaks ? [speaks] : []), ...(heard ? [heard] : []), ...(Sounds.remaker(c, sings) ? [Sounds.remaker(c, sings)] : []), ...(solid ? [Solids.tool(draws && paint?.edits !== false)] : []), ...(films ? [Films.tool(draws)] : []), ...(mend ? [Solids.cleanup(work)] : []), ...(draws || sings || speaks || solid || films ? [SAVE(work, draws, sings || speaks, solid, films)] : [])];
+  const mend = !state?.relay && (work || solid || Solids.made(c).length > 0), heard = Sounds.editor(c, sings || speaks); const helped = Agents.on(); if (work || draws || sings || speaks || solid || films || mend || heard || mcpTools().length) body.tools = [...(work ? space.tools : []), ...mcpTools(), ...(helped ? Agents.tools() : []), ...(draws ? [Choice.tool(DRAW), ...(paint?.edits === false ? [] : [...(solid && paint?.sheets !== false ? [Choice.tool(VIEWS)] : []), Choice.tool(EDIT)]), ...(canEnlarge() ? [ENHANCE] : [])] : []), ...(sings ? [Sounds.tool(state.models.find(m => m.composes)?.qualities)] : []), ...(speaks ? [speaks] : []), ...(heard ? [heard] : []), ...(Sounds.remaker(c, sings) ? [Sounds.remaker(c, sings)] : []), ...(solid ? [Solids.tool(draws && paint?.edits !== false)] : []), ...(films ? [Films.tool(draws)] : []), ...(mend ? [Solids.cleanup(work)] : []), ...(draws || sings || speaks || solid || films ? [SAVE(work, draws, sings || speaks, solid, films)] : [])];
   return body;
 }
 // One reply of the model. It ends with text, or with calls of tools.
