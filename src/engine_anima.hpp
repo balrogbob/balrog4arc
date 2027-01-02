@@ -18,6 +18,7 @@ struct Prompt { std::unique_ptr<Memory> mem; std::vector<half*> k; std::vector<b
 using Controls = std::vector<std::pair<Control*, float>>;  // control files that looked at their pictures, and how strongly they steer
 
 class Engine {
+protected:
     struct Layer { ace::Big qkv, o, cq, ckv, co, up, down; float *qw, *kw, *cqw, *ckw; bool bound, cbound; }; struct Shift { std::vector<float> a, b; };
 public:
     // loras: LoRAs with their strengths, added to the weights while they are loaded.
@@ -75,7 +76,7 @@ public:
         const float* f = turn_ + size_t(AL) * 9 * AD; to_half<2>(q_, x_, f + AD, f, AD, S, a_); dense<Out::Float>(q_, out_, nullptr, a_, AD, SPOT, S, latent_); std::vector<float> o(size_t(S) * SPOT); q_.memcpy(o.data(), latent_, o.size() * 4).wait_and_throw(); q_.throw_asynchronous();
         for (int t = 0; t < P; t++) for (int k = 0; k < 4; k++) for (int c = 0; c < 16; c++) out[(c * H + t / w_ * 2 + k / 2) * W + t % w_ * 2 + k % 2] = o[size_t(t) * SPOT + k * 16 + c];
     }
-private:
+protected:  // the trainer builds on it
     static constexpr size_t TURN = size_t(AL * 9 + 2) * AD;
     static int pad(int n) { return (n + PAD - 1) / PAD * PAD; }
     template <int K, Tail F, class In> void multiply(const ace::Big& m, const In* x, const float* mul, const float* add, int T, void* out, const float* gate = nullptr) {  // the matrix behind the norm, if x is float, or alone

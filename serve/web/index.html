@@ -13,7 +13,7 @@
 <script src="/web/catalog.js" defer></script><script src="/web/edit.js" defer></script>
 <script src="/web/viewer.js" defer></script><script src="/web/solids.js" defer></script><script src="/web/videos.js" defer></script><script src="/web/mend.js" defer></script><script src="/web/wave.js" defer></script><script src="/web/audio.js" defer></script><script src="/web/speech.js" defer></script><script src="/web/archive.js" defer></script>
 <script src="/web/chats.js" defer></script>
-<script src="/web/downloads.js" defer></script><script src="/web/mixer.js" defer></script><script src="/web/beside.js" defer></script><script src="/web/agents.js" defer></script><script src="/web/compact.js" defer></script><script src="/web/prompts.js" defer></script><script src="/web/goal.js" defer></script><script src="/web/times.js" defer></script><script src="/web/polish.js" defer></script><script src="/web/boxes.js" defer></script><script src="/web/app.js" defer></script>
+<script src="/web/downloads.js" defer></script><script src="/web/mixer.js" defer></script><script src="/web/train.js" defer></script><script src="/web/beside.js" defer></script><script src="/web/agents.js" defer></script><script src="/web/compact.js" defer></script><script src="/web/prompts.js" defer></script><script src="/web/goal.js" defer></script><script src="/web/times.js" defer></script><script src="/web/polish.js" defer></script><script src="/web/boxes.js" defer></script><script src="/web/app.js" defer></script>
 </head>
 <body>
 <header class="top">
@@ -34,6 +34,7 @@
     <button role="tab" id="tab-sculptor" aria-controls="sculptor" aria-selected="false" hidden>3D model</button>
     <button role="tab" id="tab-director" aria-controls="director" aria-selected="false" hidden>Video model</button>
     <button role="tab" id="tab-mixer" aria-controls="mixer" aria-selected="false" hidden>Utilities</button>
+    <button role="tab" id="tab-school" aria-controls="school" aria-selected="false" hidden>Training</button>
     <button role="tab" id="tab-shelf" aria-controls="shelf" aria-selected="false" hidden>Downloads</button>
   </nav>
   <span class="grow"></span>
@@ -133,7 +134,7 @@
             <label id="w-once">Date and time<input id="w-at" type="datetime-local"></label>
             <div id="w-weekly"><div class="days" id="w-days" role="group" aria-label="Days"></div><label>Time<input id="w-time" type="time" value="09:00"></label></div>
           </div>
-          <div class="row"><button class="btn" id="w-add" type="button">Add</button><span class="muted small" id="w-note" role="status"></span></div>
+          <div class="row"><button class="btn" id="w-add" type="button">Add</button><span class="muted small" id="w-said" role="status"></span></div>
         </details>
       </div>
     </form>
@@ -611,6 +612,69 @@
       <p class="error-text" id="x-error" role="alert" hidden></p>
     </section>
   </form>
+</main>
+
+<main id="school" role="tabpanel" aria-labelledby="tab-school" hidden>
+  <div class="page narrow">
+    <div><h1>Training</h1><p class="muted">Teaches an image model a style, an object or a character from your pictures. The result is a LoRA: a small file beside the model.</p></div>
+    <p class="error-text" id="learn-error" role="alert" hidden></p>
+    <section class="card" id="learn-job" hidden>
+      <div class="row"><label class="grow">Training<select class="btn" id="learn-which"></select></label><span class="muted" id="learn-state" role="status"></span></div>
+      <div class="bar" id="learn-bar"><i></i></div>
+      <p class="muted small" id="learn-note"></p>
+      <div class="chart"><div class="row"><h2>Error while learning</h2><b id="learn-now"></b></div><svg id="learn-chart" role="img"></svg><p class="muted small">Single steps jump about, as each starts from another amount of noise. The thick line is measured on the same pictures with the same noise every time.</p></div>
+      <div class="shots" id="learn-shots"></div>
+      <ul class="kept" id="learn-files"></ul>
+      <div class="row"><button class="btn" id="learn-stop" type="button" hidden>Stop and keep what it learned</button><button class="btn primary" id="learn-more" type="button" hidden>Go on</button><label id="learn-more-box" hidden>until step<input id="learn-until" type="number" min="1" max="100000" step="1"></label></div>
+    </section>
+    <form class="card" id="learn-form" novalidate>
+      <h2>New training</h2>
+      <p class="muted small" id="learn-missing" hidden></p>
+      <details class="fold" id="learn-f-pictures" open><summary><b>Pictures</b><span class="muted small" id="learn-s-pictures"></span></summary><div class="inside">
+        <label>Pictures<span class="row"><select class="btn grow" id="learn-set"></select><button class="btn" id="learn-choose" type="button">Choose a folder…</button></span></label>
+        <p class="muted small" id="learn-set-help">Each picture is described in a text file of the same name (cat.png, cat.txt), or all of them in a metadata.jsonl.</p>
+        <label>Trigger word (optional)<input id="learn-trigger" type="text" maxlength="200" autocomplete="off" spellcheck="false"><span class="muted small">Put in front of every description that does not have it. Use it later in your prompts.</span></label>
+        <div class="pair">
+          <label>Picture size<select class="btn" id="learn-size"><option value="512">512 x 512: fast</option><option value="768">768 x 768</option><option value="1024" selected>1024 x 1024: most detail</option></select></label>
+        </div>
+      </div></details>
+      <details class="fold" id="learn-f-model"><summary><b>Model</b><span class="muted small" id="learn-s-model"></span></summary><div class="inside">
+        <label>Model family<select class="btn" id="learn-family"></select></label>
+        <label>Image model<select class="btn" id="learn-model"></select></label>
+        <label>VAE<select class="btn" id="learn-vae"></select></label>
+      </div></details>
+      <details class="fold" id="learn-f-lora" open><summary><b>LoRA</b><span class="muted small" id="learn-s-lora"></span></summary><div class="inside">
+        <label>Name of the LoRA<input id="learn-name" type="text" maxlength="80" autocomplete="off" spellcheck="false"></label>
+        <div class="pair">
+          <label>Rank<select class="btn" id="learn-rank"><option>8</option><option>16</option><option selected>32</option><option>64</option><option>128</option></select></label>
+          <label>Number format of the LoRA<select class="btn" id="learn-format"><option value="fp16">fp16: every program reads it</option><option value="bf16">bf16</option></select></label>
+        </div>
+      </div></details>
+      <details class="fold" id="learn-f-learning"><summary><b>Learning</b><span class="muted small" id="learn-s-learning"></span></summary><div class="inside">
+        <div class="pair">
+          <label>Steps<input id="learn-steps" type="number" min="1" max="100000" step="1" value="2000"></label>
+          <label>Learning rate<input id="learn-rate" type="number" min="0.0000001" max="0.1" step="any" value="0.0001"></label>
+        </div>
+      </div></details>
+      <details class="fold" id="learn-f-samples"><summary><b>Samples</b><span class="muted small" id="learn-s-samples"></span></summary><div class="inside">
+        <label>Sample prompts, one per line (optional)<textarea id="learn-samples" rows="3"></textarea><span class="muted small">Painted before the training and every so many steps, always from the same noise, so that you see what it learns.</span></label>
+        <div class="pair">
+          <label>Save and paint samples every … steps<input id="learn-every" type="number" min="0" max="100000" step="1" value="250"></label>
+        </div>
+      </div></details>
+      <details class="fold" id="learn-f-more"><summary><b>Advanced</b><span class="muted small" id="learn-s-more"></span></summary><div class="inside">
+        <div class="pair">
+          <label title="So many pictures are worked through one after another before the LoRA changes once. Steadier learning, no more video memory, but each step takes that many times as long.">Gradient accumulation<input id="learn-batch" type="number" min="1" max="16" step="1" value="1"></label>
+          <label>Steps without the description, %<input id="learn-drop" type="number" min="0" max="100" step="1" value="5"></label>
+          <label>Warm-up steps<input id="learn-warmup" type="number" min="0" max="10000" step="1" value="0"></label>
+          <label>Noise<select class="btn" id="learn-noise"><option value="usual">As the model was made</option><option value="even">Evenly spread, more noise</option><option value="middle">Mostly medium</option></select></label>
+          <label>Seed<input id="learn-seed" type="number" min="0" max="2147483647" step="1" value="1"></label>
+        </div>
+      </div></details>
+      <p class="muted small">A training needs the whole graphics card. When someone chats or makes a picture, it saves its state and steps aside, and goes on by itself after three quiet minutes.</p>
+      <div class="row"><button class="btn primary" id="learn-go" type="submit">Start the training</button></div>
+    </form>
+  </div>
 </main>
 
 <main id="options" role="tabpanel" aria-labelledby="tab-options" hidden>

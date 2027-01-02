@@ -11,13 +11,13 @@ from urllib.parse import parse_qs, urlsplit
 import jinja2, jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-import anima_files, archive, cage, chats, controls, cores, cutouts, depths, downloads, image_files, images, link, mcp_client, memory, mesh_clean, mixer, music, music_files, omni, options, pictures, relay, rotquant, smooth, solid_files, solids, speech, speech_files, tunnel, video_files, videos, web_reach, workspace
+import anima_files, archive, cage, chats, controls, cores, cutouts, depths, downloads, image_files, images, link, mcp_client, memory, mesh_clean, mixer, music, music_files, omni, options, pictures, relay, rotquant, smooth, solid_files, solids, speech, speech_files, train, tunnel, video_files, videos, web_reach, workspace
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 JS, CSS, FONT = "text/javascript; charset=utf-8", "text/css; charset=utf-8", "font/woff2"
 WEB_REACH = web_reach.Web()
-WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/archive.js": ("archive.js", JS), "/web/mixer.js": ("mixer.js", JS), "/web/beside.js": ("beside.js", JS), "/web/agents.js": ("agents.js", JS), "/web/compact.js": ("compact.js", JS), "/web/prompts.js": ("prompts.js", JS), "/web/goal.js": ("goal.js", JS), "/web/times.js": ("times.js", JS), "/web/polish.js": ("polish.js", JS), "/web/boxes.js": ("boxes.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/mend.js": ("mend.js", JS), "/web/wave.js": ("wave.js", JS), "/web/speech.js": ("speech.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS), "/web/videos.js": ("videos.js", JS), "/web/videos.css": ("videos.css", CSS),
+WEB = {"/": ("index.html", "text/html; charset=utf-8"), "/web/app.js": ("app.js", JS), "/web/downloads.js": ("downloads.js", JS), "/web/archive.js": ("archive.js", JS), "/web/mixer.js": ("mixer.js", JS), "/web/train.js": ("train.js", JS), "/web/beside.js": ("beside.js", JS), "/web/agents.js": ("agents.js", JS), "/web/compact.js": ("compact.js", JS), "/web/prompts.js": ("prompts.js", JS), "/web/goal.js": ("goal.js", JS), "/web/times.js": ("times.js", JS), "/web/polish.js": ("polish.js", JS), "/web/boxes.js": ("boxes.js", JS), "/web/downloads.css": ("downloads.css", CSS), "/web/audio.js": ("audio.js", JS), "/web/mend.js": ("mend.js", JS), "/web/wave.js": ("wave.js", JS), "/web/speech.js": ("speech.js", JS), "/web/chats.js": ("chats.js", JS), "/web/audio.css": ("audio.css", CSS), "/web/markdown.js": ("markdown.js", JS), "/web/app.css": ("app.css", CSS), "/web/tokens.css": ("tokens.css", CSS), "/web/gallery.css": ("gallery.css", CSS), "/web/gallery.js": ("gallery.js", JS), "/web/catalog.js": ("catalog.js", JS), "/web/edit.js": ("edit.js", JS), "/web/viewer.js": ("viewer.js", JS), "/web/solids.js": ("solids.js", JS), "/web/solids.css": ("solids.css", CSS), "/web/videos.js": ("videos.js", JS), "/web/videos.css": ("videos.css", CSS),
        "/web/favicon.svg": ("favicon.svg", "image/svg+xml"), "/web/fonts/outfit-latin-wght.woff2": ("fonts/outfit-latin-wght.woff2", FONT), "/web/fonts/outfit-latin-ext-wght.woff2": ("fonts/outfit-latin-ext-wght.woff2", FONT)}
 BODY_LIMIT = 64 << 20
 QUIET = ":no-think"  # added to the model name: answer without thinking. Harnesses can use it for titles and summaries
@@ -1685,6 +1685,7 @@ class App:
         self.films = {}  # number of a video -> the wish to stop it, while it is made
         self.voices, self.speeches = speech.Voices(keep / "voices"), speech.Shelf(keep / "speech")
         self.mixer = mixer.Mixer()
+        self.school = train.School(keep / "training")
         self.downloads = downloads.Downloads(args.models) if args.models else None
         if self.downloads: self.downloads.elsewhere = self.set_on_page
         self.memory = memory.Memory(str(pathlib.Path(args.keep_dir) / "memory"), args.memory_kb) if args.memory else None
@@ -1927,6 +1928,34 @@ class App:
                     self.turn.wait(0.5)
             yield
         finally: self.leave(me)
+
+    @contextlib.contextmanager
+    def card(self, gone):
+        """The whole card for a training, after the work that is in the line. Yields a function that says whether someone else is waiting. The models on the card are unloaded."""
+        me = types.SimpleNamespace(e=None, t=time.time(), works=False)
+        with self.turn: self.waiting.append(me)
+        try:
+            while True:
+                with self.turn:
+                    first = self.may_start(me)
+                    if not first and not gone() and not self.leaving: self.turn.wait(0.5)
+                if first or gone() or self.leaving: break
+            if first and not gone() and not self.leaving:
+                for o in [o for o in self.engines if o.seat() == "card" and o.state == "ready"]:
+                    o.stop()
+                    for _ in self.emptied(o.name, lambda: time.sleep(0.2)): pass
+                if self.omni and self.omni.running() and self.omni.where == "gpu": self.omni.stop()
+            if self.leaving: raise RuntimeError("the server was closed")
+            yield lambda: len(self.waiting) > 1 or bool(self.leaving)
+        finally: self.leave(me)
+
+    def busy(self):
+        """Whether anyone uses the engines or waits for them."""
+        return bool(self.waiting)
+
+    def surroundings(self):
+        """What a program for the card needs in its environment."""
+        return self.studio().environment() | {"B4A_DEVICE": "arc"}
 
     def check_leaving(self):
         if self.leaving: raise ApiError(503, "the server is " + ("restarting: try again in a moment" if self.leaving == "restart" else "shutting down"), "server_" + self.leaving)
@@ -2267,6 +2296,7 @@ class App:
         for halt in list(self.films.values()):
             halt.why = "the server was closed"
             halt.set()
+        self.school.close()
         if self.downloads: self.downloads.close()  # paused: they go on where they were
         ts = [threading.Thread(target=self.programs.close), *(threading.Thread(target=e.stop) for e in (*self.engines, *([self.omni] if self.omni else [])))]
         for t in ts: t.start()
@@ -2294,6 +2324,7 @@ class App:
         elif t >= limit - 1: self.pause = min(3000, self.pause * 1.4 + (20 if t < limit else 100))
         elif t < limit - 4: self.pause = self.pause * 0.6 if self.pause > 15 else 0
         if self.pause: s["pause_ms"] = round(self.pause)
+        self.school.slow(round(self.pause))
         for e in self.engines:
             if isinstance(e, Guest) or e.state != "ready" or e.paced == round(self.pause): continue
             if not e.paced: print(f"the card is at {t:.0f} C: slowing down", file=sys.stderr, flush=True)
@@ -2457,7 +2488,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def get(self, path):
         app, e = self.app, self.app.engine
-        if path in ("/pictures", "/monitor", "/model", "/experimental", "/image-model", "/audio", "/audio-model", "/speech-model", "/3d", "/3d-model", "/video", "/video-model", "/utilities", "/downloads"): path = "/"
+        if path in ("/pictures", "/monitor", "/model", "/experimental", "/image-model", "/audio", "/audio-model", "/speech-model", "/3d", "/3d-model", "/video", "/video-model", "/utilities", "/training", "/downloads"): path = "/"
         if path in WEB:
             name, kind = WEB[path]
             policy = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
@@ -2507,6 +2538,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/tools": return self.reply(200, self.about_space())
         if path == "/api/downloads": return self.reply(200, self.about_shelf())
         if path == "/api/mixer": return self.reply(200, self.about_mixer())
+        if path == "/api/training": return self.reply(200, self.about_training(next(iter(parse_qs(urlsplit(self.path).query).get("name", [])), None)))
+        if path == "/api/training/picture":
+            if not self.may_switch(): raise ApiError(403, "trainings can only be seen at the computer itself", "only_at_the_computer")
+            q = parse_qs(urlsplit(self.path).query)
+            try: return self.reply(200, self.app.school.file(*(next(iter(q.get(k, [])), "") for k in ("name", "file"))).read_bytes(), "image/png")
+            except (train.Unfit, OSError): raise ApiError(404, "there is no such picture") from None
         if path.startswith("/api/chats"): return self.chat_files(path)
         if path == "/api/archive": return self.archived()
         if path == "/api/model": return self.reply(200, self.about(app.pick(next(iter(parse_qs(urlsplit(self.path).query).get("model", [])), ""))))
@@ -2625,6 +2662,56 @@ class Handler(BaseHTTPRequestHandler):
         try: self.app.mixer.start(kind, files, folder, b.get("name"), model, rank)
         except mixer.MixError as x: raise ApiError(400, str(x))
         return self.reply(200, self.about_mixer())
+
+    def lessons(self):
+        """What can be trained: for each family its image models, its VAEs, and what is missing."""
+        out, program = {}, (ROOT / "bin" / "train.exe").is_file()
+        # base: the file to suggest, the model that others were made from. vae: the one that the model was made with. rank: what its trainers suggest
+        for family, label, base, vae, rank in (("moss-image", "MOSS-Image", "moss_image_base", "flux2-vae", 32), ("anima", "Anima", "base", "qwen_image_vae", 8)):
+            p = next((p for p in self.app.all if type(p) is PAINTERS[family]), None)
+            if not p: continue
+            a = p.options.args(); models, vaes = p.shelves["model"].files(), p.shelves["image_vae"].files(); known = lambda files, word, shelf: next((n for n in files if word in n.lower()), shelf.usual(files))
+            e = {to: os.path.expandvars(str(getattr(a, k, None) or "")) for to, k in (("encoder", "image_encoder"), ("tokenizer", "image_tokenizer"), *([("tokenizer2", "image_tokenizer2")] if family == "anima" else []))}
+            missing = "the program bin/train.exe" if not program else "an image model" if not models else "a VAE" if not vaes else "the text encoder" if not os.path.isfile(e["encoder"]) else "a tokenizer" if not all(os.path.exists(v) for k, v in e.items() if k != "encoder") else ""
+            out[family] = {"label": label, "models": models, "vaes": vaes, "model": known(models, base, p.shelves["model"]), "vae": known(vaes, vae, p.shelves["image_vae"]), "rank": rank, "missing": missing, "files": e, "loras": p.shelves["loras"].place}
+        return out
+
+    def about_training(self, name=None):
+        s = self.app.school; kept = s.list()
+        if not self.may_switch(): raise ApiError(403, "trainings can only be seen at the computer itself" + ("" if self.app.args.api_key else ", as this server has no API key"), "only_at_the_computer")
+        one = None
+        if name or kept:
+            try: one = s.about(name or kept[0]["name"])
+            except (train.Unfit, OSError, ValueError): one = None
+        return {"families": [{"id": k, **{x: v[x] for x in ("label", "model", "vae", "rank", "missing")}, "models": list(v["models"]), "vaes": list(v["vaes"])} for k, v in self.lessons().items()], "sets": [{"id": i, "name": pathlib.Path(p).name, "path": p if self.at_home() else None} for i, p in s.sets().items()],
+                "trainings": kept, "one": one, "busy": bool(s.now), "here": self.at_home(), "noise": train.NOISE, "most_samples": train.SAMPLES}
+
+    def set_training(self, b):
+        """Starts, continues or stops a training. Folders of pictures are chosen at the computer only, and named by an id after that."""
+        if not self.may_switch(): raise ApiError(403, "a training can only be started at the computer itself" + ("" if self.app.args.api_key else ", as this server has no API key"), "only_at_the_computer")
+        s, do, name = self.app.school, b.get("do"), b.get("name")
+        try:
+            if do == "choose":
+                if not self.at_home(): raise ApiError(403, "a folder of pictures can only be chosen at the computer itself", "only_at_the_computer")
+                got = self.window("folder", "Pictures to learn from", next(iter(s.sets().values()), ""))
+                if got is None: return
+                if not got[0]: return self.reply(200, {"set": None})
+                i, n = s.add_set(got[0]); return self.reply(200, {"set": i, "pictures": n})
+            if do == "stop": s.stop()
+            elif do == "continue": s.go_on(self.app, name, b.get("steps"))
+            elif do == "take": return self.reply(200, {"file": s.take(name, str(b.get("file")), self.lessons()[s.read(name).get("family")]["loras"])})
+            elif do == "start":
+                f = self.lessons().get(b.get("family")) if isinstance(b.get("family"), str) else None
+                if not f: raise ApiError(400, "family can be " + ", ".join(self.lessons()))
+                if f["missing"]: raise ApiError(400, f"{f['label']} cannot be trained yet: {f['missing']} is missing. Files are set under Image model")
+                m, v, p = (d.get(x) if isinstance(x, str) else None for d, x in ((f["models"], b.get("model", f["model"])), (f["vaes"], b.get("vae", f["vae"])), (s.sets(), b.get("set"))))
+                if not m or not v: raise ApiError(400, "there is no such image model or VAE")
+                if not p: raise ApiError(400, "choose a folder of pictures first")
+                train.descriptions(p); s.start(self.app, name, b["family"], {"model": str(m), "vae": str(v)} | f["files"], p, train.settings(b), f["loras"])
+            else: raise ApiError(400, "do must be choose, start, continue, stop or take")
+        except (train.Unfit, KeyError, TypeError) as x: raise ApiError(400, str(x)) from None
+        except OSError as x: raise ApiError(500, f"the files of this training could not be used: {x.strerror or x}") from None
+        return self.reply(200, self.about_training(name if isinstance(name, str) else None))
 
     def about_shelf(self):
         """The models on the list of downloads, and how far each is."""
@@ -2895,6 +2982,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/archive": return self.archived(b)
         if path == "/api/downloads": return self.set_shelf(b)
         if path == "/api/mixer": return self.mix(b)
+        if path == "/api/training": return self.set_training(b)
         if path == "/api/beside": return self.complete(path, b, True, beside=True)  # the chat page only: not part of the API
         if path == "/api/memory/forget": return self.reply(200, {"forgotten": self.app.memory.forget() if self.app.memory else 0})
         if path == "/api/mcp": return self.set_program(b)

@@ -53,7 +53,7 @@ def eight_bits(x):
     """What the card gets of a matrix's input: turned like the weights, one scale per token, 8 bits; here turned back again."""
     h4 = torch.tensor([[1., 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]]) / 2; h = h4
     while h.shape[0] < 256: h = torch.kron(h, h4)
-    y = x.reshape(x.shape[0], -1, 256) @ h; s = y.abs().amax((1, 2), keepdim=True) / 127
+    y = x.reshape(x.shape[0], -1, 256) @ h; s = (y.abs().amax((1, 2), keepdim=True) / 127).clamp_min(1e-30)
     return (torch.round(y / s) * s @ h.T).reshape(x.shape)
 
 

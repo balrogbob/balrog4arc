@@ -286,7 +286,8 @@ constexpr size_t attention_room(int PS) { return XMX ? 0 : size_t(4) * 512 * PS 
 // H: how many heads of 128 channels. first, some: only these groups of 64 queries, counted through all heads, so that a long attention can go in parts.
 // asks: how many queries there are, a multiple of 64, if not PS: for attention to a prompt, whose PS keys are others than the queries' own.
 // WIN: so many windows of PS tokens stand one after the other in every array, and counts says how many of each count.
-template <bool BOUND, bool WIN = false, int H = HEADS> sycl::event attention(sycl::queue& q, const half* qs, const half* ks, const bf16* vs, int n, int PS, half* out, half* room = nullptr, int wins = 1, const int* counts = nullptr, int first = 0, int some = -1, int asks = 0) {
+// LOG: logs[head][query] gets the logarithm of the sum of exp(score), which the way back needs (kernels_train.hpp). Not with WIN.
+template <bool BOUND, bool WIN = false, int H = HEADS, bool LOG = false> sycl::event attention(sycl::queue& q, const half* qs, const half* ks, const bf16* vs, int n, int PS, half* out, half* room = nullptr, int wins = 1, const int* counts = nullptr, int first = 0, int some = -1, int asks = 0, float* logs = nullptr) {
 #ifdef MOSS_XE
     if (WIN || asks) throw std::runtime_error("this kind of attention has no kernel for this unit");
     return lone::attention(q, qs, ks, vs, n, PS, out, room);
@@ -333,6 +334,7 @@ template <bool BOUND, bool WIN = false, int H = HEADS> sycl::event attention(syc
         es::slm_block_store<float, 32>(36864 + me * 128, S); es::barrier(); S = 0.0f;
 #pragma unroll
         for (int k = 0; k < 16; k++) S += es::slm_block_load<float, 32>(36864 + (part * 16 + k) * 128);
+        if constexpr (LOG) if (mine == 0) { es::simd<float, 32> l = es::log(S); if constexpr (!BOUND) l += best; es::block_store<float, 32>(logs + size_t(h) * QS + q0 + part * 32, l, es::properties{es::alignment<4>}); }
         es::simd<float, 32> one = es::inv(S); half* to = out + before + size_t(q0 + part * 32) * H * HD + h * HD + mine * 8;
 #pragma unroll
         for (int r = 0; r < 32; r++) { const float f = one[r]; es::simd<float, 8> v = acc.template select<8, 1>(r * 8) * f; es::simd<half, 8> o = es::convert<half>(v); es::block_store<uint32_t, 4>(reinterpret_cast<uint32_t*>(to + size_t(r) * H * HD), es::simd<uint32_t, 4>(o.template bit_cast_view<uint32_t>()), es::properties{es::alignment<STORE>}); }

@@ -20,3 +20,7 @@ print(r.stdout + r.stderr, end=""); assert r.returncode == 0, "a script of the p
 # The page starts: its last script has to ask the server for its state (2027-01-01: a comment had swallowed the end of that line, and the page waited for ever).
 last = [l for l in open(os.path.join(HERE, "web", "app.js"), encoding="utf8").read().splitlines() if l.strip()][-1]
 assert "poll(); tools();" in re.sub(r"(?<![:\"'])//.*", "", last), "app.js does not start the page"; print("all right: the page starts")
+
+# An id stands for one element: the second of two would never get its messages and clicks (2027-01-02: a new form took six ids of others).
+ids = re.findall(r'\bid="([^"]+)"', open(os.path.join(HERE, "web", "index.html"), encoding="utf8").read()); double = sorted({i for i in ids if ids.count(i) > 1})
+assert not double, f"ids that stand twice in the page: {double}"; print(f"all right: {len(ids)} ids, each once")

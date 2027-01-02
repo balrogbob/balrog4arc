@@ -1,0 +1,40 @@
+Training LoRAs for MOSS-Image and Anima on the Arc A770M (16 GB), 2027-01-02
+bin/train.exe; int8 weights, LoRA in fp32, Adam with 8-bit states, one picture in each step
+
+GRADIENTS AGAINST PYTORCH (32 bit, processor; every layer has a random LoRA of rank 4; picture of 16 x 16 tokens, 40 tokens of text)
+  cosine, mean of all layers, lowest and highest of the kinds of matrices; "size": length of the gradient against the reference's
+                                                     cosine            size      loss
+  MOSS-Image, card against exact                     0.950 - 0.978     1.017     2.3400 (2.3354)
+  Anima, card against exact                          0.968 - 0.988     1.055     0.7374 (0.7373)
+  Anima, PyTorch with 8-bit inputs against exact     0.977 - 0.991     1.055     0.7364
+  Anima, card against PyTorch with 8-bit inputs      0.989 - 0.995     1.001
+  The same step three times: the same gradients to the last digit.
+  MOSS-Image's gradients jump: in 307 steps the median length was 0.057, and 7 were above 1, where they are cut.
+
+SPEED AND VIDEO MEMORY, for each step
+                                     tokens           there and back    optimizer    video memory
+  MOSS-Image, rank 16, 1024 x 1024   4096 + 128       7.25 - 7.39 s                  9.02 GiB
+  MOSS-Image, rank 32, 1024 x 1024   4096 + 128       7.56 - 7.59 s     0.13 s       9.67 GiB
+  MOSS-Image, rank 32, 512 px        about 1024       2.0 - 2.4 s together           7.25 GiB
+  Anima, rank 8, 1024 x 1024         4096 + 512       4.46 - 4.50 s     0.14 s       3.93 GiB
+  Anima, rank 8, 512 x 512           1024 + 512       1.32 s            0.14 s
+  Load during training (Windows, "Compute"; not "3D", which shows the desktop): 98 %. 84 - 85 W, 72 - 78 degrees C.
+
+A SMALL TRAINING FROM START TO END, MOSS-Image base, int8
+  23 pictures of 3D icons (a public test set), 512 px, rank 32, learning rate 1e-4, 600 steps, about 25 minutes of steps
+  The sample prompts have the look of the pictures after 200 steps, and the shape of a tile on a reflecting floor after 400. A prompt without the
+  trigger word (a lake at sunrise) stays a photo.
+  Error on the same four pictures with the same noise (mean of 8):   step 0: 0.2147   350: 0.2067   400: 0.2081   500: 0.2058   600: 0.2061
+  Mean error of the steps, 50 at a time: 0.208, 0.220, 0.208, 0.195 ... They start from chance amounts of noise, so they say much less.
+  Cut off after step 307 (the program ended by force) and started again: it goes on from the save at step 300. Two such restarts gave the same 38 steps to the last digit;
+  3 + 3 steps are the same as 6.
+  The finished LoRA in bin/moss.exe: the same picture as the trainer's own sample (35.8 dB). The same LoRA saved in bf16: 25.8 dB from the one in fp16, small
+  changes of shape. Without a LoRA: 12.9 dB.
+  Pictures without a LoRA are the same as with the program before this work, in every pixel.
+
+THE SAME WITH ANIMA base, through the Training tab
+  rank 8, learning rate 1e-4, 300 steps of 1.5 s, saved in bf16, 2.6 GiB of video memory
+  Flat drawings become soft 3D pictures after 200 to 300 steps. So does a prompt without the trigger word, which MOSS-Image left alone.
+  Error on the same pictures with the same noise:   step 0: 0.0559   50: 0.0555   100: 0.0541   150: 0.0532   200: 0.0523   250: 0.0508   300: 0.0517
+  A picture asked for in the middle of it (MOSS-Image, 512 x 512, 8 steps) was there after 28 s: the training saved its state and ended, the other model was loaded.
+  Three quiet minutes later the training went on by itself. When the server is ended by force, the training saves its state and ends within 3 s.

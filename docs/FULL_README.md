@@ -600,6 +600,33 @@ The tab **Utilities** makes one new file out of several. It runs on the processo
 - **Exactness:** a new int8 file is rounded once more. In the model above that was an error of 0.7 to 0.9% per matrix. LoRAs on the Pictures tab are applied beside the weights and have no such rounding.
 - **What does not work:** DoRA files, and files made for different kinds of models.
 
+#### Train a LoRA from your own pictures
+
+The tab **Training** teaches MOSS-Image or Anima a style, a thing or a character. The image model stays as it is, in int8 on the card. What learns is a LoRA beside it, in 32-bit floats.
+
+1. **Pictures:** choose a folder on the server's computer. Each picture is described in a text file of the same name (`cat.png`, `cat.txt`), or all of them in a `metadata.jsonl`. Different shapes are fine.
+2. **Model and LoRA:** choose the family, the model and a name. MOSS-Image starts at rank 32, Anima at rank 8. Train on the base model, with the VAE it was made with.
+3. **Learning:** 2,000 steps are a start. A simple, clear style shows after a few hundred, a character takes more. Every 250 steps it saves the LoRA and paints your sample prompts, always from the same noise, so you can see what it learns.
+4. **Use it:** press **Put it with the LoRAs** beside any of the saved files, and it is there on the Pictures tab.
+
+| A770M, for each step | MOSS-Image, rank 32 | Anima, rank 8 |
+|---|---|---|
+| 512 x 512 | 2.3 s, 7.2 GiB | 1.5 s, 2.6 GiB |
+| 1024 x 1024 | 7.6 s, 9.7 GiB | 4.6 s, 3.9 GiB |
+
+- **The error curve:** the error of a single step says little, because each step starts from another amount of noise. The thick line is measured on the same pictures with the same noise every time, so it moves only when the LoRA does.
+- **Others can use the card:** when someone chats or makes a picture, the training saves its state and steps aside. After three quiet minutes it goes on where it was.
+- **Stop and go on:** when you stop it, you get the LoRA as it is then. It goes on exactly where it stopped, also after the end, when you want more steps. After a crash it goes on from the last save.
+- **Gradient accumulation:** works through several pictures before the LoRA changes once. The learning is steadier, the video memory stays the same, and each step takes that many times as long.
+- **File:** safetensors in fp16, or bf16, with the names that kohya's sd-scripts use.
+- **Who may do what:** folders are chosen only on the server's computer. Through the tunnel nobody can train.
+- **On the command line:** `python serve/train.py PICTURES --name mystyle --model ... --encoder ... --vae ... --tokenizer ...`, and `--help` for the rest. Build the program with `build.bat train`.
+- **Not yet:** several pictures in one pass, DoRA, and training the text encoder.
+
+**How it fits.** The int8 weights are only read, forwards and backwards, on the card's int8 units. Gradients go back through them in 16 bits, as two rounds of 8. Of the forward pass only the input of each layer is kept, and the rest is worked out again on the way back. The optimizer (Adam) keeps its two numbers per weight in 8 bits each. The gradients were checked against PyTorch in 32-bit floats: they differ by what rounding the inputs to 8 bits costs.
+
+Measurements: [results-train-a770m.txt](../results-train-a770m.txt).
+
 #### Make pictures larger
 
 [SeedVR2-7B](https://github.com/ByteDance-Seed/SeedVR) is part of the same program (`build.bat moss`). It needs two files made for ComfyUI: the model in int8 (`seedvr2_7b_int8_convrot.safetensors`, 8.3 GB) and its VAE (`seedvr2_ema_vae_fp16.safetensors`, 0.5 GB). Name them on the page under **Image model**, or as `SEEDVR2` and `SEEDVR2_VAE` in `local-paths.bat`. `start-moss-image.bat` and `start-all-models.bat` then offer it beside MOSS-Image, and `start-seedvr2.bat` runs it alone.
@@ -1843,6 +1870,7 @@ All measurements were made on this one machine with these model files. The lodgi
 - [ds4](https://github.com/antirez/ds4) by antirez, its [fork](https://github.com/iamwavecut/ds4) by iamwavecut (both MIT), and the model code of [DeepSeek-V4-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash) by deepseek-ai (MIT): references for DeepSeek V4 Flash.
 - [MOSS-Image](https://github.com/OpenMOSS/MOSS-Image) by OpenMOSS (Apache-2.0): the model code the forward pass follows. Its text encoder follows Hugging Face transformers (Apache-2.0), its decoder is FLUX.2's by Black Forest Labs, and the er_sde sampler comes from [ER-SDE](https://arxiv.org/abs/2309.06169). The chat model's instructions for prompts follow its prompt guide.
 - [Anima](https://huggingface.co/circlestone-labs/Anima) by CircleStone Labs, built on NVIDIA Cosmos: the model (its own non-commercial license; no weights are part of this repository). The control files are [Anima-LLLite](https://huggingface.co/kohya-ss/Anima-LLLite) by kohya-ss. The forward pass and the control layers follow [sd-scripts](https://github.com/kohya-ss/sd-scripts) by kohya-ss (Apache-2.0, after NVIDIA's Cosmos-Predict2 code, Apache-2.0) and Hugging Face [diffusers](https://github.com/huggingface/diffusers) (Apache-2.0), which also describes the decoder, Qwen-Image's by Alibaba's Qwen team after the one of Wan. The rules of the T5 tokenizer are those of Google's [SentencePiece](https://github.com/google/sentencepiece) (Apache-2.0).
+- [sd-scripts](https://github.com/kohya-ss/sd-scripts) by kohya-ss and its [fork for Anima](https://github.com/Source2Spy/kohya_ss_anima) by Source2Spy (both Apache-2.0): their training guides, for the usual settings, which matrices to train, how the noise is spread and the names in the file. The training code is our own.
 - [Depth Anything 3](https://github.com/ByteDance-Seed/Depth-Anything-3) by ByteDance Seed (code and the mono large model Apache-2.0): the model code that the depth maps follow. Its picture encoder is DINOv2 by Meta (Apache-2.0).
 - [FILM](https://github.com/google-research/frame-interpolation) by Google Research (code and model Apache-2.0): the model code that the frames in between follow. The reference for our checks is its [PyTorch version](https://github.com/dajes/frame-interpolation-pytorch) by dajes (Apache-2.0).
 - [MOSS AnyPaint](https://huggingface.co/yijunwang2/moss-anypaint) by yijunwang2 and RealRebelAI, after [krea2-anypaint](https://github.com/alexw5702-afk/krea2-anypaint) by alexw5702-afk (code MIT, LoRA Apache-2.0): how marked places are filled so that they fit the rest.

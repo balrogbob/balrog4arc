@@ -34,7 +34,7 @@ const Times = (() => {
   function add(c, t) { if (!chats.includes(c)) { c.title = t.text.slice(0, 60); chats.unshift(c); save(); list(); } const ok = put(c.id, [...of(c), { id: Math.random().toString(36).slice(2, 9), ...t }].sort((a, b) => a.next - b.next)); draw(); return ok; }
   const remove = (c, t) => { put(c.id, of(c).filter(x => x.id !== t.id)); draw(); };
   const kind = () => { const once = $("w-kind").value === "once"; $("w-once").hidden = !once; $("w-weekly").hidden = once; };
-  function edit(c, t) { remove(c, t); $("w-text").value = t.text; $("w-kind").value = t.once ? "once" : "weekly"; kind(); if (t.once) $("w-at").value = t.once; else { $("w-time").value = t.time; DAYS.forEach((_, i) => { $("w-days").children[i].firstChild.checked = t.days.includes(i); }); } $("w-note").textContent = "Press Add to keep the changes."; $("w-text").focus(); }
+  function edit(c, t) { remove(c, t); $("w-text").value = t.text; $("w-kind").value = t.once ? "once" : "weekly"; kind(); if (t.once) $("w-at").value = t.once; else { $("w-time").value = t.time; DAYS.forEach((_, i) => { $("w-days").children[i].firstChild.checked = t.days.includes(i); }); } $("w-said").textContent = "Press Add to keep the changes."; $("w-text").focus(); }
   function draw() {
     const mine = !!chat && !chat.agent, rows = mine ? of(chat) : []; $("times-box").hidden = !mine; $("w-count").textContent = rows.length ? " (" + rows.length + ")" : "";
     $("w-list").replaceChildren(...rows.map(t => {
@@ -44,7 +44,7 @@ const Times = (() => {
   }
   function begin() {
     $("w-days").append(...DAYS.map(d => { const l = el("label", "check"), i = el("input"); i.type = "checkbox"; l.append(i, document.createTextNode(d)); return l; })); $("w-kind").onchange = kind; kind();
-    $("w-add").onclick = () => { if (chat.agent || chat.stub) return; try { const ok = add(chat, read()); $("w-note").textContent = ok ? "Added." : "This browser's storage is full, so it was not added."; if (ok) $("w-text").value = ""; } catch (e) { $("w-note").textContent = e.message; } };
+    $("w-add").onclick = () => { if (chat.agent || chat.stub) return; try { const ok = add(chat, read()); $("w-said").textContent = ok ? "Added." : "This browser's storage is full, so it was not added."; if (ok) $("w-text").value = ""; } catch (e) { $("w-said").textContent = e.message; } };
     setInterval(tick, 10000 + Math.random() * 2000);  // opening the first chat draws it
   }
   return { after, tick, send, add, of, draw, begin, forget: c => put(c.id), moved: (old, id) => { const l = of({ id: old }); if (l.length) { put(old); put(id, l); } } };

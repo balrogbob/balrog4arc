@@ -19,6 +19,9 @@ COPIED INTO THIS REPOSITORY (their licenses must travel with any copy)
 
 USED AS A REFERENCE (our own code, written from their design or behaviour)
 
+  sd-scripts, Apache-2.0    https://github.com/kohya-ss/sd-scripts    and its fork for Anima, Apache-2.0, https://github.com/Source2Spy/kohya_ss_anima
+      The training guides for LoRAs for MOSS-Image and Anima: the usual settings, which matrices learn, how the noise is spread, and the
+      names in the file (src/train.cpp). The code is our own.
   qwen4_fast, Apache-2.0
       The overall plan: one purpose-built engine per model, few large kernels, experts split between VRAM and RAM,
       and the expert profile file format.

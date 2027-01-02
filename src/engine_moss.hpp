@@ -29,6 +29,7 @@ private:
 struct Prompt { int n = 0, padded = 0, h = 0, w = 0, rh = 0, rw = 0; std::unique_ptr<Memory> mem; float *rows = nullptr, *rope = nullptr; };
 
 class Engine {
+protected:
     struct Int8 { int8_t* w; float* s; }; struct Fp16 { half* w; float* b; };
     struct Low { half *a = nullptr, *b = nullptr; int rank = 0; };
     struct Layer { Int8 qkv, o, up, down; Low lqkv, lo, lup, ldown; float *qw, *kw; std::vector<float> n1, n2; bool bound; };
@@ -114,7 +115,7 @@ public:
     }
     ~Engine() { if (kept_) { q_.wait(); sycl::free(kept_, q_); } }
     Engine(const Engine&) = delete; Engine& operator=(const Engine&) = delete;
-private:
+protected:  // Trainer (train_moss.hpp) goes the same way back
     // The factors and shifts of one step go to the card.
     void shifts(size_t which) {
         const size_t D = DIM; const auto& m = steps_.at(which);

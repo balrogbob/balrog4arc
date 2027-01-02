@@ -283,3 +283,18 @@ dt { color: var(--st-ink-muted); } dd { margin: 0; overflow-wrap: anywhere; }
 .waiting .text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .waiting .small { flex: none; }
 @media (max-width: 700px) { .waiting li { flex-wrap: wrap; gap: 6px; } .waiting .text { flex-basis: 60%; } }
+
+.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: var(--st-s-3); margin: var(--st-s-3) 0; }
+.pair input, .pair select { width: 100%; }
+#school .card { display: flex; flex-direction: column; gap: var(--st-s-3); }
+.chart .raw { fill: none; stroke: var(--line); stroke-width: 1; opacity: .3; }
+.shots { display: grid; gap: var(--st-s-3); }
+.shots > div { display: flex; gap: var(--st-s-2); overflow-x: auto; }
+.shots figure { margin: 0; flex: 0 0 auto; width: 170px; }
+.shots img { display: block; width: 170px; border-radius: var(--st-r-md); background: var(--st-line); aspect-ratio: 1; }
+.kept { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--st-s-2); }
+.fold { border-top: 1px solid var(--st-line); padding-top: var(--st-s-3); }
+.fold > summary { cursor: pointer; overflow-wrap: anywhere; }
+.fold > summary b { font-weight: 500; margin-right: var(--st-s-3); }
+.fold > .inside { display: flex; flex-direction: column; gap: var(--st-s-3); padding: var(--st-s-3) 0 var(--st-s-1); }
+.fold .pair { margin: 0; }

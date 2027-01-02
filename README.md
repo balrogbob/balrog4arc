@@ -64,6 +64,7 @@ The small models also run on the processor's graphics unit (tested: Iris Xe), an
 | **MCP tools** | Tools of other programs, such as Blender | [MCP](docs/FULL_README.md#add-tools-of-other-programs-mcp) |
 | **Pictures** | Make, edit and enlarge to 4096 x 4096, on a tab or in a chat | [Pictures](docs/FULL_README.md#make-pictures) |
 | **Mix LoRAs and models** | Several into one new file, or LoRAs built into a model | [Utilities](docs/FULL_README.md#mix-loras-and-image-models-into-one-file) |
+| **Train a LoRA** | Teach MOSS-Image or Anima a style, a thing or a character from your own pictures, on the same card | [Training](docs/FULL_README.md#train-a-lora-from-your-own-pictures) |
 | **3D models** | From words or pictures to a textured `.glb`, `.stl` or `.obj`, and mesh repair | [3D](docs/FULL_README.md#make-3d-models) |
 | **Videos** | With sound, from words or pictures, up to 1280 x 704 | [Videos](docs/FULL_README.md#make-videos) |
 | **Songs** | With or without singing, up to 10 minutes; covers, new parts, longer versions, single instruments | [Songs](docs/FULL_README.md#make-songs) |
