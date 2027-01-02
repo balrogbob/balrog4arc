@@ -1,11 +1,11 @@
 ---
 name: andoc
-description: Compile C programs for Windows with AndoC, the compiler that comes with balrog4arc. Use it when a C program has to be built and no other compiler is installed, for a small native Windows program, or for a POSIX or X11 program that should also run on Windows.
+description: Compile C and C++ programs for Windows with AndoC, the compiler that comes with balrog4arc. Use it when a C or C++ program has to be built and no other compiler is installed, for a small native Windows program, or for a POSIX or X11 program that should also run on Windows.
 ---
 
-# Compile C with AndoC
+# Compile C and C++ with AndoC
 
-`andoc` takes the same options as gcc and clang: `-c`, `-o`, `-O2`, `-I`, `-D`, `-l`, `-std=c11`. Always give a target. Without one it builds for Linux and misses the headers.
+`andoc` compiles C and `andoc++` C++. They take the same options as gcc and clang: `-c`, `-o`, `-O2`, `-I`, `-D`, `-l`, `-std=c11`, `-std=c++20`. Always give a target. Without one it builds for Linux and misses the headers.
 
 | Goal | Command |
 |---|---|
@@ -13,6 +13,9 @@ description: Compile C programs for Windows with AndoC, the compiler that comes 
 | Program with a window (Win32) | `andoc --target=x86_64-windows -mwindows -O2 -o app.exe app.c -luser32 -lgdi32` |
 | DLL | `andoc --target=x86_64-windows -shared -O2 -o my.dll my.c` |
 | POSIX program (threads, sockets, unistd.h, fork followed by exec) | `andoc --target=x86_64-windows-posix -O2 -o app.exe app.c` |
+| C++ program of several files | `andoc++ --target=x86_64-windows -std=c++20 -O2 -o app.exe main.cpp shapes.cpp` |
+
+C++ works with both targets. The default is C++17. Always link C++ with `andoc++`, not with `andoc`. The library is part of the program, so nothing has to be installed beside it.
 
 ## Which target
 
@@ -29,7 +32,11 @@ description: Compile C programs for Windows with AndoC, the compiler that comes 
 
 ## Limits
 
-- **C++ for Windows does not link yet** in the version that is included. Tell the user, and use another compiler or C.
+- C++17 is there nearly whole: exceptions, threads, files, regex, streams, `<charconv>`. Missing: `<execution>` (parallel algorithms).
+- Of C++20 there are concepts, ranges, `<format>`, `<span>`, `<=>`, `jthread`, latches, barriers and semaphores. **Missing: coroutines, modules, the calendar of `<chrono>` (`year_month_day`), `<syncstream>`, lambda captures of a whole pack (`[...x = a]`), and objects such as strings as template parameters.** Of C++23, `<print>` and `<expected>` are missing.
+- **With `x86_64-windows-posix`, `try_lock`, `try_lock_for` and `pthread_mutex_trylock` can report success although another thread holds the lock**, and `std::random_device` throws. Use plain `lock`, or the target `x86_64-windows`, where both work.
+- **With `x86_64-windows`, `delete[]` of an array of a type with `alignas` above 16 and no destructor crashes.** Use `std::vector` for it, or give the type a destructor `~T() {}`.
+- `windows.h` has only a part of the Win32 API. Declare a missing function yourself. The POSIX target has no `windows.h`.
 - There is no debugger, and no address sanitizer.
 
 ## Tell the user when a program is going to be published

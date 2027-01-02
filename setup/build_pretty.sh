@@ -16,6 +16,8 @@ take andoc; take prettysuite
 # AndoC: gcc builds the first one, which builds its libraries for Windows and then itself as andoc.exe.
 cd "$work/andoc"; export ANDOC_RESOURCE_DIR=$PWD
 make -s -j"$jobs" andoc CC=gcc CFLAGS="-std=c11 -O1 -fno-common -w"; make -s rt-posix
+for t in x86_64-windows x86_64-windows-posix; do make -s rt-cxx CXX_TRIPLE=$t CXX_STD_TRIPLE=$t CXX_DIR=lib/$t CXX_STD=libandocstd & done; wait  # the C++ library
+for t in x86_64-windows x86_64-windows-posix; do [ -s lib/$t/libandocxx.a ] && [ -s lib/$t/libandocstd.a ]; done
 mkdir obj; printf '%s\n' src/*.c | xargs -P"$jobs" -I{} sh -c './andoc --target=x86_64-windows-posix -O2 -Isrc -c "$1" -o "obj/$(basename "$1" .c).o"' _ {}
 ./andoc --target=x86_64-windows-posix -O2 -o andoc.exe obj/*.o -lm
 to=$root/bin/andoc; rm -rf "$to"; mkdir -p "$to/lib"; cp andoc.exe LICENSE LICENSE-APACHE README.md "$to/"; cp andoc.exe "$to/andoc++.exe"; cp -r include "$to/"

@@ -93,7 +93,7 @@ class Workspace:
         if self.sandbox and any(d.endswith("cli") for d in self.sandbox.EXTRAS): text += ("\n\nCommands can also use these programs: prettybox NAME, small Unix tools such as awk, sed, sort, uniq, cut, diff, xargs and tar (prettybox --list names them all; "
             "most also work by their own name, except where PowerShell has an alias); shellpretty FILE.sh runs a script in the manner of bash, without associative arrays; docpretty --export-md IN.docx OUT.md, to read a Word file with its pictures, and docpretty --docx IN.md, to write one; slidepretty --import-pptx and --pptx, the same for PowerPoint, and slidepretty --export-images DIR FILE for pictures of the slides. "
             "--docx, --pptx and --import-pptx write to standard output: as > in PowerShell spoils it, use cmd /c \"docpretty --docx a.md > a.docx\".")
-        if self.sandbox and any(d.endswith("andoc") for d in self.sandbox.EXTRAS): text += "\n\nA C compiler is there, too: andoc --target=x86_64-windows -O2 -o a.exe a.c. Read the skill andoc before you use it for more than that."
+        if self.sandbox and any(d.endswith("andoc") for d in self.sandbox.EXTRAS): text += "\n\nA C and C++ compiler is there, too: andoc --target=x86_64-windows -O2 -o a.exe a.c, and for C++ andoc++ --target=x86_64-windows -std=c++20 -O2 -o a.exe a.cpp. Read the skill andoc before you use it for more than that."
         # No list of files here: with every new file the start of each chat would change, and all of it be read again. The page puts it into a chat's first message (app.js).
         if skills: text += "\n\nSkills, each with instructions for one kind of work (read them with the skill tool first):\n" + "\n".join(f"- {n}: {s['about']}" for n, s in skills.items())
         notes = self.root / "AGENTS.md"
@@ -369,7 +369,7 @@ class Workspace:
             self.ready = True
         try: code, why, out = self.sandbox.run(c, self.root, self.tmp(), seconds, gone, during=during)
         except self.sandbox.SandboxError as x: raise ToolError(str(x))
-        return cut(out.strip() or "(no output)", "filter the output") + (f"\n[{why}]" if why and why != "done" else f"\n[exit code {code}]" if code else "") + (self.shut if code else "")
+        return cut(out.rstrip().lstrip("\n") or "(no output)", "filter the output") + (f"\n[{why}]" if why and why != "done" else f"\n[exit code {code}]" if code else "") + (self.shut if code else "")
 
     def do_run(self, a, gone): return self.command([*self.shell, str(a["command"])], max(1, min(1800, int(a.get("seconds") or 120))), gone)
 
