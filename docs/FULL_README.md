@@ -310,6 +310,24 @@ What the page does with a message that you send while the model is still at work
 - **What the copy cannot do:** use tools, or answer while another model has the graphics card, such as when a picture is made. It also needs free system RAM for the context. When it cannot answer, your message steers instead, and the page says so.
 - Other programs get none of this: over the API, requests take turns as before.
 
+### Let a chat work by itself
+
+All of this is in the chat's **Settings**, for each chat on its own:
+
+| What | How it works |
+|---|---|
+| **A goal** | Write down what must be true in the end and press Start. Each time the model ends its reply, it gets an automatic message and goes on, until the goal is met or the rounds are used up (25 at first). |
+| **Who decides** | A reviewer: the same model with an empty context, which looks at the files, runs the tests and sends back what is missing. Or the model itself. Or nobody: the same message goes out each round. |
+| **After a quiet time** | A message of yours goes to the chat after so many minutes without one, at most so often in a row. |
+| **By the clock** | A message goes out once at a set date and time, or every week on the days you choose. What came due while the page was closed goes out once when it is open again. |
+
+- **The page has to stay open**, as it runs the model's tools and sends the messages. They are kept in the browser in which you set them, so no other browser sends them a second time.
+- **It pauses by itself** when you press Stop, when the model needs something from you, when it says the same again and again, or when the server cannot be reached after three more tries. "Go on" takes it up again.
+- **Commands still ask you first**, unless you tick "Run commands and delete files without asking". Without it, a goal waits for your answer.
+- **The reviewer** is one of the chat's agents, so you can read along in the Agents tab. It cannot use the tools that change files, but the commands it runs could.
+
+**System prompt templates** are in the same place: pictures, music and voice, videos, omni expert, coding assistant, systems engineer, artist, chatbot, teacher, personal assistant, or none. Choosing one fills in the box, and you can change the text and save it as a template of your own. Your own last text stays in the list. A new system prompt makes the model read an open chat once more.
+
 ### Reach it from anywhere
 
 `--tunnel` opens a Cloudflare tunnel to the server, so no port has to be opened in your router. It needs Cloudflare's program [cloudflared](https://github.com/cloudflare/cloudflared/releases) (on the PATH, or named by `CLOUDFLARED`) and an API key of at least 16 characters.
@@ -956,8 +974,9 @@ Somebody far away must not get what you allow yourself at home, so these program
 - **Files:** they see the folder of their chat, the tools and Windows' own files. Your files, the server's files and other chats are closed to them.
 - **Network:** none, neither the internet nor your home network nor this computer.
 - **Your session:** their windows open on a desktop that nobody sees, and the clipboard is closed.
-- **No PowerShell:** the server starts the programs directly. `|`, `>`, `>>`, `&&`, `||`, `;` and quotes work; variables, loops and wildcards do not.
-- **Limits:** 2 GB of memory and 32 processes for each program started, four commands at a time on the server, ten minutes for one command, 512 MB for each chat and 10 GB for all. The disk is looked at five times a second, so a program can write a few hundred MB more before it is stopped. Nothing new is written when the drive has less than 5 GB free.
+- **Its own shell:** commands are scripts for [shellpretty](https://github.com/balrogbob/prettysuite), which understands most of bash: variables, `$(...)`, loops, `if`, `case`, functions, arrays, wildcards, pipes and here-documents. Associative arrays (`declare -A`) are missing. What a script starts with `&` ends with the script. The shell runs in the cage like any other program, so a script can do no more than the programs themselves. The server does not read the script.
+- **Limits:** 2 GB of memory and 32 processes for each command, four commands at a time on the server, ten minutes for one command, 512 MB for each chat and 10 GB for all. The disk is looked at five times a second, so a program can write a few hundred MB more before it is stopped. Nothing new is written when the drive has less than 5 GB free.
+- **Names:** instead of your name and your computer's, they get made-up ones, such as `balrog4821` on `balrogsys-1-1`. This keeps the real names out of ordinary answers, but it is no wall: the programs run as your Windows user, so one that is written for it can still find out both names.
 
 The folders are in `cages` in `--keep-dir`. They are not deleted by themselves when a browser forgets its chats. Windows keeps a small entry named `balrog4arc.cage` for your user, and the tools' folders get a read permission for it. `--no-internet-tools` turns all of this off. `python serve/test_cage.py` tries to break out.
 

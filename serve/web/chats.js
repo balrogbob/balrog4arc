@@ -31,7 +31,7 @@ const Keep = (() => {
       catch (e) {
         if (e.code === "chat_gone") { c.rev = null; wanted.add(c); }
         else if (e.code === "chat_changed") {  // nothing is lost: both versions stay
-          const old = c.id; c.id = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6); c.title = c.title.slice(0, 190) + " (copy)"; Agents.moved(old, c.id); c.rev = null; wanted.add(c); token = ""; outbox(chats.filter(dirty), old); list();
+          const old = c.id; c.id = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6); c.title = c.title.slice(0, 190) + " (copy)"; Agents.moved(old, c.id); Goal.moved(old, c.id); Times.moved(old, c.id); c.rev = null; wanted.add(c); token = ""; outbox(chats.filter(dirty), old); list();
           toast("This chat was also changed in another browser. Both versions are kept; yours is the copy.");
         } else { failed = Date.now(); if (e.status >= 400 && e.status !== 401) { if (e.status < 500) refused.set(c, t); notice("This chat could not be saved on the server: " + e.message); } }
       }
@@ -84,7 +84,7 @@ const Keep = (() => {
     while (pushing.has(c)) await wait(50);
     if (on && c.rev) try { await send("/api/chats/" + c.id + "/delete", {}); moves++; } catch (e) { notice("The chat was not deleted: " + (e instanceof TypeError ? "the server cannot be reached." : e.message)); return; }
     if (space?.cage && !c.agent) api("/api/tools/drop", { chat: c.id }).catch(() => {});  // its folder on the server
-    Waiting.clear(c); Beside.forget(c); chats = chats.filter(x => x !== c); outbox(on ? chats.filter(dirty) : chats, c.id); if (c === chat) fresh(); else list();
+    Waiting.clear(c); Beside.forget(c); Goal.forget(c); Times.forget(c); chats = chats.filter(x => x !== c); outbox(on ? chats.filter(dirty) : chats, c.id); if (c === chat) fresh(); else list();
   }
   // A reply that goes on without a page: only one page may take it up again, or its tools would run twice.
   const talk = typeof BroadcastChannel === "function" ? new BroadcastChannel("b4a") : null, answers = new Set();
@@ -94,7 +94,7 @@ const Keep = (() => {
     const m = c.msgs.at(-1); if (!m?.rid || jobOf(c) || elsewhere(m)) return;
     if (talk) { answers.delete(m.rid); talk.postMessage({ ask: m.rid }); await wait(300); if (answers.has(m.rid)) { held.add(m.rid); if (c === chat && m.box) fill(m); return; } }
     for (let i = 0; i < 200 && (!state || space === null); i++) await wait(50);  // the next step needs to know which model answers, how many at once, and the tools
-    if ((chat === c || c.agent) && !jobOf(c) && c.msgs.at(-1) === m) reply(m, c);
+    if ((chat === c || c.agent || Goal.active(c)) && !jobOf(c) && c.msgs.at(-1) === m) reply(m, c);
   }
   const take = m => { held.delete(m.rid); m.by = me(); notice(""); reply(m); };
   // The numbers of the pictures and songs in use, or null while that is not known

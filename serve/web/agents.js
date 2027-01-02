@@ -78,6 +78,7 @@ ${task}`;
     if (top !== "/" && p.startsWith(top)) p = p.slice(top.length); return (c.agent?.of || c.id) + " " + p.replace(/^(\.\/)+/, "");
   }
   function guard(c, k) {
+    if (c.agent?.judge && ["write_file", "edit_file", "delete_file", "save_file"].includes(k.name)) return "You only check the work. Say in your last message what must be changed.";
     const f = fileOf(c, k), last = f && files.get(f); if (k.name !== "write_file" || !last || (seenBy.get(c.id + " " + f) || 0) >= last.n) return "";
     return `Not written: ${k.args.path} was changed after you last read it, the last time by ${last.name}, and this would undo that work. Read the file now, keep what is right in it, and change only what is wrong, with edit_file.`;
   }
@@ -119,8 +120,8 @@ ${task}`;
   }
 
   // Puts a message before a chat: with its next step if it works (one that waits for an answer goes on waiting, and reads this after it), otherwise as the start of a new reply.
-  function post(c, content, from) {
-    const x = { content, from }; if (jobOf(c)) { Waiting.add(c, { ...x, now: true }); return; }
+  function post(c, content, from, hint) {
+    const x = { content, from, hint }; if (jobOf(c)) { Waiting.add(c, { ...x, now: true }); return; }
     said(c, x); save(); list(); reply(undefined, c);
   }
   function wake(c, text) { const w = waits.get(c); if (!w) return false; waits.delete(c); back.add(c); w.ok(text); return true; }
@@ -138,6 +139,7 @@ ${task}`;
   async function use(c, m, k, stop) {
     let out = "", ok = true; const a = k.args || {};
     try { out = await ({ start_agent: start, start_swarm: startSwarm, message_agent: write, board, agent_log: log })[k.name](c, a, stop); } catch (e) { if (e.name === "AbortError") throw e; ok = false; out = e.message; }
+    if (ok && c.agent && (k.name === "message_agent" || k.name === "board" && a.post)) spoke.add(c);
     k.output = out; k.state = ok ? "done" : "failed"; c.msgs.push({ role: "tool", id: k.id, content: out }); if (c === chat) fill(m); if (chats.includes(c)) save();
   }
   const clean = t => String(t || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
@@ -172,11 +174,11 @@ ${task}`;
   }
   async function log(c, a) {
     const all = peers(c); if (!a.agent) return all.length ? all.map(x => `${x.agent.name}: ${stateOf(x)}, model ${x.agent.model}`).join("\n") : "There are no agents.";
-    const x = find(c, a.agent); if (!x || !x.agent && x !== c) throw new Error(`There is no agent “${a.agent}”. There is: ${all.map(nameOf).join(", ") || "none"}`); await Keep.whole(x);
+    const x = find(c, a.agent); if (!x || !x.agent && x !== c && !c.agent?.judge) throw new Error(`There is no agent “${a.agent}”. There is: ${all.map(nameOf).join(", ") || "none"}`); await Keep.whole(x);
     const rows = text(x), most = Math.max(1, Math.min(300, Math.trunc(Number(a.lines)) || 100)); let from = Math.trunc(Number(a.from)) || 1, hits = rows.map((l, i) => [i + 1, l]); if (!a.from && !a.find) from = -most; if (from < 0) from = Math.max(1, rows.length + from + 1);  // without a place: its end, which is what it does now
     if (a.find) { let r; try { r = new RegExp(a.find, "i"); } catch { r = null; } hits = hits.filter(([, l]) => r ? r.test(l) : l.toLowerCase().includes(String(a.find).toLowerCase())); }
     hits = hits.filter(([n]) => n >= from); let out = "", n = 0; for (const [i, l] of hits) { const row = i + "\t" + (l.length > 400 ? l.slice(0, 400) + "…" : l) + "\n"; if (n >= most || out.length + row.length > 16000) break; out += row; n++; }
-    return `${nameOf(x)}: ${x.agent ? stateOf(x) : "this chat"}, ${rows.length} lines${a.find ? ", " + hits.length + " found" : ""}\n` + (out || "Nothing found.") + (n < hits.length ? `… go on with from: ${hits[n][0]}` : "");
+    return `${nameOf(x)}: ${x.agent ? stateOf(x) : x === c ? "this chat" : "at rest"}, ${rows.length} lines${a.find ? ", " + hits.length + " found" : ""}\n` + (out || "Nothing found.") + (n < hits.length ? `… go on with from: ${hits[n][0]}` : "");
   }
 
   // Who of those in line gets the card. Chats keep their places, but within a team the one goes first that another waits for, then one whose model is loaded already.
@@ -188,7 +190,13 @@ ${task}`;
   }
 
   // With a lead in line that needs another model, its agents give up their places between two steps, and take them again after it.
-  const yields = (c, j) => { const lead = c.agent && leadOf(c), l = lead && back.has(lead) && jobOf(lead); return !!l?.go && l.model !== j.model; };
+  // Agents that wait for the same model take turns as well: whoever has written to the others, or has worked for six steps or two minutes, lets the next one on. Otherwise the first would do all the work before the others begin.
+  const spoke = new Set(), steps = new WeakMap(), TURN = 6, LONGEST = 120000;
+  const yields = (c, j) => {
+    const lead = c.agent && leadOf(c), l = lead && back.has(lead) && jobOf(lead); if (l?.go && l.model !== j.model) return true; if (!lead) return false;
+    const s = steps.get(j) || { n: 0, at: Date.now() }, n = s.n++; steps.set(j, s); if (n < TURN && !(n && (spoke.has(c) || Date.now() - s.at > LONGEST)) || !jobs.some(x => x !== j && x.go && x.model === j.model && leadOf(x.chat) === lead)) return false;
+    spoke.delete(c); steps.delete(j); jobs.push(...jobs.splice(jobs.indexOf(j), 1)); return true;
+  };
 
   // A member of a swarm that ends without having posted, or with posts it has not read, is sent to the board first, at most twice.
   const sent = new Map();
@@ -206,6 +214,7 @@ ${task}`;
   }
   // A reply has ended (app.js). What an agent said last is its report; whoever waits for it gets that as the answer.
   function over(c) {
+    if (c.agent?.judge) { c.agent.told = true; c.agent.state = stateOf(c); if (chats.includes(c)) save(); return draw(); }  // the reviewer of a goal: goal.js reads what it says
     if (!c.agent) { back.delete(c); looks.set(c, { at: Date.now(), n: done(c) }); }
     if (remind(c)) return draw(); const m = c.msgs.at(-1), said = m?.role === "assistant" ? m.content || (!m.error && c.agent?.swarm && c.msgs.findLast(x => x.role === "assistant" && x.content)?.content) || "" : "";  // a member that was reminded and had no more to add: its answer before that
     if (c.agent) { c.agent.told = false; c.agent.state = stateOf(c); if (c.agent.swarm && c.agent.state === "done" && chats.includes(c)) finished(c, said); }
@@ -215,7 +224,7 @@ ${task}`;
   // While the agents work for long, the lead is called now and then to look whether they are on the right way: a team that goes round in circles does not see it itself.
   const looks = new Map(), done = lead => team(lead).reduce((n, a) => n + a.msgs.length, 0), every = () => { const v = Number(settings.look ?? 15); return v > 0 ? v : 0; };
   async function look(lead, at = Date.now()) {
-    const all = team(lead), busy = all.filter(a => jobOf(a)), was = looks.get(lead); if (!busy.length || jobOf(lead) || !every()) return false;
+    const all = team(lead), busy = all.filter(a => jobOf(a) && !a.agent.judge), was = looks.get(lead); if (!busy.length || jobOf(lead) || !every()) return false;
     if (!was) { looks.set(lead, { at, n: 0 }); return false; } if (at - was.at < every() * 60000 || done(lead) === was.n) return false;
     looks.set(lead, { at, n: done(lead) }); await Promise.all([lead, ...all].map(x => Keep.whole(x))); if (jobOf(lead) || !chats.includes(lead)) return false;
     const short = (t, n) => (t = String(t || "").trim()).length > n ? t.slice(0, n) + " …" : t, words = a => short(a.msgs.findLast(m => m.role === "assistant" && m.content)?.content, 300) || "(nothing said yet)";
@@ -271,5 +280,5 @@ ${task}`;
     $("agents-row").onkeydown = $("swarm-row").onkeydown = e => { const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key], all = [...e.currentTarget.children], b = all[all.findIndex(x => x.getAttribute("aria-selected") === "true") + (d || 0)]; if (d && b) { e.preventDefault(); b.click(); } };
     $("agents").checked = settings.agents !== false; $("agents").onchange = () => { settings.agents = $("agents").checked; store.set("settings", settings); crewBox(); }; $("crew").value = plan(); $("crew").onchange = () => { settings.crew = $("crew").value; store.set("settings", settings); crewBox(); }; $("hint").checked = !!settings.hint; $("hint").onchange = () => { settings.hint = $("hint").checked; store.set("settings", settings); };
   }
-  return { NAMES, guard, touched, crewBox, hint, next, look, yields, modelOf, tools, on, use, over, draw, show, leave, begin, team, text, hidden: c => !!c.agent && !!leadOf(c), nudge: c => wake(c, "The answer has not come yet, but the user writes. See the message that follows."), moved: (old, id) => { for (const a of chats) if (a.agent?.of === old) a.agent.of = id; } };
+  return { NAMES, hire, post, guard, touched, crewBox, hint, next, look, yields, modelOf, tools, on, use, over, draw, show, leave, begin, team, text, hidden: c => !!c.agent && !!leadOf(c), nudge: c => wake(c, "The answer has not come yet, but the user writes. See the message that follows."), moved: (old, id) => { for (const a of chats) if (a.agent?.of === old) a.agent.of = id; } };
 })();

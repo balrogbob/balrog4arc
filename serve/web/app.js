@@ -69,13 +69,13 @@ let apiKey = settings.key.trim();
   $("s-key-show").onchange = () => { f.type = $("s-key-show").checked ? "text" : "password"; };
 }
 $("think").checked = settings.think; $("think").onchange = () => { settings.think = $("think").checked; store.set("settings", settings); };
-Agents.begin(); Compact.begin();
+Agents.begin(); Compact.begin(); Prompts.begin(); Goal.begin(); Times.begin();
 $("settings-btn").onclick = () => { const s = $("settings"); s.hidden = !s.hidden; $("settings-btn").setAttribute("aria-expanded", !s.hidden); };
 
 // ---------------------------------------------------------------- chats
 let chats = store.get("chats", []), chat = null, files = [];
 const save = () => Keep.save();  // finds by itself what changed (chats.js)
-function open(c) { chat = c; draw(); list(); Agents.draw(); setTimeout(() => { if (chat === c) Keep.open(c); }); }  // fetches its messages if need be; a reply that this page lost sight of goes on
+function open(c) { chat = c; draw(); list(); Agents.draw(); Goal.draw(); Times.draw(); setTimeout(() => { if (chat === c) Keep.open(c); }); }  // fetches its messages if need be; a reply that this page lost sight of goes on
 // Replies go on while another chat is open. One is at work at a time, with all its tools, as they share the workspace and the graphics card; the others wait in line.
 // A job is the AbortController that stops the reply, with its chat, the model it was sent to, and m: the message being written.
 const jobs = [], atWork = new Set();  // those whose turn it is: one, or several with a model that answers several at once
@@ -87,7 +87,7 @@ async function myTurn(j) {  // waits until it is the job's turn
   if (j.signal.aborted) throw new DOMException("", "AbortError");
   await new Promise((ok, no) => { j.go = ok; j.signal.addEventListener("abort", () => { delete j.go; no(new DOMException("", "AbortError")); }, { once: true }); moveUp(); });
 }
-function jobsMoved() { buttons(); list(); inLine(); Agents.draw(); }
+function jobsMoved() { buttons(); list(); inLine(); Agents.draw(); Goal.draw(); }
 function buttons() { const on = !!jobOf(chat); $("halt").hidden = !on; $("send").textContent = !on ? "Send" : ({ steer: "Steer", beside: "Ask now" })[settings.while] || (chat.agent ? "Steer" : "Queue"); showWaiting(); }
 
 // Messages written while the model works. They wait here, by chat, until they are due: one that steers goes along with the next step, the others each get a reply of their own.
@@ -144,9 +144,9 @@ function message(m) {
   const box = el("div", "msg " + m.role); m.box = undefined; Object.defineProperty(m, "box", { value: box, enumerable: false, configurable: true, writable: true });
   if (m.beside) return Beside.box(m, box); if (m.handoff?.done) return Compact.box(m, box);
   if (m.role === "user") {
-    box.textContent = m.content; if (m.from) { box.classList.add("from-agent"); box.prepend(el("span", "from", m.from === "lead" ? "The lead" : m.from === "agents" ? "The agents" : "Agent " + m.from)); }
+    box.textContent = m.content; if (m.from) { box.classList.add("from-agent"); box.prepend(el("span", "from", m.from === "lead" ? "The lead" : m.from === "agents" ? "The agents" : m.from === "timer" ? "Scheduled message" : m.from === "goal" || m.from === "idle" ? "Automatic message" : "Agent " + m.from)); }
     if (m.images) { const p = el("div", "pictures"); p.append(...m.images.map(u => { const i = el("img"); i.src = u; i.alt = "Attached image"; return i; })); box.prepend(p); }
-    if (m.hint) { const h = el("span", "hinted", /start_swarm/.test(m.hint) ? "Asks for swarms" : "Asks for agents"); h.title = m.hint; box.append(h); }
+    if (m.hint) { const h = el("span", "hinted", [/This is a goal/.test(m.hint) && "Works by itself until the goal is met", /start_swarm/.test(m.hint) ? "Asks for swarms" : /start_agent/.test(m.hint) && "Asks for agents"].filter(Boolean).join(". ")); h.title = m.hint; box.append(h); }
     return box;
   }
   fill(m, jobOf(chat)?.m === m); return box;
@@ -575,7 +575,7 @@ async function reply(back, c = chat) {
   finally {  // every call needs an answer, or the next message would not make sense to the model
     for (const m of c.msgs) for (const k of m.calls || []) if (k.output === undefined) { k.output = "Stopped by the user."; k.state = "failed"; c.msgs.splice(c.msgs.indexOf(m) + 1 + m.calls.indexOf(k), 0, { role: "tool", id: k.id, content: k.output }); if (c === chat && m.box) fill(m); }
     jobs.splice(jobs.indexOf(stop), 1); atWork.delete(stop); if (chats.includes(c)) save(); if (c === chat) for (const m of c.msgs) if (m.box && m.calls?.some(k => k.picture)) fill(m);
-    Agents.over(c); moveUp();
+    Agents.over(c); Goal.over(c, stop.signal.aborted); moveUp();
   }
 }
 // What the model is sent: the chat so far and the tools it may use. msgs: other messages than the chat's own.

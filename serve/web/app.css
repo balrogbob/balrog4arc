@@ -101,6 +101,20 @@ textarea, input[type="number"], input[type="password"], input[type="text"] { wid
 .msg .pictures { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
 .msg .pictures img { max-height: 220px; max-width: 100%; border-radius: 6px; }
 .settings { display: flex; flex-direction: column; gap: var(--st-s-3); background: var(--st-surface); border: 1px solid var(--st-line); border-radius: var(--st-r-md); padding: var(--st-s-4); }
+.settings .row.ends { align-items: flex-end; }
+.settings details { display: flow-root; }
+.settings details[open] > * + * { margin-top: var(--st-s-3); }
+.settings summary { cursor: pointer; }
+.settings label:not(.check) > :is(select, input) { display: block; width: 100%; max-width: 100%; }
+.settings #w-weekly { flex: 3; min-width: 250px; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 16px; }
+.settings .days { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.settings .days label { flex: none; min-width: 0; }
+.times { list-style: none; margin: 0; padding: 0; }
+.times li { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--st-line); }
+.times .what { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow-wrap: anywhere; }
+.goal-bar { display: flex; align-items: center; gap: 8px; background: var(--st-surface-2); border: 1px solid var(--st-line); border-radius: var(--st-r-md); padding: 8px 12px; }
+.goal-bar .what { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.goal-bar b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .settings label { flex: 1; min-width: 170px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
 .settings label > * { margin-top: 4px; color: var(--st-ink); font-size: var(--st-fs-md); }
 
