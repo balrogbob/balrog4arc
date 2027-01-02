@@ -23,9 +23,10 @@ for d in x86_64-windows x86_64-windows-posix; do mkdir "$to/lib/$d"; cp lib/$d/*
 
 # prettysuite, with that AndoC. The programs with a window, and for commands a second copy without one, as PowerShell does not wait for the first kind.
 cd "$work/prettysuite"; export ANDOC=$work/andoc/andoc; to=$root/bin/pretty; rm -rf "$to"; mkdir -p "$to/cli"
-build() { (cd "$1"; ./build.sh windows ${3:-} > build.log 2>&1 || { tail -5 build.log; exit 1; }; cp "$1.exe" "$2/"); }
-export -f build
-ls */build.sh | xargs -n1 dirname | xargs -P"$jobs" -I{} bash -c 'set -e; build {} "$1"; [ {} = prettybox ] && mv "$1/prettybox.exe" "$1/cli/" || { case " $2 " in *" {} "*) build {} "$1/cli" --console;; esac; }' _ "$to" "docpretty slidepretty jsonpretty tablepretty bcpretty checksumpretty datepretty diffpretty hexpretty searchpretty dupretty sedpretty shrinkpretty mdpretty logpretty"
+build() { (cd "$1"; if [ "$1" = shellpretty ]; then shell_ "$2"; exit; fi; ./build.sh windows ${3:-} > build.log 2>&1 || { tail -5 build.log; exit 1; }; cp "$1.exe" "$2/"); }
+shell_() { "$ANDOC" --target=x86_64-windows-posix -std=c11 -O2 -I src -I ../searchpretty/src -I ../shared/prettycore/src src/*.c ../searchpretty/src/search.c ../shared/prettycore/src/pc.c -o "$1/shellpretty.exe" -lm -Wl,--stack,67108864; }  # its build.sh is for Linux only; with the usual 1 MB it ends at scripts of 70 commands
+export -f build shell_
+ls */build.sh | xargs -n1 dirname | xargs -P"$jobs" -I{} bash -c 'set -e; build {} "$1"; [[ {} = prettybox || {} = shellpretty ]] && mv "$1/{}.exe" "$1/cli/" || { case " $2 " in *" {} "*) build {} "$1/cli" --console;; esac; }' _ "$to" "docpretty slidepretty jsonpretty tablepretty bcpretty checksumpretty datepretty diffpretty hexpretty searchpretty dupretty sedpretty shrinkpretty mdpretty logpretty"
 cp LICENSE NOTICE "$to/"
 echo "The programs in this folder are compiled with AndoC (https://github.com/balrogbob/andoc). Their source: https://github.com/balrogbob/prettysuite" > "$to/README.txt"
 du -sh "$root/bin/andoc" "$to"; ls "$to" "$to/cli"

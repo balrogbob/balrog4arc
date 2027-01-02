@@ -19,7 +19,7 @@ if (-not (Test-Path "$root\bin\balrog4arc.exe")) { throw "bin\balrog4arc.exe is 
 Copy-Item "$root\bin\balrog4arc.exe" $stage
 Set-Content "$stage\VERSION" $Version
 # prettysuite's programs and the AndoC compiler, built from their own repositories by setup/build_pretty.sh, with their licenses.
-foreach ($f in "andoc\andoc.exe", "andoc\LICENSE", "andoc\LICENSE-APACHE", "pretty\LICENSE", "pretty\NOTICE", "pretty\README.txt", "pretty\cli\prettybox.exe", "pretty\docpretty.exe") { if (-not (Test-Path "$root\bin\$f")) { throw "bin\$f is missing: run setup/build_pretty.sh on Linux or in WSL" } }
+foreach ($f in "andoc\andoc.exe", "andoc\LICENSE", "andoc\LICENSE-APACHE", "pretty\LICENSE", "pretty\NOTICE", "pretty\README.txt", "pretty\cli\prettybox.exe", "pretty\cli\shellpretty.exe", "pretty\docpretty.exe") { if (-not (Test-Path "$root\bin\$f")) { throw "bin\$f is missing: run setup/build_pretty.sh on Linux or in WSL" } }
 foreach ($d in "andoc", "pretty") { Copy-Item -Recurse "$root\bin\$d" "$stage\bin\$d" }
 if (Test-Path "$stage\bin\pretty\unix") { Remove-Item -Recurse -Force "$stage\bin\pretty\unix" }  # links that the server makes by itself
 
